@@ -1,5 +1,8 @@
 # D282：在本地组装 Android 内置核心的候选发行物
 
+> ⚠️ **本文是早期的决策快照（D282），已被后续实现取代，不要再按它操作。**
+> 现行形态见 [GitHub 发行布局](github-release-delivery.md)：索引已是 `schemaVersion: 2`（本文里的 1 已作废）；每个版本 Release 固定四件资产 = APK + `bot-core-<ver>.zip` + `release-index.json` + `SHA256SUMS`；文中的 `catalog.json`、`bot-qq-*.zip`、`bot-bilibili-*.zip` **从未发布过**，插件信息现在走 `components.plugins`。保留本文只为记录当时的推导过程。
+
 **这是准备资产，不是发布。** 初次候选版本为 `1.1.0-rc.1`；HTTPS 地址是将来由项目所有者发布时使用的不可变 GitHub Release 地址，不证明网上已有文件。不要把工作区、手机、旧 `rootfs.tar.gz` 或本地安装树直接打包。裸 `bot-modules.py build` 面向私有开发验证，不具备公开源码审查门槛，不能直接拿它的结果发布。
 
 ## 安装方读取的文件

@@ -1,5 +1,9 @@
 # 内置运行端索引（`runtime-index/index.json`）
 
+> ⚠️ **已作废，别再按本文实现。** 这是 1.1.x 时期的设计：`runtime-<版本>.zip` + 随仓库提交的 `runtime-index/index.json`（`schemaVersion: 1`）。
+> 现行机制是 **`bot-core-<版本>.zip` + 「每次发布一个正式 Release」的 `release-index.json`（`schemaVersion: 2`）**，并配一条 RSA-3072 签名的滚动指针 `core-channel-v1/channel.json`，使得推进索引不必重编 APK。
+> 现行说明见 [Android 内置核心下载与版本管理](android-core-installer.md) 与 [GitHub 发行布局](github-release-delivery.md)。下面内容只作为历史记录保留。
+
 > 这是「内置机器人」下载运行端时读的清单。**App 通过它决定下载哪一版**，所以我们发新运行端
 > 不必重发 APK —— 这正是用户 2026-11-19 说的「我们维护一个索引，和软件主仓库一起提交」。
 

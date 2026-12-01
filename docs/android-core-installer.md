@@ -6,7 +6,7 @@
 
 APK 资产 `core-release-pin.json` 给出**独立可信**的 `{url,sha256}`，而不是使用下载服务器旁边的裸哈希。索引 → 各版本目录 SHA-256 → 模块 ZIP 长度、SHA-256、manifest SHA-256 → 逐文件哈希，以及公共环境 USTAR 压缩包的长度与 SHA-256。初始网络地址只允许 `https://github.com/18477514055/whale-onebot/releases/download/<tag>/<asset>`；仅允许跳转到同仓 Release 链接和 GitHub 正式资产 CDN。禁用自动重定向、镜像、HTTP、本地 URL 和用户指定下载地址；连接/读取有超时，流式计长、求摘要，验证后原子改名。缓存命中也复核哈希。源 ZIP 只接受发布器范围内的普通文件，检查中央目录模式、重复/大小写冲突、路径和插件归属、条目集合及解压上限。
 
-固定 pin **不会发现 APK 发布以后才出现的新索引**。若需独立于 APK 的后续更新，发布者可在可信 APK 资产另放 `channelPublicKey`（Base64 的 X.509/SPKI RSA 公钥，至少 3072 位）及 `minSequence`。固定位置 `releases/download/core-channel-v1/channel.json` 的结构为 `{payload,signature}`，两个字段均为标准 Base64；`payload` 解码后是精确 UTF-8 JSON `{sequence,expires,url,sha256}`，`expires` 为 Unix 秒。专用发布密钥对 payload 原字节做 SHA256withRSA 签名，不使用 APK 签名密钥。程序验证签名、到期、序号不倒退、同序号目标不变，并缓存已验证指针。没有获批的生产公钥时不启用该通道。本次不生成、保存生产私钥，亦不发布通道。
+固定 pin **不会发现 APK 发布以后才出现的新索引**。若需独立于 APK 的后续更新，发布者可在可信 APK 资产另放 `channelPublicKey`（Base64 的 X.509/SPKI RSA 公钥，至少 3072 位）及 `minSequence`。固定位置 `releases/download/core-channel-v1/channel.json` 的结构为 `{payload,signature}`，两个字段均为标准 Base64；`payload` 解码后是精确 UTF-8 JSON `{sequence,expires,url,sha256}`，`expires` 为 Unix 秒。专用发布密钥对 payload 原字节做 SHA256withRSA 签名，不使用 APK 签名密钥。程序验证签名、到期、序号不倒退、同序号目标不变，并缓存已验证指针。没有获批的生产公钥时不启用该通道。**本通道现已启用**：APK 内嵌的是生产公钥（RSA-3072），指针当前 `sequence = 8`（2026-12-01 起），指向 `v1.2.27` 的索引；私钥只存在于发布机上，不进仓库、不随包分发。
 
 ## 文件契约与异常
 

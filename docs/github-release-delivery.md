@@ -4,18 +4,22 @@
 
 ## 下载从哪里来
 
-以不可变 tag `v1.1.0-rc.1` 作为测试发布候选，不把 `main` 分支的源码 ZIP 当安装包，不用可变的 latest 下载地址标识具体版本。App 使用自己的受信任目录验证下载文件，GitHub Releases 存放版本化资产：
+每次发布都是**不可变 tag + 一个正式 Release**（没有预发布这一档），不把 `main` 分支的源码 ZIP 当安装包，也不用可变的 latest 下载地址标识具体版本。App 用自己内置的信任根 `core-release-pin.json` 校验下载文件。
+
+**每个版本 Release 固定四件资产**（以 `v1.2.27` 为例）：
 
 | 资产 | 消费者 | 规则 |
 |---|---|---|
-| 正式签名的 Android APK | 新用户 | 不发布 debug APK；不要用新签名顶替老用户的升级链 |
-| 经校验的版本目录及其可信签名/摘要 | App 安装器 | 列出模块版本、兼容 ABI、体积、散列、准确下载位置；目录自身必须有独立信任根 |
-| 公共 ARM64 环境包、源与第三方许可清单 | 首次安装内置核心的 App | 从可追溯输入构建，先显示下载总量；绝不取自个人手机备份 |
-| `bot-core-版本.zip` | 内置机器人实例 | 下载包可以复用；每份核心独立编号、分配和重置 |
-| `bot-qq-版本.zip`、`bot-bilibili-版本.zip` | 指定实例 | 单独获取；绑定新平台只补缺包；已装插件不因另一份下载失败而丢失 |
-| 独立 OneBot 协议包、部署文档 | 第三方 | 不依赖手机 App 或内置核心。QQ 原生账号接入仍需另有合法运行环境，协议源码不等于官方客户端二进制 |
+| `whale-onebot-<ver>.apk` | 新用户 / 升级 | 正式签名、非 debuggable；不使用新签名顶替老用户的升级链 |
+| `bot-core-<ver>.zip` | 内置机器人核心 | 内含 `payload/` 目录与根 `manifest.json`（逐文件 SHA-256）；由 `scripts/pack-core.mjs` 生成 |
+| `release-index.json` | App 安装器 | `schemaVersion: 2`；`releases[]` 为兼容旧 App 只增不改，`components{}` 按部件索引；`current` = `components.core[0].version`（**不是 App 版本**） |
+| `SHA256SUMS` | 人工核对 | 上面三件的 SHA-256 清单 |
 
-预期地址形态：`https://github.com/18477514055/whale-onebot/releases/download/<tag>/<asset>`。**地址形态不代表文件已经发布。** 正式资产名、字节数和散列以最终候选目录为准。不通过 Release 附件分发账号态、API Key 或测试设备的任何数据。
+**滚动指针**单独放在 `core-channel-v1` 这个 Release 上（`channel.json`：RSA-3072 / `SHA256withRSA`、`sequence` 单调递增、180 天有效）。它的意义是：推出新索引时**不必重编已装的 APK** —— App 先用 pin 里的公钥验这个指针，再按指针指向去取索引。那个 Release 的标题写着「勿下载」，它是给程序读的，不是给人手动取的。
+
+下载地址形态固定为 `https://github.com/18477514055/whale-onebot/releases/download/<tag>/<asset>`。不通过 Release 附件分发账号态、API Key 或任何测试设备数据。
+
+> **历史说明**：`bot-qq-*.zip` / `bot-bilibili-*.zip` 这类「平台插件单独成包」的形态只出现在早期规划里，**从未实际发布**；当前插件信息随 `components.plugins` 走。`v1.1.0-rc.1` 是早期测试候选 tag，早已不再使用。
 
 ## 旧包及发布门禁
 
