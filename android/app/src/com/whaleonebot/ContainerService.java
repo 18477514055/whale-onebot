@@ -49,19 +49,37 @@ public class ContainerService extends Service {
     private static volatile Process loginProc = null;
     /** 容器里正在跑的机器人进程（同上，必须持有）。 */
     private static volatile Process botProc = null;
+    /**
+     * 机器人启动锁（D290）：ACTION_BOT 分支以前完全无锁 —— 两个 intent 并发进来会各起一个
+     * container-bot.mjs，后起的那个再被 purgeStale/看门狗 SIGKILL（rc=137）。这里串行化「检查 + spawn」。
+     * ★ 只锁启动，不锁 waitFor：后者要阻塞整个进程生命周期，持锁会把后续重启一起挡住。
+     */
+    private static final Object BOT_START_LOCK = new Object();
     /** 网络切换监听与防抖（Wi-Fi ↔ 流量恢复后自动温和唤醒，绝不杀进程）。 */
     private android.net.ConnectivityManager.NetworkCallback netCallback = null;
     private volatile long lastNetWakeAt = 0L;
     private volatile String lastAlertSignature = "";
     private Thread alertWatcher;
+    /** D290 P4：保活自检持续采样 + 心跳假死判定线程。 */
+    private Thread selfCheckSampler;
+    private volatile String lastSelfCheckSignature = "";
+    private volatile long lastFreezeEventAt = 0L;
+    private volatile boolean freezeLatch = false;
     /** 容器就绪后自动拉起机器人，只拉一次。 */
     private static volatile boolean autoBotStarted = false;
+    /** 启动来源：{"user","watchdog"}。C1：只有"watchdog"才自动拉 QQ。 */
+    static volatile String launchSource = "user";
+    static final String EXTRA_LAUNCH_SOURCE = "launch_source";
     /** 用户明确要求停止（此时意外退出不再自动重启）。 */
     private static volatile boolean botStopRequested = false;
+    /** 用户在容器未启动时显式点了「打开 QQ」，容器就绪后必须一次性拉起 QQ（不受自愈总开关关闭吞掉）。 */
+    private static volatile boolean pendingUserStartQq = false;
     /** 自动重启计数（防止无限重启打转）。 */
     private static volatile int botRestarts = 0;
     /** 最近一次自动重启的时刻，用于「隔久了就归零」的时间窗口。 */
     private static volatile long lastBotRestartAt = 0;
+    /** 出码兜底守护线程是否在跑（用户连点「刷新二维码」时不重复起线程）。 */
+    private static volatile boolean qrRetryRunning = false;
     private static PrintWriter logw = null;
     /** 日志文件（每次追加都重开，避免持有已关闭的 writer 导致整段日志悄悄丢失）。 */
     private static volatile File logFile = null;
@@ -73,8 +91,23 @@ public class ContainerService extends Service {
     public static boolean isRunning() { return running; }
     public static long containerPid() { return containerPid; }
 
-    public static void start(Context c) {
-        Intent i = new Intent(c, ContainerService.class).setAction(ACTION_START);
+    public static void start(Context c) { start(c, "user"); }
+
+    /**
+     * [layer: shell-android] 带**启动来源**的启动。2026-11-29 裁定（C1）：来源决定是否自动拉 QQ。
+     *
+     * <p>用户原话：「被人打开的不用拉QQ，被闹钟打开的要拉」。
+     * <ul>
+     *   <li>{@code "watchdog"}：系统闹钟把我们拉回来（说明是被后台杀掉的）⇒ 自动恢复 QQ；</li>
+     *   <li>其它（{@code "user"}）：人主动打开 App ⇒ 只起容器与 Agent，QQ 等用户自己点。</li>
+     * </ul>
+     * 这样避免「人只是来看一眼」也被算成一次自动重登。
+     */
+    public static void start(Context c, String source) {
+        launchSource = source == null ? "user" : source;
+        Intent i = new Intent(c, ContainerService.class)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_LAUNCH_SOURCE, launchSource);
         if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
     }
 
@@ -178,6 +211,20 @@ public class ContainerService extends Service {
         }
     }
 
+    /**
+     * bot.json 距今多少毫秒；文件不存在返回 -1（= 不知道）。
+     * ★ 2026-11-30 用途：机器人进程死后 `bot.json` 会**冻结在最后一刻**，
+     *   界面照着它读就会把尸体当活人。凡是要回答"现在在线吗"，都必须先看这个年龄。
+     */
+    public static long botStateAgeMs(File files) {
+        if (files == null) return -1L;
+        File f = new File(files, "rootfs/opt/whale/qq-state/bot.json");
+        if (!f.isFile()) return -1L;
+        long m = f.lastModified();
+        if (m <= 0L) return -1L;
+        return Math.max(0L, System.currentTimeMillis() - m);
+    }
+
     /** 读取本机最新一次性 qr.url（68 字节，用于一键拉起手机 QQ 或远程同步；绝不打日志）。 */
     public static String readQrUrl(File files) {
         if (files == null) return "";
@@ -190,6 +237,338 @@ public class ContainerService extends Service {
             return "";
         }
     }
+
+    // ======================= D290 健康镜像（只读，契约 §4 / §7） =======================
+    //
+    // 职责边界：本段（镜像读取）**只读，一字不写**。
+    //   ★ 但 App 自己看到的事（心跳假死、保活自检、阈值变更）必须由 App 自己记 ——
+    //     那些走 HealthEventWriter 写到**另一个文件** android-events-*.jsonl，与本段的只读语义不冲突。
+    //  1) bot.json 的 health 段由 QqAuthState.parseBotJson 统一解析（同一份语义，避免两套默认值）。
+    //  2) events-*.jsonl 用 RandomAccessFile **按字节偏移增量读**：记住上次读到哪，只读新增部分，
+    //     单次最多 32KB、最多推进 4 轮 —— 绝不把整个文件读进内存（用户明确「不设容量上限」，文件会无限长）。
+    //  3) 行可能被截断（writer 正在 append）：只吃到**最后一个换行**为止，剩下的半行留到下次再读。
+
+    /** 保留最近多少条事件（契约 §7 建议 N=200）。 */
+    private static final int HEALTH_EVENTS_KEEP = 200;
+    /** 单次读取的字节上限。 */
+    private static final long HEALTH_READ_CHUNK = 32768L;
+    /** 单次调用最多推进几轮（积压时也不让 UI 线程卡太久）。 */
+    private static final int HEALTH_READ_ROUNDS = 4;
+    /** 最多同时保留几份文件游标（按天分文件，跨天自动切桶）。 */
+    private static final int HEALTH_TAIL_BUCKETS = 4;
+    private static final java.util.LinkedHashMap<String, HealthTail> HEALTH_TAILS = new java.util.LinkedHashMap<>();
+    private static final Object HEALTH_TAIL_LOCK = new Object();
+
+    /** 一条健康事件（契约 §2 的字段子集；只用于展示，不含任何判定逻辑）。 */
+    public static final class HealthEvent {
+        public final long tsWall;
+        public final long seq;
+        public final String code;
+        public final String fp;
+        public final String kind;
+        public final String evidence;
+        public final String evidenceRef;
+        public final String unknown;
+        public final String reasonClass;
+        public final String decision;
+        public final String ruleId;
+        public final long threshold;
+        public final long actual;
+        public final String bootId;
+        public final String detail;
+
+        HealthEvent(long tsWall, long seq, String code, String fp, String kind,
+                    String evidence, String evidenceRef, String unknown, String reasonClass,
+                    String decision, String ruleId, long threshold, long actual,
+                    String bootId, String detail) {
+            this.tsWall = tsWall;
+            this.seq = seq;
+            this.code = nz(code);
+            this.fp = nz(fp);
+            this.kind = nz(kind);
+            this.evidence = nz(evidence);
+            this.evidenceRef = nz(evidenceRef);
+            this.unknown = nz(unknown);
+            this.reasonClass = nz(reasonClass);
+            this.decision = nz(decision);
+            this.ruleId = nz(ruleId);
+            this.threshold = threshold;
+            this.actual = actual;
+            this.bootId = nz(bootId);
+            this.detail = nz(detail);
+        }
+
+        /** 单行 JSON → 事件；任何畸形行返回 null（宁可不显示，也不猜）。 */
+        static HealthEvent fromJson(String line) {
+            if (line == null || line.isEmpty()) return null;
+            try {                org.json.JSONObject o = new org.json.JSONObject(line);
+                org.json.JSONObject rule = o.optJSONObject("rule");
+                return new HealthEvent(
+                        o.optLong("tsWall", 0L),
+                        o.optLong("seq", 0L),
+                        s(o, "code"),
+                        s(o, "fp"),
+                        s(o, "kind"),
+                        s(o, "evidence"),
+                        s(o, "evidenceRef"),
+                        s(o, "unknown"),
+                        s(o, "reasonClass"),
+                        s(o, "decision"),
+                        rule == null ? "" : s(rule, "id"),
+                        rule == null ? 0L : rule.optLong("threshold", 0L),
+                        rule == null ? 0L : rule.optLong("actual", 0L),
+                        s(o, "bootId"),
+                        s(o, "detail"));
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        /**
+         * 取字符串字段并过滤 JSON null。★ 真机实测：{@code optString(k,"")} 遇到 JSON {@code null}
+         * 会返回字符串 "null"，界面上就出现「决定 null」这种鬼话。宁可空，也不要这种噪音。
+         */
+        private static String s(org.json.JSONObject o, String key) {
+            String v = o.optString(key, "");
+            return "null".equals(v) ? "" : v;
+        }
+    }
+
+    /** 一次读取得到的健康镜像（不可变快照）。 */
+    public static final class HealthMirror {
+        public final com.whaleonebot.ui.QqAuthState auth;
+        /** 事件列表，**最新在前**。 */
+        public final java.util.List<HealthEvent> events;
+        public final String eventsFile;
+        public final long readOffset;
+        public final long fileBytes;
+        public final long readAt;
+        /** 读不到/降级原因（空串表示一切正常）。绝不拿它冒充「原因」，它只解释「哪里没读到」。 */
+        public final String note;
+
+        HealthMirror(com.whaleonebot.ui.QqAuthState auth, java.util.List<HealthEvent> events,
+                     String eventsFile, long readOffset, long fileBytes, long readAt, String note) {
+            this.auth = auth == null ? com.whaleonebot.ui.QqAuthState.empty() : auth;
+            this.events = events == null ? java.util.Collections.<HealthEvent>emptyList() : events;
+            this.eventsFile = nz(eventsFile);
+            this.readOffset = readOffset;
+            this.fileBytes = fileBytes;
+            this.readAt = readAt;
+            this.note = nz(note);
+        }
+
+        public static HealthMirror empty(String note) {
+            return new HealthMirror(com.whaleonebot.ui.QqAuthState.empty(),
+                    java.util.Collections.<HealthEvent>emptyList(), "", 0L, 0L,
+                    System.currentTimeMillis(), note);
+        }
+    }
+
+    /**
+     * 读取一份健康镜像：bot.json 的 health 段（经 QqAuthState）+ 当日 events-*.jsonl 的增量尾部。
+     * 纯只读，任何异常都降级成 note，不抛。
+     */
+    public static HealthMirror readHealthMirror(File files) {
+        final long now = System.currentTimeMillis();
+        if (files == null) return HealthMirror.empty("files 目录为空");
+        com.whaleonebot.ui.QqAuthState auth =
+                com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(files), botStateAgeMs(files));
+        File healthDir = new File(files, "rootfs/opt/whale/qq-state/health");
+        File target = pickEventsFile(healthDir);
+        File androidTarget = pickAndroidEventsFile(healthDir);
+        if (target == null && androidTarget == null) {
+            return new HealthMirror(auth, java.util.Collections.<HealthEvent>emptyList(), "", 0L, 0L, now,
+                    "还没有 events-*.jsonl / android-events-*.jsonl（writer 未启动，或当日确实没有事件）");
+        }
+        synchronized (HEALTH_TAIL_LOCK) {
+            // 容器侧事件（events-*）与 App 侧事件（android-events-*）各自一个增量游标，读完后按时间合并。
+            java.util.List<HealthEvent> merged = new java.util.ArrayList<>();
+            String label = "";
+            long off = 0L;
+            long bytes = 0L;
+            StringBuilder notes = new StringBuilder();
+            if (target != null) {
+                HealthTail t = tailFor(target);
+                t.readNew(target);
+                merged.addAll(t.events);
+                label = target.getName();
+                off = t.offset;
+                bytes = t.fileBytes;
+                if (!t.note.isEmpty()) notes.append(t.note);
+            }
+            if (androidTarget != null) {
+                HealthTail a = tailFor(androidTarget);
+                a.readNew(androidTarget);
+                merged.addAll(a.events);
+                label = label.isEmpty() ? androidTarget.getName() : (label + " + " + androidTarget.getName());
+                bytes += a.fileBytes;
+                if (!a.note.isEmpty()) notes.append(notes.length() > 0 ? "；" : "").append(a.note);
+            }
+            java.util.Collections.sort(merged, new java.util.Comparator<HealthEvent>() {
+                @Override public int compare(HealthEvent x, HealthEvent y) {
+                    if (x.tsWall != y.tsWall) return x.tsWall > y.tsWall ? -1 : 1;
+                    if (x.seq != y.seq) return x.seq > y.seq ? -1 : 1;
+                    return 0;
+                }
+            });
+            if (merged.size() > HEALTH_EVENTS_KEEP) {
+                merged = new java.util.ArrayList<>(merged.subList(0, HEALTH_EVENTS_KEEP));
+            }
+            return new HealthMirror(auth, merged, label, off, bytes, now, notes.toString());
+        }
+    }
+
+    /** 复用/新建某个事件文件的增量游标（容器侧与 App 侧各一个）。 */
+    private static HealthTail tailFor(File f) {
+        String key = f.getAbsolutePath();
+        HealthTail tail = HEALTH_TAILS.get(key);
+        if (tail == null) {
+            tail = new HealthTail();
+            HEALTH_TAILS.put(key, tail);
+            pruneTails();
+        }
+        return tail;
+    }
+
+    /** App 侧事件文件：android-events-YYYYMMDD.jsonl（刻意不以 events- 开头，避免干扰容器侧选择）。 */
+    private static File pickAndroidEventsFile(File healthDir) {
+        File best = null;
+        long bestMs = Long.MIN_VALUE;
+        File[] list = healthDir == null ? null : healthDir.listFiles();
+        if (list == null) return null;
+        for (File f : list) {
+            if (f == null || !f.isFile()) continue;
+            String n = f.getName();
+            if (!n.startsWith("android-events-") || !n.endsWith(".jsonl")) continue;
+            long ms = f.lastModified();
+            if (ms >= bestMs) { bestMs = ms; best = f; }
+        }
+        return best;
+    }
+
+    /** 选出当日事件文件：health/ 下 events-*.jsonl 里 mtime 最新的那个（跨天自动换文件）。 */
+    private static File pickEventsFile(File healthDir) {
+        File best = null;
+        long bestMs = Long.MIN_VALUE;
+        File[] list = healthDir == null ? null : healthDir.listFiles();
+        if (list == null) return null;
+        for (File f : list) {
+            if (f == null || !f.isFile()) continue;
+            String n = f.getName();
+            if (!n.startsWith("events-") || !n.endsWith(".jsonl")) continue;
+            long ms = f.lastModified();
+            if (ms >= bestMs) { bestMs = ms; best = f; }
+        }
+        return best;
+    }
+
+    private static void pruneTails() {
+        while (HEALTH_TAILS.size() > HEALTH_TAIL_BUCKETS) {
+            java.util.Iterator<String> it = HEALTH_TAILS.keySet().iterator();
+            if (!it.hasNext()) break;
+            it.next();
+            it.remove();
+        }
+    }
+
+    /** 一个事件文件的尾部游标 + 最近 N 条环形缓冲。 */
+    private static final class HealthTail {
+        /** 已消费到的字节偏移；-1 表示还没有游标（首次只读文件尾部窗口）。 */
+        long offset = -1L;
+        long fileBytes = 0L;
+        String note = "";
+        final java.util.ArrayDeque<HealthEvent> events = new java.util.ArrayDeque<>();
+
+        void readNew(File f) {
+            long len;
+            try {
+                len = f.length();
+            } catch (Throwable t) {
+                note = "读 events 长度失败: " + t;
+                return;
+            }
+            fileBytes = len;
+            if (offset < 0L) {
+                // 首次：只读文件尾部一个窗口（事件文件不设上限，从头读等于把历史全拉一遍）。
+                long from = Math.max(0L, len - HEALTH_READ_CHUNK);
+                offset = from;
+                readWindow(f, from, len, from > 0L);
+                return;
+            }
+            if (len < offset) {
+                // 文件被清空/重建（writer 重启或手工清理）：重置游标，不假装这段历史还在。
+                events.clear();
+                offset = 0L;
+                note = "events 文件变短，已重置游标";
+            }
+            for (int round = 0; round < HEALTH_READ_ROUNDS; round++) {
+                long from = offset;
+                if (from >= len) break;
+                readWindow(f, from, len, false);
+                if (offset <= from) break;   // 没有完整行可推进，等下次
+            }
+        }
+
+        private void readWindow(File f, long from, long len, boolean skipPartialFirstLine) {
+            int want = (int) Math.min(HEALTH_READ_CHUNK, len - from);
+            if (want <= 0) return;
+            byte[] buf = new byte[want];
+            int n;
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+                raf.seek(from);
+                n = raf.read(buf);
+            } catch (Throwable t) {
+                note = "读 events 失败: " + t;
+                return;
+            }
+            if (n <= 0) return;
+            int start = 0;
+            if (skipPartialFirstLine) {
+                int nl = indexOfNl(buf, 0, n);
+                if (nl < 0) { offset = from + n; return; }
+                start = nl + 1;
+            }
+            int lastNl = lastIndexOfNl(buf, 0, n);
+            if (lastNl < start) {
+                // 通篇没有完整行（只有半行）：**不动游标**，等写入方把换行补上再来，
+                // 否则会把截断的 JSON 当事件解析（那才是真正的编造来源）。
+                if (skipPartialFirstLine) offset = from + n;
+                return;
+            }
+            parseLines(buf, start, lastNl);
+            offset = from + lastNl + 1;
+        }
+
+        /** 解析 [start, lastNl) 之间的完整行（lastNl 指向最后一个 '\n'，不含它）。 */
+        private void parseLines(byte[] buf, int start, int lastNl) {
+            if (lastNl <= start) return;
+            String block = new String(buf, start, lastNl - start, java.nio.charset.StandardCharsets.UTF_8);
+            int i = 0;
+            while (i < block.length()) {
+                int nl = block.indexOf('\n', i);
+                String line = nl < 0 ? block.substring(i) : block.substring(i, nl);
+                i = nl < 0 ? block.length() : nl + 1;
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                HealthEvent ev = HealthEvent.fromJson(line);
+                if (ev == null) continue;
+                events.addLast(ev);
+                while (events.size() > HEALTH_EVENTS_KEEP) events.removeFirst();
+            }
+        }
+
+        private static int indexOfNl(byte[] b, int from, int to) {
+            for (int i = from; i < to; i++) if (b[i] == '\n') return i;
+            return -1;
+        }
+
+        private static int lastIndexOfNl(byte[] b, int from, int to) {
+            for (int i = to - 1; i >= from; i--) if (b[i] == '\n') return i;
+            return -1;
+        }
+    }
+
+    private static String nz(String s) { return s == null ? "" : s; }
 
     /** 弹出高优先级系统通知（本地或远端设备掉线共用，点通知直达对应平台/QQ 上线页）。 */
     public static void postOfflineNotification(Context ctx, String title, String message, String peerId) {
@@ -301,6 +680,12 @@ public class ContainerService extends Service {
     }
 
     public static boolean botRunning() { return botProc != null && botProc.isAlive(); }
+
+    /**
+     * 用户是否主动点过「关闭 QQ」而尚未重新「打开 QQ」。
+     * 关掉期间：8 秒自动重启、容器就绪自动拉起、闹钟拉活**全部不生效**（否则关了又自己回来）。
+     */
+    public static boolean isQqStoppedByUser() { return botStopRequested; }
 
     /** [layer: shell-android] 真实活体探针结果（替代陈旧内存态，解决「运行端在跑但 UI 显示已停止」）。 */
     public static final class LiveRuntimeProbe {
@@ -420,6 +805,50 @@ public class ContainerService extends Service {
         }, "whale-hot-reconn").start();
     }
 
+    /**
+     * ★ 2026-11-29 用户要求：把「重启 QQ」拆成**关闭 QQ** 与**打开 QQ** 两个独立动作。
+     *
+     * <p>关闭 QQ：只停机器人进程并置 `botStopRequested`，**不再被 8 秒自动重启 / 容器就绪自动拉起 /
+     * 看门狗**拉回来（避免"关了又自己回来"）。不动容器、不动 B 站、不动 Agent 配置。
+     */
+    public static void stopQqOnly(final Context c) {
+        if (c == null) return;
+        final Context app = c.getApplicationContext();
+        new Thread(() -> {
+            pendingUserStartQq = false;
+            botStopRequested = true;
+            stopBot();
+            waitStaleClear(800L);
+            android.util.Log.i("WhaleLog", "QQ_STOPPED_BY_USER（用户主动关闭；已抑制自动拉起）");
+        }, "whale-stop-qq").start();
+    }
+
+    /**
+     * ★ 2026-11-29 用户要求：**打开 QQ**。语义严格按用户口径：
+     * <ul>
+     *   <li>本地登录态还在 ⇒ 直接走**快速登录**（startBot 的既有快登路径）；</li>
+     *   <li>登录态不在 ⇒ **不自动拉取二维码**，只把状态置为待人工登录，由用户自己点「获取二维码」。</li>
+     * </ul>
+     * 这样"打开 QQ"永远不会在用户不知情时产生一次扫码请求。
+     */
+    public static void startQqOnly(final Context c) {
+        if (c == null) return;
+        final Context app = c.getApplicationContext();
+        new Thread(() -> {
+            botStopRequested = false;
+            if (!running) {
+                pendingUserStartQq = true;
+                android.util.Log.i("WhaleLog", "QQ_START_BY_USER: 容器没在跑，先起容器（就绪后直接执行本次用户打开 QQ 请求）");
+                start(app);
+                return;
+            }
+            pendingUserStartQq = false;
+            if (botRunning()) { android.util.Log.i("WhaleLog", "QQ_START_BY_USER: 已经在跑，忽略"); return; }
+            android.util.Log.i("WhaleLog", "QQ_START_BY_USER: 启动 QQ（有快登票据则快登；没有则等用户手动获取二维码，不自动拉码）");
+            startBot(app);
+        }, "whale-start-qq").start();
+    }
+
     /** 级别 2 · 仅重启当前 QQ 通道（关 QQ → 快速清残留 → 起 QQ），不影响同容器内的 B 站、其他受管核心与主容器。 */
     public static void restartQqOnly(final Context c) {
         if (c == null) return;
@@ -478,6 +907,7 @@ public class ContainerService extends Service {
         if (logFile != null) log("service onCreate");
         registerNetworkRecoveryCallback();
         startOfflineAlertWatcher();
+        startSelfCheckSampler();
         DouyinSessionVerifier.ensureKeepAliveLoop(this);
         // [layer: shell-android] 原生远程被控宿主挂在 ContainerService（独立于 proot 容器生命周期，容器停机也能连）。
         try {
@@ -554,33 +984,50 @@ public class ContainerService extends Service {
                 startBot(this);
             }
             logLine("LOGIN(unified): dispatched one-shot request_qr to container-bot.mjs");
+            // ★ 2026-11-29 出码兜底（298 轮现场事故的补丁，重贴）：
+            //   02:42 现场 = 「request_qr 被当时那一代 consume 掉 → 那一代随即退出 → 新一代没有待办请求」
+            //   ⇒ 界面永远等不到 qr.png。这里每 12 秒查一次产物，最多 3 次，仍没有就重发一次（幂等）。
+            startQrRetryDaemon(qq);
             return START_STICKY;
         }
         if (ACTION_BOT.equals(action)) {
             final File files = svcFilesDir();
             new Thread(() -> {
-                Process p = botProc;
-                if (p != null && p.isAlive()) { logLine("BOT: already running"); return; }
-                botStopRequested = false;
+                // ★ D290 启动锁：把「判断是否在跑 + purgeStale + spawn + 记句柄」整段串行化。
+                //   以前这段完全无锁：两个 ACTION_BOT 并发进来会各起一个 container-bot.mjs，
+                //   后起的那个再被 purgeStale / 看门狗 SIGKILL（rc=137 事故链的另一环）。
+                Process np = null;
+                synchronized (BOT_START_LOCK) {
+                    // 保持改造前的赋值顺序（先清 stop 标志、再判是否在跑），只把整段搬进锁内。
+                    botStopRequested = false;
+                    Process p = botProc;
+                    if (p != null && p.isAlive()) { logLine("BOT: already running"); return; }
+                    try {
+                        // 从 Android 侧精确清掉上一代的 bot / agent，仅在真有残留时最多轮询等待 600ms，消除固定 3s 空等。
+                        int purged = purgeStale();
+                        logLine("BOT: purged stale=" + purged);
+                        if (purged > 0) {
+                            waitStaleClear(600L);
+                        }
+                        final boolean isManagedEnv = new File(files, "rootfs/.whale-public-environment").isFile();
+                        np = spawnInContainerTo(files,
+                                "cd /opt/whale && WHALE_FAKE_HOSTNAME=" + fakeHostname(files) + " LD_PRELOAD=/opt/whale/native/libwhale-device.so:/usr/lib/aarch64-linux-gnu/libgnutls.so.30 "
+                                + "exec node container-bot.mjs" + (isManagedEnv ? "" : " --with-agent"),
+                                new File(files, "rootfs/opt/whale/qq-state/bot.log"));
+                        botProc = np;
+                    } catch (Throwable t) { logLine("BOT FAIL: " + t); return; }
+                }
+                // ★ 下面刻意不持锁：waitFor() 要阻塞整个进程生命周期，持锁会把之后每一次重启都挡在门口。
                 try {
-                    // 从 Android 侧精确清掉上一代的 bot / agent，仅在真有残留时最多轮询等待 600ms，消除固定 3s 空等。
-                    int purged = purgeStale();
-                    logLine("BOT: purged stale=" + purged);
-                    if (purged > 0) {
-                        waitStaleClear(600L);
-                    }
-                    final boolean isManagedEnv = new File(files, "rootfs/.whale-public-environment").isFile();
-                    final Process np = spawnInContainerTo(files,
-                            "cd /opt/whale && WHALE_FAKE_HOSTNAME=" + fakeHostname(files) + " LD_PRELOAD=/opt/whale/native/libwhale-device.so:/usr/lib/aarch64-linux-gnu/libgnutls.so.30 "
-                            + "exec node container-bot.mjs" + (isManagedEnv ? "" : " --with-agent"),
-                            new File(files, "rootfs/opt/whale/qq-state/bot.log"));
-                    botProc = np;
                     logLine("BOT: started");
                     int rc = np.waitFor();
-                    botProc = null;
+                    // ★ D290：只有句柄仍属于本代时才清空。以前是无条件 botProc = null ——
+                    //   旧线程退出时会把**新实例**的句柄抹掉，startBot 随后看不到有进程在跑，
+                    //   于是再起一个，第三个再把第二个 SIGKILL（rc=137）。
+                    if (botProc == np) botProc = null;
                     logLine("BOT: exit rc=" + rc);
                     // ★ 2026-11-27：若退出前状态已是风控被踢/票据过期/待人工登录，严禁 8s 循环自动重启加重风控！
-                    com.whaleonebot.ui.QqAuthState lastAuth = com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(files));
+                    com.whaleonebot.ui.QqAuthState lastAuth = com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(files), botStateAgeMs(files));
                     if (lastAuth.isOfflineAlert()) {
                         logLine("BOT: 处于需人工介入状态 (" + lastAuth.phase + "/" + lastAuth.offlineReason + ")，停止自动重启");
                     } else if (lastAuth.isFatalError() && botRestarts >= 3) {
@@ -588,16 +1035,16 @@ public class ContainerService extends Service {
                                 + (lastAuth.error.isEmpty() ? "" : ": " + lastAuth.error)
                                 + ") 已重试 " + botRestarts + " 次，停止自动重启，请复制诊断日志排查");
                     } else if (!botStopRequested && running && botRestarts < 20) {
-                        long now = System.currentTimeMillis();
-                        if (botRestarts > 0 && now - lastBotRestartAt > 30L * 60L * 1000L) {
-                            logLine("BOT: 距上次重启超过 30 分钟，重启计数归零（原 " + botRestarts + " 次）");
-                            botRestarts = 0;
+                        // ★ D291 自愈总开关闭环：总开关关闭时严禁 8 秒自动重启（且彻底移除无据的 30 分钟清零无限重启）
+                        if (!readHealthConfigSelfHeal(files, false)) {
+                            logLine("BOT: 自愈总开关=关，停止 8s 自动重启（请手动点「打开 QQ」恢复）");
+                        } else {
+                            lastBotRestartAt = System.currentTimeMillis();
+                            botRestarts++;
+                            logLine("BOT: 8s 后自动重启（第 " + botRestarts + " 次）");
+                            try { Thread.sleep(8000); } catch (InterruptedException ignored) {}
+                            if (!botStopRequested && running && readHealthConfigSelfHeal(files, false)) startBot(this);
                         }
-                        lastBotRestartAt = now;
-                        botRestarts++;
-                        logLine("BOT: 8s 后自动重启（第 " + botRestarts + " 次）");
-                        try { Thread.sleep(8000); } catch (InterruptedException ignored) {}
-                        if (!botStopRequested && running) startBot(this);
                     }
                 } catch (Throwable t) { logLine("BOT FAIL: " + t); }
             }, "whale-bot").start();
@@ -614,6 +1061,7 @@ public class ContainerService extends Service {
         log("service onDestroy");
         unregisterNetworkRecoveryCallback();
         if (alertWatcher != null) { alertWatcher.interrupt(); alertWatcher = null; }
+        if (selfCheckSampler != null) { selfCheckSampler.interrupt(); selfCheckSampler = null; }
         releaseKeepAliveLocks();
         if(http!=null)http.stop();
         stopContainer();
@@ -633,6 +1081,7 @@ public class ContainerService extends Service {
                     if (now - lastNetWakeAt < 5000L) return;
                     lastNetWakeAt = now;
                     if (!running || !botRunning()) return;
+                    if (!readHealthConfigSelfHeal(svcFilesDir(), false)) return;
                     try {
                         sendBotCommand(ContainerService.this,
                                 new org.json.JSONObject().put("action", "wake_session").put("reason", "network_available"));
@@ -659,6 +1108,249 @@ public class ContainerService extends Service {
     }
 
     /** 后台每 5 秒检查一次本机 bot.json 状态跃迁：一旦进入被踢/票据过期/滑块/离线态即弹高优先级本地通知。 */
+    // ---------------------------------------------------------------- D290 P4：自检持续化 + 假死判定 + 阈值可调
+    // ★ 本段只记录，不做任何动作：不重启、不唤醒、不改任何既有阈值。
+
+    /** 阈值配置文件（Android 可写、容器只读；不写 bot.json，因为容器每 3s 会整份覆盖它）。 */
+    public static File healthConfigFile(File files) {
+        return new File(files, "rootfs/opt/whale/qq-state/health-config.json");
+    }
+
+    /**
+     * ★ 2026-11-29 用户裁定：**自愈总开关**。默认 **false（关闭）**。
+     * <p>理由（用户原话）：「宁可机器人卡死也不要手动重启，保持登录态。先测测看这几天究竟有多少由异常卡死引起的。」
+     * <p>关闭后：一切"会自己动"的机制全部停摆 —— 探活、降级、温和唤醒、半死唤醒、自动重启/重建、
+     * 容器就绪自动拉起 QQ 都不动作，**只记录事件**。人仍可用界面上的「打开 QQ / 关闭 QQ / 启动容器」手动恢复。
+     */
+    public static boolean readHealthConfigSelfHeal(File files, boolean def) {
+        try {
+            File f = healthConfigFile(files);
+            if (!f.isFile() || f.length() <= 0 || f.length() > 8192) return def;
+            byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
+            org.json.JSONObject o = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
+            if (!o.has("selfHealEnabled")) return def;
+            return o.optBoolean("selfHealEnabled", def);
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    /** 只改自愈总开关（保留已有阈值），并留痕 CONFIG_CHANGED。 */
+    public static boolean setSelfHealEnabled(File files, boolean enabled) {
+        if (files == null) return false;
+        long ms = readHealthConfigSilenceMs(files, 60L * 60L * 1000L);
+        return writeHealthConfig(files, ms, Boolean.valueOf(enabled));
+    }
+
+    /** 读静默阈值（毫秒）；读不到/非法就用 default。纯只读。 */
+    public static long readHealthConfigSilenceMs(File files, long def) {
+        try {
+            File f = healthConfigFile(files);
+            if (!f.isFile() || f.length() <= 0 || f.length() > 8192) return def;
+            byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
+            org.json.JSONObject o = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
+            long v = o.optLong("silenceThresholdMs", def);
+            return v >= 60_000L ? v : def;
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    /**
+     * 写入静默阈值 + 留痕（CONFIG_CHANGED，旧值→新值）。
+     * 留痕是硬要求：改了阈值，历史数据的可比性就断了，不记下来以后查不出原因。
+     */
+    public static boolean writeHealthConfig(File files, long silenceThresholdMs) {
+        return writeHealthConfig(files, silenceThresholdMs, null);
+    }
+
+    /**
+     * 写入静默阈值（+ 可选的自愈总开关）+ 留痕（CONFIG_CHANGED，旧值→新值）。
+     * 留痕是硬要求：改了阈值，历史数据的可比性就断了，不记下来以后查不出原因。
+     * @param selfHeal null = 不动这个键（保留文件里原值）
+     */
+    public static boolean writeHealthConfig(File files, long silenceThresholdMs, Boolean selfHeal) {
+        if (files == null) return false;
+        long ms = Math.max(60_000L, Math.min(silenceThresholdMs, 24L * 60L * 60L * 1000L));
+        long before = readHealthConfigSilenceMs(files, 60L * 60L * 1000L);
+        boolean healBefore = readHealthConfigSelfHeal(files, false);
+        boolean healAfter = selfHeal == null ? healBefore : selfHeal.booleanValue();
+        try {
+            File target = healthConfigFile(files);
+            File dir = target.getParentFile();
+            if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return false;
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("v", 1);
+            o.put("silenceThresholdMs", ms);
+            o.put("selfHealEnabled", healAfter);
+            o.put("updatedAt", System.currentTimeMillis());
+            File tmp = new File(target.getAbsolutePath() + ".next");
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp, false);
+            try {
+                fos.write(o.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                fos.flush();
+            } finally {
+                try { fos.close(); } catch (Throwable ignored) { }
+            }
+            if (!tmp.renameTo(target)) {
+                // 重命名失败就直接覆盖（同目录内，非原子但可用）
+                java.nio.file.Files.write(target.toPath(), o.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                try { tmp.delete(); } catch (Throwable ignored) { }
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+        try {
+            org.json.JSONObject rule = new org.json.JSONObject()
+                    .put("id", "silenceThresholdMs").put("threshold", before).put("actual", ms);
+            org.json.JSONObject snap = new org.json.JSONObject()
+                    .put("phase", "config").put("before", before).put("after", ms);
+            HealthEventWriter.write(files, "config", "CONFIG_CHANGED", rule, snap, "observed", "", "", "",
+                    "静默阈值 " + (before / 60000L) + " 分钟 -> " + (ms / 60000L) + " 分钟（历史数据可比性自此变化）");
+            if (selfHeal != null && healBefore != healAfter) {
+                HealthEventWriter.write(files, "config", "CONFIG_CHANGED",
+                        new org.json.JSONObject().put("id", "selfHealEnabled")
+                                .put("threshold", healBefore ? 1 : 0).put("actual", healAfter ? 1 : 0),
+                        new org.json.JSONObject().put("phase", "config").put("before", healBefore).put("after", healAfter),
+                        "observed", "", "", "",
+                        "自愈总开关 " + (healBefore ? "开" : "关") + " -> " + (healAfter ? "开" : "关")
+                                + "（关=所有自动探活/降级/唤醒/重启/自动拉起全部停摆，只记录事件）");
+            }
+        } catch (Throwable ignored) { }
+        return true;
+    }
+
+    /** 保活自检持续采样（30s tick；6 项自检每 5 分钟一次）+ 心跳假死判定。 */
+    private void startSelfCheckSampler() {
+        if (selfCheckSampler != null && selfCheckSampler.isAlive()) return;
+        Thread th = new Thread(new Runnable() {
+            @Override public void run() {
+                int tick = 0;
+                while (!Thread.currentThread().isInterrupted()) {
+                    try {
+                        Thread.sleep(30_000L);
+                        if (!running) continue;
+                        final File files = svcFilesDir();
+                        checkHeartbeatFreeze(files);
+                        if (tick++ % 10 == 0) sampleSelfCheckOnce(files);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    } catch (Throwable ignored) { }
+                }
+            }
+        }, "whale-selfcheck");
+        th.setDaemon(true);
+        selfCheckSampler = th;
+        th.start();
+    }
+
+    /** 读本地假死判定阈值（keepalive.halfDead.heartbeatFreezeMs，下限 15s，默认 30s）。 */
+    public static long readHealthConfigHeartbeatFreezeMs(File files, long def) {
+        try {
+            File f = healthConfigFile(files);
+            if (!f.isFile() || f.length() <= 0 || f.length() > 8192) return def;
+            byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
+            org.json.JSONObject o = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
+            org.json.JSONObject ka = o.optJSONObject("keepalive");
+            org.json.JSONObject hd = ka != null ? ka.optJSONObject("halfDead") : null;
+            long v = hd != null ? hd.optLong("heartbeatFreezeMs", def) : def;
+            return v >= 15_000L && v <= 600_000L ? v : def;
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    /** 读每日闹钟拉活熔断阈值（keepalive.system.watchdogFusePerDay，范围 1..20，默认 5）。 */
+    public static int readHealthConfigWatchdogFuse(File files, int def) {
+        try {
+            File f = healthConfigFile(files);
+            if (!f.isFile() || f.length() <= 0 || f.length() > 8192) return def;
+            byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
+            org.json.JSONObject o = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
+            org.json.JSONObject ka = o.optJSONObject("keepalive");
+            org.json.JSONObject sys = ka != null ? ka.optJSONObject("system") : null;
+            int v = sys != null ? sys.optInt("watchdogFusePerDay", def) : def;
+            return v >= 1 && v <= 20 ? v : def;
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    /**
+     * 本地假死：进程仍在运行且 bot.json 声称在线，但超过 heartbeatFreezeMs（默认 30s）未更新。
+     * ★ 修复：不能传 botStateAgeMs 给 parseBotJson，否则 >120s 后 snapshotStale=true 会把 isOnline() 变成 false，
+     *   导致 freezeLatch 在 120s 后被静默清零、漏报假死且永不触发 LOCAL_FREEZE_CLEARED；
+     *   改为「无年龄解析原始声称在线态 + hasLiveBotProcess() 确认进程真在跑」。
+     */
+    private void checkHeartbeatFreeze(File files) {
+        try {
+            File botJson = new File(files, "rootfs/opt/whale/qq-state/bot.json");
+            if (!botJson.isFile()) return;
+            if (!hasLiveBotProcess()) {
+                freezeLatch = false;
+                return;
+            }
+            com.whaleonebot.ui.QqAuthState auth =
+                    com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(files));
+            if (auth == null || !auth.isOnline()) {
+                freezeLatch = false;
+                return;
+            }
+            long freezeThresholdMs = readHealthConfigHeartbeatFreezeMs(files, 30_000L);
+            long age = Math.max(0L, System.currentTimeMillis() - botJson.lastModified());
+            boolean frozen = age > freezeThresholdMs;
+            if (frozen && !freezeLatch) {
+                freezeLatch = true;
+                lastFreezeEventAt = System.currentTimeMillis();
+                org.json.JSONObject rule = new org.json.JSONObject()
+                        .put("id", "heartbeatAge").put("threshold", freezeThresholdMs).put("actual", age);
+                org.json.JSONObject snap = new org.json.JSONObject()
+                        .put("phase", auth.phase).put("heartbeatAgeMs", age);
+                HealthEventWriter.write(files, "judge", "LOCAL_FREEZE", rule, snap, "observed", "", "", "",
+                        "在线态下进程仍在运行但 bot.json 超过 " + (freezeThresholdMs / 1000L) + "s 未更新：事件循环可能卡住");
+            } else if (!frozen && freezeLatch) {
+                freezeLatch = false;
+                org.json.JSONObject rule = new org.json.JSONObject()
+                        .put("id", "heartbeatAge").put("threshold", freezeThresholdMs).put("actual", age);
+                org.json.JSONObject snap = new org.json.JSONObject()
+                        .put("phase", auth.phase)
+                        .put("heartbeatAgeMs", age)
+                        .put("frozenForMs", lastFreezeEventAt > 0 ? System.currentTimeMillis() - lastFreezeEventAt : 0L);
+                HealthEventWriter.write(files, "judge", "LOCAL_FREEZE_CLEARED", rule, snap, "observed", "", "", "",
+                        "心跳恢复更新");
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /** 跑一次 6 项保活自检并落盘：每次都记采样，项有变化时另记一条跃迁。 */
+    private void sampleSelfCheckOnce(File files) {
+        try {
+            com.whaleonebot.ui.KeepAliveInspector.Summary s =
+                    com.whaleonebot.ui.KeepAliveInspector.inspect(this);
+            if (s == null) return;
+            StringBuilder sig = new StringBuilder();
+            org.json.JSONObject items = new org.json.JSONObject();
+            for (com.whaleonebot.ui.KeepAliveInspector.CheckItem it : s.items) {
+                items.put(it.key, it.ok);
+                sig.append(it.key).append('=').append(it.ok ? '1' : '0').append(';');
+            }
+            String signature = sig.toString();
+            org.json.JSONObject rule = new org.json.JSONObject()
+                    .put("id", "selfCheckScore").put("threshold", 90L).put("actual", s.score);
+            org.json.JSONObject snap = new org.json.JSONObject()
+                    .put("phase", "selfcheck").put("items", items)
+                    .put("passed", s.passedCount).put("total", s.totalCount).put("badge", s.badge);
+            HealthEventWriter.write(files, "selfcheck", "SELFCHECK_SAMPLE", rule, snap, "observed", "", "", "",
+                    "score=" + s.score + " " + s.passedCount + "/" + s.totalCount + " " + s.badge);
+            if (!lastSelfCheckSignature.isEmpty() && !signature.equals(lastSelfCheckSignature)) {
+                HealthEventWriter.write(files, "selfcheck", "SELFCHECK_FLIP", rule, snap, "observed", "", "", "",
+                        "自检项变化 " + lastSelfCheckSignature + " -> " + signature);
+            }
+            lastSelfCheckSignature = signature;
+        } catch (Throwable ignored) { }
+    }
+
     private void startOfflineAlertWatcher() {
         if (alertWatcher != null && alertWatcher.isAlive()) return;
         Thread th = new Thread(() -> {
@@ -667,7 +1359,7 @@ public class ContainerService extends Service {
                     Thread.sleep(5000L);
                     if (!running) continue;
                     com.whaleonebot.ui.QqAuthState st =
-                            com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(svcFilesDir()));
+                            com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(svcFilesDir()), botStateAgeMs(svcFilesDir()));
                     if (st.isOnline()) {
                         lastAlertSignature = "";
                     } else if ("kicked-offline".equals(st.phase)
@@ -787,15 +1479,31 @@ public class ContainerService extends Service {
                 }
             } catch (Throwable ignored) {}
             File bridgeDir = new File(new File(rootfs, "qq-onebot/src"), "bridge");
+            File healthDir = new File(whaleDir, "health");
             boolean assetsIntact = !apkStamp.isEmpty() && apkStamp.equals(prevStamp)
                     && new File(whaleDir, "container-bot.mjs").isFile()
                     && new File(whaleDir, "container-watchdog.mjs").isFile()
+                    // D290：健康事件三件套也纳入完整性判据 —— 被清掉就必须重新释放，否则 writer 起不来只剩静默。
+                    && new File(whaleDir, "container-health-writer.mjs").isFile()
+                    && new File(healthDir, "events.mjs").isFile()
+                    && new File(healthDir, "settlement.mjs").isFile()
                     && new File(bridgeDir, "native-bridge.mjs").isFile()
                     && new File(rootfs, "qq-onebot/src/service.mjs").isFile();
             if (!assetsIntact) {
                 extractAssetAlways("container-login.mjs", new File(whaleDir, "container-login.mjs"), 0644);
                 extractAssetAlways("container-bot.mjs", new File(whaleDir, "container-bot.mjs"), 0644);
                 extractAssetAlways("container-watchdog.mjs", new File(whaleDir, "container-watchdog.mjs"), 0644);
+                // —— D290 健康事件（契约 §1 / §7）：事件模型 + 四象限结算 + 独立落盘 worker。
+                //   worker 必须以 --whale-health-writer 起（见 container-bot.mjs），命令行含该标记才不会被
+                //   purgeStale / hasStaleBotOrAgent 当 stale 清掉。
+                mkdirs(healthDir);
+                extractAssetAlways("health/events.mjs", new File(healthDir, "events.mjs"), 0644);
+                extractAssetAlways("health/settlement.mjs", new File(healthDir, "settlement.mjs"), 0644);
+                // [layer: environment] 保活参数契约（默认值 + 用户可调 + 上下限防呆）。
+                // container-bot.mjs 以相对路径 import ./health/keepalive-config.mjs，缺了它不会崩
+                // （动态 import 已 try/catch），但用户的自定义设置会全部退回默认值。
+                extractAssetAlways("health/keepalive-config.mjs", new File(healthDir, "keepalive-config.mjs"), 0644);
+                extractAssetAlways("container-health-writer.mjs", new File(whaleDir, "container-health-writer.mjs"), 0644);
                 extractAssetAlways("binding-host.mjs", new File(whaleDir,"binding-host.mjs"),0644);
                 extractAssetAlways("bili-protocol-host.mjs",new File(whaleDir,"bili-protocol-host.mjs"),0644);
                 File whaleNativeDir = new File(whaleDir, "native");
@@ -911,11 +1619,42 @@ public class ContainerService extends Service {
             while ((line = r.readLine()) != null) {
                 log("[container] " + line);
                 if(!savedBindingsChecked && line.contains("--- container ready ---")){savedBindingsChecked=true;InstalledRuntimeHost.containerReady(this);SavedBindingStartup.onReady(this);}
-                // 容器一就绪就把机器人拉起来：不依赖任何按钮/HTTP，App 一开就是"能用的机器人"。
-                if (!managedImage && !autoBotStarted && line.contains("--- container ready ---") && BindingControl.legacy(files,true)) {
+                // 容器一就绪就把机器人拉起来 —— 但**要看是谁把我们拉起来的**（C1，2026-11-29 裁定）：
+                //   · 闹钟（watchdog）拉回来的 = 我们是被系统杀掉的 ⇒ 自动恢复 QQ；
+                //   · 人打开 App 的 = 他可能只想看一眼状态 ⇒ 只起容器与 Agent，QQ 等他自己点。
+                // 这样"人打开一次"不会再被算成一次自动重登（每次重登都是一次可被打分的鉴权事件）。
+                // ★★ 2026-11-29 现场：用户"划掉重开"后仍显示健康正常、QQ 却离线 —— 因为 bot.json 是 8 小时前的尸体。
+                //    客观判据：bot.json 的 mtime 超过 120s ⇒ 没有任何进程在写它 ⇒ 机器人没在跑 ⇒ 自动拉起。
+                //    （拉起属于"恢复"而非"额外登录"：服务端那边本来就已经是离线态。）
+                // ★★ 2026-11-29 20:25 现场补正：只看 mtime 不够。装包/force-stop 之后 bot.json 是**临死前刚写的**
+                //    （mtime 新鲜），于是判成"机器人在跑"、永远不拉起。所以再加一条客观事实：/proc 里有没有活的 bot 进程。
+                File staleBot = new File(files, "rootfs/opt/whale/qq-state/bot.json");
+                boolean botStateStale = !staleBot.isFile()
+                        || (System.currentTimeMillis() - staleBot.lastModified() > 120_000L);
+                boolean noLiveBot = !hasLiveBotProcess();
+                // ★ 2026-11-29 用户裁定：自愈总开关（默认关）。关着的时候**不自动拉起 QQ**，
+                //   但若本次容器启动源自用户显式点击「打开 QQ」（pendingUserStartQq=true），必须一次性执行拉起。
+                final boolean selfHealOn = readHealthConfigSelfHeal(files, false);
+                final boolean userRequestedQq = pendingUserStartQq && !botStopRequested;
+                boolean autoPullQq = userRequestedQq
+                        || (("watchdog".equals(launchSource) || botStateStale || noLiveBot)
+                            && !botStopRequested && selfHealOn);
+                if (!managedImage && !autoBotStarted && line.contains("--- container ready ---")
+                        && BindingControl.legacy(files, true) && autoPullQq) {
                     autoBotStarted = true;
-                    log("容器就绪 → 自动启动机器人");
+                    pendingUserStartQq = false;
+                    if (userRequestedQq) log("容器就绪 → 执行用户点击的「打开 QQ」请求");
+                    else if (noLiveBot && !botStateStale) log("容器就绪 → 进程表里没有活的机器人进程（bot.json 是临死前写的假新鲜）⇒ 自动拉起");
+                    else if (botStateStale) log("容器就绪 → bot.json 已过期（无进程在写）⇒ 判定机器人没在跑，自动拉起");
+                    log("容器就绪 → 自动启动机器人（来源=" + launchSource + "）");
                     startBot(this);
+                } else if (!managedImage && line.contains("--- container ready ---")
+                        && BindingControl.legacy(files, true) && !autoPullQq && !autoBotStarted) {
+                    autoBotStarted = true;
+                    // ★ 这行以前写在 while 外面 ⇒ 容器每吐一行日志就重复一遍，把日志淹了。现在只在就绪那一次说。
+                    if (botStopRequested) log("容器就绪 → 用户已主动「关闭 QQ」，不自动拉起（等他点「打开 QQ」）");
+                    else if (!selfHealOn) log("容器就绪 → 自愈总开关=关，按裁定不自动拉起 QQ（保持登录态优先；要恢复请点「打开 QQ」）");
+                    else log("容器就绪 → 来源=" + launchSource + "，按裁定不自动拉 QQ（等用户点启动）");
                 }
             }
             int rc = proc.waitFor();
@@ -1062,7 +1801,7 @@ public class ContainerService extends Service {
             File hostFile = new File(dir, "hostname");
             File midFile = new File(dir, "machine-id");
             File mountsFile = new File(dir, "mounts");
-            if (hostFile.isFile() && midFile.isFile() && mountsFile.isFile()) return;
+            if (hostFile.isFile() && midFile.isFile() && mountsFile.isFile()) { syncEtcIdentity(files); return; }
             String seed = null;
             try {
                 seed = android.provider.Settings.Secure.getString(getContentResolver(),
@@ -1087,6 +1826,7 @@ public class ContainerService extends Service {
                     + "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
                     + "/dev/vda1 / ext4 rw,relatime,errors=remount-ro 0 0\n"
                     + "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n");
+            syncEtcIdentity(files);
             logLine("device identity: ready (host=" + "deb-arm64-" + hs.substring(0, 8) + ")");
         } catch (Throwable t) { logLine("device identity FAIL: " + t); }
     }
@@ -1103,6 +1843,69 @@ public class ContainerService extends Service {
             }
         } catch (Throwable ignored) {}
         return "debian";
+    }
+
+    /**
+     * [layer: environment] 让 rootfs 里**能被文件读到的身份**与 LD_PRELOAD 劫出来的身份一致。
+     *
+     * <p>起因（2026-11-28）：{@code gethostname()} 被 {@code libwhale-device.so} 劫成
+     * {@code deb-arm64-xxxxxxxx}，但 rootfs 的 {@code /etc/hostname} 一直是 Android 内核默认的
+     * {@code localhost}、{@code /etc/hosts} 干脆**不存在** —— 任何「读文件 + 调 syscall」的交叉比对
+     * 当场露馅；而 {@code localhost} 正是 2026-11-26 被 QQ 安全中心判「设备风险」时显示的那个名字。
+     *
+     * <p>本方法幂等：文件内容已经对了就一个字节都不写。{@code writeUtf8} 走 rename，新建文件会带上
+     * 应用的 umask（0600），所以写完补一次 {@code setReadable(true,false)}，对齐 Debian 的 0644。
+     */
+    private void syncEtcIdentity(File files) {
+        try {
+            String host = fakeHostname(files);
+            File etcDir = new File(files, "rootfs/etc");
+            if (!etcDir.isDirectory() && !etcDir.mkdirs()) return;
+            File etcHost = new File(etcDir, "hostname");
+            if (!host.equals(readFirstLine(etcHost))) {
+                writeUtf8(etcHost, host + "\n");
+                logLine("etc identity: /etc/hostname -> " + host);
+            }
+            chmod644(etcHost);
+            File etcHosts = new File(etcDir, "hosts");
+            String cur = readText(etcHosts);
+            if (cur == null || cur.indexOf("127.0.1.1\t" + host) < 0) {
+                writeUtf8(etcHosts, "127.0.0.1\tlocalhost\n"
+                                  + "127.0.1.1\t" + host + "\n"
+                                  + "::1\t\tlocalhost ip6-localhost ip6-loopback\n");
+                logLine("etc identity: /etc/hosts -> 127.0.1.1 " + host);
+            }
+            chmod644(etcHosts);
+        } catch (Throwable t) { logLine("etc identity sync FAIL: " + t); }
+    }
+
+    /** 只放宽「其他用户可读」这一位，对齐 Debian 的 0644；不碰写/执行位。 */
+    private static void chmod644(File f) {
+        try { f.setReadable(true, false); } catch (Throwable ignored) {}
+    }
+
+    private static String readFirstLine(File f) {
+        String s = readText(f);
+        if (s == null) return "";
+        int i = s.indexOf('\n');
+        return (i < 0 ? s : s.substring(0, i)).trim();
+    }
+
+    private static String readText(File f) {
+        if (!f.isFile()) return null;
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            try {
+                byte[] b = new byte[(int) f.length()];
+                int off = 0;
+                while (off < b.length) {
+                    int n = in.read(b, off, b.length - off);
+                    if (n <= 0) break;
+                    off += n;
+                }
+                return new String(b, 0, off, "UTF-8");
+            } finally { try { in.close(); } catch (Throwable ignored) {} }
+        } catch (Throwable t) { return null; }
     }
 
     private static String deviceHash(String seed, String salt) {
@@ -1231,6 +2034,43 @@ public class ContainerService extends Service {
         }
     }
 
+    /**
+     * 出码兜底守护线程：request_qr 是一次性指令，若它被「正在退出的那一代」消费掉，
+     * 新起来的那一代就没有待办请求，界面会永远拿不到二维码（298 轮现场）。
+     * 这里每 12 秒看一次产物，最多补发 3 次；一旦 qr.png / qr.url 出现就停手。
+     * ★ 幂等：多按一次「刷新二维码」只会重发同一条指令，不会产生副作用。
+     */
+    private void startQrRetryDaemon(final File qqStateDir) {
+        if (qrRetryRunning) return;
+        qrRetryRunning = true;
+        final Context svc = getApplicationContext();
+        new Thread(() -> {
+            try {
+                for (int i = 1; i <= 3; i++) {
+                    try { Thread.sleep(12_000L); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+                    File png = new File(qqStateDir, "qr.png");
+                    File url = new File(qqStateDir, "qr.url");
+                    if ((png.isFile() && png.length() > 0L) || (url.isFile() && url.length() > 0L)) {
+                        logLine("QR_RETRY: 已出码（第 " + i + " 次检查），停手");
+                        return;
+                    }
+                    if (!botRunning()) {
+                        logLine("QR_RETRY: 机器人进程不在跑，停止补发（等「打开 QQ」）");
+                        return;
+                    }
+                    try {
+                        sendBotCommand(svc, new org.json.JSONObject()
+                                .put("action", "request_qr").put("at", System.currentTimeMillis()));
+                        logLine("QR_RETRY: 第 " + i + " 次补发 request_qr（仍无 qr.png）");
+                    } catch (Throwable ignored) {}
+                }
+                logLine("QR_RETRY: 3 次补发后仍未出码，停手等人工");
+            } finally {
+                qrRetryRunning = false;
+            }
+        }, "whale-qr-retry").start();
+    }
+
     private static void waitStaleClear(long maxWaitMs) {
         long deadline = System.currentTimeMillis() + maxWaitMs;
         while (System.currentTimeMillis() < deadline) {
@@ -1238,6 +2078,36 @@ public class ContainerService extends Service {
             try { Thread.sleep(60L); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
         }
         purgeStale();
+    }
+
+    /**
+     * /proc 里是否真有**在跑的机器人主进程**（container-bot.mjs，排除派生 worker）。
+     * ★ 为什么需要它：`bot.json` 的 mtime 只在「没人写它」时才过期，而装包/force-stop 之后
+     *   bot.json 往往是**临死前刚写的**（mtime 新鲜）⇒ 单看 mtime 会误判成"机器人在跑"，
+     *   机器人于是永远不被拉起（2026-11-29 20:25 现场）。进程表才是唯一的客观事实。
+     */
+    private static boolean hasLiveBotProcess() {
+        File[] all = new File("/proc").listFiles();
+        if (all == null) return false;
+        int self = android.os.Process.myPid();
+        for (File dir : all) {
+            String name = dir.getName();
+            if (name.isEmpty() || !Character.isDigit(name.charAt(0))) continue;
+            int pid;
+            try { pid = Integer.parseInt(name); } catch (Throwable t) { continue; }
+            if (pid == self) continue;
+            try (java.io.FileInputStream in = new java.io.FileInputStream(new File(dir, "cmdline"))) {
+                byte[] b = new byte[1024];
+                int n = in.read(b);
+                if (n <= 0) continue;
+                String cmd = new String(b, 0, n, "UTF-8").replace('\0', ' ');
+                if (!cmd.contains("--whale-binding-worker") && !cmd.contains("--whale-health-writer")
+                        && cmd.contains("container-bot.mjs")) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
     }
 
     private static boolean hasStaleBotOrAgent() {
@@ -1255,12 +2125,45 @@ public class ContainerService extends Service {
                 int n = in.read(b);
                 if (n <= 0) continue;
                 String cmd = new String(b, 0, n, "UTF-8").replace('\0', ' ');
-                if (!cmd.contains("--whale-binding-worker") && (cmd.contains("container-bot.mjs") || cmd.contains("agent-app/src/server.js"))) {
+                // ★ D290：健康事件落盘 worker（--whale-health-writer）同样是「合法常驻子进程」，不能当 stale 清掉。
+                //   它的命令行由父进程 container-bot.mjs 派生，若只排除 --whale-binding-worker，
+                //   每次 purge 都会把它连同父进程一起 kill（rc=137 事故链的一环）。
+                if (!cmd.contains("--whale-binding-worker") && !cmd.contains("--whale-health-writer")
+                        && (cmd.contains("container-bot.mjs") || cmd.contains("agent-app/src/server.js"))) {
                     return true;
                 }
             } catch (Throwable ignored) {}
         }
         return false;
+    }
+
+    /** procPid 是否是 childPid 的祖先（proot → bash → node）。最多上溯 8 层，绝不死循环。 */
+    private static boolean isAncestorOf(int procPid, int childPid) {
+        int cur = childPid;
+        for (int i = 0; i < 8 && cur > 1; i++) {
+            int ppid = readPpid(cur);
+            if (ppid <= 0) return false;
+            if (ppid == procPid) return true;
+            cur = ppid;
+        }
+        return false;
+    }
+
+    /** 读 /proc/&lt;pid&gt;/stat 的 ppid。失败返回 -1，调用方据此放弃判断。 */
+    private static int readPpid(int pid) {
+        try {
+            byte[] b = new byte[512];
+            int n;
+            try (java.io.FileInputStream in = new java.io.FileInputStream(new File("/proc/" + pid + "/stat"))) {
+                n = in.read(b);
+            }
+            if (n <= 0) return -1;
+            String s = new String(b, 0, n, "UTF-8");
+            int rp = s.lastIndexOf(')');
+            if (rp < 0) return -1;
+            String[] parts = s.substring(rp + 2).trim().split("\\s+");
+            return parts.length >= 2 ? Integer.parseInt(parts[1]) : -1;
+        } catch (Throwable t) { return -1; }
     }
 
     static int purgeStale() {
@@ -1283,7 +2186,18 @@ public class ContainerService extends Service {
                     cmd = new String(b, 0, n, "UTF-8").replace('\0', ' ');
                 }
             } catch (Throwable t) { continue; }
-            if (!cmd.contains("--whale-binding-worker") && (cmd.contains("container-bot.mjs") || cmd.contains("agent-app/src/server.js"))) {
+            // ★ D290：与 hasStaleBotOrAgent 保持同一份排除清单（--whale-binding-worker + --whale-health-writer）。
+            //   两份清单必须同步改，否则「判定没有 stale」与「实际 kill 名单」会分裂。
+            if (!cmd.contains("--whale-binding-worker") && !cmd.contains("--whale-health-writer")
+                    && (cmd.contains("container-bot.mjs") || cmd.contains("agent-app/src/server.js"))) {
+                // ★ 2026-11-29 修复「点启动/获取二维码时 bot 被自己杀掉」：
+                //   purgeStale() 原来按 cmdline 全文认人，连**正在跑的那一代**也会被杀（现场 rc=137）。
+                //   现在排除本次句柄持有的 pid 及其 proot 祖先，只清真正的上一代残留。
+                Process cur = botProc;
+                if (cur != null && cur.isAlive()) {
+                    int curPid = (int) pidOf(cur);
+                    if (curPid > 0 && (pid == curPid || isAncestorOf(pid, curPid))) continue;
+                }
                 try { android.os.Process.killProcess(pid); killed++; } catch (Throwable ignored) {}
             }
         }

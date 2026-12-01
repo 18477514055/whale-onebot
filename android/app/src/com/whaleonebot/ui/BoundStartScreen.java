@@ -78,6 +78,8 @@ final class BoundStartScreen extends Screen {
 
     private int activeTab = 0; // 0 = 一键拉起 QQ / 按需扫码, 1 = 账密登录
     private boolean manualExpandWhenOnline = false;
+    /** 本次「连续在线」从哪一刻开始（elapsedRealtime）。用于折叠面板的滞回防抖，见 syncOnlineCollapse。 */
+    private long onlineSinceAt = 0L;
     private String lastVerifyUrlPrompted = "";
     private String lastHealthSig = "";
 
@@ -124,7 +126,7 @@ final class BoundStartScreen extends Screen {
             return;
         }
 
-        // 容器启停 + 双级重启 + 温和重连 + 会话管理菜单
+        // 容器启停
         LinearLayout ctrlRow = Ui.row(activity);
         startBtn = Ui.button(activity, t, "启动容器", false);
         startBtn.setOnClickListener(v -> {
@@ -136,30 +138,49 @@ final class BoundStartScreen extends Screen {
             host().stopContainer();
             host().toast("正在停止容器");
         });
-        restartQqBtn = Ui.button(activity, t, "热重连 QQ", true);
-        restartQqBtn.setOnClickListener(v -> confirmProxyIfHijacked(() -> {
-            RemoteBridge.hotReconnectQq(activity);
-            host().toast("正在进程内热重连 QQ（不断容器、不影响 B 站与 Agent）");
-        }));
         ctrlRow.addView(startBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
         sLp.leftMargin = dp(Theme.S1);
         ctrlRow.addView(stopBtn, sLp);
-        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
-        rLp.leftMargin = dp(Theme.S1);
-        ctrlRow.addView(restartQqBtn, rLp);
         healthCard.addView(ctrlRow, topMargin(dp(Theme.S3)));
 
-        LinearLayout sessRow = Ui.row(activity);
+        // ★ 主位：关闭 QQ / 打开 QQ（用户 2026-11-29：这两个才是 QQ 最常用的动作，要放在启动页最显眼处）
+        LinearLayout qqOnOffRow = Ui.row(activity);
+        TextView stopQqBtn = Ui.button(activity, t, "关闭 QQ", false);
+        stopQqBtn.setOnClickListener(v -> PromptSheet.showConfirm(
+                activity, "关闭 QQ？",
+                "只停掉 QQ（机器人）进程：容器与 Agent 继续运行，登录态原地保留。关闭后不会被自动拉起。",
+                "关闭 QQ", () -> host().stopQqOnly(), "取消"));
+        TextView startQqBtn = Ui.button(activity, t, "打开 QQ", true);
+        startQqBtn.setOnClickListener(v -> confirmProxyIfHijacked(() -> host().startQqOnly()));
+        qqOnOffRow.addView(stopQqBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
+        LinearLayout.LayoutParams qqLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+        qqLp.leftMargin = dp(Theme.S2);
+        qqOnOffRow.addView(startQqBtn, qqLp);
+        healthCard.addView(qqOnOffRow, topMargin(dp(Theme.S2)));
+        healthCard.addView(Ui.text(activity,
+                "被踢下线后拉不到二维码时：先「关闭 QQ」再「打开 QQ」，就能重新出码，不必重启整个容器。"
+                        + "打开时登录态还在就直接快登；不在就停住等你手动拉码——它不会自己去拉。",
+                Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
+
+        // 辅助位：进程内热重连 / 仅重启 QQ 进程（都走安全的温和路径，不再是主入口）
+        LinearLayout restartRow = Ui.row(activity);
+        restartQqBtn = Ui.button(activity, t, "热重连 QQ", false);
+        restartQqBtn.setOnClickListener(v -> confirmProxyIfHijacked(() -> {
+            RemoteBridge.hotReconnectQq(activity);
+            host().toast("正在进程内热重连 QQ（不断容器、不影响 B 站与 Agent）");
+        }));
         wakeBtn = Ui.button(activity, t, "仅重启 QQ 进程", false);
         wakeBtn.setOnClickListener(v -> confirmProxyIfHijacked(() -> host().restartQqOnly()));
+        restartRow.addView(restartQqBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+        rLp.leftMargin = dp(Theme.S2);
+        restartRow.addView(wakeBtn, rLp);
+        healthCard.addView(restartRow, topMargin(dp(Theme.S2)));
+
         TextView manageSessBtn = Ui.button(activity, t, "下线 / 换号 / 健康中心", false);
         manageSessBtn.setOnClickListener(v -> openSessionActionsSheet());
-        sessRow.addView(wakeBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
-        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
-        mLp.leftMargin = dp(Theme.S2);
-        sessRow.addView(manageSessBtn, mLp);
-        healthCard.addView(sessRow, topMargin(dp(Theme.S2)));
+        healthCard.addView(manageSessBtn, topMargin(dp(Theme.S2)));
 
         // ---------------- 2. 登录通道 ----------------
         col.addView(sectionLabel("QQ 登录"), sectionLp());
@@ -342,16 +363,41 @@ final class BoundStartScreen extends Screen {
         return tv;
     }
 
+    /**
+     * 在线/离线切换时折叠或展开「多通道登录面板」。
+     *
+     * <p>★ 2026-11-30 用户报「扫码那一页一直在上下窜动」—— 根因就在这里：
+     * 面板展开时高度是几千像素，`isOnline()` 只要在两次刷新之间翻一下，
+     * 登录区就会**收起→展开→收起**，整页跟着上下跳。而 MSF 抖动时（`msfStatus=2`、
+     * 但 `phase` 还是 `agent-running`）这个判定恰好会来回翻。
+     * <p>所以加两条防抖：
+     * <ol>
+     *   <li><b>滞回</b>：在线状态要**连续稳定 8 秒**才折叠；掉线立刻展开（掉线要人能马上看到扫码入口）。</li>
+     *   <li><b>出码优先</b>：二维码正在显示时**永不折叠**（`qrLive()`），否则码会被藏起来。</li>
+     * </ol>
+     */
     private void syncOnlineCollapse(QqAuthState st) {
         boolean online = st != null && st.isOnline();
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (online) {
+            if (onlineSinceAt == 0L) onlineSinceAt = now;
+        } else {
+            onlineSinceAt = 0L;
+        }
+        boolean stableOnline = onlineSinceAt > 0L && (now - onlineSinceAt) >= 8000L;
+        boolean qrShowing = false;
+        try { qrShowing = shell.host.qrLive(); } catch (Throwable ignored) { }
         if (loginFoldBtn != null) {
-            loginFoldBtn.setVisibility(online ? View.VISIBLE : View.GONE);
+            loginFoldBtn.setVisibility(stableOnline ? View.VISIBLE : View.GONE);
             loginFoldBtn.setText(manualExpandWhenOnline
                     ? "收起重新登录面板"
-                    : ("QQ 已在线（" + st.uin + "）· 展开多通道登录面板"));
+                    : ("QQ 已在线（" + (st == null ? "" : st.uin) + "）· 展开多通道登录面板"));
         }
         if (loginBody != null) {
-            loginBody.setVisibility((!online || manualExpandWhenOnline) ? View.VISIBLE : View.GONE);
+            boolean wantVisible = !stableOnline || manualExpandWhenOnline || qrShowing;
+            int want = wantVisible ? View.VISIBLE : View.GONE;
+            // 只在真的需要变的时候改，避免每次刷新都触发一次重新布局（那本身也会让页面抖）
+            if (loginBody.getVisibility() != want) loginBody.setVisibility(want);
         }
     }
 
@@ -511,9 +557,20 @@ final class BoundStartScreen extends Screen {
         int level = auth.healthLevel(running);
 
         // 1. 刷新顶部健康卡
-        String sig = running + "|" + auth.phase + "|" + auth.uin + "|" + auth.offlineReason + "|" + auth.offlineMessage + "|" + auth.verifyUrl;
+        String sig = running + "|" + auth.phase + "|" + auth.uin + "|" + auth.offlineReason + "|" + auth.offlineMessage + "|" + auth.verifyUrl
+                + "|stale:" + auth.snapshotStale + ":" + (auth.snapshotAgeMs / 30000L);
         if (!sig.equals(lastHealthSig)) {
             lastHealthSig = sig;
+            // ★ 2026-11-30：快照过期时不许显示"在线"。机器人进程死后 bot.json 会冻结在最后一刻，
+            //   照它渲染就是"设备已掉线、界面还说已登录"（用户现场）。
+            if (auth.snapshotStale) {
+                if (healthPill != null) {
+                    healthPill.setText("数据已过期 · 不知道");
+                    healthPill.setBackground(Drawables.round(0x26D9534F, 0x99D9534F, dp(1), dp(Theme.R_PILL)));
+                    healthPill.setTextColor(t.dark ? 0xFFFF8A80 : 0xFFC62828);
+                }
+                if (healthDetail != null) healthDetail.setText(auth.snapshotNote() + "\n最后已知：phase=" + auth.phase);
+            } else {
             int tone = level == QqAuthState.LEVEL_ONLINE ? Ui.TONE_OK
                     : (level == QqAuthState.LEVEL_OFFLINE_ACTION || level == QqAuthState.LEVEL_DEGRADED ? Ui.TONE_WARN : Ui.TONE_NEUTRAL);
             if (healthPill != null) {
@@ -537,6 +594,7 @@ final class BoundStartScreen extends Screen {
                 if (netDiag != null && !netDiag.isEmpty()) meta.append(meta.length() > 0 ? "\n网络出口：" : "网络出口：").append(netDiag);
                 healthMeta.setText(meta.toString());
             }
+            } // ← 上面 else 分支结束（快照未过期才渲染"在线/参数"）
             syncOnlineCollapse(auth);
         }
 

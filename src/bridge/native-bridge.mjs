@@ -854,6 +854,7 @@ export class NativeBridge extends EventEmitter {
       try { this.msf = this.session.getMSFService?.(); } catch { this.msf = undefined; }
       this.msfStatus = 'online';
       this.msfDisconnected = false;
+      this.probeDegraded = false;
       this.#pskey = null;
       this.webCgi.clear();
       // 免 hook 事件面：notice 回调（撤回/掉线/灰条/入群/群公告…）。失败不影响消息流。
@@ -951,6 +952,7 @@ export class NativeBridge extends EventEmitter {
     this.msf = undefined;
     this.msfStatus = '';
     this.msfDisconnected = false;
+    this.probeDegraded = false;
     this.#pskey = null;
     this.webCgi.clear();
     this.groupRequests.clear();
@@ -1625,6 +1627,11 @@ export class NativeBridge extends EventEmitter {
       || normalized === 'login-disconnected';
   }
 
+  /** 同步宿主真实联网探活降级态：MSF 虽报 1 但 SSO 连续超时（假在线僵尸态）时，禁止 get_status 谎报健康。 */
+  setProbeDegraded(degraded) {
+    this.probeDegraded = degraded === true;
+  }
+
   /**
    * 进程内原生会话唤醒与 MSF 传输层重连（实测核对 wrapper.node NAPI 符号表）：
    * - 弃用不存在的 session.getAppService()；直接调用 session 与 session.getMSFService() 真实方法；
@@ -1650,9 +1657,9 @@ export class NativeBridge extends EventEmitter {
         failed.push(`${label}:${String(err?.message || err || 'err').slice(0, 60)}`);
       }
     };
-    // ★ 在线态防误触保护：MSF 明确在线（1）且未断链、未显式 force 时，绝不乱发 setOnNetworkChanged / msf.online，
-    //   避免对健康会话人为触发底层网络切换诱发腾讯 -10004 票据吊销。
-    if (msfBefore === 1 && !this.msfDisconnected && options?.force !== true) {
+    // ★ 在线态防误触保护：MSF 明确在线（1）、未断链、未处于探活降级且未显式 force 时，
+    //   绝不乱发 setOnNetworkChanged / msf.online，避免对健康会话人为触发底层网络切换诱发腾讯 -10004 票据吊销。
+    if (msfBefore === 1 && !this.msfDisconnected && !this.probeDegraded && options?.force !== true) {
       await tryMethod('msg.startMsgSync', this.msg, 'startMsgSync');
       return {
         awake: true,
@@ -2832,8 +2839,8 @@ export class NativeBridge extends EventEmitter {
       /**
        * 群名补充（我们自己的只读扩展，不是 OneBot 标准动作）。
        *
-       * <p>入参 `{ groups: ["871721981", ...] }`（≤ 50 个，actions.mjs 已校验）。
-       * 出参 `{ names: { "871721981": "群名" }, failed: ["..."] }`：
+       * <p>入参 `{ groups: ["200000006", ...] }`（≤ 50 个，actions.mjs 已校验）。
+       * 出参 `{ names: { "200000006": "群名" }, failed: ["..."] }`：
        * **拿不到名字的群只进 failed，不让整批失败**。
        */
       case 'get_chat_names': {

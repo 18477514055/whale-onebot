@@ -1,8 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { NativeBridge, BridgeError, readMediaDiagnostics } from '../bridge/native-bridge.mjs';
-import { BOT_UIN } from '../config/account.mjs';
+import { currentBotUin } from '../config/account.mjs';
 
-const BOT = BOT_UIN;
 const uidPattern = /^u_[A-Za-z0-9_-]{1,125}$/;
 const fail = (code, outcome = 'not_started') => new BridgeError(code, 'Original native session binding unavailable', { retcode: 1503, outcome });
 const fields = ['msgId', 'chatType', 'peerUid', 'peerUin', 'senderUin', 'senderUid', 'msgTime', 'msgSeq',
@@ -121,12 +120,13 @@ function fingerprint(action, params, error) {
   return out;
 }
 
-export function createOriginalChatBridge({ session, identity, isCurrent, onUpdate, onDiagnostics, onUnknown, imagePlacement } = {}) {
-  if (String(identity?.user_id) !== BOT || !uidPattern.test(identity?.uid ?? '') ||
+export function createOriginalChatBridge({ session, identity, isCurrent, onUpdate, onDiagnostics, onUnknown, imagePlacement, onInbound, onHealthEvent } = {}) {
+  const bot = currentBotUin();
+  if (String(identity?.user_id) !== bot || !uidPattern.test(identity?.uid ?? '') ||
       typeof identity?.sessionId !== 'string' || !identity.sessionId || identity.sessionId.length > 256 ||
       typeof isCurrent !== 'function' || typeof session?.getSessionId !== 'function' || typeof session?.getMsgService !== 'function')
     throw fail('BINDING_REQUIRED');
-  identity = Object.freeze({ user_id: Number(BOT), uid: identity.uid, sessionId: identity.sessionId });
+  identity = Object.freeze({ user_id: Number(bot), uid: identity.uid, sessionId: identity.sessionId });
   const facade = new EventEmitter();
   let raw, closed = false, attachAttempted = false, publishReady = false, flushQueued = false;
   const owners = new Set(), services = new Map(), buffered = [];
@@ -143,6 +143,16 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
   };
   const observe = (fn, value) => { try { fn?.(value); } catch {} };
   const update = (stage, code) => observe(onUpdate, { stage, ...(code && { code }) });
+  // ★ D290（健康事件契约 §6）：入站三量打点唯一出口。签名 (code, extra) => void。
+  //   计数器只能走注入回调（本模块不写文件）；未注入时静默跳过，回调自身抛错也不得影响入站路径。
+  //   `onHealthEvent` 是同一职责的别名，两者都注入时以 onInbound 为准。
+  const reportHealth = (code, extra) => {
+    try {
+      const fn = typeof onInbound === 'function' ? onInbound
+        : (typeof onHealthEvent === 'function' ? onHealthEvent : undefined);
+      if (typeof fn === 'function') fn(code, extra);
+    } catch {}
+  };
   const diagnostics = () => observe(onDiagnostics, { ...counters, closed, attached: raw?.attached === true,
     publishReady, bufferedEvents: buffered.length, listenerOwners: owners.size,
     uncertainRegistrations: [...owners].filter(owner => !owner.usable).length,
@@ -190,10 +200,13 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
   const projectBatch = (list, kind) => {
     const update = kind === 'onMsgInfoListUpdate';
     bump(update ? 'updateCallbacks' : 'receiveCallbacks');
+    // ★ D290：入站批次计数（INBOUND_BATCH，n=1 = 一次原生回调）。只打点不改控制流。
+    reportHealth('INBOUND_BATCH', { kind, update, size: Array.isArray(list) ? list.length : -1 });
     if (closed || !Array.isArray(list) || list.length > 512) { bump('rejectedBatches'); diagnostics(); return []; }
     const result = [];
+    let projected = 0;
     for (const message of list) {
-      try { result.push(project(message, 0, recordProjectionFailure)); bump('projectedMessages'); }
+      try { result.push(project(message, 0, recordProjectionFailure)); bump('projectedMessages'); projected += 1; }
       catch {
         if (!update) { bump('projectionFailures'); continue; }
         // Terminal update receipts reach NativeBridge as a scalar-only envelope
@@ -204,6 +217,11 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
         catch { bump('projectionFailures'); }
       }
     }
+    // ★ D290：本批成功投影条数 → INBOUND_MESSAGE；随后交出去、真正进入 OneBot 事件流的条数
+    //   → INBOUND_PROCESSED（= 本次 projectBatch 返回给原生监听器的列表长度，含 update 车道的
+    //   精简回执条目；后续 core 的重复/契约过滤在本函数之外，这里不推测）。
+    reportHealth('INBOUND_MESSAGE', { kind, update, n: projected });
+    reportHealth('INBOUND_PROCESSED', { kind, update, n: result.length, projected });
     diagnostics();
     return result;
   };
@@ -278,7 +296,9 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
   raw.on('bridge-ready', () => facade.emit('bridge-ready'));
   Object.defineProperty(facade, 'attached', { get: () => !closed && raw.attached });
   Object.defineProperty(facade, 'msfDisconnected', { get: () => !closed && raw.msfDisconnected === true });
+  Object.defineProperty(facade, 'probeDegraded', { get: () => !closed && raw.probeDegraded === true });
   facade.setMsfStatus = (status) => { if (!closed && typeof raw.setMsfStatus === 'function') raw.setMsfStatus(status); };
+  facade.setProbeDegraded = (degraded) => { if (!closed && typeof raw.setProbeDegraded === 'function') raw.setProbeDegraded(degraded); };
   facade.attach = async () => {
     if (attachAttempted || closed) throw fail('ATTACH_ALREADY_ATTEMPTED');
     attachAttempted = true;

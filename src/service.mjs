@@ -26,7 +26,7 @@ export function createOneBotService({bridge,...options}={}) {
 async function startOneBotService({projectRoot,token,port=13800,wsPath,wsPort,outcomeOwner,
   timeoutMs=10000,proofMaxAgeMs=30000,verifyEveryMs=10000,minimumWriteIntervalMs=750,
   closeWsOnUnknownOutcome=false,agentPlusCompatibility=false,reverseWebSocket,webhook,startOffline=false,readOnly=false,readOnlyGroup,readOnlyChallengeText,
-  authorizationPolicy='online-proof',conversationPolicy='protected'},
+  authorizationPolicy='online-proof',conversationPolicy='protected',onHealthEvent},
   openBridge, ownsBridge) {
   if(!['online-proof','native-session'].includes(authorizationPolicy))throw new TypeError('Invalid authorization policy');
   if(!['protected','original'].includes(conversationPolicy)||(conversationPolicy==='original'&&authorizationPolicy!=='native-session'))throw new TypeError('Invalid conversation policy');
@@ -94,7 +94,11 @@ async function startOneBotService({projectRoot,token,port=13800,wsPath,wsPort,ou
     bridge=await openBridge();
     if(!bridge)throw new TypeError('Bridge required');
     core=new OneBotCore({bridge,timeoutMs,proofMaxAgeMs,minimumWriteIntervalMs,outcomeStore:store,
-      statusFromBackground:startOffline,readOnly,readOnlyGroup,readOnlyChallengeText,authorizationPolicy,conversationPolicy});
+      statusFromBackground:startOffline,readOnly,readOnlyGroup,readOnlyChallengeText,authorizationPolicy,conversationPolicy,
+      // ★ 2026-11-29 修：上面这串固定解构以前没有 onHealthEvent，调用方（container-bot.mjs:1701）传了也被丢掉，
+      //   于是 ProtocolCore 永远收不到打点钩子 ⇒ bot.json 的 outboundAttempts/outboundOk 恒为 0，
+      //   而「半死 = 有入站却一句话没说」正是靠这两个计数判定 —— 尺子坏了判据就不可信。
+      onHealthEvent});
     // 机器人「原话」归档（用户 2026-11-19 要求：所有发送都落库，之后用模型整理成摘要再删原话）。
     // ★ 必须**包在 core 外面**：它要看到运行端真正发起的那个动作（格式化之前的 action 名），
     //   而且归档失败绝不能影响发送 —— maybeRecord 内部吞掉一切异常。

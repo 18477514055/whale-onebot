@@ -29,6 +29,33 @@ public final class QqAuthState {
     public final String kernelRelease;
     public final String error;
 
+    // —— D290 健康扩展（契约 docs/2026-11-28-健康事件契约.md §4：只增不改，字段名不许自造） ——
+    /** 最近一次静默四象限结算结论（SILENCE_NONE / SILENT_NO_REPLY / INBOUND_STALL_SUSPECT / QUIET_IDLE）；空串 = 还没结算过。 */
+    public final String silenceVerdict;
+    /** 本段在线已持续毫秒数（断线时暂停累计）。 */
+    public final long onlineMs;
+    /** 累计入站条数。 */
+    public final long inboundMessages;
+    /** 累计成功出站次数。 */
+    public final long outboundOk;
+    /** 累计失败出站次数。 */
+    public final long outboundFail;
+    /** 最近一次成功出站的时间戳（ms，0 = 从未成功）。 */
+    public final long lastOutboundOkAt;
+    /** 健康事件落盘 worker 的状态：ok / degraded；空串 = 没有这个字段。 */
+    public final String writerState;
+    /** bot.json 心跳文件的年龄（ms），越大越可能是本地假死。 */
+    public final long heartbeatAgeMs;
+    /**
+     * ★ 2026-11-30：快照本身有多旧（ms）。-1 = 调用方没提供（远端快照 / 读不到文件）。
+     * <p>为什么必须有它：机器人进程死了以后 `bot.json` 会**冻结在最后一刻**（内容仍是
+     * `agent-running` / `msfStatus=online`），界面照着读就会把尸体当活人——
+     * 用户 11-30 11:49 现场：进程 00:32 就没了，界面 11 小时后仍显示「已登录」。
+     */
+    public final long snapshotAgeMs;
+    /** 快照已过期（默认阈值 120 秒）：**不许**再据此判断"在线/正常"，只能显示"不知道/已过期"。 */
+    public final boolean snapshotStale;
+
     public QqAuthState(
             String phase, String uin, boolean canQuickLogin, boolean needsManualLogin,
             String offlineReason, String offlineMessage, String verifyUrl, long verifyAt,
@@ -44,6 +71,49 @@ public final class QqAuthState {
             String offlineReason, String offlineMessage, String verifyUrl, long verifyAt,
             long qrAt, String msfStatus, long lastHealthyAt,
             String clientVer, String hostname, String kernelRelease, String error) {
+        // D290：老签名原样保留（编译兼容），8 个健康字段走安全默认值（空串 / 0）。
+        this(phase, uin, canQuickLogin, needsManualLogin, offlineReason, offlineMessage,
+                verifyUrl, verifyAt, qrAt, msfStatus, lastHealthyAt,
+                clientVer, hostname, kernelRelease, error,
+                "", 0L, 0L, 0L, 0L, 0L, "", 0L);
+    }
+
+    /**
+     * D290 健康扩展构造器（契约 §4）。
+     *
+     * <p>新增字段一律追加在末尾，既有 14/15 参构造器仍可用 —— 旧调用不会编译失败。
+     */
+    public QqAuthState(
+            String phase, String uin, boolean canQuickLogin, boolean needsManualLogin,
+            String offlineReason, String offlineMessage, String verifyUrl, long verifyAt,
+            long qrAt, String msfStatus, long lastHealthyAt,
+            String clientVer, String hostname, String kernelRelease, String error,
+            String silenceVerdict, long onlineMs, long inboundMessages,
+            long outboundOk, long outboundFail, long lastOutboundOkAt,
+            String writerState, long heartbeatAgeMs) {
+        this(phase, uin, canQuickLogin, needsManualLogin, offlineReason, offlineMessage,
+                verifyUrl, verifyAt, qrAt, msfStatus, lastHealthyAt,
+                clientVer, hostname, kernelRelease, error,
+                silenceVerdict, onlineMs, inboundMessages, outboundOk, outboundFail,
+                lastOutboundOkAt, writerState, heartbeatAgeMs, -1L, false);
+    }
+
+    /** 快照新鲜度阈值：超过它就不许再拿快照当"在线"的证据（容器每 15s 写一次 bot.json）。 */
+    public static final long STALE_AFTER_MS = 120_000L;
+
+    /**
+     * 全参数构造器（含快照新鲜度）。新增字段一律追加在末尾，旧调用不会编译失败。
+     * @param snapshotAgeMs 快照年龄（ms）；-1 = 未知
+     * @param snapshotStale 是否已过期（由 {@link #parseBotJson(String, long)} 按阈值算出）
+     */
+    public QqAuthState(
+            String phase, String uin, boolean canQuickLogin, boolean needsManualLogin,
+            String offlineReason, String offlineMessage, String verifyUrl, long verifyAt,
+            long qrAt, String msfStatus, long lastHealthyAt,
+            String clientVer, String hostname, String kernelRelease, String error,
+            String silenceVerdict, long onlineMs, long inboundMessages,
+            long outboundOk, long outboundFail, long lastOutboundOkAt,
+            String writerState, long heartbeatAgeMs, long snapshotAgeMs, boolean snapshotStale) {
         this.phase = safe(phase);
         this.uin = safe(uin);
         this.canQuickLogin = canQuickLogin;
@@ -59,6 +129,16 @@ public final class QqAuthState {
         this.hostname = safe(hostname);
         this.kernelRelease = safe(kernelRelease);
         this.error = safe(error);
+        this.silenceVerdict = safe(silenceVerdict);
+        this.onlineMs = nonNeg(onlineMs);
+        this.inboundMessages = nonNeg(inboundMessages);
+        this.outboundOk = nonNeg(outboundOk);
+        this.outboundFail = nonNeg(outboundFail);
+        this.lastOutboundOkAt = nonNeg(lastOutboundOkAt);
+        this.writerState = safe(writerState);
+        this.heartbeatAgeMs = nonNeg(heartbeatAgeMs);
+        this.snapshotAgeMs = snapshotAgeMs;
+        this.snapshotStale = snapshotStale;
     }
 
     public static QqAuthState empty() {
@@ -67,7 +147,16 @@ public final class QqAuthState {
 
     /** 解析 bot.json 原文（使用仓内纯 Java BotConfigJson，不依赖 org.json / Android）。 */
     public static QqAuthState parseBotJson(String jsonText) {
+        return parseBotJson(jsonText, -1L);
+    }
+
+    /**
+     * 解析 bot.json 原文 + **快照年龄**。
+     * @param snapshotAgeMs bot.json 距今多少毫秒；-1（或 <0）= 不知道。不知道时**不**判过期（避免把远端快照误判成尸体）。
+     */
+    public static QqAuthState parseBotJson(String jsonText, long snapshotAgeMs) {
         if (jsonText == null || jsonText.trim().isEmpty()) return empty();
+        boolean stale = snapshotAgeMs >= 0L && snapshotAgeMs > STALE_AFTER_MS;
         try {
             Object doc = BotConfigJson.parse(jsonText);
             return new QqAuthState(
@@ -85,15 +174,32 @@ public final class QqAuthState {
                     str(doc, "clientVer"),
                     str(doc, "hostname"),
                     str(doc, "kernelRelease"),
-                    str(doc, "error")
+                    str(doc, "error"),
+                    // —— D290 健康段（契约 §4）；缺字段时 str→"" / num→0，绝不猜、绝不给假值 ——
+                    str(doc, "health.silence.lastVerdict"),
+                    num(doc, "health.silence.onlineMs", 0L),
+                    num(doc, "health.silence.counts.inboundMessages", 0L),
+                    num(doc, "health.silence.counts.outboundOk", 0L),
+                    num(doc, "health.silence.counts.outboundFail", 0L),
+                    num(doc, "health.lastOutboundOkAt", 0L),
+                    str(doc, "health.writer.state"),
+                    num(doc, "health.heartbeat.ageMs", 0L),
+                    snapshotAgeMs,
+                    stale
             );
         } catch (Throwable ignored) {
             return empty();
         }
     }
 
-    /** 容器/协议进程是否因启动或运行时致命错误退出（不再误显示为「启动中…」）。 */
-    public boolean isFatalError() {
+    /** 快照过期时给人看的一句话；没过期返回空串。**绝不说"正常"** —— 过期就是不知道。 */
+    public String snapshotNote() {
+        if (!snapshotStale) return "";
+        long min = Math.max(1L, Math.round(snapshotAgeMs / 60000.0));
+        return "数据已过期（" + min + " 分钟前）· 不能据此判断在线，请以「打开 QQ / 获取二维码」的实际结果为准";
+    }
+
+    /** 容器/协议进程是否因启动或运行时致命错误退出（不再误显示为「启动中…」）。 */    public boolean isFatalError() {
         return "bot-start-failed".equals(phase)
                 || "uncaught".equals(phase)
                 || "unhandled-rejection".equals(phase)
@@ -118,6 +224,9 @@ public final class QqAuthState {
 
     /** 当前是否真正处于已登录在线态（不再轻信磁盘陈旧 identity.json，且 MSF 明确断开时不报假在线）。 */
     public boolean isOnline() {
+        // ★ 快照过期 ⇒ 一律不算在线。进程死后 bot.json 会冻结在"最后一刻的在线态"，
+        //   照着它说"已登录"就是拿尸体当活人（2026-11-30 11:49 现场：进程 00:32 就没了）。
+        if (snapshotStale) return false;
         if (isMsfDisconnected()) return false;
         return !uin.isEmpty() && ("authenticated".equals(phase)
                 || "initializing-session".equals(phase)
@@ -223,6 +332,27 @@ public final class QqAuthState {
 
     private static String safe(String s) {
         return s == null ? "" : s.trim();
+    }
+
+    private static long nonNeg(long v) {
+        return v < 0L ? 0L : v;
+    }
+
+    /**
+     * D290：bot.json 里到底有没有健康观测数据。
+     *
+     * <p>全为默认值说明 health 段还没写出来（writer 未起 / 老版本 bot.json），
+     * 此时 UI 必须显示「还没有数据」，**不得**把「没读到」说成「一切正常」。
+     */
+    public boolean hasHealthData() {
+        return !silenceVerdict.isEmpty()
+                || onlineMs > 0L
+                || heartbeatAgeMs > 0L
+                || inboundMessages > 0L
+                || outboundOk > 0L
+                || outboundFail > 0L
+                || lastOutboundOkAt > 0L
+                || !writerState.isEmpty();
     }
 
     private static String str(Object doc, String path) {

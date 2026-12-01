@@ -74,6 +74,12 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
             case "container.restartQq":
                 ContainerService.restartQqOnly(ctx);
                 return "{\"ok\":true}";
+            case "container.stopQq":
+                ContainerService.stopQqOnly(ctx);
+                return "{\"ok\":true}";
+            case "container.startQq":
+                ContainerService.startQqOnly(ctx);
+                return "{\"ok\":true}";
             case "container.hotReconnectQq":
                 ContainerService.hotReconnectQq(ctx);
                 return "{\"ok\":true}";

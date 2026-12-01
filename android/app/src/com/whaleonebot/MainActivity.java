@@ -254,7 +254,8 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
         if (r != null) {
             return com.whaleonebot.ui.QqAuthState.parseBotJson(r.activeSnapshot().botStateJson);
         }
-        return com.whaleonebot.ui.QqAuthState.parseBotJson(ContainerService.readBotStateJson(getFilesDir()));
+        return com.whaleonebot.ui.QqAuthState.parseBotJson(ContainerService.readBotStateJson(getFilesDir()),
+                ContainerService.botStateAgeMs(getFilesDir()));
     }
 
     @Override public String qrUrl() {
@@ -603,6 +604,42 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
         }
         ContainerService.restartQqOnly(this);
         toast("正在重启 QQ 通道（不影响 B 站与容器主进程）…");
+    }
+
+    @Override public void stopQqOnly() {
+        com.whaleonebot.remote.RemoteControlManager r = remoteOrNull();
+        if (r != null) {
+            new Thread(() -> {
+                try {
+                    r.callActiveRpc("container.stopQq", null, 15000);
+                    r.triggerSnapshotRefresh();
+                    runOnUiThread(() -> toast("已触发远端关闭 QQ（登录态保留）"));
+                } catch (Throwable t) {
+                    runOnUiThread(() -> toast("远端关闭 QQ 失败：" + t.getMessage()));
+                }
+            }, "remote-stop-qq").start();
+            return;
+        }
+        ContainerService.stopQqOnly(this);
+        toast("已关闭 QQ。登录态保留着——稍后点「打开 QQ」会先试快登，不会自己去拉二维码。");
+    }
+
+    @Override public void startQqOnly() {
+        com.whaleonebot.remote.RemoteControlManager r = remoteOrNull();
+        if (r != null) {
+            new Thread(() -> {
+                try {
+                    r.callActiveRpc("container.startQq", null, 20000);
+                    r.triggerSnapshotRefresh();
+                    runOnUiThread(() -> toast("已触发远端打开 QQ"));
+                } catch (Throwable t) {
+                    runOnUiThread(() -> toast("远端打开 QQ 失败：" + t.getMessage()));
+                }
+            }, "remote-start-qq").start();
+            return;
+        }
+        ContainerService.startQqOnly(this);
+        toast("正在打开 QQ：登录态在就快登；不在就停在这里等你手动拉二维码。");
     }
 
     @Override public void restartFullContainer() {

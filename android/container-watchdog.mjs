@@ -3,6 +3,7 @@
 // 2. agent 控制台独立看门狗（只精准重启假死的 agentProc，保住 QQ 登录态与 OneBot 进程）
 // 3. 登录失败分类、安全 verifyUrl 提取、稳定 machineId 派生、脱敏占位符免疫与禁登主号防线
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 
 /** 不允许看门狗自动重启的交互/离线阶段（防 140022015 / 1006501 循环重启与刷码）。 */
@@ -64,7 +65,8 @@ export function createNativeWatchdogState({
   maxRestartsPerHour = 3,
   allowRestart = false,
   allowQuickLoginRestart = false,
-  allowMsfDisconnectRecovery = false
+  allowMsfDisconnectRecovery = false,
+  allowZombieProbeRecovery = false
 } = {}) {
   let consecutiveFails = 0;
   let wakeAttempted = false;
@@ -89,7 +91,8 @@ export function createNativeWatchdogState({
       canQuickLogin = false,
       offlineReason = '',
       msfTicketInvalid = false,
-      msfDisconnected = false
+      msfDisconnected = false,
+      zombieProbeDetected = false
     } = {}) {
       consecutiveFails += 1;
       if (isInteractiveOrOfflinePhase(phase)) {
@@ -100,6 +103,7 @@ export function createNativeWatchdogState({
         return 'wake';
       }
       const msfDisconnectTriggered = allowMsfDisconnectRecovery === true && msfDisconnected === true;
+      const zombieProbeTriggered = allowZombieProbeRecovery === true && zombieProbeDetected === true;
       const threshold = msfTicketInvalid
         ? Math.min(restartAfterFails, msfInvalidRestartAfterFails)
         : (msfDisconnectTriggered ? Math.min(restartAfterFails, msfDisconnectRestartAfterFails) : restartAfterFails);
@@ -112,7 +116,7 @@ export function createNativeWatchdogState({
           return 'none';
         }
         const quickSelfHealAllowed = canQuickLogin === true
-          && (allowRestart || (allowQuickLoginRestart && (msfTicketInvalid === true || msfDisconnectTriggered)));
+          && (allowRestart || (allowQuickLoginRestart && (msfTicketInvalid === true || msfDisconnectTriggered || zombieProbeTriggered)));
         // 核心防反噬防线（Q14）：无可用快登票据或已移除/普通网络半开绝不盲杀重启；
         // 一旦无法恢复，停在 notify_offline，不再无依据反复尝试。
         if (!quickSelfHealAllowed) {
@@ -120,7 +124,11 @@ export function createNativeWatchdogState({
             offlineNotified = true;
             return 'notify_offline';
           }
-          if (canQuickLogin === true && (consecutiveFails - threshold) % 3 === 0) return 'wake';
+          // 2026-11-29 裁定（B2/B4）：这里原本还有一行
+          //   if (canQuickLogin === true && (consecutiveFails - threshold) % 3 === 0) return 'wake';
+          // 效果是"只要探活一直失败，就每 4.5 分钟无限发一次 wake"——一个自持的正反馈环。
+          // 探活本身已被证明是坏尺子（恒返 1500/1502），因此这条无限唤醒**删除**，
+          // 未满足重启条件时只停在 notify_offline，绝不再周期性制造网络变更事件。
           return 'none';
         }
         // 有可用快登票据且满足退避冷却与每小时上限：触发平滑免扫码快登重建会话
@@ -338,18 +346,19 @@ export function createAgentConsoleWatchdogState({
   };
 }
 
-export function readRestartHistory(stampFile, now = Date.now()) {
+export function readRestartHistory(stampFile, now = Date.now(), windowMs = 3600_000) {
   try {
     const raw = JSON.parse(fs.readFileSync(stampFile, 'utf8'));
     if (!Array.isArray(raw)) return [];
-    return raw.map(Number).filter((t) => Number.isFinite(t) && t > 0 && now - t < 3600_000);
+    const win = Number.isFinite(Number(windowMs)) && Number(windowMs) > 0 ? Number(windowMs) : 3600_000;
+    return raw.map(Number).filter((t) => Number.isFinite(t) && t > 0 && now - t < win);
   } catch {
     return [];
   }
 }
 
-export function recordRestartTimestamp(stampFile, now = Date.now()) {
-  const next = [...readRestartHistory(stampFile, now), now];
+export function recordRestartTimestamp(stampFile, now = Date.now(), windowMs = 3600_000) {
+  const next = [...readRestartHistory(stampFile, now, windowMs), now];
   fs.mkdirSync(path.dirname(stampFile), { recursive: true });
   fs.writeFileSync(stampFile, JSON.stringify(next) + '\n', 'utf8');
   return next;
@@ -450,4 +459,50 @@ export function isAcceptableLoginIdentity(value, { expectedBotUin = '', ownerUin
   if (ownerUin && uin === ownerUin) return { ok: false, reason: 'unexpected-owner-identity' };
   if (expectedBotUin && uin !== expectedBotUin) return { ok: false, reason: 'unexpected-login-identity' };
   return { ok: true, uin, uid };
+}
+
+/**
+ * 轻量本机外网 TCP 连通探测（用于区分「本机断网」与「外网畅通但 NTQQ MSF 假在线僵尸态」）：
+ * 并行探测多个目标，任一建连成功立即销毁全部 socket 并返回 reachable:true；全失败或超时返回 false。
+ */
+export function probeTcpConnectivity(
+  targets = [
+    { host: 'msfwifi.3g.qq.com', port: 8080 },
+    { host: 'qq.com', port: 443 },
+    { host: '223.5.5.5', port: 53 }
+  ],
+  timeoutMs = 3000
+) {
+  const list = Array.isArray(targets) ? targets.filter((t) => t && t.host && Number(t.port) > 0) : [];
+  if (!list.length) return Promise.resolve({ reachable: false, target: '' });
+  return new Promise((resolve) => {
+    let settled = false;
+    let remaining = list.length;
+    const sockets = [];
+    const finish = (reachable, target = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const s of sockets) { try { s.destroy(); } catch {} }
+      resolve({ reachable, target });
+    };
+    const timer = setTimeout(() => finish(false, ''), Math.max(200, Number(timeoutMs) || 3000));
+    timer.unref?.();
+    for (const item of list) {
+      const label = `${item.host}:${item.port}`;
+      let sock;
+      try {
+        sock = net.connect({ host: item.host, port: Number(item.port) });
+        sockets.push(sock);
+      } catch {
+        if (--remaining <= 0) finish(false, '');
+        continue;
+      }
+      sock.once('connect', () => finish(true, label));
+      sock.once('error', () => {
+        try { sock.destroy(); } catch {}
+        if (--remaining <= 0) finish(false, '');
+      });
+    }
+  });
 }

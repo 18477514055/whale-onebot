@@ -41,13 +41,26 @@ foreach ($f in @('proot','libtalloc.so.2','libandroid-shmem.so')) {
 
 # The container scripts ship as assets and are force-copied into the rootfs on every
 # start, so changing the login / bot logic only needs an APK reinstall, not a 1.2GB rootfs repack.
-foreach ($script in @('container-login.mjs', 'container-bot.mjs', 'container-watchdog.mjs', 'binding-host.mjs', 'bili-protocol-host.mjs')) {
+foreach ($script in @('container-login.mjs', 'container-bot.mjs', 'container-watchdog.mjs', 'container-health-writer.mjs', 'binding-host.mjs', 'bili-protocol-host.mjs')) {
   $src = Join-Path $PSScriptRoot $script
   if (-not (Test-Path $src)) { throw "missing: $src" }
   Copy-Item $src (Join-Path $assetsDir $script) -Force
   Write-Host ("[0/6] bundled {0} ({1} B)" -f $script, (Get-Item $src).Length)
 }
 
+# [layer: shell-android] D290 健康事件基座随包分发（真源 = android/health/，assets 只是派生物）。
+#   container-bot.mjs 以相对路径 import ./health/events.mjs 与 ./health/settlement.mjs，
+#   所以它们必须随脚本一起落在 rootfs 的 /opt/whale/health/ 下（见 ContainerService.syncWhaleScripts）。
+$healthSrc = Join-Path $PSScriptRoot 'health'
+$healthDst = Join-Path $assetsDir 'health'
+if (-not (Test-Path $healthSrc)) { throw "missing: $healthSrc" }
+New-Item -ItemType Directory -Path $healthDst -Force | Out-Null
+$healthCount = 0
+Get-ChildItem -File -Filter *.mjs -Path $healthSrc | ForEach-Object {
+  Copy-Item $_.FullName (Join-Path $healthDst $_.Name) -Force
+  $healthCount++
+}
+Write-Host ("[0/6] bundled android/health/ ({0} files -> assets/health)" -f $healthCount)
 # [layer: shell-android] 协议端胶水随 APK 分发（真源 = src/bridge/，assets 只是派生物）：
 #   container-bot.mjs 会 import /qq-onebot/src/bridge/native-bridge.mjs（原生收发/看图/看视频/戳一戳全在那），
 #   但这棵树以前不在任何发布产物里 —— 真机那份是手工塞进 rootfs 的，于是「改了 bridge 也发不出去」。

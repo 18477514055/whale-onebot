@@ -37,10 +37,11 @@ export class OneBotCore extends EventEmitter {
   #asyncJobs = new Set(); #asyncBytes = 0;
   #rateQueue = []; #rateJobs = new Set(); #rateBytes = 0; #rateTimer; #rateRunning = false; #lastRateEnd = -Infinity;
   #active = 0; #mutatingChats = new Set(); #lastWrite = -Infinity; #verifiedAt = -Infinity; #seen = new Map(); #onEvent; #onOffline;
+  #onOutbound;
   #refreshPending = 0;
   #probeSequence = 0;
   #acceptedProbe = 0;
-  constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 750, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock = () => performance.now(), outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected'} = {}) {
+  constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 750, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock = () => performance.now(), outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected', onOutbound, onHealthEvent} = {}) {
     super();
     if (!profile?.actions || typeof profile.validateParams !== 'function' || typeof profile.acceptIdentity !== 'function')
       throw new TypeError('A OneBot 11 adapter profile is required');
@@ -69,6 +70,18 @@ export class OneBotCore extends EventEmitter {
     this.#onEvent = event => this.#receive(event);
     this.#onOffline = () => this.invalidate();
     bridge.on('event',this.#onEvent); bridge.on('offline',this.#onOffline);
+    // ★ D290（健康事件契约 §5）：出站计数只能经**构造注入**的回调上报，签名 (code, extra) => void。
+    //   core.mjs 内不写文件、不 import fs；未注入时保持 undefined，打点静默跳过。
+    //   `onHealthEvent` 是同一职责的别名，方便 lead 侧统一接线；两者都注入时以 onOutbound 为准。
+    const healthOutbound = typeof onOutbound === 'function' ? onOutbound
+      : (typeof onHealthEvent === 'function' ? onHealthEvent : undefined);
+    this.#onOutbound = typeof healthOutbound === 'function' ? healthOutbound : undefined;
+  }
+  // ★ D290：出站打点唯一出口。只上报，不改控制流；回调自身抛错也不得影响发送路径。
+  #healthOutbound(code, extra) {
+    try {
+      if (typeof this.#onOutbound === 'function') this.#onOutbound(code, extra);
+    } catch {}
   }
   /**
    * （已删除）幽灵锁自愈 `#healPhantomLatch`。
@@ -84,19 +97,22 @@ export class OneBotCore extends EventEmitter {
       // Online telemetry remains independent, and stale telemetry becomes unknown.
       const ready = this.#sessionAuthorized && !this.#closed;
       const msfDown = this.#bridge?.msfDisconnected === true;
+      const probeDown = this.#bridge?.probeDegraded === true;
       const known = ready && this.#onlineKnown && this.clock()-this.#verifiedAt<this.proofMaxAgeMs;
       const platformOnline = known && this.#online;
       // ★ `online` 在 native-session 模式下按 OneBot 惯例 = **机器人此刻能不能干活**
-      //   （会话已授权、未关闭且原生 MSF 长连接未处于明确断链态）。
-      //   当宿主通过 onMSFStatusChange(2) 标记 MSF 断开时，如实返回 online:false / platform_state:'msf_disconnected'，
-      //   消除「MSF 已断链但 get_status 仍报全绿」的失明窗口。
-      const online = ready && !msfDown;
+      //   （会话已授权、未关闭，且既未 MSF 明确断链、也未陷入「MSF 假在线但 SSO 连续探活超时」僵尸态）。
+      //   如实返回 online:false 与真实 platform_state，彻底消除假绿灯失明窗口。
+      const online = ready && !msfDown && !probeDown;
       return { online, good: online, service_ready: ready, session_authorized: ready,
         // ★ 外发优先（用户 2026-11-19 口径）：未知结果只记账，不再关闭写闸。
         //   以前的 `!this.#uncertain` 让一次拿不到回执的发送把整个机器人静默到重启为止，
         //   代价（永久不说话）远大于重复一条。未知仍记录在 metrics 与 runtime/outcomes 里留证。
         write_ready: online && !this.#readOnly && (!this.#freezeOnUnknown || !this.#uncertain),
-        online_known: ready, platform_state: msfDown ? 'msf_disconnected' : (!known ? 'unknown' : platformOnline ? 'online' : 'offline'),
+        online_known: ready,
+        platform_state: msfDown
+          ? 'msf_disconnected'
+          : (probeDown ? 'native_probe_failed' : (!known ? 'unknown' : platformOnline ? 'online' : 'offline')),
         // Which action froze the write gate. Without it the only visible symptom is
         // write_ready:false, which does not say what to reconcile.
         lastUnknownAction: this.metrics.lastUnknownAction,
@@ -425,6 +441,9 @@ export class OneBotCore extends EventEmitter {
           submitted=true;this.#lastWrite=this.clock();
         }
         else reading=true;
+        // ★ D290：提交前打点 OUTBOUND_ATTEMPT；「发送类」判定复用 ACCEPT_WITHOUT_RECEIPT 集合语义。
+        //   只打点：不新增 await、不改超时、不改重试。
+        if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_ATTEMPT', { action, mutation, latching, submitted, epoch });
         const data=await this.#bridge.call(action,params,{signal:controller.signal,
           ...(quickGuard?{shouldSubmit:()=>this.#quickValid(quickGuard)}:{})});
         if(controller.signal.aborted || epoch!==this.#epoch) throw new Error('Session changed');
@@ -435,9 +454,22 @@ export class OneBotCore extends EventEmitter {
       const data=await Promise.race([operationPromise,new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;controller.abort();reject(new Error('Deadline'));},operationTimeout);})]);
       if (data === capabilityWithdrawn) return unavailableAction();
       if(submitted && latching)this.outcomeStore?.confirmed();
+      // ★ D290：发送成功（native 已接受）记 OUTBOUND_OK。
+      if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_OK', { action, mutation, latching, epoch });
       return result(0,data??null);
     } catch (error) {
       this.metrics.failures++;
+      // ★ D290：发送类失败记 OUTBOUND_FAIL。上报的是**失败现场可得的错误码**：优先 native retcode，
+      //   其次按「是否已提交」退到 1504（结果未知）/1503（未提交）。最终给运行端的 OneBot retcode
+      //   仍由下面各分支决定 —— 打点不参与、不改任何返回码与控制流。
+      if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_FAIL', {
+        action, mutation, latching, submitted, reading, timedOut,
+        aborted: controller.signal.aborted === true,
+        epoch,
+        code: String(error?.retcode ?? (submitted ? 1504 : 1503)),
+        nativeCode: String(error?.code ?? error?.name ?? ''),
+        outcome: String(error?.outcome ?? '')
+      });
       if(persistenceFailed)return result(1503,null,'Action was not submitted because its outcome record could not be saved');
       if(!submitted&&quickGuard&&!this.#quickValid(quickGuard))return result(1503,null,'Quick operation context expired');
       if(!submitted&&error instanceof BridgeError&&error.code==='STALE_QUICK_OPERATION')return result(1503,null,'Quick operation context expired');
