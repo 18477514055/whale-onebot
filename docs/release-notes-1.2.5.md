@@ -14,10 +14,10 @@
 
 **真因（代码级，不是猜）**：启动页那句话来自 `ContainerService.bindingStatus()` → 对 legacy 机器人（`coreInstanceId = legacy-<botId>`）走 `BindingControl.status()`，而它的状态是**进程内静态 Map**：App 一重启、或者没走过 `queue()+launch()`，`runs.get(bot)` 就是 null ⇒ 恒返回 `stopped`。**这个字段从头到尾没看过真实进程、端口或 `bot.json`。**
 
-真机实测的反证（12:00，`192.168.1.15`）：
+真机实测的反证（12:00，`<PHONE_IP>:<ADB_PORT>`）：
 
 ```json
-{"action":"get_login_info"} → {"status":"ok","retcode":0,"data":{"user_id":3752609028}}
+{"action":"get_login_info"} → {"status":"ok","retcode":0,"data":{"user_id":<BOT_UIN>}}
 {"action":"get_status"}     → online:true  good:true  service_ready:true
                               session_authorized:true  write_ready:true
 ```

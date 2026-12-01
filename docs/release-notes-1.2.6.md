@@ -96,7 +96,7 @@ files/rootfs/opt/whale/native/libwhale-device.so → 67936 B, 0755
 
 ## 四、验证到哪一步
 
-**已验证（真机 `192.168.1.15:37339`）：**
+**已验证（真机 `<PHONE_IP>:<ADB_PORT>`）：**
 - `src/native/device-identity.c` 交叉编译出 AArch64 `libwhale-device.so`（67 936 B），`readelf` 确认 `Machine: AArch64 / Type: DYN`
 - 容器内用**与 ContainerService 完全相同的参数**跑 `node`：`os.hostname()` = `deb-arm64-2f8eba92`、`os.release()` = `6.1.0-28-arm64`；`hostname` / `uname -a` 同步变化
 - 装 1.2.6 后重启 App：`device/hostname`、`device/machine-id`、`rootfs/etc/machine-id` 三个文件**都已正确生成**，shim 已释放到 `/opt/whale/native/libwhale-device.so`
