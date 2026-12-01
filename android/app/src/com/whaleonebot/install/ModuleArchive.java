@@ -15,7 +15,7 @@ final class ModuleArchive {
   static final String PLUG = "src/platform-modules/";
 
   static boolean known(String id) {
-    return id.equals("core") || id.equals("bilibili") || id.equals("qq");
+    return id.equals("core") || id.equals("bilibili") || id.equals("douyin") || id.equals("qq");
   }
 
   static File dir(File app, String id) throws IOException {

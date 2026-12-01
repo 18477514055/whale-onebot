@@ -1,20 +1,17 @@
 #!/usr/bin/env node
-// [layer: tooling] 打「内置核心」包 bot-core-<ver>.zip（P14 里那个可独立发布的 core 部件）。
+// [layer: tooling] 打「内置核心」包 bot-core-<ver>.zip（与 Android ModuleArchive.java / scripts/bot-modules.py 100% 对齐）。
 //
-// 结构沿用 1.2.16 起的既有形状（App 侧 install/CoreInstaller.java 按此校验）：
-//   payload/package.json        payload/prices.json
-//   payload/roles/**            payload/schemas/**
-//   payload/skills/**           payload/src/**
-//   manifest.json               ← 根，{schemaVersion:1,id,version,headless,fileCount,files:[{path,bytes,sha256}]}
+// 结构硬契约（ModuleArchive.java checkCentral / filemap / scope / unpack）：
+//   payload/LICENSE               payload/THIRD_PARTY_NOTICES.md
+//   payload/package.json          payload/prices.json
+//   payload/roles/**              payload/schemas/**
+//   payload/skills/**             payload/src/** (严格排除 src/platform-modules/**)
+//   manifest.json                 ← 根，{schemaVersion:1,id:"core",version,abi:1,requiresCoreAbi:null,kind:"core",files:{path:sha256}}
 //
-// 三条硬约束（踩过才知道）：
-//   1. 所有 entry 用 deflate，**不写目录项**（1.2.16 实测 297 entries = 296 payload + 1 manifest，0 目录）；
-//   2. 路径一律**正斜杠**——Compress-Archive 写出来的反斜杠会让安装端永远就绪不了；
-//   3. `manifest.files[].path` 是**相对 payload 的路径**，不带 `payload/` 前缀。
-//
-// 用法：
-//   node scripts/pack-core.mjs --ver 1.2.27 --out dist/release-v1.2.27
-//   node scripts/pack-core.mjs --ver 1.2.27 --src input/agent-app --stamp 2026-12-01T20:00:00Z
+// 硬约束：
+//   1. central directory external_attr 必须包含 Unix 常规文件模式 (0100644 << 16)，versionMadeBy=3 (Unix)；
+//   2. 不写目录项，只写正斜杠常规文件；
+//   3. manifest.files 必须是 { "<path>": "<sha256>" } 映射且 id="core"、kind="core"、abi=1、requiresCoreAbi=null。
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -35,12 +32,8 @@ const srcDir = path.resolve(root, arg('src', 'input/agent-app'));
 const outDir = path.resolve(root, arg('out', `dist/release-v${ver}`));
 const stamp = arg('stamp', '2026-12-01T20:00:00Z');
 
-// payload 只收这些顶层条目；data/ 是运行期数据，绝不进包。
-const INCLUDE = ['package.json', 'prices.json', 'roles', 'schemas', 'skills', 'src'];
-
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
-// ---- CRC32（ZIP 必需，Node 没内置） ----
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -65,48 +58,104 @@ function dosDateTime(iso) {
 }
 const { time: DOS_TIME, date: DOS_DATE } = dosDateTime(stamp);
 
-// ---- 收集文件 ----
-function walk(dir, rel, out) {
+function isAllowedCoreRelPath(rel) {
+  if (!rel || rel.length >= 420) return false;
+  if (rel.toLowerCase().startsWith('src/platform-modules/')) return false;
+  for (const part of rel.split('/')) {
+    if (!part || part.startsWith('.') || part.endsWith('.')) return false;
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(part)) return false;
+    if (/^(node_modules|sessions|data|logs|backups|cache|home)$/i.test(part)) return false;
+  }
+  return (
+    /^(LICENSE|THIRD_PARTY_NOTICES\.md|package\.json|prices\.json)$/.test(rel) ||
+    /^src\/.+\.(js|mjs)$/.test(rel) ||
+    /^schemas\/.+\.json$/.test(rel) ||
+    /^(skills|roles)\/.+\.(md|json)$/.test(rel) ||
+    /^ui\/.+\.(html|css|js|svg|md)$/.test(rel)
+  );
+}
+
+// ---- 收集文件（对齐 bot-modules.py 与 ModuleArchive.scope） ----
+const fileMap = new Map(); // rel -> Buffer
+
+function walk(dir, rel) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const abs = path.join(dir, ent.name);
     const r = rel ? `${rel}/${ent.name}` : ent.name;
+    if (r === 'src/platform-modules') continue;
     if (ent.isSymbolicLink()) throw new Error(`拒绝符号链接：${abs}`);
-    if (ent.isDirectory()) walk(abs, r, out);
-    else if (ent.isFile()) out.push({ abs, rel: r });
-    else throw new Error(`拒绝非常规文件：${abs}`);
+    if (ent.isDirectory()) walk(abs, r);
+    else if (ent.isFile()) {
+      if (!isAllowedCoreRelPath(r)) continue;
+      fileMap.set(r, fs.readFileSync(abs));
+    } else {
+      throw new Error(`拒绝非常规文件：${abs}`);
+    }
   }
-  return out;
 }
 
-const payloadFiles = [];
-for (const name of INCLUDE) {
-  const abs = path.join(srcDir, name);
-  if (!fs.existsSync(abs)) throw new Error(`缺少 payload 条目：${abs}`);
-  const st = fs.statSync(abs);
-  if (st.isDirectory()) walk(abs, name, payloadFiles);
-  else payloadFiles.push({ abs, rel: name });
+for (const tree of ['roles', 'schemas', 'skills', 'src', 'ui']) {
+  const abs = path.join(srcDir, tree);
+  if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) walk(abs, tree);
 }
-payloadFiles.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 
-// ---- manifest.json ----
+const pricesAbs = path.join(srcDir, 'prices.json');
+if (!fs.existsSync(pricesAbs)) throw new Error(`缺少 ${pricesAbs}`);
+fileMap.set('prices.json', fs.readFileSync(pricesAbs));
+
+const pkgAbs = path.join(srcDir, 'package.json');
+if (!fs.existsSync(pkgAbs)) throw new Error(`缺少 ${pkgAbs}`);
+const pkgRaw = JSON.parse(fs.readFileSync(pkgAbs, 'utf8'));
+const slimPkg = {};
+for (const k of ['name', 'version', 'type', 'engines', 'dependencies', 'license']) {
+  if (pkgRaw[k] !== undefined) slimPkg[k] = pkgRaw[k];
+}
+fileMap.set('package.json', Buffer.from(JSON.stringify(slimPkg) + '\n', 'utf8'));
+
+const licenseAbs = fs.existsSync(path.join(srcDir, 'LICENSE'))
+  ? path.join(srcDir, 'LICENSE')
+  : path.join(root, 'third-party/qq-agent-plus/LICENSE');
+if (!fs.existsSync(licenseAbs)) throw new Error(`缺少 LICENSE：${licenseAbs}`);
+fileMap.set('LICENSE', fs.readFileSync(licenseAbs));
+
+const noticesAbs = fs.existsSync(path.join(srcDir, 'THIRD_PARTY_NOTICES.md'))
+  ? path.join(srcDir, 'THIRD_PARTY_NOTICES.md')
+  : path.join(root, 'THIRD_PARTY_NOTICES.md');
+if (!fs.existsSync(noticesAbs)) throw new Error(`缺少 THIRD_PARTY_NOTICES.md：${noticesAbs}`);
+fileMap.set('THIRD_PARTY_NOTICES.md', fs.readFileSync(noticesAbs));
+
+if (!fileMap.has('src/core/platform-modules.js')) {
+  throw new Error('缺少核心必备入口：src/core/platform-modules.js');
+}
+
+const sortedKeys = [...fileMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+const manifestFiles = {};
+for (const rel of sortedKeys) {
+  const buf = fileMap.get(rel);
+  if (buf.includes(0)) throw new Error(`拒绝含 NUL 字节的非文本文件：${rel}`);
+  manifestFiles[rel] = sha256(buf);
+}
+
+// ---- manifest.json（与 ModuleArchive.filemap 精确一致） ----
 const manifest = {
+  abi: 1,
+  files: manifestFiles,
+  id: 'core',
+  kind: 'core',
+  requiresCoreAbi: null,
   schemaVersion: 1,
-  id: 'whale-builtin-core',
   version: ver,
-  headless: true,
-  fileCount: payloadFiles.length,
-  files: payloadFiles.map((f) => {
-    const bytes = fs.readFileSync(f.abs);
-    return { path: f.rel, bytes: bytes.length, sha256: sha256(bytes) };
-  }),
 };
-const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+const manifestBytes = Buffer.from(JSON.stringify(manifest) + '\n', 'utf8');
 
-// ---- 写 ZIP ----
+// ---- 写 ZIP（Unix regular file attr + deflate level 9 + 按条目名排序） ----
 const entries = [
-  ...payloadFiles.map((f) => ({ name: `payload/${f.rel}`, data: fs.readFileSync(f.abs) })),
   { name: 'manifest.json', data: manifestBytes },
-];
+  ...sortedKeys.map((rel) => ({ name: `payload/${rel}`, data: fileMap.get(rel) })),
+].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+const UNIX_REGULAR_FILE_ATTR = ((0o100000 | 0o644) << 16) >>> 0;
+const VERSION_MADE_BY_UNIX = (3 << 8) | 20;
 
 const locals = [];
 const centrals = [];
@@ -118,9 +167,9 @@ for (const e of entries) {
 
   const lfh = Buffer.alloc(30);
   lfh.writeUInt32LE(0x04034b50, 0);
-  lfh.writeUInt16LE(20, 4);       // version needed
-  lfh.writeUInt16LE(0, 6);        // flags
-  lfh.writeUInt16LE(8, 8);        // method = deflate
+  lfh.writeUInt16LE(20, 4);
+  lfh.writeUInt16LE(0, 6);
+  lfh.writeUInt16LE(8, 8);
   lfh.writeUInt16LE(DOS_TIME, 10);
   lfh.writeUInt16LE(DOS_DATE, 12);
   lfh.writeUInt32LE(crc, 14);
@@ -132,21 +181,21 @@ for (const e of entries) {
 
   const cdh = Buffer.alloc(46);
   cdh.writeUInt32LE(0x02014b50, 0);
-  cdh.writeUInt16LE(20, 4);       // version made by
-  cdh.writeUInt16LE(20, 6);       // version needed
-  cdh.writeUInt16LE(0, 8);        // flags
-  cdh.writeUInt16LE(8, 10);       // method
+  cdh.writeUInt16LE(VERSION_MADE_BY_UNIX, 4);
+  cdh.writeUInt16LE(20, 6);
+  cdh.writeUInt16LE(0, 8);
+  cdh.writeUInt16LE(8, 10);
   cdh.writeUInt16LE(DOS_TIME, 12);
   cdh.writeUInt16LE(DOS_DATE, 14);
   cdh.writeUInt32LE(crc, 16);
   cdh.writeUInt32LE(deflated.length, 20);
   cdh.writeUInt32LE(e.data.length, 24);
   cdh.writeUInt16LE(nameBuf.length, 28);
-  cdh.writeUInt16LE(0, 30);       // extra
-  cdh.writeUInt16LE(0, 32);       // comment
-  cdh.writeUInt16LE(0, 34);       // disk
-  cdh.writeUInt16LE(0, 36);       // internal attr
-  cdh.writeUInt32LE(0, 38);       // external attr
+  cdh.writeUInt16LE(0, 30);
+  cdh.writeUInt16LE(0, 32);
+  cdh.writeUInt16LE(0, 34);
+  cdh.writeUInt16LE(0, 36);
+  cdh.writeUInt32LE(UNIX_REGULAR_FILE_ATTR, 38);
   cdh.writeUInt32LE(offset, 42);
   centrals.push(cdh, nameBuf);
 
@@ -172,9 +221,14 @@ fs.writeFileSync(path.join(outDir, `bot-core-${ver}.manifest.json`), manifestByt
 
 console.log(JSON.stringify({
   file: path.relative(root, outFile),
+  id: manifest.id,
   version: ver,
+  abi: manifest.abi,
+  kind: manifest.kind,
+  requiresCoreAbi: manifest.requiresCoreAbi,
+  schemaVersion: manifest.schemaVersion,
   bytes: zip.length,
-  fileCount: manifest.fileCount,
+  fileCount: sortedKeys.length,
   entries: entries.length,
   sha256: sha256(zip),
   manifestSha256: sha256(manifestBytes),

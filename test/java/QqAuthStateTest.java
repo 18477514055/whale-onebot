@@ -20,14 +20,14 @@ public final class QqAuthStateTest {
     }
 
     private static void testOnlineState() {
-        String json = "{\"phase\":\"agent-running\",\"uin\":\"3752609028\",\"canQuickLogin\":true,"
+        String json = "{\"phase\":\"agent-running\",\"uin\":\"100000001\",\"canQuickLogin\":true,"
                 + "\"needsManualLogin\":false,\"clientVer\":\"3.2.35-54395\",\"hostname\":\"deb-arm64-11223344\","
                 + "\"kernelRelease\":\"6.1.0-28-arm64\"}";
         QqAuthState st = QqAuthState.parseBotJson(json);
         check(st.isOnline(), "agent-running with uin is online");
         check(!st.isOfflineAlert(), "online is not offline alert");
         check(st.healthLevel(true) == QqAuthState.LEVEL_ONLINE, "health level online");
-        check(st.shortBadge(true).contains("3752609028"), "short badge shows uin");
+        check(st.shortBadge(true).contains("100000001"), "short badge shows uin");
         check("6.1.0-28-arm64".equals(st.kernelRelease), "kernel release parsed");
     }
 
@@ -46,9 +46,30 @@ public final class QqAuthStateTest {
         check(kicked.shortBadge(true).contains("被踢"), "badge labels kicked");
 
         QqAuthState degraded = QqAuthState.parseBotJson(
-                "{\"phase\":\"degraded\",\"uin\":\"3752609028\",\"needsManualLogin\":false}");
+                "{\"phase\":\"degraded\",\"uin\":\"100000001\",\"needsManualLogin\":false}");
         check(!degraded.isOnline(), "degraded is not full online");
         check(degraded.healthLevel(true) == QqAuthState.LEVEL_DEGRADED, "level degraded");
+
+        // MSF 长连接断开（status=2）即使 phase 尚未切换也绝不报假绿在线
+        QqAuthState msfDown = QqAuthState.parseBotJson(
+                "{\"phase\":\"agent-running\",\"uin\":\"100000001\",\"msfStatus\":\"2\",\"canQuickLogin\":true}");
+        check(msfDown.isMsfDisconnected(), "msfStatus=2 detected as disconnected");
+        check(!msfDown.isOnline(), "msfStatus=2 must not report online");
+        check(msfDown.healthLevel(true) == QqAuthState.LEVEL_DEGRADED, "msfStatus=2 reports degraded health");
+        check(msfDown.shortBadge(true).contains("长连接断开"), "msfStatus=2 badge surfaces disconnect");
+
+        QqAuthState loginDisc = QqAuthState.parseBotJson(
+                "{\"phase\":\"agent-running\",\"uin\":\"100000001\",\"msfStatus\":\"login-disconnected\"}");
+        check(loginDisc.isMsfDisconnected() && !loginDisc.isOnline(), "login-disconnected must not report online");
+
+        // bot-start-failed 等致命崩溃态必须明确标红告警并展示真实 error，严禁显示「启动中…」
+        QqAuthState fatal = QqAuthState.parseBotJson(
+                "{\"phase\":\"bot-start-failed\",\"uin\":\"\",\"error\":\"IDENTITY_REJECTED\",\"offlineReason\":\"bot-start-failed\"}");
+        check(fatal.isFatalError(), "bot-start-failed recognized as fatal error");
+        check(!fatal.isOnline(), "fatal error is not online");
+        check(fatal.healthLevel(true) == QqAuthState.LEVEL_OFFLINE_ACTION, "fatal error raises action level");
+        check(fatal.shortBadge(true).contains("启动异常"), "fatal badge says 启动异常");
+        check(fatal.detailMessage(true).contains("IDENTITY_REJECTED"), "fatal detail surfaces real error");
     }
 
     private static void testVerifyAndDeepLinkSafety() {

@@ -55,6 +55,7 @@ apikey*.txt
 .tmp/integrated-inputs-*/
 runtime/integrated/*
 experiments/phone-arm64-firstload/*.bin
+/snapshots/
 
 # ---- 记忆库（含真实账号、内网、对话细节，只在本地保留）----
 /qq-onebot-ledger-memory/

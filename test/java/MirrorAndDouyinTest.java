@@ -33,6 +33,9 @@ public final class MirrorAndDouyinTest {
         }
         check(MirrorFetch.isMirrorHost("gh-proxy.com"), "gh-proxy.com whitelisted");
         check(MirrorFetch.isMirrorHost("gh-proxy.org"), "gh-proxy.org whitelisted");
+        check(MirrorFetch.isMirrorHost("hk.gh-proxy.org"), "hk.gh-proxy.org redirect host whitelisted");
+        check(MirrorFetch.isMirrorHost("cdn.gh-proxy.org"), "cdn.gh-proxy.org redirect host whitelisted");
+        check(MirrorFetch.isMirrorHost("edgeone.gh-proxy.org"), "edgeone.gh-proxy.org redirect host whitelisted");
         check(MirrorFetch.isMirrorHost("cdn.jsdelivr.net"), "jsdelivr whitelisted");
         check(!MirrorFetch.isMirrorHost("evil.example.com"), "unknown host rejected");
 
@@ -42,6 +45,9 @@ public final class MirrorAndDouyinTest {
                 "raw url rewrites to cdn.jsdelivr.net");
         check(rawCands.contains("https://fastly.jsdelivr.net/gh/18477514055/whale-onebot@main/runtime-index/app-releases.json"),
                 "raw url rewrites to fastly.jsdelivr.net");
+        int ghProxyIdx = rawCands.indexOf("https://gh-proxy.org/" + MirrorFetch.APP_RELEASES_RAW_URL);
+        int jsdIdx = rawCands.indexOf("https://cdn.jsdelivr.net/gh/18477514055/whale-onebot@main/runtime-index/app-releases.json");
+        check(ghProxyIdx >= 0 && jsdIdx > ghProxyIdx, "fresh raw mirror ordered before cached jsDelivr CDN");
     }
 
     private static void testMirrorStoreAndBackoff() {

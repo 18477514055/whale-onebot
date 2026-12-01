@@ -30,6 +30,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -71,12 +72,17 @@ final class VersionScreen extends Screen {
     private LinearLayout pluginListBox;
     private TextView coreProgressText;
     private ProgressBar coreProgressBar;
+    private TextView oneTapSummaryText;
+    private TextView oneTapBtn;
+    private ProgressBar oneTapProgressBar;
+    private volatile boolean oneTapRunning;
 
     private boolean loadingApp;
     private boolean loadingCore;
     private boolean probingMirrors;
     private boolean showAllReleases;
     private boolean componentsExpanded;
+    private boolean indexForceRefreshPending;
     private List<ReleaseItem> cachedReleases;
     private List<MirrorFetch.ProbeResult> lastProbeResults;
     private String cachedSource = "未知";
@@ -165,6 +171,19 @@ final class VersionScreen extends Screen {
         autoRow.addView(autoSw, new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
         summaryCard.addView(autoRow, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
+        summaryCard.addView(Ui.divider(activity, t));
+        oneTapSummaryText = Ui.text(activity,
+                "一键扫描 App、全部内置核心、平台插件与内置部件，按需合并下载并自动准备更新（不影响当前记忆与登录态）。",
+                Theme.T_CAP, t.textSecondary);
+        summaryCard.addView(oneTapSummaryText, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        oneTapProgressBar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+        oneTapProgressBar.setVisibility(View.GONE);
+        summaryCard.addView(oneTapProgressBar, topMargin(dp(Theme.S1)));
+        oneTapBtn = Ui.button(activity, t, oneTapRunning ? "正在检查并更新…" : "一键更新全部可更新项", true);
+        oneTapBtn.setEnabled(!oneTapRunning);
+        oneTapBtn.setOnClickListener(v -> startOneTapCheckAndUpdate());
+        summaryCard.addView(oneTapBtn, topMargin(dp(Theme.S2)));
+
         // ---------------- A. App 版本 ----------------
         col.addView(sectionLabel("App 版本"));
         LinearLayout appCard = Ui.addCard(col, activity, t, Theme.S1);
@@ -225,6 +244,333 @@ final class VersionScreen extends Screen {
         loadPluginVersions();
         loadComponents();
         refresh();
+    }
+
+    // ------------------------------------------------------------------ 一键检查并更新全部可更新项
+
+    private static final class CoreUpdatePlan {
+        CoreInventory.Instance core;
+        String targetVersion;
+        List<String> platforms;
+        boolean upgradeCore;
+        List<String> missingPlatforms = new ArrayList<>();
+        Map<String, String> upgradePlugins = new LinkedHashMap<>(); // platform -> releaseKey
+        long estimateBytes;
+    }
+
+    private void setOneTapStatus(String text, long bytes, long total, boolean showBar) {
+        activity.runOnUiThread(() -> {
+            if (oneTapSummaryText != null) oneTapSummaryText.setText(text);
+            if (oneTapProgressBar != null) {
+                oneTapProgressBar.setVisibility(showBar ? View.VISIBLE : View.GONE);
+                oneTapProgressBar.setIndeterminate(total <= 0);
+                if (total > 0) oneTapProgressBar.setProgress((int) Math.min(100, (bytes * 100L) / total));
+            }
+            if (oneTapBtn != null) {
+                oneTapBtn.setEnabled(!oneTapRunning);
+                oneTapBtn.setText(oneTapRunning ? "正在更新…" : "一键更新全部可更新项");
+            }
+        });
+    }
+
+    private void startOneTapCheckAndUpdate() {
+        if (oneTapRunning) {
+            host().toast("正在检查或执行更新，请稍候");
+            return;
+        }
+        if (RemoteBridge.isRemote()) {
+            host().toast("远端受控模式暂不支持在此一键更新，请回到对应设备本地执行。");
+            return;
+        }
+        oneTapRunning = true;
+        setOneTapStatus("正在强刷签名通道并检查 App、内置核心、插件与部件更新…", 0, 0, true);
+
+        new Thread(() -> {
+            try {
+                // 1. 检查最新版 App Release（优先静态最新列表，与当前版本比对）
+                ReleaseItem latestApkRel = null;
+                try {
+                    String body = MirrorFetch.getAppReleasesJson(RELEASES_PATH);
+                    List<ReleaseItem> rels = parseApiReleases(body, MirrorFetch.lastSourceLabel());
+                    if (!rels.isEmpty()) {
+                        cachedReleases = rels;
+                        cachedSource = MirrorFetch.lastSourceLabel();
+                        cachedErr = null;
+                        String curVer = normalizeVersion(currentVersionName);
+                        for (ReleaseItem r : rels) {
+                            if (apkOf(r) == null) continue;
+                            String rVer = normalizeVersion(r.tag);
+                            if (com.whaleonebot.install.ComponentIndex.compare(rVer, curVer) > 0) {
+                                if (latestApkRel == null || com.whaleonebot.install.ComponentIndex.compare(rVer, normalizeVersion(latestApkRel.tag)) > 0) {
+                                    latestApkRel = r;
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+
+                // 2. 强制刷新 SignedChannel + 解析 Release 索引
+                CoreInstaller ci = CoreInstaller.open(activity, true);
+                byte[] idxBytes = CoreInstaller.indexBytes(activity, false);
+                com.whaleonebot.install.ComponentIndex compIdx = com.whaleonebot.install.ComponentIndex.of(idxBytes);
+                List<String> compatCoreVers = ci.versions(true);
+                String targetCoreVer = ci.current();
+                if (!compatCoreVers.isEmpty() && !compatCoreVers.contains(targetCoreVer)) {
+                    targetCoreVer = compatCoreVers.get(0);
+                }
+
+                // 3. 扫描所有受管内置核心及关联平台插件
+                List<CoreUpdatePlan> corePlans = new ArrayList<>();
+                List<CoreInventory.Instance> managed = managedCores();
+                Map<String, String> latestPluginRelKey = new LinkedHashMap<>();
+                Map<String, String> latestPluginVer = new LinkedHashMap<>();
+                for (CoreInventory.Instance c : managed) {
+                    List<String> ps = CoreManagerScreen.platforms(c);
+                    CoreUpdatePlan plan = new CoreUpdatePlan();
+                    plan.core = c;
+                    plan.targetVersion = targetCoreVer;
+                    plan.platforms = ps;
+                    if (targetCoreVer != null && !targetCoreVer.isEmpty()
+                            && com.whaleonebot.install.ComponentIndex.compare(targetCoreVer, c.version) > 0) {
+                        plan.upgradeCore = true;
+                    } else {
+                        File activeDir = null;
+                        try { activeDir = CoreInstaller.active(activity.getFilesDir(), c.id); } catch (Throwable ignored) {}
+                        for (String p : ps) {
+                            String instVer = readPluginVersion(activeDir, p);
+                            if ("待安装".equals(instVer)) {
+                                plan.missingPlatforms.add(p);
+                            } else {
+                                try {
+                                    if (!latestPluginRelKey.containsKey(p)) {
+                                        Map<String, String> pv = ci.pluginVersions(p, true);
+                                        String bestKey = null;
+                                        String bestVer = "";
+                                        for (Map.Entry<String, String> en : pv.entrySet()) {
+                                            if (bestKey == null || com.whaleonebot.install.ComponentIndex.compare(en.getValue(), bestVer) > 0) {
+                                                bestKey = en.getKey();
+                                                bestVer = en.getValue();
+                                            }
+                                        }
+                                        latestPluginRelKey.put(p, bestKey == null ? "" : bestKey);
+                                        latestPluginVer.put(p, bestVer);
+                                    }
+                                    String bv = latestPluginVer.get(p);
+                                    String bk = latestPluginRelKey.get(p);
+                                    if (bk != null && !bk.isEmpty() && !"已安装".equals(instVer)
+                                            && com.whaleonebot.install.ComponentIndex.compare(bv, instVer) > 0) {
+                                        plan.upgradePlugins.put(p, bk);
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+                    if (plan.upgradeCore || !plan.missingPlatforms.isEmpty() || !plan.upgradePlugins.isEmpty()) {
+                        try {
+                            plan.estimateBytes = plan.upgradeCore
+                                    ? ci.downloadBytes(targetCoreVer, ps)
+                                    : ci.downloadBytes(c.version, ps);
+                        } catch (Throwable ignored) {
+                            plan.estimateBytes = 0L;
+                        }
+                        corePlans.add(plan);
+                    }
+                }
+
+                // 4. 扫描每类内置部件的最新发布且尚未就绪条（按 group+id 只取最新版）
+                Map<String, com.whaleonebot.install.ComponentIndex.Entry> latestCompBySlot = new LinkedHashMap<>();
+                for (com.whaleonebot.install.ComponentIndex.Entry e : compIdx.all()) {
+                    if (!e.published()) continue;
+                    String slot = e.group + ":" + e.id;
+                    com.whaleonebot.install.ComponentIndex.Entry prev = latestCompBySlot.get(slot);
+                    if (prev == null || com.whaleonebot.install.ComponentIndex.compare(e.version, prev.version) > 0) {
+                        latestCompBySlot.put(slot, e);
+                    }
+                }
+                List<com.whaleonebot.install.ComponentIndex.Entry> compPlans = new ArrayList<>();
+                for (com.whaleonebot.install.ComponentIndex.Entry e : latestCompBySlot.values()) {
+                    if (!com.whaleonebot.install.ComponentFetcher.ready(activity.getFilesDir(), e)) {
+                        compPlans.add(e);
+                    }
+                }
+
+                // 5. 若全都是最新，直接报告完成
+                if (latestApkRel == null && corePlans.isEmpty() && compPlans.isEmpty()) {
+                    oneTapRunning = false;
+                    activity.runOnUiThread(() -> {
+                        renderAppReleases();
+                        loadCoreVersions();
+                        loadPluginVersions();
+                        renderComponents(compIdx, null);
+                        setOneTapStatus("全部可更新项均为最新版（App v" + normalizeVersion(currentVersionName)
+                                + "、内置核心 " + managed.size() + " 份与内置部件均已就绪）。", 0, 0, false);
+                        host().toast("当前所有项目均为最新");
+                    });
+                    return;
+                }
+
+                StringBuilder planDesc = new StringBuilder();
+                long totalBytes = 0L;
+                if (!corePlans.isEmpty()) {
+                    planDesc.append("· 内置核心 / 插件：").append(corePlans.size()).append(" 份实例");
+                    if (targetCoreVer != null && !targetCoreVer.isEmpty()) {
+                        planDesc.append("（目标核心 ").append(targetCoreVer).append("，下次正常启动生效）");
+                    }
+                    planDesc.append("\n");
+                    for (CoreUpdatePlan p : corePlans) totalBytes += Math.max(0L, p.estimateBytes);
+                }
+                if (!compPlans.isEmpty()) {
+                    planDesc.append("· 独立内置部件：").append(compPlans.size()).append(" 项（");
+                    for (int i = 0; i < compPlans.size(); i++) {
+                        com.whaleonebot.install.ComponentIndex.Entry e = compPlans.get(i);
+                        if (i > 0) planDesc.append("、");
+                        planDesc.append(e.title()).append(" ").append(e.version);
+                        if (e.bytes > 0) totalBytes += e.bytes;
+                    }
+                    planDesc.append("）\n");
+                }
+                if (latestApkRel != null) {
+                    AssetItem apk = apkOf(latestApkRel);
+                    planDesc.append("· App 客户端：").append(currentVersionName).append(" → ").append(latestApkRel.tag);
+                    if (apk != null && apk.size > 0) totalBytes += apk.size;
+                    planDesc.append("（前置更新完成后拉起安装）\n");
+                }
+                if (totalBytes > 0) {
+                    planDesc.append("\n预计下载合计约 ").append(Ui.formatBytes(totalBytes)).append("（已缓存文件自动跳过）");
+                }
+
+                final ReleaseItem finalApk = latestApkRel;
+                final CoreInstaller finalCi = ci;
+                final com.whaleonebot.install.ComponentIndex finalCompIdx = compIdx;
+                final boolean[] confirmed = { false };
+                activity.runOnUiThread(() -> {
+                    PromptSheet.confirm(
+                            activity, t,
+                            "确认一键更新全部可更新项？",
+                            planDesc.toString().trim(),
+                            "立即开始更新",
+                            () -> {
+                                confirmed[0] = true;
+                                executeOneTapPlan(finalCi, finalCompIdx, corePlans, compPlans, finalApk);
+                            },
+                            null, null, "暂不更新", false,
+                            dialog -> {
+                                if (!confirmed[0]) {
+                                    oneTapRunning = false;
+                                    setOneTapStatus("已取消一键更新，可随时重新检测。", 0, 0, false);
+                                }
+                            });
+                });
+            } catch (Throwable ex) {
+                oneTapRunning = false;
+                String reason = CoreManagerScreen.safe(ex);
+                activity.runOnUiThread(() -> {
+                    setOneTapStatus("检查更新未完成：" + reason, 0, 0, false);
+                    host().toast("检查更新失败：" + reason);
+                });
+            }
+        }, "one-tap-check").start();
+    }
+
+    private void executeOneTapPlan(
+            final CoreInstaller ci,
+            final com.whaleonebot.install.ComponentIndex compIdx,
+            final List<CoreUpdatePlan> corePlans,
+            final List<com.whaleonebot.install.ComponentIndex.Entry> compPlans,
+            final ReleaseItem apkRel) {
+        setOneTapStatus("准备执行一键更新…", 0, 0, true);
+        new Thread(() -> {
+            List<String> okLogs = new ArrayList<>();
+            List<String> errLogs = new ArrayList<>();
+
+            // A. 先升级/补齐内置核心与插件（staging 安全写入，不打断其它过程）
+            for (int i = 0; i < corePlans.size(); i++) {
+                final CoreUpdatePlan plan = corePlans.get(i);
+                final String cName = Ui.coreDisplayTitle(plan.core);
+                setOneTapStatus("[" + (i + 1) + "/" + corePlans.size() + "] 正在更新核心 " + cName + "…", 0, 0, true);
+                try {
+                    CoreBindingOps.reconcile(activity.getFilesDir(), plan.core);
+                    if (plan.upgradeCore) {
+                        Map<String, String> fails = ci.install(
+                                plan.core.id,
+                                plan.targetVersion,
+                                plan.platforms,
+                                true,
+                                (item, n, total) -> setOneTapStatus(
+                                        "更新核心 " + cName + " · " + item + "：" + Ui.formatProgress(n, total), n, total, true));
+                        if (fails.isEmpty()) okLogs.add("核心 " + cName + " → " + plan.targetVersion + "（已预约切换）");
+                        else errLogs.add("核心 " + cName + " 部分插件失败：" + fails.keySet());
+                    } else {
+                        if (!plan.missingPlatforms.isEmpty()) {
+                            Map<String, String> fails = ci.install(
+                                    plan.core.id,
+                                    plan.core.version,
+                                    plan.platforms,
+                                    false,
+                                    (item, n, total) -> setOneTapStatus(
+                                            "补齐插件 " + cName + " · " + item + "：" + Ui.formatProgress(n, total), n, total, true));
+                            if (fails.isEmpty()) okLogs.add("核心 " + cName + " 已补齐缺失插件");
+                            else errLogs.add("核心 " + cName + " 补齐插件失败：" + fails);
+                        }
+                        for (Map.Entry<String, String> up : plan.upgradePlugins.entrySet()) {
+                            String plat = up.getKey();
+                            String relKey = up.getValue();
+                            ci.stagePlugin(plan.core.id, plat, relKey, (item, n, total) -> setOneTapStatus(
+                                    "升级插件 " + BotRegistry.PLATFORM_LABEL(plat) + "：" + Ui.formatProgress(n, total), n, total, true));
+                            okLogs.add("插件 " + cName + "/" + BotRegistry.PLATFORM_LABEL(plat) + " → " + relKey);
+                        }
+                    }
+                } catch (Throwable ex) {
+                    errLogs.add("核心 " + cName + "：" + CoreManagerScreen.safe(ex));
+                }
+            }
+
+            // B. 下载最新独立部件
+            for (int i = 0; i < compPlans.size(); i++) {
+                final com.whaleonebot.install.ComponentIndex.Entry e = compPlans.get(i);
+                setOneTapStatus("下载部件 " + e.title() + " " + e.version + "…", 0, e.bytes, true);
+                try {
+                    com.whaleonebot.install.ComponentFetcher.download(
+                            activity.getFilesDir(), e, new com.whaleonebot.install.ComponentFetcher.Listener() {
+                                @Override
+                                public void progress(long bytes, long total) {
+                                    setOneTapStatus("下载部件 " + e.title() + " " + e.version + "：" + Ui.formatProgress(bytes, total), bytes, total, true);
+                                }
+
+                                @Override
+                                public void done(File file, String error) {
+                                }
+                            });
+                    okLogs.add("部件 " + e.title() + " " + e.version);
+                } catch (Throwable ex) {
+                    errLogs.add("部件 " + e.title() + " " + e.version + "：" + CoreManagerScreen.safe(ex));
+                }
+            }
+
+            oneTapRunning = false;
+            StringBuilder summary = new StringBuilder();
+            summary.append("一键更新完成：成功 ").append(okLogs.size()).append(" 项");
+            if (!errLogs.isEmpty()) summary.append("，失败 ").append(errLogs.size()).append(" 项");
+            if (apkRel != null) summary.append("；正在准备下载 App ").append(apkRel.tag);
+            for (String s : errLogs) summary.append("\n✗ ").append(s);
+            final String summaryMsg = summary.toString();
+
+            activity.runOnUiThread(() -> {
+                renderAppReleases();
+                renderInstalledCores();
+                loadCoreVersions();
+                loadPluginVersions();
+                renderComponents(compIdx, null);
+                setOneTapStatus(summaryMsg, 0, 0, false);
+                host().toast(errLogs.isEmpty() ? "前置更新已就绪" : "部分项更新失败，请查看状态卡详情");
+                if (apkRel != null) {
+                    selectedRelease = apkRel;
+                    renderAppReleases();
+                    startAppUpdate();
+                }
+            });
+        }, "one-tap-exec").start();
     }
 
     @Override
@@ -375,25 +721,9 @@ final class VersionScreen extends Screen {
     }
 
     private byte[] loadIndexBytes() throws Exception {
-        String pinText = readStreamUtf8(activity.getAssets().open(PIN_ASSET));
-        JSONObject pin = new JSONObject(pinText);
-        String indexUrl = pin.optString("url", "").trim();
-        String expectedSha = pin.optString("sha256", "").trim().toLowerCase(Locale.ROOT);
-
-        byte[] indexBytes = null;
-        try {
-            indexBytes = readStreamBytes(activity.getAssets().open(INDEX_ASSET));
-        } catch (Throwable ignored) {
-            indexBytes = null;
-        }
-        if (indexBytes == null || indexBytes.length == 0) {
-            if (indexUrl.length() == 0) throw new Exception("pin 缺少 url");
-            indexBytes = readStreamBytes(MirrorFetch.open(indexUrl));
-        }
-        if (expectedSha.length() > 0 && !expectedSha.equals(sha256Hex(indexBytes))) {
-            throw new Exception("release-index 校验不匹配");
-        }
-        return indexBytes;
+        boolean force = indexForceRefreshPending;
+        indexForceRefreshPending = false;
+        return CoreInstaller.indexBytes(activity, force);
     }
 
     /**
@@ -410,7 +740,7 @@ final class VersionScreen extends Screen {
             try {
                 index = com.whaleonebot.install.ComponentIndex.of(loadIndexBytes());
             } catch (Throwable ex) {
-                err = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+                err = CoreManagerScreen.safe(ex);
             }
             final com.whaleonebot.install.ComponentIndex got = index;
             final String failure = err;
@@ -1063,8 +1393,7 @@ final class VersionScreen extends Screen {
                 versions = ci.versions(true);
                 current = ci.current();
             } catch (Throwable e) {
-                String m = e.getMessage();
-                err = (m == null || m.length() == 0) ? e.getClass().getSimpleName() : m;
+                err = CoreManagerScreen.safe(e);
             }
             final List<String> finalVersions = versions;
             final String finalCurrent = current;

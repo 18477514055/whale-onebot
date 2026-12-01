@@ -689,25 +689,33 @@ final class BoundStartScreen extends Screen {
                 + "\n\n— QQ 实时日志 (bot.log 末尾 80 行) —\n" + tail(host().loginLog(80));
     }
 
+    private String buildDiagnosticReport(int botLines, int bbLines, int containerLines) {
+        QqAuthState auth = host().qqAuthState();
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== WhaleOneBot 诊断日志 ===\n");
+        sb.append("phase=").append(auth.phase)
+                .append(" msf=").append(auth.msfStatus)
+                .append(" offlineReason=").append(auth.offlineReason)
+                .append(" error=").append(auth.error)
+                .append(" ver=").append(auth.clientVer)
+                .append(" host=").append(auth.hostname)
+                .append(" kernel=").append(auth.kernelRelease).append("\n\n");
+        sb.append("--- bot.log (tail ").append(botLines).append(") ---\n")
+                .append(tail(host().loginLog(botLines))).append("\n\n");
+        sb.append("--- blackbox.log (tail ").append(bbLines).append(") ---\n")
+                .append(tail(host().blackboxLog(bbLines))).append("\n\n");
+        sb.append("--- container.log (tail ").append(containerLines).append(") ---\n")
+                .append(tail(host().containerLog(containerLines))).append("\n");
+        return sb.toString();
+    }
+
     private void copyDiagnosticLogs() {
         try {
-            QqAuthState auth = host().qqAuthState();
-            StringBuilder sb = new StringBuilder();
-            sb.append("=== WhaleOneBot 诊断日志 ===\n");
-            sb.append("phase=").append(auth.phase)
-                    .append(" msf=").append(auth.msfStatus)
-                    .append(" offlineReason=").append(auth.offlineReason)
-                    .append(" error=").append(auth.error)
-                    .append(" ver=").append(auth.clientVer)
-                    .append(" host=").append(auth.hostname)
-                    .append(" kernel=").append(auth.kernelRelease).append("\n\n");
-            sb.append("--- bot.log (tail 120) ---\n").append(tail(host().loginLog(120))).append("\n\n");
-            sb.append("--- blackbox.log (tail 80) ---\n").append(tail(host().blackboxLog(80))).append("\n\n");
-            sb.append("--- container.log (tail 40) ---\n").append(tail(host().containerLog(40))).append("\n");
+            String text = buildDiagnosticReport(120, 80, 40);
             android.content.ClipboardManager cm = (android.content.ClipboardManager)
                     activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
             if (cm != null) {
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("whale-diag-logs", sb.toString()));
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("whale-diag-logs", text));
                 host().toast("已复制完整诊断日志（bot.log + 黑匣子 + 容器日志）到剪贴板");
             } else {
                 host().toast("剪贴板不可用");
@@ -715,6 +723,50 @@ final class BoundStartScreen extends Screen {
         } catch (Throwable e) {
             host().toast("复制日志失败：" + e.getMessage());
         }
+    }
+
+    private void exportDiagnosticLogFile() {
+        new Thread(() -> {
+            try {
+                String report = buildDiagnosticReport(400, 200, 100);
+                byte[] bytes = report.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                String name = "whale-diag-"
+                        + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(new java.util.Date())
+                        + ".txt";
+                String savedWhere;
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    android.content.ContentValues cv = new android.content.ContentValues();
+                    cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
+                    cv.put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain");
+                    cv.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+                    android.net.Uri uri = activity.getContentResolver().insert(
+                            android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (uri == null) throw new java.io.IOException("无法写入系统 Download 目录");
+                    try (java.io.OutputStream out = activity.getContentResolver().openOutputStream(uri)) {
+                        if (out == null) throw new java.io.IOException("输出流不可用");
+                        out.write(bytes);
+                    }
+                    savedWhere = "Download/" + name;
+                } else {
+                    java.io.File dir = activity.getExternalFilesDir("diagnostics");
+                    if (dir == null) dir = new java.io.File(activity.getFilesDir(), "logs");
+                    dir.mkdirs();
+                    java.io.File out = new java.io.File(dir, name);
+                    java.nio.file.Files.write(out.toPath(), bytes);
+                    savedWhere = out.getAbsolutePath();
+                }
+                final String finalWhere = savedWhere;
+                activity.runOnUiThread(() -> PromptSheet.confirm(
+                        activity, t,
+                        "诊断日志已导出",
+                        "已保存完整诊断文件（bot.log + 黑匣子 + 容器日志）：\n" + finalWhere,
+                        "同时复制到剪贴板",
+                        () -> copyDiagnosticLogs(),
+                        null, null, "关闭"));
+            } catch (Throwable ex) {
+                activity.runOnUiThread(() -> host().toast("导出日志失败：" + CoreManagerScreen.safe(ex)));
+            }
+        }, "diag-log-export").start();
     }
 
     private static String tail(String s) {
@@ -732,11 +784,16 @@ final class BoundStartScreen extends Screen {
         lbox.setPadding(dp(Theme.S2 + 2), dp(Theme.S2), dp(Theme.S2 + 2), dp(Theme.S2));
         LinearLayout lhead = Ui.row(activity);
         lhead.addView(sectionLabel("实时诊断日志"), new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-        TextView copyBtn = Ui.text(activity, "复制日志", Theme.T_CAP, t.accent);
+        TextView copyBtn = Ui.text(activity, "复制", Theme.T_CAP, t.accent);
         copyBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
         copyBtn.setClickable(true);
         copyBtn.setOnClickListener(v -> copyDiagnosticLogs());
         lhead.addView(copyBtn, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        TextView exportBtn = Ui.text(activity, "导出", Theme.T_CAP, t.accent);
+        exportBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+        exportBtn.setClickable(true);
+        exportBtn.setOnClickListener(v -> exportDiagnosticLogFile());
+        lhead.addView(exportBtn, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
         TextView bbBtn = Ui.text(activity, "黑匣子", Theme.T_CAP, t.accent);
         bbBtn.setPadding(dp(8), dp(4), dp(4), dp(4));
         bbBtn.setClickable(true);

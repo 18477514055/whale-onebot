@@ -79,6 +79,7 @@ final class CoreManagerScreen extends Screen {
         // 顶部动态任务状态条卡片（仅在有状态提示或进度时可见）
         statusCardBox = Ui.addCard(col, activity, t, Theme.S2);
         status = Ui.text(activity, "", Theme.T_BODY, t.textPrimary);
+        status.setTextIsSelectable(true);
         statusCardBox.addView(status, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
         progress = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
         progress.setVisibility(View.GONE);
@@ -570,11 +571,55 @@ final class CoreManagerScreen extends Screen {
         }, "core-maintenance").start();
     }
 
-    static String safe(Exception e) {
+    static String safe(Throwable e) {
+        if (e == null) return "未知错误";
         String msg = e.getMessage();
+        if (msg != null) msg = msg.trim();
         if ("CORE_UPDATE_PENDING".equals(msg)) return "已有版本等待切换，请在下次正常启动后再安装插件。";
-        return msg != null && msg.matches("[A-Z][A-Z0-9_]{1,64}")
-                ? msg : "请检查网络或安装源、存储空间、版本兼容性或文件权限后重试。";
+        if ("CORE_VERSION_CHANGED".equals(msg)) return "核心版本已变化，请刷新页面后重试。";
+        if ("PLUGIN_UNAVAILABLE".equals(msg)) return "当前版本清单中暂未发布该平台插件。";
+        if ("CORE_OWNER_CHANGED".equals(msg)) return "核心归属状态已变更，请返回刷新后再试。";
+        if (msg != null && msg.matches("[A-Z][A-Z0-9_]{1,64}")) return msg;
+
+        String raw = (msg == null || msg.isEmpty()) ? e.getClass().getSimpleName() : msg;
+        String low = raw.toLowerCase(Locale.ROOT);
+        if (low.contains("non-regular zip member")
+                || low.contains("manifest differs from catalog")
+                || low.contains("incomplete module manifest")
+                || low.contains("module cannot own this payload path")
+                || low.contains("manifest digest mismatch")
+                || low.contains("unexpected zip member")
+                || low.contains("unlisted zip member")) {
+            return "远端核心包格式或清单校验未通过（" + briefErr(raw) + "）。请改用已修复打包格式的新版本，或在「版本与国内镜像」升级。";
+        }
+        if (low.contains("untrusted release redirect")) {
+            return "下载重定向到未授权域名已拦截（" + briefErr(raw) + "），请在「版本与国内镜像 → 一键测速」切换直连或可用镜像。";
+        }
+        if (low.contains("all download sources failed")) {
+            return "所有官方与镜像下载源均失败（" + briefErr(raw) + "），请到「版本与国内镜像」测速选最快节点后重试。";
+        }
+        if (low.contains("sha-256") || low.contains("sha256") || low.contains("length mismatch")) {
+            return "下载校验未通过（" + briefErr(raw) + "），可能是镜像节点返回异常页面，请换一个镜像后重试。";
+        }
+        if (low.contains("signed release pointer expired")
+                || low.contains("expired/replayed")
+                || low.contains("release channel signature")) {
+            return "签名版本通道指针异常或已过期（" + briefErr(raw) + "），请先升级到最新 App。";
+        }
+        if (low.contains("enospc") || low.contains("no space left")) {
+            return "设备可用存储空间不足，请清理手机空间后重试。";
+        }
+        if (low.contains("version changes may only be staged")) {
+            return "跨版本切换仅能预约到「下次启动生效」，请先停止机器人后再操作。";
+        }
+        return briefErr(raw);
+    }
+
+    private static String briefErr(String raw) {
+        if (raw == null) return "未知错误";
+        String clean = raw.replaceAll("https?://[^/\\s]+@", "https://***@")
+                .replaceAll("\\s+", " ").trim();
+        return clean.length() > 140 ? clean.substring(0, 140) + "…" : clean;
     }
 
     @Override

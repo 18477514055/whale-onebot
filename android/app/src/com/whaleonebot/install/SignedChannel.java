@@ -60,6 +60,8 @@ final class SignedChannel {
         c.setConnectTimeout(6000);
         c.setReadTimeout(15000);
         c.setUseCaches(false);
+        c.setRequestProperty("User-Agent", "WhaleOneBot-Android");
+        c.setRequestProperty("Accept-Encoding", "identity");
         int status = c.getResponseCode();
         if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
           url = ReleaseCache.redirect(url, c.getHeaderField("Location"));
@@ -79,6 +81,12 @@ final class SignedChannel {
   static synchronized Map<String, Object> resolve(
       File files, Map<String, Object> bootstrap, ReleaseCache.Transport transport)
       throws Exception {
+    return resolve(files, bootstrap, transport, false);
+  }
+
+  static synchronized Map<String, Object> resolve(
+      File files, Map<String, Object> bootstrap, ReleaseCache.Transport transport, boolean forceRefresh)
+      throws Exception {
     if (!bootstrap.containsKey("channelPublicKey")) return bootstrap;
     String key = str(bootstrap, "channelPublicKey");
     long floor = bootstrap.containsKey("minSequence") ? num(bootstrap, "minSequence") : 1;
@@ -88,12 +96,19 @@ final class SignedChannel {
     if (saved.isFile()) {
       try (InputStream in = new FileInputStream(saved)) {
         old = verify(read(in, LIMIT), key);
+      } catch (Exception corrupt) {
+        // 历史缓存损坏时自动清理并回退联网/内置 bootstrap，不让旧坏文件卡死整个更新入口
+        old = null;
+        try { saved.delete(); } catch (Throwable ignored) {}
       }
-      floor = Math.max(floor, num(old, "sequence"));
-      if (num(old, "sequence") >= floor
-          && num(old, "expires") > now
-          && saved.lastModified() <= now * 1000L
-          && now * 1000L - saved.lastModified() < 3600000L) return old;
+      if (old != null) {
+        floor = Math.max(floor, num(old, "sequence"));
+        if (!forceRefresh
+            && num(old, "sequence") >= floor
+            && num(old, "expires") > now
+            && saved.lastModified() <= now * 1000L
+            && now * 1000L - saved.lastModified() < 3600000L) return old;
+      }
     }
     byte[] bytes;
     try {

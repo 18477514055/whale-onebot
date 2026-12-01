@@ -612,7 +612,7 @@ final class WhitelistPicker {
     /**
      * 一行：勾选圈 + 标题 + 右侧小字。整行可点。
      *
-     * <p>群聊且拿到了群名时：标题用<b>群名</b>，右侧补「群 871721981 · 收到 N 条」；
+     * <p>群聊且拿到了群名时：标题用<b>群名</b>，右侧补「群 200000006 · 收到 N 条」；
      * 没名字的群（以及私聊）保持原样：标题是号码（等宽），右侧是备注名 / 条数。
      */
     private static View checkRow(Activity a, final Theme t, final WhitelistModel.Chat c,

@@ -576,7 +576,15 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
             return (s == null || s.isEmpty()) ? "（远端暂无运行日志）" : s;
         }
         File botLog = new File(qqStateDir(), "bot.log");
-        return botLog.isFile() ? tail(botLog, lines) : tail(new File(qqStateDir(), "login.log"), lines);
+        if (botLog.isFile()) return tail(botLog, lines);
+        File loginLog = new File(qqStateDir(), "login.log");
+        if (loginLog.isFile()) return tail(loginLog, lines);
+        BotRegistry.Bot active = BotRegistry.primary();
+        if (active != null && active.coreInstanceId != null && !active.coreInstanceId.isEmpty()) {
+            File rt = new File(getFilesDir(), "rootfs/opt/whale/instance-data/" + active.coreInstanceId + "/runtime.log");
+            if (rt.isFile()) return tail(rt, lines);
+        }
+        return "（暂无日志）";
     }
 
     @Override public String containerLog(int lines) {

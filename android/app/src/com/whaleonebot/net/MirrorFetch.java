@@ -47,17 +47,23 @@ public final class MirrorFetch {
             "https://github.com/18477514055/whale-onebot/releases/download/v1.2.6/SHA256SUMS";
 
     /**
-     * 2026-11-26 实测可用的国内 GitHub 镜像前缀池（空串代表官方直连）。
-     * 已移除实测超时的 ghproxy.net 与 gh.llkk.cc。
+     * 实测可用的国内 GitHub 镜像前缀池（空串代表官方直连）。
+     * 已移除长期 429/超时的旧节点，补全实际会 302 跳转到的 .gh-proxy.org 子域名。
      */
     private static final String[] DEFAULT_MIRRORS = {
-            "https://gh-proxy.com/",
             "https://gh-proxy.org/",
+            "https://gh-proxy.com/",
             "https://ghfast.top/",
             "https://hk.gh-proxy.com/",
             "https://cdn.gh-proxy.com/",
-            "https://ghfile.geekertao.top/",
-            "https://gh.ddlc.top/",
+            "https://edgeone.gh-proxy.com/",
+    };
+
+    /** 允许 302/307 跳转到达的已知镜像子域名（防止 gh-proxy.com -> *.gh-proxy.org 被误杀）。 */
+    private static final String[] REDIRECT_MIRROR_HOSTS = {
+            "hk.gh-proxy.org",
+            "cdn.gh-proxy.org",
+            "edgeone.gh-proxy.org",
     };
 
     /** 专用于 raw.githubusercontent.com 的公共 CDN 节点（2026-11-26 实测均 200 OK ~1.1s）。 */
@@ -217,11 +223,14 @@ public final class MirrorFetch {
         return set.toArray(new String[set.size()]);
     }
 
-    /** 判断某主机是否属于已配置镜像域名（默认池 + 用户自定义 + jsDelivr），供安全重定向校验复用。 */
+    /** 判断某主机是否属于已配置镜像域名（默认池 + 重定向目标子域 + 用户自定义 + jsDelivr），供安全重定向校验复用。 */
     public static boolean isMirrorHost(String host) {
         if (host == null || host.length() == 0) return false;
         String low = host.toLowerCase(Locale.ROOT);
         if ("cdn.jsdelivr.net".equals(low) || "fastly.jsdelivr.net".equals(low)) return true;
+        for (int i = 0; i < REDIRECT_MIRROR_HOSTS.length; i++) {
+            if (REDIRECT_MIRROR_HOSTS[i].equals(low)) return true;
+        }
         String[] prefixes = mirrorPrefixes();
         for (int i = 0; i < prefixes.length; i++) {
             String h = hostOf(prefixes[i]);
@@ -305,11 +314,12 @@ public final class MirrorFetch {
             String[] mirrors = mirrorPrefixes();
             if (!isOfficialBackedOff()) {
                 seen.add(trimmed);
-                for (String u : cdnUrls) seen.add(u);
                 for (String m : mirrors) seen.add(m + trimmed);
+                for (String u : cdnUrls) seen.add(u);
             } else {
-                for (String u : cdnUrls) seen.add(u);
+                // jsDelivr @main 会有长缓存导致新发布的 app-releases.json 延迟生效，优先走直转国内镜像，jsDelivr 放末尾兜底
                 for (String m : mirrors) seen.add(m + trimmed);
+                for (String u : cdnUrls) seen.add(u);
                 seen.add(trimmed);
             }
         } else {
@@ -643,6 +653,8 @@ public final class MirrorFetch {
             conn.setConnectTimeout(connectMs);
             conn.setReadTimeout(readMs);
             conn.setUseCaches(false);
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            conn.setRequestProperty("Pragma", "no-cache");
             conn.setRequestProperty("User-Agent", "WhaleOneBot-Android");
             conn.setRequestProperty("Range", "bytes=0-63");
             int code = conn.getResponseCode();
@@ -673,6 +685,8 @@ public final class MirrorFetch {
             conn.setConnectTimeout(connectMs);
             conn.setReadTimeout(readMs);
             conn.setUseCaches(false);
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            conn.setRequestProperty("Pragma", "no-cache");
             conn.setRequestProperty("User-Agent", "WhaleOneBot-Android");
             if (json) {
                 conn.setRequestProperty("Accept", "application/vnd.github+json");

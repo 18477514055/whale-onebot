@@ -901,6 +901,7 @@ process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
 // ------------------------------------------------------------------ 原生加载
+save('starting', { needsManualLogin: false, offlineReason: '', offlineMessage: '', error: null });
 const loader = { exports: {} };
 process.dlopen(loader, LOADER, os.constants.dlopen.RTLD_NOW | os.constants.dlopen.RTLD_LOCAL);
 log('loader ok ' + JSON.stringify(loader.exports));

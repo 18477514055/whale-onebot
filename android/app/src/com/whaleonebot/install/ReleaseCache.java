@@ -155,6 +155,7 @@ final class ReleaseCache {
               : MirrorFetch.MIRROR_CONNECT_TIMEOUT_MS);
           c.setReadTimeout(30000);
           c.setUseCaches(false);
+          c.setRequestProperty("User-Agent", "WhaleOneBot-Android");
           c.setRequestProperty("Accept-Encoding", "identity");
           int status = c.getResponseCode();
           if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {

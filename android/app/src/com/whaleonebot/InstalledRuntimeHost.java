@@ -18,6 +18,22 @@ final class InstalledRuntimeHost {
     static final class Channel{final String signature,nonce=nonce(); String state="starting"; long started; Process p; Channel(String s){signature=s;}}
     private static String nonce(){return UUID.randomUUID().toString().replace("-","");}
     static boolean valid(String s){return s!=null&&s.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");}
+    private static File openRuntimeLog(File instanceDataDir) {
+        File logFile = new File(instanceDataDir, "runtime.log");
+        try {
+            if (instanceDataDir != null) instanceDataDir.mkdirs();
+            if (logFile.isFile() && logFile.length() > (1L << 20)) {
+                logFile.delete();
+            }
+        } catch (Throwable ignored) {}
+        return logFile;
+    }
+
+    static File runtimeLog(File files, String bot) {
+        String c = core(files, bot);
+        if (!valid(c)) return null;
+        return new File(data(files, c), "runtime.log");
+    }
     private static JSONObject bot(File files,String id)throws Exception{return BindingControl.find(BindingControl.bots(files),id);}
     // No configurable executable, storage path or mount source comes from bots.json.
     static String core(File files,String id){try{JSONObject b=bot(files,id);String c=b.optString("coreInstanceId");if(!"builtin".equals(b.optString("runtimeKind"))||c.isEmpty()||c.equals("legacy-"+id))return null;return valid(c)?c:"!invalid";}catch(Exception e){return null;}}
@@ -48,7 +64,8 @@ final class InstalledRuntimeHost {
                     if(row.optString("accountId").isEmpty()){ch.state="account_required";continue;}
                     JSONObject copy=new JSONObject(sig);String token;if(BiliProtocolControl.owned(row)){token=BiliProtocolControl.lease(b,row,copy);if(token==null){ch.state="protocol_required";continue;}}else{token=BindingControl.transientToken(b,row);if(token==null){ch.state="credentials_required";continue;}}
                     JSONObject selected=new JSONObject().put("id",b).put("runtimeKind","builtin").put("bindings",new JSONArray().put(copy));JSONObject input=new JSONObject().put("installedCoreId",g.core).put("bot",selected).put("runId",ch.nonce).put("tokens",new JSONObject().put(k,token));
-                    ch.started=System.currentTimeMillis();Process p=svc.installedBuilder(files,app,data(files,g.core)).redirectOutput(new File("/dev/null")).start();ch.p=p;try(OutputStream out=p.getOutputStream()){out.write(input.toString().getBytes(StandardCharsets.UTF_8));}ch.state="starting";
+                    File instData = data(files, g.core);
+                    ch.started=System.currentTimeMillis();Process p=svc.installedBuilder(files,app,instData).redirectOutput(ProcessBuilder.Redirect.appendTo(openRuntimeLog(instData))).start();ch.p=p;try(OutputStream out=p.getOutputStream()){out.write(input.toString().getBytes(StandardCharsets.UTF_8));}ch.state="starting";
                 }catch(Exception e){terminate(ch);ch.state="failed";}}
         }catch(Exception ignored){/* untrusted metadata: no fallback to global app */}}
     private static File verifiedApp(File files,String id,File app)throws IOException{File root=new File(files,"core-instances/"+id+"/generations").getCanonicalFile();File dir=app.getCanonicalFile();if(!dir.equals(new File(new File(root,app.getParentFile().getName()),"agent-app"))||!dir.getName().equals("agent-app")||!root.equals(dir.getParentFile().getParentFile())||!new File(dir,".bot-module.json").isFile()||!new File(dir,"src/binding-supervisor.mjs").isFile())throw new IOException("invalid installed core");return dir;}

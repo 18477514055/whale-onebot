@@ -76,6 +76,8 @@ public class ContainerService extends Service {
     private static volatile boolean pendingUserStartQq = false;
     /** 自动重启计数（防止无限重启打转）。 */
     private static volatile int botRestarts = 0;
+    /** 连续 10 秒内非 0 秒退次数（防止早崩循环耗光配额或死循环）。 */
+    private static volatile int consecutiveEarlyExits = 0;
     /** 最近一次自动重启的时刻，用于「隔久了就归零」的时间窗口。 */
     private static volatile long lastBotRestartAt = 0;
     /** 出码兜底守护线程是否在跑（用户连点「刷新二维码」时不重复起线程）。 */
@@ -1027,25 +1029,48 @@ public class ContainerService extends Service {
                 }
                 // ★ 下面刻意不持锁：waitFor() 要阻塞整个进程生命周期，持锁会把之后每一次重启都挡在门口。
                 try {
+                    final long botSpawnAt = System.currentTimeMillis();
                     logLine("BOT: started");
                     int rc = np.waitFor();
+                    final long lifetimeMs = System.currentTimeMillis() - botSpawnAt;
                     // ★ D290：只有句柄仍属于本代时才清空。以前是无条件 botProc = null ——
                     //   旧线程退出时会把**新实例**的句柄抹掉，startBot 随后看不到有进程在跑，
                     //   于是再起一个，第三个再把第二个 SIGKILL（rc=137）。
                     if (botProc == np) botProc = null;
-                    logLine("BOT: exit rc=" + rc);
+                    logLine("BOT: exit rc=" + rc + " lifetimeMs=" + lifetimeMs);
                     if (rc != 0 && !botStopRequested) {
+                        consecutiveEarlyExits = lifetimeMs < 10_000L ? (consecutiveEarlyExits + 1) : 0;
+                        File botJsonFile = new File(files, "rootfs/opt/whale/qq-state/bot.json");
+                        boolean staleBotJson = !botJsonFile.isFile() || botJsonFile.lastModified() < botSpawnAt;
+                        if (staleBotJson) {
+                            writeEarlyCrashBotJson(files, rc, lifetimeMs);
+                        }
                         try {
                             org.json.JSONObject r = new org.json.JSONObject().put("id", "botProcessExit").put("threshold", 0).put("actual", rc);
-                            org.json.JSONObject sn = new org.json.JSONObject().put("phase", "process-exit").put("rc", rc).put("botRestarts", botRestarts);
+                            org.json.JSONObject sn = new org.json.JSONObject()
+                                    .put("phase", "process-exit")
+                                    .put("rc", rc)
+                                    .put("lifetimeMs", lifetimeMs)
+                                    .put("staleBotJson", staleBotJson)
+                                    .put("consecutiveEarlyExits", consecutiveEarlyExits)
+                                    .put("botRestarts", botRestarts);
                             HealthEventWriter.write(files, "error", "BOT_EXIT_ABNORMAL", r, sn,
                                     "observed", "", "", "",
-                                    "QQ 机器人容器进程异常退出（rc=" + rc + (rc == 137 ? " · SIGKILL" : "") + "）");
+                                    "QQ 机器人容器进程异常退出（rc=" + rc + (rc == 137 ? " · SIGKILL" : "")
+                                            + "，存活 " + Math.max(0L, lifetimeMs / 1000L) + "s）");
                         } catch (Throwable ignored) {}
+                    } else if (rc == 0) {
+                        consecutiveEarlyExits = 0;
                     }
                     // ★ 2026-11-27：若退出前状态已是风控被踢/票据过期/待人工登录，严禁 8s 循环自动重启加重风控！
                     com.whaleonebot.ui.QqAuthState lastAuth = com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(files), botStateAgeMs(files));
-                    if (lastAuth.isOfflineAlert()) {
+                    if (consecutiveEarlyExits >= 3 && rc != 0 && !botStopRequested) {
+                        logLine("BOT: 连续 " + consecutiveEarlyExits + " 次 10 秒内秒退 (rc=" + rc + ")，停止自动重启，请点击「导出诊断日志」排查 bot.log 末尾报错");
+                        postOfflineNotification(this,
+                                "QQ 机器人连续秒退（rc=" + rc + "）",
+                                "已重试 " + consecutiveEarlyExits + " 次均在 10 秒内退出，已停止自动重启；请进 QQ 登录/启动页查看或导出诊断日志。",
+                                "");
+                    } else if (lastAuth.isOfflineAlert()) {
                         logLine("BOT: 处于需人工介入状态 (" + lastAuth.phase + "/" + lastAuth.offlineReason + ")，停止自动重启");
                     } else if (lastAuth.isFatalError() && botRestarts >= 3) {
                         logLine("BOT: 连续启动异常 (" + lastAuth.phase
@@ -1081,6 +1106,43 @@ public class ContainerService extends Service {
             worker.start();
         }
         return START_STICKY;
+    }
+
+    /** 子进程尚未来得及写 bot.json 就秒退时，写入明确的 bot-start-failed 诊断态，绝不沿用上一代的陈旧 manual_logout。 */
+    private static void writeEarlyCrashBotJson(File files, int rc, long lifetimeMs) {
+        try {
+            File stateDir = new File(files, "rootfs/opt/whale/qq-state");
+            stateDir.mkdirs();
+            String lastErrLine = "";
+            File botLog = new File(stateDir, "bot.log");
+            if (botLog.isFile() && botLog.length() > 0) {
+                String tail = MainActivity.tail(botLog, 8);
+                String[] lines = tail.split("\\r?\\n");
+                for (int i = lines.length - 1; i >= 0; i--) {
+                    String s = lines[i].trim();
+                    if (!s.isEmpty()) {
+                        lastErrLine = s.length() > 160 ? s.substring(0, 160) + "…" : s;
+                        break;
+                    }
+                }
+            }
+            String errText = "early exit rc=" + rc + " (" + Math.max(0L, lifetimeMs) + "ms)"
+                    + (lastErrLine.isEmpty() ? "" : " | " + lastErrLine);
+            org.json.JSONObject obj = new org.json.JSONObject()
+                    .put("phase", "bot-start-failed")
+                    .put("error", errText)
+                    .put("offlineReason", "bot-start-failed")
+                    .put("offlineMessage", "QQ 进程启动后秒退（rc=" + rc + "），未写入新状态。"
+                            + (lastErrLine.isEmpty() ? "请查看或导出诊断日志。" : (" 末行：" + lastErrLine)))
+                    .put("needsManualLogin", false)
+                    .put("canQuickLogin", false)
+                    .put("at", now());
+            File next = new File(stateDir, "bot.json.next");
+            File target = new File(stateDir, "bot.json");
+            java.nio.file.Files.write(next.toPath(), obj.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.move(next.toPath(), target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (Throwable ignored) {}
     }
 
     @Override public void onDestroy() {

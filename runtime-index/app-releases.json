@@ -1,5 +1,34 @@
 [
   {
+    "tag_name": "v1.2.27",
+    "name": "v1.2.27 — 上游聊天错误深度融合、「1 + N」多平台检测中心与全栈故障档案",
+    "prerelease": false,
+    "published_at": "2026-12-01T12:12:32Z",
+    "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.2.27",
+    "assets": [
+      {
+        "name": "bot-core-1.2.27.zip",
+        "size": 1911565,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.27/bot-core-1.2.27.zip"
+      },
+      {
+        "name": "release-index.json",
+        "size": 15374,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.27/release-index.json"
+      },
+      {
+        "name": "SHA256SUMS",
+        "size": 261,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.27/SHA256SUMS"
+      },
+      {
+        "name": "whale-onebot-1.2.27.apk",
+        "size": 110135290,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.27/whale-onebot-1.2.27.apk"
+      }
+    ]
+  },
+  {
     "tag_name": "v1.2.16",
     "name": "v1.2.16 — QQ/Agent/B站解耦、彻底去 Web 化 + 自有市场、模型库双页与人设/单群重构（含新核心 1.2.16）",
     "prerelease": false,

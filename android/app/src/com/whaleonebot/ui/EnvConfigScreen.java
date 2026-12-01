@@ -350,7 +350,7 @@ final class EnvConfigScreen extends Screen {
                 message = "运行环境已校验就绪";
             } catch (Throwable e) {
                 android.util.Log.w("WhaleEnv", "环境包下载/解压失败", e);
-                message = "环境包未下载成功（现有容器不受影响）：请检查网络后重试";
+                message = "环境包未下载成功（现有容器不受影响）：" + CoreManagerScreen.safe(e);
             }
             final String value = message;
             activity.runOnUiThread(() -> {

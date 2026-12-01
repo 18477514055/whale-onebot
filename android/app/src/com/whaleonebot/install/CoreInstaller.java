@@ -36,12 +36,16 @@ public final class CoreInstaller {
   private final String current;
 
   public static CoreInstaller open(Context ctx) throws Exception {
+    return open(ctx, false);
+  }
+
+  public static CoreInstaller open(Context ctx, boolean forceRefresh) throws Exception {
     Map<String, Object> pin;
     try (InputStream in = ctx.getAssets().open("core-release-pin.json")) {
       pin = parse(read(in, 4096));
     }
     ReleaseCache.Transport transport = u -> (HttpURLConnection) u.openConnection();
-    pin = SignedChannel.resolve(ctx.getFilesDir(), pin, transport);
+    pin = SignedChannel.resolve(ctx.getFilesDir(), pin, transport, forceRefresh);
     return new CoreInstaller(
         ctx.getFilesDir(),
         str(pin, "url"),
@@ -56,6 +60,22 @@ public final class CoreInstaller {
             ManagedEnvironment.prepare(f, a, s);
           }
         });
+  }
+
+  /**
+   * 通过签名滚动指针（{@link SignedChannel}）+ 受验缓存（{@link ReleaseCache}）拉取并校验最新索引字节。
+   * 供「版本与国内镜像」与「一键更新全部」复用，避免再死绑 APK 内置旧 pin 或绕过签名校验。
+   */
+  public static byte[] indexBytes(Context ctx, boolean forceRefresh) throws Exception {
+    Map<String, Object> pin;
+    try (InputStream in = ctx.getAssets().open("core-release-pin.json")) {
+      pin = parse(read(in, 4096));
+    }
+    ReleaseCache.Transport transport = u -> (HttpURLConnection) u.openConnection();
+    pin = SignedChannel.resolve(ctx.getFilesDir(), pin, transport, forceRefresh);
+    ReleaseCache cache = new ReleaseCache(ctx.getFilesDir().getCanonicalFile(), transport);
+    File idxFile = cache.get("release-index", str(pin, "url"), str(pin, "sha256"), -1, META_LIMIT, null);
+    return java.nio.file.Files.readAllBytes(idxFile.toPath());
   }
 
   CoreInstaller(File dir, String url, String pin, ReleaseCache.Transport transport, Environment env)

@@ -100,6 +100,7 @@ public final class ComponentFetcher {
       c.setReadTimeout(60000);
       c.setInstanceFollowRedirects(false);
       c.setUseCaches(false);
+      c.setRequestProperty("User-Agent", "WhaleOneBot-Android");
       c.setRequestProperty("Accept", "application/octet-stream");
       c.setRequestProperty("Accept-Encoding", "identity");
       int code = c.getResponseCode();
