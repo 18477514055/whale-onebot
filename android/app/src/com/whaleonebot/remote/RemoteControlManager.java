@@ -100,6 +100,8 @@ public final class RemoteControlManager {
         public volatile boolean netProxyHijack = false;
         public volatile int keepAliveScore = 100;
         public volatile String keepAliveBadge = "";
+        public volatile String keepAliveConfigJson = "";
+        public volatile int dailyRestartsUsed = 0;
         public volatile String biliAlertTitle = "";
         public volatile String biliAlertMsg = "";
         public volatile String douyinAlertTitle = "";
@@ -529,6 +531,12 @@ public final class RemoteControlManager {
                     snap.keepAliveScore = ka.optInt("score", 100);
                     snap.keepAliveBadge = ka.optString("badge", "");
                 }
+            }
+            if (o.has("keepAliveConfigJson")) {
+                snap.keepAliveConfigJson = o.optString("keepAliveConfigJson", "");
+            }
+            if (o.has("dailyRestartsUsed")) {
+                snap.dailyRestartsUsed = o.optInt("dailyRestartsUsed", 0);
             }
             JSONObject ba = o.optJSONObject("biliAlert");
             snap.biliAlertTitle = ba == null ? "" : ba.optString("title", "");

@@ -31,15 +31,14 @@ public class WatchdogReceiver extends BroadcastReceiver {
                 return;
             }
             if (ContainerService.isRunning()) return;
-            // ★ D291 自愈总开关闭环：总开关关闭期间闹钟不自动拉活容器与 QQ
-            if (!ContainerService.readHealthConfigSelfHeal(context.getFilesDir(), false)) {
-                Log.i(TAG, "watchdog: 自愈总开关=关，本次不自动拉活（按裁定保持观测态）");
+            // ★ 2026-12-01 三档全局保活模式闭环：关闭模式或精准调配关闭闹钟拉活时直接停手
+            com.whaleonebot.ui.KeepAliveProfile prof = ContainerService.readKeepAliveProfile(context.getFilesDir());
+            if (!prof.effectiveWatchdogEnabled()) {
+                Log.i(TAG, "watchdog: 保活模式=" + prof.mode + " 且闹钟拉活已停用，本次不自动拉起");
                 return;
             }
-            // ── C2 熔断（2026-11-29 裁定）：闹钟每 3 分钟一次，如果系统一直在杀我们，
-            //    就会变成"杀一次→拉起一次→QQ 重登一次"的高频登录泵。所以按天计数，
-            //    超过配置的 watchdogFusePerDay（默认 5）就**不再拉起**，只留日志等人工处理。
-            int fuseLimit = ContainerService.readHealthConfigWatchdogFuse(context.getFilesDir(), FUSE_PER_DAY);
+            // ── C2 熔断：按天计数，超过配置的 watchdogFusePerDay（默认 5）停止拉活并弹高优告警
+            int fuseLimit = prof.watchdogFusePerDay;
             int day = Integer.parseInt(new java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US)
                     .format(new java.util.Date()));
             android.content.SharedPreferences sp = context.getSharedPreferences(PREF, 0);
@@ -50,10 +49,15 @@ public class WatchdogReceiver extends BroadcastReceiver {
             if (count > fuseLimit) {
                 Log.w(TAG, "watchdog: 当日拉活已 " + count + " 次，超过熔断阈值 " + fuseLimit
                         + "，本次不再拉起（避免变成高频重登泵，请人工检查）");
+                if (count == fuseLimit + 1) {
+                    ContainerService.postOfflineNotification(context,
+                            "系统保活闹钟已触发今日熔断",
+                            "今日已被系统杀后台并拉活 " + fuseLimit + " 次，已停止自动拉起，请检查省电白名单。",
+                            "");
+                }
                 return;
             }
-            Log.i(TAG, "watchdog: 容器服务没在跑，重新拉起（当日第 " + count + " 次）");
-            // C1：闹钟拉起的要自动恢复 QQ —— 由 ContainerService 按来源判断。
+            Log.i(TAG, "watchdog: 容器服务没在跑，按有限模式拉起 App 与容器（当日第 " + count + "/" + fuseLimit + " 次）");
             ContainerService.start(context, "watchdog");
         } catch (Throwable t) {
             Log.e(TAG, "watchdog: 拉起失败", t);

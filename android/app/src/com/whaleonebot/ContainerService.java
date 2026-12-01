@@ -1035,15 +1035,24 @@ public class ContainerService extends Service {
                                 + (lastAuth.error.isEmpty() ? "" : ": " + lastAuth.error)
                                 + ") 已重试 " + botRestarts + " 次，停止自动重启，请复制诊断日志排查");
                     } else if (!botStopRequested && running && botRestarts < 20) {
-                        // ★ D291 自愈总开关闭环：总开关关闭时严禁 8 秒自动重启（且彻底移除无据的 30 分钟清零无限重启）
-                        if (!readHealthConfigSelfHeal(files, false)) {
-                            logLine("BOT: 自愈总开关=关，停止 8s 自动重启（请手动点「打开 QQ」恢复）");
+                        // ★ 2026-12-01 有限模式克制恢复：只有非 off 模式且共享 24h 重拉配额(<1)未用尽时，才复用快登重拉一次
+                        com.whaleonebot.ui.KeepAliveProfile prof = readKeepAliveProfile(files);
+                        if (!prof.effectiveHardFreezeRecovery()) {
+                            logLine("BOT: 当前保活模式为关闭（off），停止自动重拉（请手动点「打开 QQ」恢复）");
+                        } else if (!canConsumeDailyAutoRestart(files, prof)) {
+                            logLine("BOT: 24 小时自动快登重拉配额已用尽（" + readDailyRestartCount(files) + "/" + prof.reloginMaxPerDay
+                                    + "），停止自动重启并通知人工");
+                            postOfflineNotification(this,
+                                    "QQ 机器人已退出（今日自动恢复配额已用尽）",
+                                    "为保护登录态已停止自动重拉，请打开 App 手动点「打开 QQ」或扫码恢复。",
+                                    "");
                         } else {
+                            recordDailyAutoRestart(files);
                             lastBotRestartAt = System.currentTimeMillis();
                             botRestarts++;
-                            logLine("BOT: 8s 后自动重启（第 " + botRestarts + " 次）");
+                            logLine("BOT: 有限模式复用快登态，8s 后重拉一次（24h 配额已记账，第 " + botRestarts + " 次）");
                             try { Thread.sleep(8000); } catch (InterruptedException ignored) {}
-                            if (!botStopRequested && running && readHealthConfigSelfHeal(files, false)) startBot(this);
+                            if (!botStopRequested && running && readKeepAliveProfile(files).effectiveHardFreezeRecovery()) startBot(this);
                         }
                     }
                 } catch (Throwable t) { logLine("BOT FAIL: " + t); }
@@ -1081,7 +1090,7 @@ public class ContainerService extends Service {
                     if (now - lastNetWakeAt < 5000L) return;
                     lastNetWakeAt = now;
                     if (!running || !botRunning()) return;
-                    if (!readHealthConfigSelfHeal(svcFilesDir(), false)) return;
+                    if (!readKeepAliveProfile(svcFilesDir()).effectiveNetworkRecoveryWake()) return;
                     try {
                         sendBotCommand(ContainerService.this,
                                 new org.json.JSONObject().put("action", "wake_session").put("reason", "network_available"));
@@ -1111,113 +1120,169 @@ public class ContainerService extends Service {
     // ---------------------------------------------------------------- D290 P4：自检持续化 + 假死判定 + 阈值可调
     // ★ 本段只记录，不做任何动作：不重启、不唤醒、不改任何既有阈值。
 
-    /** 阈值配置文件（Android 可写、容器只读；不写 bot.json，因为容器每 3s 会整份覆盖它）。 */
+    /** 阈值与三档保活配置文件（Android 可写、容器只读；无损合并写入，绝不丢嵌套 keepalive）。 */
     public static File healthConfigFile(File files) {
         return new File(files, "rootfs/opt/whale/qq-state/health-config.json");
     }
 
-    /**
-     * ★ 2026-11-29 用户裁定：**自愈总开关**。默认 **false（关闭）**。
-     * <p>理由（用户原话）：「宁可机器人卡死也不要手动重启，保持登录态。先测测看这几天究竟有多少由异常卡死引起的。」
-     * <p>关闭后：一切"会自己动"的机制全部停摆 —— 探活、降级、温和唤醒、半死唤醒、自动重启/重建、
-     * 容器就绪自动拉起 QQ 都不动作，**只记录事件**。人仍可用界面上的「打开 QQ / 关闭 QQ / 启动容器」手动恢复。
-     */
-    public static boolean readHealthConfigSelfHeal(File files, boolean def) {
+    /** 24 小时自动快登重拉配额共享文件（与 container-bot.mjs 共享同一份时间戳数组）。 */
+    public static File dailyRestartStampFile(File files) {
+        return new File(files, "rootfs/opt/whale/qq-state/watchdog-restarts-daily.json");
+    }
+
+    public static String readHealthConfigRaw(File files) {
         try {
             File f = healthConfigFile(files);
-            if (!f.isFile() || f.length() <= 0 || f.length() > 8192) return def;
+            if (!f.isFile() || f.length() <= 0 || f.length() > 32768) return "";
             byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
-            org.json.JSONObject o = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
-            if (!o.has("selfHealEnabled")) return def;
-            return o.optBoolean("selfHealEnabled", def);
+            return new String(raw, java.nio.charset.StandardCharsets.UTF_8);
         } catch (Throwable ignored) {
-            return def;
+            return "";
         }
     }
 
-    /** 只改自愈总开关（保留已有阈值），并留痕 CONFIG_CHANGED。 */
-    public static boolean setSelfHealEnabled(File files, boolean enabled) {
-        if (files == null) return false;
-        long ms = readHealthConfigSilenceMs(files, 60L * 60L * 1000L);
-        return writeHealthConfig(files, ms, Boolean.valueOf(enabled));
-    }
-
-    /** 读静默阈值（毫秒）；读不到/非法就用 default。纯只读。 */
-    public static long readHealthConfigSilenceMs(File files, long def) {
-        try {
-            File f = healthConfigFile(files);
-            if (!f.isFile() || f.length() <= 0 || f.length() > 8192) return def;
-            byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
-            org.json.JSONObject o = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
-            long v = o.optLong("silenceThresholdMs", def);
-            return v >= 60_000L ? v : def;
-        } catch (Throwable ignored) {
-            return def;
+    /** 读取完整三档保活配置；旧版 v1（无 keepaliveMode）自动迁入「有限」模式并保留原静默阈值。 */
+    public static com.whaleonebot.ui.KeepAliveProfile readKeepAliveProfile(File files) {
+        String raw = readHealthConfigRaw(files);
+        com.whaleonebot.ui.KeepAliveProfile prof = com.whaleonebot.ui.KeepAliveProfile.fromJson(raw);
+        if (files != null && !raw.isEmpty() && prof.migratedFromV1) {
+            saveKeepAliveProfile(null, files, prof, "旧版配置自动迁移至「有限」默认模式（保留原静默阈值）");
         }
+        return prof;
     }
 
-    /**
-     * 写入静默阈值 + 留痕（CONFIG_CHANGED，旧值→新值）。
-     * 留痕是硬要求：改了阈值，历史数据的可比性就断了，不记下来以后查不出原因。
-     */
-    public static boolean writeHealthConfig(File files, long silenceThresholdMs) {
-        return writeHealthConfig(files, silenceThresholdMs, null);
-    }
-
-    /**
-     * 写入静默阈值（+ 可选的自愈总开关）+ 留痕（CONFIG_CHANGED，旧值→新值）。
-     * 留痕是硬要求：改了阈值，历史数据的可比性就断了，不记下来以后查不出原因。
-     * @param selfHeal null = 不动这个键（保留文件里原值）
-     */
-    public static boolean writeHealthConfig(File files, long silenceThresholdMs, Boolean selfHeal) {
-        if (files == null) return false;
-        long ms = Math.max(60_000L, Math.min(silenceThresholdMs, 24L * 60L * 60L * 1000L));
-        long before = readHealthConfigSilenceMs(files, 60L * 60L * 1000L);
-        boolean healBefore = readHealthConfigSelfHeal(files, false);
-        boolean healAfter = selfHeal == null ? healBefore : selfHeal.booleanValue();
+    /** 无损合并写入三档模式与精准调配配置，并同步更新系统闹钟排程与 CONFIG_CHANGED 留痕。 */
+    public static boolean saveKeepAliveProfile(Context ctx, File files, com.whaleonebot.ui.KeepAliveProfile next, String summary) {
+        if (files == null || next == null) return false;
+        String existing = readHealthConfigRaw(files);
+        com.whaleonebot.ui.KeepAliveProfile before = com.whaleonebot.ui.KeepAliveProfile.fromJson(existing);
+        String merged = next.toMergedJson(existing);
         try {
             File target = healthConfigFile(files);
             File dir = target.getParentFile();
             if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return false;
-            org.json.JSONObject o = new org.json.JSONObject();
-            o.put("v", 1);
-            o.put("silenceThresholdMs", ms);
-            o.put("selfHealEnabled", healAfter);
-            o.put("updatedAt", System.currentTimeMillis());
+            byte[] bytes = merged.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             File tmp = new File(target.getAbsolutePath() + ".next");
             java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp, false);
             try {
-                fos.write(o.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                fos.write(bytes);
                 fos.flush();
             } finally {
                 try { fos.close(); } catch (Throwable ignored) { }
             }
             if (!tmp.renameTo(target)) {
-                // 重命名失败就直接覆盖（同目录内，非原子但可用）
-                java.nio.file.Files.write(target.toPath(), o.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                java.nio.file.Files.write(target.toPath(), bytes);
                 try { tmp.delete(); } catch (Throwable ignored) { }
             }
         } catch (Throwable ignored) {
             return false;
         }
+        if (ctx != null) {
+            try { Watchdog.setEnabled(ctx, next.effectiveWatchdogEnabled()); } catch (Throwable ignored) { }
+        }
         try {
+            String note = (summary != null && !summary.trim().isEmpty())
+                    ? summary
+                    : ("保活策略变更：" + before.modeDisplayTitle() + " -> " + next.modeDisplayTitle());
             org.json.JSONObject rule = new org.json.JSONObject()
-                    .put("id", "silenceThresholdMs").put("threshold", before).put("actual", ms);
+                    .put("id", "keepaliveProfile")
+                    .put("threshold", before.silenceThresholdMs())
+                    .put("actual", next.silenceThresholdMs());
             org.json.JSONObject snap = new org.json.JSONObject()
-                    .put("phase", "config").put("before", before).put("after", ms);
-            HealthEventWriter.write(files, "config", "CONFIG_CHANGED", rule, snap, "observed", "", "", "",
-                    "静默阈值 " + (before / 60000L) + " 分钟 -> " + (ms / 60000L) + " 分钟（历史数据可比性自此变化）");
-            if (selfHeal != null && healBefore != healAfter) {
-                HealthEventWriter.write(files, "config", "CONFIG_CHANGED",
-                        new org.json.JSONObject().put("id", "selfHealEnabled")
-                                .put("threshold", healBefore ? 1 : 0).put("actual", healAfter ? 1 : 0),
-                        new org.json.JSONObject().put("phase", "config").put("before", healBefore).put("after", healAfter),
-                        "observed", "", "", "",
-                        "自愈总开关 " + (healBefore ? "开" : "关") + " -> " + (healAfter ? "开" : "关")
-                                + "（关=所有自动探活/降级/唤醒/重启/自动拉起全部停摆，只记录事件）");
-            }
+                    .put("phase", "config")
+                    .put("beforeMode", before.mode)
+                    .put("afterMode", next.mode)
+                    .put("silenceThresholdMs", next.silenceThresholdMs())
+                    .put("heartbeatFreezeSec", next.heartbeatFreezeSec)
+                    .put("msfDownHoldSec", next.msfDownHoldSec)
+                    .put("autoStartOnBoot", next.autoStartOnBoot)
+                    .put("watchdogEnabled", next.watchdogEnabled);
+            HealthEventWriter.write(files, "config", "CONFIG_CHANGED", rule, snap, "observed", "", "", "", note);
         } catch (Throwable ignored) { }
         return true;
+    }
+
+    public static int readDailyRestartCount(File files) {
+        return readDailyRestartTimestamps(files).size();
+    }
+
+    private static java.util.List<Long> readDailyRestartTimestamps(File files) {
+        java.util.List<Long> out = new java.util.ArrayList<Long>();
+        if (files == null) return out;
+        try {
+            File f = dailyRestartStampFile(files);
+            if (!f.isFile() || f.length() <= 0 || f.length() > 8192) return out;
+            byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
+            org.json.JSONArray arr = new org.json.JSONArray(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < arr.length(); i++) {
+                long t = arr.optLong(i, 0L);
+                if (t > 0L && now - t < 86_400_000L) out.add(t);
+            }
+        } catch (Throwable ignored) { }
+        return out;
+    }
+
+    private static boolean canConsumeDailyAutoRestart(File files, com.whaleonebot.ui.KeepAliveProfile prof) {
+        java.util.List<Long> list = readDailyRestartTimestamps(files);
+        if (list.size() >= prof.reloginMaxPerDay) return false;
+        long now = System.currentTimeMillis();
+        for (Long t : list) {
+            if (t != null && now - t < prof.reloginCooldownMs()) return false;
+        }
+        return true;
+    }
+
+    private static void recordDailyAutoRestart(File files) {
+        if (files == null) return;
+        try {
+            java.util.List<Long> list = readDailyRestartTimestamps(files);
+            list.add(System.currentTimeMillis());
+            org.json.JSONArray arr = new org.json.JSONArray();
+            for (Long t : list) arr.put(t.longValue());
+            File f = dailyRestartStampFile(files);
+            File dir = f.getParentFile();
+            if (dir != null && !dir.isDirectory()) dir.mkdirs();
+            java.nio.file.Files.write(f.toPath(), arr.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Throwable ignored) { }
+    }
+
+    public static boolean readHealthConfigSelfHeal(File files, boolean def) {
+        if (files == null) return def;
+        return !readKeepAliveProfile(files).isOff();
+    }
+
+    public static boolean setSelfHealEnabled(File files, boolean enabled) {
+        if (files == null) return false;
+        com.whaleonebot.ui.KeepAliveProfile cur = readKeepAliveProfile(files);
+        com.whaleonebot.ui.KeepAliveProfile next = cur.withMode(enabled
+                ? com.whaleonebot.ui.KeepAliveProfile.MODE_LIMITED
+                : com.whaleonebot.ui.KeepAliveProfile.MODE_OFF);
+        return saveKeepAliveProfile(null, files, next,
+                "切换全局模式：" + cur.modeDisplayTitle() + " -> " + next.modeDisplayTitle());
+    }
+
+    public static long readHealthConfigSilenceMs(File files, long def) {
+        if (files == null) return def;
+        return readKeepAliveProfile(files).silenceThresholdMs();
+    }
+
+    public static boolean writeHealthConfig(File files, long silenceThresholdMs) {
+        return writeHealthConfig(files, silenceThresholdMs, null);
+    }
+
+    public static boolean writeHealthConfig(File files, long silenceThresholdMs, Boolean selfHeal) {
+        if (files == null) return false;
+        com.whaleonebot.ui.KeepAliveProfile cur = readKeepAliveProfile(files);
+        int mins = (int) Math.max(10L, Math.min(360L, Math.round(silenceThresholdMs / 60_000.0)));
+        com.whaleonebot.ui.KeepAliveProfile next = cur.withSilenceThresholdMin(mins);
+        if (selfHeal != null) {
+            next = next.withMode(selfHeal.booleanValue()
+                    ? com.whaleonebot.ui.KeepAliveProfile.MODE_LIMITED
+                    : com.whaleonebot.ui.KeepAliveProfile.MODE_OFF);
+        }
+        return saveKeepAliveProfile(null, files, next,
+                "静默阈值 " + cur.silenceThresholdMin + " 分钟 -> " + next.silenceThresholdMin + " 分钟");
     }
 
     /** 保活自检持续采样（30s tick；6 项自检每 5 分钟一次）+ 心跳假死判定。 */
@@ -1245,43 +1310,27 @@ public class ContainerService extends Service {
         th.start();
     }
 
-    /** 读本地假死判定阈值（keepalive.halfDead.heartbeatFreezeMs，下限 15s，默认 30s）。 */
+    /** 读本地假死判定阈值（keepalive.halfDead.heartbeatFreezeMs，默认 180s）。 */
     public static long readHealthConfigHeartbeatFreezeMs(File files, long def) {
-        try {
-            File f = healthConfigFile(files);
-            if (!f.isFile() || f.length() <= 0 || f.length() > 8192) return def;
-            byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
-            org.json.JSONObject o = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
-            org.json.JSONObject ka = o.optJSONObject("keepalive");
-            org.json.JSONObject hd = ka != null ? ka.optJSONObject("halfDead") : null;
-            long v = hd != null ? hd.optLong("heartbeatFreezeMs", def) : def;
-            return v >= 15_000L && v <= 600_000L ? v : def;
-        } catch (Throwable ignored) {
-            return def;
-        }
+        if (files == null) return def;
+        return readKeepAliveProfile(files).heartbeatFreezeMs();
     }
 
-    /** 读每日闹钟拉活熔断阈值（keepalive.system.watchdogFusePerDay，范围 1..20，默认 5）。 */
+    /** 读每日闹钟拉活熔断阈值（keepalive.system.watchdogFusePerDay，默认 5）。 */
     public static int readHealthConfigWatchdogFuse(File files, int def) {
-        try {
-            File f = healthConfigFile(files);
-            if (!f.isFile() || f.length() <= 0 || f.length() > 8192) return def;
-            byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
-            org.json.JSONObject o = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
-            org.json.JSONObject ka = o.optJSONObject("keepalive");
-            org.json.JSONObject sys = ka != null ? ka.optJSONObject("system") : null;
-            int v = sys != null ? sys.optInt("watchdogFusePerDay", def) : def;
-            return v >= 1 && v <= 20 ? v : def;
-        } catch (Throwable ignored) {
-            return def;
-        }
+        if (files == null) return def;
+        return readKeepAliveProfile(files).watchdogFusePerDay;
     }
+
+    private volatile boolean freezeGentleAttempted = false;
+    private volatile long freezeGentleAt = 0L;
+    private volatile boolean freezeRecoveryTried = false;
 
     /**
-     * 本地假死：进程仍在运行且 bot.json 声称在线，但超过 heartbeatFreezeMs（默认 30s）未更新。
-     * ★ 修复：不能传 botStateAgeMs 给 parseBotJson，否则 >120s 后 snapshotStale=true 会把 isOnline() 变成 false，
-     *   导致 freezeLatch 在 120s 后被静默清零、漏报假死且永不触发 LOCAL_FREEZE_CLEARED；
-     *   改为「无年龄解析原始声称在线态 + hasLiveBotProcess() 确认进程真在跑」。
+     * 外部本地硬冻结监测与克制三阶恢复（零网络包、零风控）：
+     * - 仅在 `/proc` 进程仍在运行且 `bot.json`（无年龄解析）声称在线时判定；
+     * - 冻结达 `heartbeatFreezeMs`（有限默认 3 分钟）记 LOCAL_FREEZE；
+     * - 有限模式下走克制三阶：① 先发 1 次不掐网温和唤醒 → ② 60 秒后仍冻结且 24h 配额(<1)可用则复用快登重拉 1 次 → ③ 否则弹高优告警转人工。
      */
     private void checkHeartbeatFreeze(File files) {
         try {
@@ -1289,34 +1338,81 @@ public class ContainerService extends Service {
             if (!botJson.isFile()) return;
             if (!hasLiveBotProcess()) {
                 freezeLatch = false;
+                freezeGentleAttempted = false;
+                freezeGentleAt = 0L;
+                freezeRecoveryTried = false;
                 return;
             }
             com.whaleonebot.ui.QqAuthState auth =
                     com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(files));
             if (auth == null || !auth.isOnline()) {
                 freezeLatch = false;
+                freezeGentleAttempted = false;
+                freezeGentleAt = 0L;
+                freezeRecoveryTried = false;
                 return;
             }
-            long freezeThresholdMs = readHealthConfigHeartbeatFreezeMs(files, 30_000L);
-            long age = Math.max(0L, System.currentTimeMillis() - botJson.lastModified());
+            com.whaleonebot.ui.KeepAliveProfile prof = readKeepAliveProfile(files);
+            long freezeThresholdMs = prof.heartbeatFreezeMs();
+            long now = System.currentTimeMillis();
+            long age = Math.max(0L, now - botJson.lastModified());
             boolean frozen = age > freezeThresholdMs;
             if (frozen && !freezeLatch) {
                 freezeLatch = true;
-                lastFreezeEventAt = System.currentTimeMillis();
+                lastFreezeEventAt = now;
+                freezeGentleAttempted = false;
+                freezeGentleAt = 0L;
+                freezeRecoveryTried = false;
                 org.json.JSONObject rule = new org.json.JSONObject()
                         .put("id", "heartbeatAge").put("threshold", freezeThresholdMs).put("actual", age);
                 org.json.JSONObject snap = new org.json.JSONObject()
-                        .put("phase", auth.phase).put("heartbeatAgeMs", age);
+                        .put("phase", auth.phase).put("heartbeatAgeMs", age).put("mode", prof.mode);
                 HealthEventWriter.write(files, "judge", "LOCAL_FREEZE", rule, snap, "observed", "", "", "",
-                        "在线态下进程仍在运行但 bot.json 超过 " + (freezeThresholdMs / 1000L) + "s 未更新：事件循环可能卡住");
+                        "在线态下进程仍在运行但 bot.json 超过 " + (freezeThresholdMs / 1000L) + "s 未更新：确认本地硬冻结");
+            }
+            if (frozen && freezeLatch && prof.effectiveHardFreezeRecovery()) {
+                if (!freezeGentleAttempted) {
+                    freezeGentleAttempted = true;
+                    freezeGentleAt = now;
+                    try {
+                        sendBotCommand(this, new org.json.JSONObject()
+                                .put("action", "wake_session").put("reason", "limited_freeze_gentle"));
+                        logLine("LIMITED_FREEZE_GENTLE: 本地硬冻结已达 " + (age / 1000L) + "s，先发 1 次不掐网温和唤醒");
+                    } catch (Throwable ignored) { }
+                } else if (!freezeRecoveryTried && freezeGentleAt > 0L && (now - freezeGentleAt >= 60_000L)) {
+                    freezeRecoveryTried = true;
+                    if (auth.canQuickLogin && canConsumeDailyAutoRestart(files, prof)) {
+                        recordDailyAutoRestart(files);
+                        org.json.JSONObject rule = new org.json.JSONObject()
+                                .put("id", "limitedFreezeRecover").put("threshold", prof.reloginMaxPerDay).put("actual", 1);
+                        org.json.JSONObject snap = new org.json.JSONObject()
+                                .put("phase", auth.phase).put("heartbeatAgeMs", age);
+                        HealthEventWriter.write(files, "action", "LIMITED_FREEZE_RECOVER", rule, snap, "observed", "", "", "",
+                                "本地硬冻结且温和唤醒 60s 无效，动用 24h 唯一配额复用快登态重拉 QQ");
+                        logLine("LIMITED_FREEZE_RECOVER: 温和唤醒无效，使用 24h 配额复用快登重拉 QQ");
+                        stopBot();
+                        waitStaleClear(800L);
+                        if (!botStopRequested && running) startBot(this);
+                    } else {
+                        String reason = auth.canQuickLogin ? "24h 自动恢复配额已用尽" : "无可用快登票据";
+                        logLine("LIMITED_FREEZE_GIVE_UP: " + reason + "，停手并通知人工");
+                        postOfflineNotification(this,
+                                "QQ 机器人进程硬冻结，需要手动恢复",
+                                "检测到 QQ 本地心跳停更超过 " + (age / 1000L) + " 秒（" + reason + "），请点开 App 手动处理。",
+                                "");
+                    }
+                }
             } else if (!frozen && freezeLatch) {
                 freezeLatch = false;
+                freezeGentleAttempted = false;
+                freezeGentleAt = 0L;
+                freezeRecoveryTried = false;
                 org.json.JSONObject rule = new org.json.JSONObject()
                         .put("id", "heartbeatAge").put("threshold", freezeThresholdMs).put("actual", age);
                 org.json.JSONObject snap = new org.json.JSONObject()
                         .put("phase", auth.phase)
                         .put("heartbeatAgeMs", age)
-                        .put("frozenForMs", lastFreezeEventAt > 0 ? System.currentTimeMillis() - lastFreezeEventAt : 0L);
+                        .put("frozenForMs", lastFreezeEventAt > 0 ? now - lastFreezeEventAt : 0L);
                 HealthEventWriter.write(files, "judge", "LOCAL_FREEZE_CLEARED", rule, snap, "observed", "", "", "",
                         "心跳恢复更新");
             }
@@ -1632,29 +1728,39 @@ public class ContainerService extends Service {
                 boolean botStateStale = !staleBot.isFile()
                         || (System.currentTimeMillis() - staleBot.lastModified() > 120_000L);
                 boolean noLiveBot = !hasLiveBotProcess();
-                // ★ 2026-11-29 用户裁定：自愈总开关（默认关）。关着的时候**不自动拉起 QQ**，
-                //   但若本次容器启动源自用户显式点击「打开 QQ」（pendingUserStartQq=true），必须一次性执行拉起。
-                final boolean selfHealOn = readHealthConfigSelfHeal(files, false);
+                // ★ 2026-12-01 三档全局保活模式（默认「有限」）：
+                //   - 关闭(off)：绝不自动拉 QQ，全交人工；
+                //   - 有限(limited)：若启用了「启动/更新后复用快登」且上次并非被踢/令牌过期/需验证态，
+                //     容器就绪后自动拉起 QQ 复用快速登录态（快登失败后立刻停在人工态，绝不自动刷码）；
+                //   - 用户显式点击「打开 QQ」（pendingUserStartQq）则无条件执行一次。
+                final com.whaleonebot.ui.KeepAliveProfile kaProf = readKeepAliveProfile(files);
+                final com.whaleonebot.ui.QqAuthState prevAuth =
+                        com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(files));
+                final boolean prevNeedsManual = prevAuth != null
+                        && ("kicked-offline".equals(prevAuth.phase)
+                            || "token-expired".equals(prevAuth.phase)
+                            || "verify-required".equals(prevAuth.phase));
                 final boolean userRequestedQq = pendingUserStartQq && !botStopRequested;
                 boolean autoPullQq = userRequestedQq
-                        || (("watchdog".equals(launchSource) || botStateStale || noLiveBot)
-                            && !botStopRequested && selfHealOn);
+                        || (kaProf.effectiveAutoStartOnBoot()
+                            && !botStopRequested
+                            && !prevNeedsManual
+                            && ("watchdog".equals(launchSource) || botStateStale || noLiveBot));
                 if (!managedImage && !autoBotStarted && line.contains("--- container ready ---")
                         && BindingControl.legacy(files, true) && autoPullQq) {
                     autoBotStarted = true;
                     pendingUserStartQq = false;
                     if (userRequestedQq) log("容器就绪 → 执行用户点击的「打开 QQ」请求");
-                    else if (noLiveBot && !botStateStale) log("容器就绪 → 进程表里没有活的机器人进程（bot.json 是临死前写的假新鲜）⇒ 自动拉起");
-                    else if (botStateStale) log("容器就绪 → bot.json 已过期（无进程在写）⇒ 判定机器人没在跑，自动拉起");
-                    log("容器就绪 → 自动启动机器人（来源=" + launchSource + "）");
+                    else log("容器就绪 → 保活模式=" + kaProf.mode + "（来源=" + launchSource + "），自动拉起 QQ 复用快速登录态");
                     startBot(this);
                 } else if (!managedImage && line.contains("--- container ready ---")
                         && BindingControl.legacy(files, true) && !autoPullQq && !autoBotStarted) {
                     autoBotStarted = true;
-                    // ★ 这行以前写在 while 外面 ⇒ 容器每吐一行日志就重复一遍，把日志淹了。现在只在就绪那一次说。
                     if (botStopRequested) log("容器就绪 → 用户已主动「关闭 QQ」，不自动拉起（等他点「打开 QQ」）");
-                    else if (!selfHealOn) log("容器就绪 → 自愈总开关=关，按裁定不自动拉起 QQ（保持登录态优先；要恢复请点「打开 QQ」）");
-                    else log("容器就绪 → 来源=" + launchSource + "，按裁定不自动拉 QQ（等用户点启动）");
+                    else if (kaProf.isOff()) log("容器就绪 → 全局保活模式=关闭，按裁定不自动拉起 QQ（交人工点「打开 QQ」）");
+                    else if (prevNeedsManual) log("容器就绪 → 上次登录态已失效（" + prevAuth.phase + "），不再盲目重拉，等人工处理");
+                    else if (!kaProf.autoStartOnBoot) log("容器就绪 → 精准调配已关闭「启动后复用快登」，不自动拉起 QQ");
+                    else log("容器就绪 → 来源=" + launchSource + "，当前无需重复拉起 QQ");
                 }
             }
             int rc = proc.waitFor();

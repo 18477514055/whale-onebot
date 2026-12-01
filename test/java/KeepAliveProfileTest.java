@@ -1,0 +1,87 @@
+import com.whaleonebot.ui.KeepAliveProfile;
+
+/**
+ * 纯 Java 逻辑断言（零 Android / org.json 依赖）：
+ * 三档全局保活模式（off / limited / full[锁定]）、老版 v1 迁移、无损合并与微调识别。
+ */
+public final class KeepAliveProfileTest {
+    private static int checks = 0;
+
+    private static void eq(Object a, Object b, String msg) {
+        if (a == null ? b != null : !a.equals(b)) {
+            throw new AssertionError(msg + " expected=" + b + " actual=" + a);
+        }
+        checks++;
+    }
+
+    private static void ok(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+        checks++;
+    }
+
+    public static void main(String[] args) {
+        // 1. 空配置默认进入 limited 且未微调
+        KeepAliveProfile d = KeepAliveProfile.fromJson("");
+        eq(d.mode, KeepAliveProfile.MODE_LIMITED, "默认模式必须为 limited");
+        ok(d.effectiveAutoStartOnBoot(), "默认 limited 开启启动复用快登");
+        ok(d.effectiveWatchdogEnabled(), "默认 limited 开启闹钟拉活");
+        ok(!d.effectiveNetworkRecoveryWake(), "默认 limited 关闭网络切换轻同步");
+        eq(d.heartbeatFreezeSec, 180, "默认硬冻结门槛 180s");
+        eq(d.msfDownHoldSec, 180, "默认 MSF 断链门槛 180s");
+        eq(d.inboundSilenceSec, 180, "默认入站静默门槛 180s");
+        eq(d.maxGentleAttempts, 1, "默认温和唤醒 1 次");
+        eq(d.reloginMaxPerDay, 1, "24h 自动重拉硬上限 1 次");
+        ok(!d.isCustomizedFromLimited(), "默认档不应标为已微调");
+        eq(d.modeDisplayTitle(), "有限（推荐默认）", "默认档标题");
+
+        // 2. 旧版 v1 配置自动迁入 limited，且完整保留原 silenceThresholdMs
+        String v1 = "{\"v\":1,\"silenceThresholdMs\":7200000,\"selfHealEnabled\":false}";
+        KeepAliveProfile migrated = KeepAliveProfile.fromJson(v1);
+        eq(migrated.mode, KeepAliveProfile.MODE_LIMITED, "旧版 v1 应自动迁入 limited");
+        ok(migrated.migratedFromV1, "应标记 migratedFromV1=true");
+        eq(migrated.silenceThresholdMin, 120, "旧版静默阈值 120 分钟应保留");
+        ok(migrated.isCustomizedFromLimited(), "120 分钟偏离默认 60 分钟应标为已微调");
+
+        // 3. 全面模式彻底锁定不可激活（无论是解析还是 withMode）
+        KeepAliveProfile fromFull = KeepAliveProfile.fromJson("{\"v\":2,\"keepaliveMode\":\"full\"}");
+        eq(fromFull.mode, KeepAliveProfile.MODE_LIMITED, "解析 full 必须强制降回 limited");
+        ok(fromFull.fullModeRejected, "解析 full 应标记 fullModeRejected=true");
+        KeepAliveProfile tryFull = d.withMode("full");
+        eq(tryFull.mode, KeepAliveProfile.MODE_LIMITED, "withMode(full) 必须强制降回 limited");
+        ok(tryFull.fullModeRejected, "withMode(full) 应标记 fullModeRejected=true");
+
+        // 4. 关闭模式：所有自动化有效门禁一律 false
+        KeepAliveProfile off = d.withMode("off");
+        ok(off.isOff(), "切换 off 成功");
+        ok(!off.effectiveAutoStartOnBoot(), "off 禁自动拉起");
+        ok(!off.effectiveWatchdogEnabled(), "off 禁闹钟");
+        ok(!off.effectiveNetworkRecoveryWake(), "off 禁网络唤醒");
+        ok(!off.effectiveHardFreezeRecovery(), "off 禁硬假死恢复");
+        eq(off.modeDisplayTitle(), "关闭（全交人工）", "off 标题");
+
+        // 5. 微调标记 + 无损合并写回（保留未知扩展键，不丢嵌套 keepalive）
+        KeepAliveProfile tuned = d.withHeartbeatFreezeSec(300).withWatchdogFusePerDay(10).withNetworkRecoveryWake(true);
+        ok(tuned.isCustomizedFromLimited(), "微调后应识别 isCustomizedFromLimited");
+        eq(tuned.modeDisplayTitle(), "有限（已微调）", "微调后标题");
+        String existing = "{\"v\":1,\"customExt\":\"keep-me\",\"keepalive\":{\"judge\":{\"inboundSuspectMs\":5400000}}}";
+        String merged = tuned.toMergedJson(existing);
+        ok(merged.contains("\"customExt\": \"keep-me\""), "合并写回不得丢弃未知顶层字段");
+        ok(merged.contains("\"keepaliveMode\": \"limited\""), "写回顶层 keepaliveMode");
+        ok(merged.contains("\"selfHealEnabled\": true"), "写回兼容 selfHealEnabled");
+        ok(merged.contains("\"inboundSuspectMs\": 5400000"), "保留既有 judge 扩展字段");
+        ok(merged.contains("\"heartbeatFreezeMs\": 300000"), "写回新硬冻结门槛");
+
+        KeepAliveProfile roundtrip = KeepAliveProfile.fromJson(merged);
+        eq(roundtrip.heartbeatFreezeSec, 300, "roundtrip heartbeatFreezeSec");
+        eq(roundtrip.watchdogFusePerDay, 10, "roundtrip watchdogFusePerDay");
+        ok(roundtrip.networkRecoveryWake, "roundtrip networkRecoveryWake");
+
+        // 6. 越界夹取防呆
+        KeepAliveProfile clamped = d.withHeartbeatFreezeSec(5).withWatchdogFusePerDay(99).withMaxGentleAttempts(99);
+        eq(clamped.heartbeatFreezeSec, 30, "heartbeatFreezeSec 下限 30s");
+        eq(clamped.watchdogFusePerDay, 20, "watchdogFusePerDay 上限 20");
+        eq(clamped.maxGentleAttempts, 5, "maxGentleAttempts 上限 5");
+
+        System.out.println("KeepAliveProfileTest OK (" + checks + " checks passed)");
+    }
+}

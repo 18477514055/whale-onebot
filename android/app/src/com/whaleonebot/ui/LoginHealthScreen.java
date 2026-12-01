@@ -33,6 +33,18 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 final class LoginHealthScreen extends Screen {
 
     private LinearLayout col;
+    private TextView modePill;
+    private TextView modeOffBtn;
+    private TextView modeLimitedBtn;
+    private TextView modeFullBtn;
+    private TextView modeDescText;
+    private TextView modeQuotaText;
+    private TextView tuningToggleBtn;
+    private TextView resetLimitedBtn;
+    private LinearLayout tuningBox;
+    private boolean tuningExpanded = false;
+    private String lastProfileSig = "";
+
     private TextView netPill;
     private TextView netDetail;
     private TextView keepScoreText;
@@ -42,13 +54,8 @@ final class LoginHealthScreen extends Screen {
     /** D290 静默时间线：容器（只读） */
     private LinearLayout timelineBox;
     private TextView timelinePill;
-    /** P4：静默阈值当前值提示（可调 + 留痕）。 */
+    /** 当前静默观测窗口提示（可调 + 留痕）。 */
     private TextView thrNote;
-    /** ★ D291 自愈总开关：一个开关停掉全部自动动作（探活/降级/唤醒/自动重启/自动拉起 QQ）。 */
-    private TextView selfHealBtn;
-    private TextView selfHealNote;
-    /** 受总开关联动的其它控件（关掉总开关时一并置灰）。 */
-    private final java.util.List<TextView> healDependent = new java.util.ArrayList<>();
     /** 当前展开上下文的那条事件 key（tsWall|seq）；空串 = 全部收起。 */
     private String timelineOpenKey = "";
     private String lastSig = "";
@@ -74,9 +81,130 @@ final class LoginHealthScreen extends Screen {
         scroll.addView(col, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
 
         boolean remote = RemoteBridge.isRemote();
-        col.addView(header("多平台登录健康中心" + (remote ? "（远程）" : "")), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        col.addView(header("登录健康与系统保活中心" + (remote ? "（远程）" : "")), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
-        // 1. 网络出口与代理劫持排查卡
+        // 1. ★ 顶置核心卡：三档全局保活模式（关闭 / 有限[默认] / 全面[暂锁定置灰]）+ 可折叠详细精准调配
+        LinearLayout modeCard = Ui.addCard(col, activity, t, Theme.S3);
+        LinearLayout modeHead = Ui.row(activity);
+        modeHead.addView(Ui.strong(activity, "全局保活模式", Theme.T_CARD, t.textPrimary),
+                new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        modePill = Ui.pill(activity, t, "有限（推荐默认）", Ui.TONE_NEUTRAL);
+        modeHead.addView(modePill, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        modeCard.addView(modeHead, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+
+        LinearLayout modeRow = Ui.row(activity);
+        modeOffBtn = Ui.button(activity, t, "关闭", false);
+        modeOffBtn.setOnClickListener(v -> applyGlobalMode(KeepAliveProfile.MODE_OFF));
+        modeLimitedBtn = Ui.button(activity, t, "有限 · 默认", true);
+        modeLimitedBtn.setOnClickListener(v -> applyGlobalMode(KeepAliveProfile.MODE_LIMITED));
+        modeFullBtn = Ui.button(activity, t, "全面 · 暂未开放", false);
+        modeFullBtn.setAlpha(0.45f);
+        modeFullBtn.setOnClickListener(v -> host().toast(
+                "「全面」模式策略仍在打磨中，暂不对用户开放；请使用「有限」模式并在下方按需精准调配"));
+        modeRow.addView(modeOffBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 0.9f));
+        LinearLayout.LayoutParams ml2 = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1.1f);
+        ml2.leftMargin = dp(Theme.S2);
+        modeRow.addView(modeLimitedBtn, ml2);
+        LinearLayout.LayoutParams ml3 = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1.2f);
+        ml3.leftMargin = dp(Theme.S2);
+        modeRow.addView(modeFullBtn, ml3);
+        modeCard.addView(modeRow, topMargin(dp(Theme.S2)));
+
+        modeDescText = Ui.text(activity, "", Theme.T_CAP, t.textSecondary);
+        modeCard.addView(modeDescText, topMargin(dp(Theme.S2)));
+
+        modeQuotaText = Ui.text(activity, "", Theme.T_CAP, t.textSecondary);
+        modeCard.addView(modeQuotaText, topMargin(dp(4)));
+
+        LinearLayout tuningActRow = Ui.row(activity);
+        tuningToggleBtn = Ui.button(activity, t, "详细精准调配 ▾", false);
+        tuningToggleBtn.setOnClickListener(v -> {
+            tuningExpanded = !tuningExpanded;
+            lastProfileSig = "";
+            syncTuningVisibility();
+            refresh();
+        });
+        resetLimitedBtn = Ui.button(activity, t, "恢复有限默认", false);
+        resetLimitedBtn.setOnClickListener(v -> resetToLimitedDefaults());
+        tuningActRow.addView(tuningToggleBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1.2f));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 0.9f);
+        rlp.leftMargin = dp(Theme.S2);
+        tuningActRow.addView(resetLimitedBtn, rlp);
+        modeCard.addView(tuningActRow, topMargin(dp(Theme.S2)));
+
+        tuningBox = Ui.column(activity);
+        tuningBox.setVisibility(View.GONE);
+        modeCard.addView(tuningBox, topMargin(dp(Theme.S2)));
+
+        // 2. 三平台在线健康与一键恢复卡
+        LinearLayout platCard = Ui.addCard(col, activity, t, Theme.S3);
+        LinearLayout platHead = Ui.row(activity);
+        platHead.addView(Ui.strong(activity, "QQ · bilibili · 抖音 在线健康", Theme.T_CARD, t.textPrimary),
+                new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        platCard.addView(platHead, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        platBox = Ui.column(activity);
+        platCard.addView(platBox, topMargin(dp(Theme.S2)));
+
+        recoverAllBtn = Ui.button(activity, t, "一键恢复全部有效会话（不碰已过期/无凭据）", true);
+        recoverAllBtn.setOnClickListener(v -> recoverAllValid());
+        platCard.addView(recoverAllBtn, topMargin(dp(Theme.S3)));
+
+        // 3. 手动控制与四级精细重启控制台
+        LinearLayout rstCard = Ui.addCard(col, activity, t, Theme.S3);
+        rstCard.addView(Ui.strong(activity, "手动控制与四级精细重启", Theme.T_CARD, t.textPrimary), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        rstCard.addView(Ui.text(activity, "日常优先使用「关闭 QQ / 打开 QQ」；L1/L2 不打断容器与 B 站。", Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
+
+        // 3a. 关闭 QQ / 打开 QQ 主位
+        LinearLayout rSplit = Ui.row(activity);
+        TextView stopQqBtn = Ui.button(activity, t, "关闭 QQ", false);
+        stopQqBtn.setOnClickListener(v -> PromptSheet.showConfirm(
+                activity, "关闭 QQ？",
+                "只停掉 QQ（机器人）进程：容器与 Agent 继续运行，登录态原地保留。"
+                        + "关闭后不会被任何自动逻辑拉起，要恢复请点「打开 QQ」。",
+                "关闭 QQ", () -> host().stopQqOnly(), "取消"));
+        TextView startQqBtn = Ui.button(activity, t, "打开 QQ", true);
+        startQqBtn.setOnClickListener(v -> confirmProxyBeforeAction(() -> host().startQqOnly()));
+        rSplit.addView(stopQqBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
+        LinearLayout.LayoutParams rslp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+        rslp.leftMargin = dp(Theme.S2);
+        rSplit.addView(startQqBtn, rslp);
+        rstCard.addView(rSplit, topMargin(dp(Theme.S2)));
+        rstCard.addView(Ui.text(activity,
+                "被踢下线后拉不到二维码时，「关闭 QQ」再「打开 QQ」即可重新出码。打开时登录态在就快登，不在就等你手动拉码，绝不自动刷码。",
+                Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
+
+        LinearLayout r12 = Ui.row(activity);
+        TextView lvl1Btn = Ui.button(activity, t, "L1 · QQ 进程内热重连", false);
+        lvl1Btn.setOnClickListener(v -> confirmProxyBeforeAction(() -> {
+            RemoteBridge.hotReconnectQq(activity);
+            host().toast("已下发 QQ 进程内热重连（不断容器与 B 站）");
+        }));
+        TextView lvl2Btn = Ui.button(activity, t, "L2 · 仅重启 QQ", false);
+        lvl2Btn.setOnClickListener(v -> confirmProxyBeforeAction(() -> host().restartQqOnly()));
+        r12.addView(lvl1Btn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
+        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+        r2lp.leftMargin = dp(Theme.S2);
+        r12.addView(lvl2Btn, r2lp);
+        rstCard.addView(r12, topMargin(dp(Theme.S2)));
+
+        LinearLayout r34 = Ui.row(activity);
+        TextView lvl3Btn = Ui.button(activity, t, "L3 · 重载 Agent 本体", false);
+        lvl3Btn.setOnClickListener(v -> {
+            RemoteBridge.restartAgentOnly(activity);
+            host().toast("已触发 Agent 重载，QQ 与 B 站连接不受影响");
+        });
+        TextView lvl4Btn = Ui.button(activity, t, "L4 · 整容器全链路重启", false);
+        lvl4Btn.setOnClickListener(v -> PromptSheet.showConfirm(
+                activity, "确认整容器全链路重启？",
+                "将依次重启整个 proot 容器、QQ 与各平台服务（短暂中断约数秒）。",
+                "确认重启", () -> host().restartFullContainer(), "取消"));
+        r34.addView(lvl3Btn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
+        LinearLayout.LayoutParams r4lp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+        r4lp.leftMargin = dp(Theme.S2);
+        r34.addView(lvl4Btn, r4lp);
+        rstCard.addView(r34, topMargin(dp(Theme.S2)));
+
+        // 4. 网络出口与代理劫持排查卡
         LinearLayout netCard = Ui.addCard(col, activity, t, Theme.S3);
         LinearLayout netHead = Ui.row(activity);
         netHead.addView(Ui.strong(activity, "网络出口与代理防劫持", Theme.T_CARD, t.textPrimary),
@@ -102,7 +230,7 @@ final class LoginHealthScreen extends Screen {
         netBtns.addView(vpnSetBtn, vlp);
         netCard.addView(netBtns, topMargin(dp(Theme.S2)));
 
-        // 2. 系统保活自检仪卡
+        // 5. 系统保活自检仪卡
         LinearLayout keepCard = Ui.addCard(col, activity, t, Theme.S3);
         LinearLayout keepHead = Ui.row(activity);
         keepHead.addView(Ui.strong(activity, "系统保活自检仪", Theme.T_CARD, t.textPrimary),
@@ -113,126 +241,23 @@ final class LoginHealthScreen extends Screen {
         keepListBox = Ui.column(activity);
         keepCard.addView(keepListBox, topMargin(dp(Theme.S2)));
 
-        // 3. 三平台在线健康与一键恢复卡
-        LinearLayout platCard = Ui.addCard(col, activity, t, Theme.S3);
-        LinearLayout platHead = Ui.row(activity);
-        platHead.addView(Ui.strong(activity, "QQ · bilibili · 抖音 在线健康", Theme.T_CARD, t.textPrimary),
-                new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-        platCard.addView(platHead, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-        platBox = Ui.column(activity);
-        platCard.addView(platBox, topMargin(dp(Theme.S2)));
-
-        recoverAllBtn = Ui.button(activity, t, "一键恢复全部有效会话（不碰已过期/无凭据）", true);
-        recoverAllBtn.setOnClickListener(v -> recoverAllValid());
-        platCard.addView(recoverAllBtn, topMargin(dp(Theme.S3)));
-
-        // 4. 四级精细快速重启控制台
-        LinearLayout rstCard = Ui.addCard(col, activity, t, Theme.S3);
-        rstCard.addView(Ui.strong(activity, "四级精细重启与热恢复", Theme.T_CARD, t.textPrimary), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-        rstCard.addView(Ui.text(activity, "优先使用级别 1/2，避免打断其他平台与长连接。", Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
-
-        LinearLayout r12 = Ui.row(activity);
-        TextView lvl1Btn = Ui.button(activity, t, "L1 · QQ 进程内热重连", true);
-        lvl1Btn.setOnClickListener(v -> confirmProxyBeforeAction(() -> {
-            RemoteBridge.hotReconnectQq(activity);
-            host().toast("已下发 QQ 进程内毫秒级热重连（不断容器与 B 站）");
-        }));
-        TextView lvl2Btn = Ui.button(activity, t, "L2 · 仅重启 QQ", false);
-        lvl2Btn.setOnClickListener(v -> confirmProxyBeforeAction(() -> host().restartQqOnly()));
-        r12.addView(lvl1Btn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
-        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
-        r2lp.leftMargin = dp(Theme.S2);
-        r12.addView(lvl2Btn, r2lp);
-        rstCard.addView(r12, topMargin(dp(Theme.S3)));
-
-        // 4b. 关闭 QQ / 打开 QQ（两个独立动作，不是热重连也不是重启）
-        LinearLayout rSplit = Ui.row(activity);
-        TextView stopQqBtn = Ui.button(activity, t, "关闭 QQ", false);
-        stopQqBtn.setOnClickListener(v -> PromptSheet.showConfirm(
-                activity, "关闭 QQ？",
-                "只停掉 QQ（机器人）进程：容器与 Agent 继续运行，登录态原地保留。"
-                        + "关闭后不会被任何自动逻辑拉起，要恢复请点「打开 QQ」。",
-                "关闭 QQ", () -> host().stopQqOnly(), "取消"));
-        TextView startQqBtn = Ui.button(activity, t, "打开 QQ", true);
-        startQqBtn.setOnClickListener(v -> confirmProxyBeforeAction(() -> host().startQqOnly()));
-        rSplit.addView(stopQqBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
-        LinearLayout.LayoutParams rslp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
-        rslp.leftMargin = dp(Theme.S2);
-        rSplit.addView(startQqBtn, rslp);
-        rstCard.addView(rSplit, topMargin(dp(Theme.S2)));
-        rstCard.addView(Ui.text(activity,
-                "「关闭」与「打开」是两件独立的事，比热重连可靠：被踢下线后拉不到二维码时，「关闭 QQ」再「打开 QQ」就能重新出码，不必重启整个容器。"
-                        + "打开时登录态还在就直接快登；不在就停住等你手动拉码——它不会自己去拉。",
-                Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
-
-        LinearLayout r34 = Ui.row(activity);
-        TextView lvl3Btn = Ui.button(activity, t, "L3 · 重载 Agent 本体", false);
-        lvl3Btn.setOnClickListener(v -> {
-            RemoteBridge.restartAgentOnly(activity);
-            host().toast("已触发 Agent 重载，QQ 与 B 站连接不受影响");
-        });
-        TextView lvl4Btn = Ui.button(activity, t, "L4 · 整容器全链路重启", false);
-        lvl4Btn.setOnClickListener(v -> PromptSheet.showConfirm(
-                activity, "确认整容器全链路重启？",
-                "将依次重启整个 proot 容器、QQ 与各平台服务（短暂中断约数秒）。",
-                "确认重启", () -> host().restartFullContainer(), "取消"));
-        r34.addView(lvl3Btn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
-        LinearLayout.LayoutParams r4lp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
-        r4lp.leftMargin = dp(Theme.S2);
-        r34.addView(lvl4Btn, r4lp);
-        rstCard.addView(r34, topMargin(dp(Theme.S2)));
-
-        // 5. D290 静默时间线（只读健康事件镜像：只显示记录，不参与任何判据）
+        // 6. 静默时间线与诊断包（纯只读观测，与自动化开关解耦）
         LinearLayout tlCard = Ui.addCard(col, activity, t, Theme.S3);
         LinearLayout tlHead = Ui.row(activity);
-        tlHead.addView(Ui.strong(activity, "静默时间线", Theme.T_CARD, t.textPrimary),
+        tlHead.addView(Ui.strong(activity, "静默时间线与诊断包", Theme.T_CARD, t.textPrimary),
                 new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
         timelinePill = Ui.pill(activity, t, "读取中…", Ui.TONE_NEUTRAL);
         tlHead.addView(timelinePill, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
         tlCard.addView(tlHead, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
         tlCard.addView(Ui.text(activity,
-                        "按指纹分组，只列事件记录与证据标记，不猜原因：证据缺失一律写「不知道」。点任一条可展开前后 5 分钟上下文。",
+                        "按指纹分组记录事件与证据标记（关闭模式下观测照常运行）；证据缺失一律写「不知道」。点任一条展开前后 5 分钟上下文。",
                         Theme.T_CAP, t.textSecondary),
                 topMargin(dp(4)));
         timelineBox = Ui.column(activity);
         tlCard.addView(timelineBox, topMargin(dp(Theme.S2)));
-
-        // 5.0 ★ D291（2026-11-29 用户裁定）：**自愈总开关**，默认关闭。
-        //     用户原话：「代码也不用丢，但可以先把它们整体禁用一下……宁可机器人卡死也不要手动重启，
-        //     保持登录态。先测测看这几天究竟有多少由异常卡死引起的。」
-        //     关 = 探活 / 降级 / 温和唤醒 / 半死唤醒 / 自动重启或重建 / 容器就绪自动拉起 QQ 全部停摆，只记录事件。
-        //     开 = 恢复原有的自愈行为（危险层动作仍受 B2/B4 与每日配额约束）。
-        selfHealBtn = Ui.button(activity, t, "自愈机制：读取中…", true);
-        selfHealBtn.setOnClickListener(v -> toggleSelfHeal());
-        tlCard.addView(selfHealBtn, topMargin(dp(Theme.S2)));
-        selfHealNote = Ui.text(activity, "", Theme.T_CAP, t.textSecondary);
-        tlCard.addView(selfHealNote, topMargin(dp(4)));
-
-        // 5.1 D290 P4：静默阈值可调。写的是独立配置文件（容器每 3s 整份覆写 bot.json，写那里会被秒清），
-        //     每次变更都由 Android 侧落一条 CONFIG_CHANGED 事件（旧值→新值），否则历史数据不可比。
-        LinearLayout thrRow = Ui.row(activity);
-        TextView thr30 = Ui.button(activity, t, "30 分钟", false);
-        thr30.setOnClickListener(v -> applySilenceThreshold(30));
-        TextView thr60 = Ui.button(activity, t, "60 分钟", true);
-        thr60.setOnClickListener(v -> applySilenceThreshold(60));
-        TextView thr120 = Ui.button(activity, t, "120 分钟", false);
-        thr120.setOnClickListener(v -> applySilenceThreshold(120));
-        thrRow.addView(thr30, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
-        LinearLayout.LayoutParams thrLp2 = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
-        thrLp2.leftMargin = dp(Theme.S2);
-        thrRow.addView(thr60, thrLp2);
-        LinearLayout.LayoutParams thrLp3 = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
-        thrLp3.leftMargin = dp(Theme.S2);
-        thrRow.addView(thr120, thrLp3);
-        tlCard.addView(thrRow, topMargin(dp(Theme.S2)));
         thrNote = Ui.text(activity, "", Theme.T_CAP, t.textSecondary);
-        tlCard.addView(thrNote, topMargin(dp(4)));
-        // 总开关联动清单：这几个是"给自愈用的参数"，总开关关掉时它们没有作用对象，一并置灰。
-        healDependent.add(thr30);
-        healDependent.add(thr60);
-        healDependent.add(thr120);
+        tlCard.addView(thrNote, topMargin(dp(Theme.S2)));
 
-        // 5.2 D290 P3：一键导出诊断包（切后台线程执行重 IO + 6 项自检，杜绝阻塞 UI 主线程）
         TextView exportBtn = Ui.button(activity, t, "导出诊断包", false);
         exportBtn.setOnClickListener(v -> {
             exportBtn.setEnabled(false);
@@ -255,6 +280,7 @@ final class LoginHealthScreen extends Screen {
         tlCard.addView(exportBtn, topMargin(dp(Theme.S2)));
 
         lastSig = "";
+        lastProfileSig = "";
         refresh();
     }
 
@@ -265,7 +291,23 @@ final class LoginHealthScreen extends Screen {
         RemoteControlManager rm = RemoteBridge.mgr();
         RemoteControlManager.RemoteSnapshot snap = (remote && rm != null) ? rm.activeSnapshot() : null;
 
-        // 1. 更新网络与保活
+        // 0. 更新全局三档模式与精准调配卡（支持本机与远程同步）
+        KeepAliveProfile prof = readCurrentProfile(remote, snap);
+        int dailyUsed = (remote && snap != null)
+                ? snap.dailyRestartsUsed
+                : ContainerService.readDailyRestartCount(activity.getFilesDir());
+        String pSig = prof.mode + "|" + prof.isCustomizedFromLimited()
+                + "|" + prof.autoStartOnBoot + "|" + prof.watchdogEnabled + "|" + prof.watchdogFusePerDay
+                + "|" + prof.networkRecoveryWake + "|" + prof.probeMode + "|" + prof.probeIntervalSec
+                + "|" + prof.msfDownHoldSec + "|" + prof.inboundSilenceSec + "|" + prof.heartbeatFreezeSec
+                + "|" + prof.silenceThresholdMin + "|" + prof.maxGentleAttempts + "|" + prof.notifyAroundClock
+                + "|" + dailyUsed + "|" + tuningExpanded + "|" + remote;
+        if (!pSig.equals(lastProfileSig)) {
+            lastProfileSig = pSig;
+            renderModeCard(prof, dailyUsed);
+        }
+
+        // 1. 更新网络与保活自检
         if (remote && snap != null) {
             int nLevel = snap.netRiskLevel;
             String nBadge = snap.netRiskBadge.isEmpty() ? "远端检测中" : snap.netRiskBadge;
@@ -300,12 +342,13 @@ final class LoginHealthScreen extends Screen {
             renderKeepAliveItems(ks);
         }
 
-        // 2. 更新三平台状态列表（按内容签名防高频重绘闪烁）
+        // 2. 更新三平台状态列表与静默时间线
         StringBuilder sig = new StringBuilder();
         QqAuthState qq = host().qqAuthState();
         boolean contRun = host().containerRunning();
         sig.append(contRun).append('|').append(qq.phase).append('|').append(qq.uin).append('|').append(qq.offlineReason)
-                .append("|stale:").append(qq.snapshotStale).append(':').append(qq.snapshotAgeMs / 30000L);
+                .append("|stale:").append(qq.snapshotStale).append(':').append(qq.snapshotAgeMs / 30000L)
+                .append("|sil:").append(prof.silenceThresholdMin);
         for (BotRegistry.Bot b : BotRegistry.list()) {
             for (BotRegistry.Binding row : b.bindings) {
                 if (row.hostedBili()) {
@@ -316,8 +359,6 @@ final class LoginHealthScreen extends Screen {
             DouyinSettings.SessionSummary dy = RemoteBridge.douyinSummary(activity, b.id);
             sig.append("|dy:").append(b.id).append(':').append(dy.saved).append(':').append(dy.state).append(':').append(dy.lastCheckAt);
         }
-        // 3. D290 静默时间线：只读镜像（bot.json 的 health 段 + events-*.jsonl 的增量尾部）。
-        //    READ 是增量且单次有上限的：不重复整文件解析，也不在主线程上做长 IO。
         ContainerService.HealthMirror health = readHealthMirrorQuiet();
         sig.append("|h:").append(health.auth.silenceVerdict)
                 .append(':').append(health.auth.onlineMs)
@@ -336,74 +377,286 @@ final class LoginHealthScreen extends Screen {
             renderPlatforms(contRun, qq);
             renderTimeline(health);
             if (thrNote != null) {
-                long ms = 60L * 60_000L;
-                try {
-                    ms = com.whaleonebot.ContainerService.readHealthConfigSilenceMs(
-                            activity.getFilesDir(), ms);
-                } catch (Throwable ignored) { }
-                thrNote.setText("当前静默阈值：" + (ms / 60_000L)
-                        + " 分钟 · 变更会留痕（旧值→新值），历史数据可比性自变更点起断裂");
+                long ms = remote
+                        ? prof.silenceThresholdMs()
+                        : com.whaleonebot.ContainerService.readHealthConfigSilenceMs(activity.getFilesDir(), prof.silenceThresholdMs());
+                thrNote.setText("当前静默观测窗口：" + (ms / 60_000L)
+                        + " 分钟 · 每次调整均自动写 CONFIG_CHANGED 留痕，可在顶部「详细精准调配」中修改。");
             }
-            // 总开关状态随刷新同步（它决定其它开关是否可用）
-            boolean healOn = false;
-            try { healOn = com.whaleonebot.ContainerService.readHealthConfigSelfHeal(activity.getFilesDir(), false); } catch (Throwable ignored) { }
-            syncSelfHealUi(healOn);
         }
     }
 
-    /** 读健康镜像；任何异常都降级成 note，绝不让 UI 崩。 */
-    /** P4：写静默阈值 + 留痕（旧值→新值写进 android-events-*.jsonl）。 */
-    private void applySilenceThreshold(int minutes) {        final long ms = minutes * 60_000L;
-        boolean ok = false;
+    private KeepAliveProfile readCurrentProfile(boolean remote, RemoteControlManager.RemoteSnapshot snap) {
+        if (remote && snap != null && snap.keepAliveConfigJson != null && !snap.keepAliveConfigJson.isEmpty()) {
+            return KeepAliveProfile.fromJson(snap.keepAliveConfigJson);
+        }
         try {
-            ok = com.whaleonebot.ContainerService.writeHealthConfig(activity.getFilesDir(), ms);
-        } catch (Throwable ignored) { }
-        host().toast(ok
-                ? ("静默阈值已设为 " + minutes + " 分钟（已留痕，容器 60s 内生效）")
-                : "写入阈值失败：存储不可写，本次未改动");
+            return ContainerService.readKeepAliveProfile(activity.getFilesDir());
+        } catch (Throwable ignored) {
+            return KeepAliveProfile.limitedDefaults();
+        }
+    }
+
+    private void saveProfile(final KeepAliveProfile next, final String summary, final String okToast) {
+        if (RemoteBridge.isRemote()) {
+            final RemoteControlManager rm = RemoteBridge.mgr();
+            if (rm == null) { host().toast("当前未连接远端设备"); return; }
+            new Thread(() -> {
+                try {
+                    JSONObject req = new JSONObject()
+                            .put("configJson", next.toMergedJson(""))
+                            .put("summary", summary == null ? "" : summary);
+                    rm.callActiveRpc("health.setConfig", req, 10000);
+                    rm.triggerSnapshotRefresh();
+                    activity.runOnUiThread(() -> {
+                        lastProfileSig = "";
+                        host().toast(okToast);
+                        refresh();
+                    });
+                } catch (Throwable err) {
+                    activity.runOnUiThread(() -> host().toast("远端保存保活配置失败：" + err.getMessage()));
+                }
+            }, "remote-health-cfg").start();
+            return;
+        }
+        boolean ok = ContainerService.saveKeepAliveProfile(activity, activity.getFilesDir(), next, summary);
+        lastProfileSig = "";
+        host().toast(ok ? okToast : "写入失败：存储不可写，本次未改动");
         refresh();
     }
 
-    /**
-     * ★ D291 自愈总开关：翻转并落盘（保留阈值），同时把联动控件一起同步。
-     * 留痕由 {@link ContainerService#setSelfHealEnabled} 写成 CONFIG_CHANGED（旧值→新值）。
-     */
-    private void toggleSelfHeal() {
-        final java.io.File files = activity.getFilesDir();
-        boolean cur = false;
-        try { cur = com.whaleonebot.ContainerService.readHealthConfigSelfHeal(files, false); } catch (Throwable ignored) { }
-        final boolean next = !cur;
-        boolean ok = false;
-        try { ok = com.whaleonebot.ContainerService.setSelfHealEnabled(files, next); } catch (Throwable ignored) { }
-        host().toast(ok
-                ? (next ? "自愈机制已开启：探活/唤醒/自动重启恢复工作"
-                        : "自愈机制已关闭：只记录，不自动探活/唤醒/重启；要上线请手动点「打开 QQ」")
-                : "写入失败：存储不可写，本次未改动");
-        syncSelfHealUi(ok ? next : cur);
-        refresh();
+    private void applyGlobalMode(String targetMode) {
+        if (KeepAliveProfile.MODE_FULL.equals(targetMode)) {
+            host().toast("「全面」模式暂未开放");
+            return;
+        }
+        RemoteControlManager rm = RemoteBridge.mgr();
+        KeepAliveProfile cur = readCurrentProfile(RemoteBridge.isRemote(), rm != null ? rm.activeSnapshot() : null);
+        if (targetMode.equals(cur.mode)) return;
+        KeepAliveProfile next = cur.withMode(targetMode);
+        String msg = KeepAliveProfile.MODE_OFF.equals(targetMode)
+                ? "已切换为「关闭」模式：所有自动化保活与重拉已停用，全面交由人工（观测记录照常）"
+                : "已切换为「有限」模式：支持复用快登态拉起 QQ，仅在严格硬假死时动用克制三阶恢复";
+        saveProfile(next, "全局模式切换：" + cur.modeDisplayTitle() + " -> " + next.modeDisplayTitle(), msg);
     }
 
-    /** 总开关与其联动控件的显示同步（关掉时其它相关开关一并置灰，避免"看起来还能用"）。 */
-    private void syncSelfHealUi(boolean on) {
-        if (selfHealBtn != null) {
-            selfHealBtn.setText(on
-                    ? "自愈机制：已开启（会自动探活 / 唤醒 / 需要时重启）"
-                    : "自愈机制：已关闭（只记录，不自动动）· 点此开启");
+    private void resetToLimitedDefaults() {
+        KeepAliveProfile next = KeepAliveProfile.limitedDefaults();
+        saveProfile(next, "一键恢复「有限」模式默认参数", "已恢复「有限」模式全部默认参数（已留痕）");
+    }
+
+    /** 写静默观测结算阈值 + 留痕（同时兼容 C8d 验收入口）。 */
+    private void applySilenceThreshold(int minutes) {
+        RemoteControlManager rm = RemoteBridge.mgr();
+        KeepAliveProfile cur = readCurrentProfile(RemoteBridge.isRemote(), rm != null ? rm.activeSnapshot() : null);
+        KeepAliveProfile next = cur.withSilenceThresholdMin(minutes);
+        saveProfile(next,
+                "静默观测窗口 " + cur.silenceThresholdMin + " 分钟 -> " + minutes + " 分钟（变更已留痕）",
+                "静默观测窗口已设为 " + minutes + " 分钟（已留痕，60s 内生效）");
+    }
+
+    private void syncTuningVisibility() {
+        if (tuningBox != null) tuningBox.setVisibility(tuningExpanded ? View.VISIBLE : View.GONE);
+        if (tuningToggleBtn != null) tuningToggleBtn.setText(tuningExpanded ? "收起详细精准调配 ▴" : "详细精准调配 ▾");
+    }
+
+    private void renderModeCard(final KeepAliveProfile prof, int dailyUsed) {
+        if (modePill != null) {
+            modePill.setText(prof.modeDisplayTitle());
+            applyPillTone(modePill, prof.isOff());
         }
-        if (selfHealNote != null) {
-            selfHealNote.setText(on
-                    ? "开启后：探活按「被动优先」执行；判死需三重证据同时成立；自动快登每天最多 1 次；被踢只通知不重连。"
-                    : "关闭期间：探活 / 降级 / 温和唤醒 / 半死唤醒 / 自动重启 / 容器就绪自动拉起 QQ 全部停摆，只写事件留证。"
-                      + "机器人卡死也不会自动重启——这正是「保持登录态」的代价：要恢复请手动点「打开 QQ」。");
+        styleModeButton(modeOffBtn, prof.isOff(), false);
+        styleModeButton(modeLimitedBtn, prof.isLimited(), false);
+        styleModeButton(modeFullBtn, false, true);
+
+        if (modeDescText != null) {
+            if (prof.isOff()) {
+                modeDescText.setText("当前为【关闭模式】：已停用自动拉起 QQ、系统闹钟拉活、自动唤醒与一切自动重启，全面交由人工处理；静默时间线与本地观测照常留痕。");
+            } else {
+                modeDescText.setText("当前为【有限模式】：启动/更新后自动复用快速登录态（失败即停人工态、绝不刷码）；常态零主动发包探活（零风控）；仅确认严格硬假死（心跳停更≥"
+                        + (prof.heartbeatFreezeSec / 60) + "m 或 断链+零入站≥" + (prof.msfDownHoldSec / 60)
+                        + "m）才先温和唤醒，仍冻结才最多 1 次/24h 复用快登重拉，失败立即转人工告警。");
+            }
         }
-        for (TextView v : healDependent) {
-            if (v == null) continue;
-            Ui.enabled(v, on);
-            v.setAlpha(on ? 1f : 0.45f);
+        if (modeQuotaText != null) {
+            modeQuotaText.setText("今日 24h 自动快登重拉配额：" + dailyUsed + " / " + prof.reloginMaxPerDay
+                    + " 次 · 闹钟熔断上限：" + prof.watchdogFusePerDay + " 次/日 · 本地 3s 文件心跳零风控");
         }
-        if (thrNote != null && !on) {
-            thrNote.setText("静默阈值（已随总开关停用；开关打开后恢复生效）。");
+        if (resetLimitedBtn != null) {
+            boolean showReset = prof.isLimited() && prof.isCustomizedFromLimited();
+            Ui.enabled(resetLimitedBtn, showReset);
+            resetLimitedBtn.setAlpha(showReset ? 1f : 0.45f);
         }
+        syncTuningVisibility();
+        if (tuningExpanded && tuningBox != null) {
+            renderTuningPanel(prof);
+        }
+    }
+
+    private void styleModeButton(TextView btn, boolean selected, boolean locked) {
+        if (btn == null) return;
+        if (locked) {
+            btn.setBackground(Drawables.round(t.ghostFill, t.cardStroke, dp(1), dp(Theme.R_BTN)));
+            btn.setTextColor(t.textSecondary);
+            btn.setAlpha(0.45f);
+            return;
+        }
+        btn.setAlpha(1f);
+        if (selected) {
+            btn.setBackground(Drawables.round(t.accent, t.accent, dp(1), dp(Theme.R_BTN)));
+            btn.setTextColor(t.onAccent);
+        } else {
+            btn.setBackground(Drawables.round(t.ghostFill, t.ghostStroke, dp(1), dp(Theme.R_BTN)));
+            btn.setTextColor(t.ghostText);
+        }
+    }
+
+    private void renderTuningPanel(final KeepAliveProfile prof) {
+        tuningBox.removeAllViews();
+        final boolean autoEditable = !prof.isOff();
+        tuningBox.addView(Ui.divider(activity, t), topMargin(dp(4)));
+        if (!autoEditable) {
+            tuningBox.addView(Ui.text(activity,
+                    "当前处于「关闭」模式：所有自动化保活项均已停用并锁定；仅「静默观测窗口」支持单独调整。切回「有限」模式即可精细调配。",
+                    Theme.T_CAP, t.textSecondary), topMargin(dp(Theme.S2)));
+        }
+
+        // 分组 1：启动与系统拉活
+        addTuningSectionHeader("一、启动与系统拉活");
+        addBoolTuningRow(
+                "启动/更新后复用快登",
+                "App 启动或装包更新后自动拉起 QQ 复用快速登录态；快登失败立刻停人工态，绝不自动刷码。",
+                prof.autoStartOnBoot, autoEditable,
+                v -> saveProfile(prof.withAutoStartOnBoot(v),
+                        "启动/更新后复用快登 -> " + (v ? "开启" : "关闭"),
+                        "启动/更新后复用快登已" + (v ? "开启" : "关闭")));
+        addBoolTuningRow(
+                "系统闹钟保活拉起",
+                "被 MIUI/HyperOS 杀后台后由系统闹钟拉起 App、容器与 Agent，快登有效且非人工关闭时顺带拉 QQ。",
+                prof.watchdogEnabled, autoEditable,
+                v -> saveProfile(prof.withWatchdogEnabled(v),
+                        "系统闹钟保活拉起 -> " + (v ? "开启" : "关闭"),
+                        "系统闹钟保活拉起已" + (v ? "开启" : "关闭")));
+        addChoiceTuningRow(
+                "每日闹钟拉活熔断上限",
+                "单日被系统杀后台拉活超过此次数即熔断停手并告警，防高频重登泵。",
+                new String[]{"3 次", "5 次(默认)", "10 次"},
+                new int[]{3, 5, 10}, prof.watchdogFusePerDay, autoEditable,
+                v -> saveProfile(prof.withWatchdogFusePerDay(v),
+                        "每日闹钟熔断上限 -> " + v + " 次",
+                        "每日闹钟熔断上限已设为 " + v + " 次"));
+        addBoolTuningRow(
+                "网络切换自动轻同步",
+                "Wi-Fi/流量切换时自动发不掐网的轻同步；有限模式默认关闭。",
+                prof.networkRecoveryWake, autoEditable,
+                v -> saveProfile(prof.withNetworkRecoveryWake(v),
+                        "网络切换自动轻同步 -> " + (v ? "开启" : "关闭"),
+                        "网络切换自动轻同步已" + (v ? "开启" : "关闭")));
+
+        // 分组 2：严格硬假死与观测门槛
+        addTuningSectionHeader("二、严格硬假死与观测门槛");
+        addChoiceTuningRow(
+                "本地心跳硬冻结门槛（零风控）",
+                "进程存活但本机 bot.json 停更超过此时长判定为硬假死（纯本地文件检查，零网络发包）。",
+                new String[]{"2 分钟", "3 分钟(默认)", "5 分钟"},
+                new int[]{120, 180, 300}, prof.heartbeatFreezeSec, autoEditable,
+                v -> saveProfile(prof.withHeartbeatFreezeSec(v),
+                        "本地心跳硬冻结门槛 -> " + (v / 60) + " 分钟",
+                        "本地心跳硬冻结门槛已设为 " + (v / 60) + " 分钟"));
+        addChoiceTuningRow(
+                "MSF 断链持续门槛",
+                "内核明确报长连接断开需持续超过此时长，才计入硬假死证据 ①。",
+                new String[]{"2 分钟", "3 分钟(默认)", "5 分钟"},
+                new int[]{120, 180, 300}, prof.msfDownHoldSec, autoEditable,
+                v -> saveProfile(prof.withMsfDownHoldSec(v),
+                        "MSF 断链持续门槛 -> " + (v / 60) + " 分钟",
+                        "MSF 断链持续门槛已设为 " + (v / 60) + " 分钟"));
+        addChoiceTuningRow(
+                "入站静默证据门槛",
+                "判硬假死时要求同时至少这么久没有任何入站消息（证据 ②）。",
+                new String[]{"2 分钟", "3 分钟(默认)", "5 分钟"},
+                new int[]{120, 180, 300}, prof.inboundSilenceSec, autoEditable,
+                v -> saveProfile(prof.withInboundSilenceSec(v),
+                        "入站静默证据门槛 -> " + (v / 60) + " 分钟",
+                        "入站静默证据门槛已设为 " + (v / 60) + " 分钟"));
+        addChoiceTuningRow(
+                "静默观测结算窗口（只记录不杀进程）",
+                "累计在线达此时长结算一次静默象限，变更自动留痕。",
+                new String[]{"30 分钟", "60 分钟(默认)", "120 分钟"},
+                new int[]{30, 60, 120}, prof.silenceThresholdMin, true,
+                this::applySilenceThreshold);
+
+        // 分组 3：恢复配额与提醒
+        addTuningSectionHeader("三、恢复配额与提醒");
+        addChoiceTuningRow(
+                "确认硬假死后温和唤醒次数",
+                "仅切前台 + 轻同步，绝不掐断网络；用完无效才进入 24h 快登重拉判断。",
+                new String[]{"1 次(默认)", "2 次", "3 次"},
+                new int[]{1, 2, 3}, prof.maxGentleAttempts, autoEditable,
+                v -> saveProfile(prof.withMaxGentleAttempts(v),
+                        "硬假死温和唤醒次数 -> " + v + " 次",
+                        "硬假死温和唤醒次数已设为 " + v + " 次"));
+        addBoolTuningRow(
+                "主动发包探活（不推荐）",
+                "默认关闭（被动·零发包零风控）；开启后每 5 分钟向腾讯发一次轻量探活包。",
+                "interval".equals(prof.probeMode), autoEditable,
+                v -> saveProfile(prof.withProbeMode(v ? "interval" : "passive"),
+                        "主动发包探活 -> " + (v ? "定时(5m)" : "被动(零发包)"),
+                        v ? "已开启低频定时探活（不推荐常开）" : "已恢复被动零发包模式（零风控）"));
+        addBoolTuningRow(
+                "全天高优先级离线提醒",
+                "在快登失效、被踢或 24h 恢复配额用尽转人工时，全天推送高优系统通知。",
+                prof.notifyAroundClock, autoEditable,
+                v -> saveProfile(prof.withNotifyAroundClock(v),
+                        "全天高优先级离线提醒 -> " + (v ? "开启" : "关闭"),
+                        "全天高优先级离线提醒已" + (v ? "开启" : "关闭")));
+
+        tuningBox.addView(Ui.text(activity,
+                "安全硬红线（不可调松）：24 小时内自动快登重拉硬上限 = 1 次；绝不自动刷二维码；绝不对在线会话强掐网。",
+                Theme.T_CAP, t.textSecondary), topMargin(dp(Theme.S2)));
+    }
+
+    private void addTuningSectionHeader(String title) {
+        tuningBox.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary), topMargin(dp(Theme.S3)));
+    }
+
+    private interface BoolConsumer { void accept(boolean v); }
+    private interface IntConsumer { void accept(int v); }
+
+    private void addBoolTuningRow(String title, String hint, final boolean current, boolean enabled, final BoolConsumer onToggle) {
+        LinearLayout row = Ui.row(activity);
+        row.setPadding(0, dp(6), 0, dp(6));
+        LinearLayout left = Ui.column(activity);
+        left.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        left.addView(Ui.text(activity, hint, Theme.T_CAP, t.textSecondary), topMargin(dp(2)));
+        row.addView(left, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+
+        TextView toggle = Ui.button(activity, t, current ? "已开启" : "已关闭", current && enabled);
+        Ui.enabled(toggle, enabled);
+        toggle.setAlpha(enabled ? 1f : 0.45f);
+        toggle.setOnClickListener(v -> onToggle.accept(!current));
+        LinearLayout.LayoutParams lp = Ui.llp(WRAP_CONTENT, dp(Theme.TOUCH));
+        lp.leftMargin = dp(Theme.S2);
+        row.addView(toggle, lp);
+        tuningBox.addView(row, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+    }
+
+    private void addChoiceTuningRow(String title, String hint, String[] labels, final int[] values, int currentVal, boolean enabled, final IntConsumer onPick) {
+        tuningBox.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary), topMargin(dp(Theme.S2)));
+        tuningBox.addView(Ui.text(activity, hint, Theme.T_CAP, t.textSecondary), topMargin(dp(2)));
+        LinearLayout row = Ui.row(activity);
+        for (int i = 0; i < labels.length; i++) {
+            final int val = values[i];
+            boolean sel = (val == currentVal);
+            TextView btn = Ui.button(activity, t, labels[i], sel && enabled);
+            Ui.enabled(btn, enabled);
+            btn.setAlpha(enabled ? 1f : 0.45f);
+            btn.setOnClickListener(v -> { if (val != currentVal) onPick.accept(val); });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+            if (i > 0) lp.leftMargin = dp(Theme.S2);
+            row.addView(btn, lp);
+        }
+        tuningBox.addView(row, topMargin(dp(4)));
     }
 
     private ContainerService.HealthMirror readHealthMirrorQuiet() {

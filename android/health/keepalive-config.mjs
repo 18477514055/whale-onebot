@@ -1,79 +1,84 @@
 /**
- * [layer: environment] 保活参数契约：**合理默认值 + 用户可调 + 上下限防呆**。
+ * [layer: environment] 保活参数契约 v2：三档全局模式（关闭 / 有限[默认] / 全面[锁定]）+ 详细精准调配 + 上下限防呆。
  *
- * 依据（不是自创）：
- *  - `decisions/D289`：目标函数（延长每次在线、接受个位数扫码、7×24 不是目标）与
- *    动作三级判据（安全层 / 机会层 / 危险层，按「是否产生新的登录或鉴权事件」分）。
- *  - `decisions/D290` §4：半死判据 = **出站**静默 60 分钟（默认，可调）；`bot.json` mtime > 30s
- *    单独记 `local_freeze`，不与半死合并。§7：阈值可调 + 每次变更写 `CONFIG_CHANGED` 留痕。
- *  - 2026-11-29 十五题裁定（A1 被动优先 / A2 三重证据 / A3 入站静默 60min / B1 快登 1 次/24h /
- *    B3 半死三档 / B4 不自动重启 QQ / C2 Watchdog >5 次熔断 / C3 24h 通知）。
+ * 依据（2026-12-01 用户两轮 8 题对齐拍板）：
+ *  - 全局三档模式：`off`（全面交人工）/ `limited`（默认：复用快登态 + 严格硬假死才动用克制三阶恢复）/ `full`（暂锁定不可选）；
+ *  - 零风控原则：常态绝不向腾讯发主动 SSO 探活包（`probe.mode='passive'`）；本地 3s 文件心跳零网络包、零风控；
+ *  - 严格硬假死判据：① 进程存活但本地文件心跳停更 ≥3 分钟；② 内核明确报 MSF 断链 + 入站静默持续 ≥3 分钟；
+ *  - 克制三阶恢复：先 1 次纯安全温和唤醒（仅切前台 + startMsgSync，绝不掐网）→ 真硬冻结/进程退出才最多 1 次/24h 复用快登重拉 → 失败立刻停手弹高优告警转人工；
+ *  - 老配置迁移：旧版 v1（缺少 keepaliveMode）升级后自动迁入 `limited`，保留原 `silenceThresholdMs`。
  *
- * 设计约束（用户 2026-11-29 追加要求）：
- *  「有必要让人进行自己调整，同时给一个合理的默认值……只不过用户有权决定他们自己的设置。」
- *  ⇒ 每个键都必须：有默认值、可被用户覆盖、越界被夹到安全区间、且夹取本身要能被看见。
- *
- * 本文件是纯函数模块（不碰文件系统、不碰 proot），便于单测；读写由调用方负责。
+ * 纯函数模块（不碰文件系统、不碰 proot），便于单测；读写由调用方负责。
  */
 
-/** 键的默认值。全部来自上面的依据，不是拍脑袋。 */
+export const MODES = Object.freeze({
+  OFF: 'off',
+  LIMITED: 'limited',
+  FULL: 'full',
+});
+
+/** 全面模式当前因策略待打磨，对用户彻底锁定不可启用。 */
+export const FULL_MODE_LOCKED = true;
+export const DEFAULT_MODE = MODES.LIMITED;
+
+/** 「有限」模式的默认参数（v2 严格标准）。 */
 export const DEFAULTS = Object.freeze({
   probe: {
-    // A1：常态**不主动探**。只有两种触发条件成立时才探（见 triggeredProbeIntervalMs）。
+    // 默认被动：常态零主动发包探活（杜绝 90s 陌生人查询风控）
     mode: 'passive',
-    // 仅在 mode='interval' 时使用；用户若要回到"定时轻探"，下限被夹到 60s。
+    // 仅显式切到 interval 模式时生效，下限硬夹 60s
     intervalMs: 300_000,
-    // msfStatus ≠ 1 时的探测节奏（偏低频，给 NTQQ 自己的重连让路）。
+    // 保留字段兼容旧配置；有限模式下 MSF 断链走零发包本地计时，不主动发 SSO 包
     msfDownIntervalMs: 60_000,
   },
   judge: {
-    // A2 第 ① 条：MSF 明确断链需持续这么久才算数。
-    msfDownHoldMs: 60_000,
-    // A2 第 ② 条：入站静默至少这么久。
-    inboundSilenceMs: 120_000,
-    // A3：**只记疑似**（不断言）用的长阈值，60 分钟。
+    // 严格硬假死证据 ①：MSF 明确断链持续 ≥3 分钟
+    msfDownHoldMs: 180_000,
+    // 严格硬假死证据 ②：入站静默持续 ≥3 分钟
+    inboundSilenceMs: 180_000,
+    // 入站疑似停滞长观测窗口：60 分钟（只记疑似，不触发恢复）
     inboundSuspectMs: 3_600_000,
-    // A2：三重证据必须同时成立；此项**不可调低**（防把判据调松）。
+    // 三重证据（MSF 断链持续 + 入站静默持续 + 快登可用）不可调低
     requireEvidence: 3,
   },
   relogin: {
-    // B1：机会层——每 24 小时最多 1 次；上限被硬夹为 1，不可调大。
+    // 机会层硬上限：24 小时内最多 1 次复用快登重拉，不可调大
     maxPerDay: 1,
-    // 两次机会快登之间的最小间隔。
+    // 两次自动快登重拉的最小冷却间隔
     cooldownMs: 86_400_000,
   },
   halfDead: {
-    // D290 §4：出站静默 60 分钟 ⇒ 半死（可调，下限 10 分钟）。
+    // 静默时间线观测结算窗口：默认 60 分钟
     outboundSilenceMs: 3_600_000,
-    // D290 §4：bot.json 停更 ⇒ 本地假死（可调，下限 15s）。
-    heartbeatFreezeMs: 30_000,
-    // B3：温和唤醒最多试几次，超过只告警（不升级成重启 QQ）。
-    maxGentleAttempts: 3,
+    // 严格本地硬冻结门槛：进程存活但 bot.json 停更 ≥3 分钟（零网络包、零风控）
+    heartbeatFreezeMs: 180_000,
+    // 确认真假死时先执行的纯安全温和唤醒次数上限（有限默认 1 次，绝不掐网）
+    maxGentleAttempts: 1,
   },
   system: {
-    // ★ 2026-11-29 用户裁定（D291）：**自愈总开关，默认关闭**。
-    //   原话：「代码也不用丢，但可以先把它们整体禁用一下……宁可机器人卡死也不要手动重启，保持登录态。
-    //   先测测看这几天究竟有多少由异常卡死引起的。」
-    //   关着的时候：探活 / 降级 / 温和唤醒 / 半死唤醒 / 自动重启或重建 / 容器就绪自动拉起 QQ **全部停摆**，
-    //   只写事件留证据；要恢复由人在界面上点「打开 QQ」。这是"观测期"，不是放弃自愈。
-    selfHealEnabled: false,
-    // C2：当日被闹钟拉活超过这个次数就熔断并强告警。
+    // 三档全局模式：off / limited（默认）/ full（锁定不可切）
+    keepaliveMode: DEFAULT_MODE,
+    // 兼容派生键：off => false；limited => true
+    selfHealEnabled: true,
+    // 容器/更新启动后自动拉起 QQ 复用快速登录态（失败即停人工态，绝不自动刷码）
+    autoStartOnBoot: true,
+    // 系统闹钟拉活（被杀后拉起 App/容器/Agent，若快登有效且非人工关闭则顺带拉 QQ）
+    watchdogEnabled: true,
+    // 每日闹钟拉活熔断次数上限
     watchdogFusePerDay: 5,
-    // C3：24 小时都允许弹通知（用户明确选择）。
+    // 网络切换自动轻同步（有限默认关闭，可在精准调配单开，绝不掐网）
+    networkRecoveryWake: false,
+    // 24 小时高优先级离线/假死提醒
     notifyAroundClock: true,
   },
 });
 
-/**
- * 每个键的安全区间。`fixed` 表示**不允许用户改**（防把判据调松 / 把危险动作放开）。
- * 单位：毫秒 / 次 / 布尔。
- */
 export const LIMITS = Object.freeze({
   'probe.mode': { type: 'enum', values: ['passive', 'interval'] },
   'probe.intervalMs': { type: 'number', min: 60_000, max: 3_600_000 },
   'probe.msfDownIntervalMs': { type: 'number', min: 15_000, max: 600_000 },
 
-  'judge.msfDownHoldMs': { type: 'number', min: 30_000, max: 600_000 },
+  'judge.msfDownHoldMs': { type: 'number', min: 60_000, max: 600_000 },
   'judge.inboundSilenceMs': { type: 'number', min: 60_000, max: 3_600_000 },
   'judge.inboundSuspectMs': { type: 'number', min: 600_000, max: 21_600_000 },
   'judge.requireEvidence': { type: 'number', fixed: 3 },
@@ -82,32 +87,70 @@ export const LIMITS = Object.freeze({
   'relogin.cooldownMs': { type: 'number', min: 3_600_000, max: 604_800_000 },
 
   'halfDead.outboundSilenceMs': { type: 'number', min: 600_000, max: 21_600_000 },
-  'halfDead.heartbeatFreezeMs': { type: 'number', min: 15_000, max: 600_000 },
+  'halfDead.heartbeatFreezeMs': { type: 'number', min: 30_000, max: 600_000 },
   'halfDead.maxGentleAttempts': { type: 'number', min: 1, max: 5 },
 
+  'system.keepaliveMode': { type: 'mode' },
   'system.selfHealEnabled': { type: 'boolean' },
+  'system.autoStartOnBoot': { type: 'boolean' },
+  'system.watchdogEnabled': { type: 'boolean' },
   'system.watchdogFusePerDay': { type: 'number', min: 1, max: 20 },
+  'system.networkRecoveryWake': { type: 'boolean' },
   'system.notifyAroundClock': { type: 'boolean' },
 });
 
-/** 给人看的元数据：UI 可以直接按它渲染，不必各自写死一套。 */
+/** 给人看的元数据：供 UI 精准调配与审计展示。 */
 export const DESCRIPTORS = Object.freeze([
-  // ★ 总开关排第一：它是**唯一**一个"一键停掉全部自动动作"的开关（2026-11-29 用户裁定，默认关）。
-  { key: 'system.selfHealEnabled', label: '自愈总开关', hint: '关=探活/降级/唤醒/自动重启/自动拉起 QQ 全部停摆，只记录事件；要恢复请手动点「打开 QQ」', unit: '', def: false },
-  { key: 'probe.mode', label: '探活模式', hint: '被动优先=常态不探；定时=按下面的间隔主动探', unit: '', def: 'passive' },
-  { key: 'probe.intervalMs', label: '定时探活间隔', hint: '仅「定时」模式生效；越密越容易被判定为非人客户端', unit: '秒', def: 300 },
-  { key: 'probe.msfDownIntervalMs', label: 'MSF 断链时探测间隔', hint: '长连接已断时多久看一次', unit: '秒', def: 60 },
-  { key: 'judge.msfDownHoldMs', label: '断链持续多久算数', hint: 'MSF 报断开需持续这么久才计入判死证据', unit: '秒', def: 60 },
-  { key: 'judge.inboundSilenceMs', label: '入站静默证据门槛', hint: '判死时要求"至少这么久没收到任何入站"', unit: '秒', def: 120 },
-  { key: 'judge.inboundSuspectMs', label: '入站疑似停滞阈值', hint: '超过这么久没有入站只记"疑似"，不断言', unit: '分钟', def: 60 },
-  { key: 'relogin.maxPerDay', label: '每日自动快登次数', hint: '机会层；上限固定为 1，不可调大', unit: '次', def: 1 },
-  { key: 'relogin.cooldownMs', label: '两次自动快登最小间隔', hint: '失败后当天不再尝试', unit: '分钟', def: 1440 },
-  { key: 'halfDead.outboundSilenceMs', label: '出站静默判半死', hint: '在线态下连续这么久没说过一句话 ⇒ 半死', unit: '分钟', def: 60 },
-  { key: 'halfDead.heartbeatFreezeMs', label: '本地假死判定', hint: '心跳文件超过这么久没更新 ⇒ 本地假死（只重启 node）', unit: '秒', def: 30 },
-  { key: 'halfDead.maxGentleAttempts', label: '温和唤醒次数上限', hint: '超过只告警，不升级成重启 QQ', unit: '次', def: 3 },
-  { key: 'system.watchdogFusePerDay', label: '每日拉活熔断', hint: '当天被闹钟拉活超过此次数就停手并强告警', unit: '次', def: 5 },
-  { key: 'system.notifyAroundClock', label: '全天通知', hint: '关掉则只在 08:00–24:00 弹通知（记录照旧）', unit: '', def: true },
+  { key: 'system.keepaliveMode', label: '全局保活模式', hint: '关闭=全交人工；有限(默认)=复用快登+严格硬假死克制恢复；全面=暂锁定未开放', unit: '', def: DEFAULT_MODE },
+  { key: 'system.autoStartOnBoot', label: '启动/更新后复用快登', hint: 'App 或容器启动后自动拉起 QQ 复用已有快登态；失败立刻转人工，绝不刷码', unit: '', def: true },
+  { key: 'system.watchdogEnabled', label: '系统闹钟保活拉起', hint: '被系统杀后台后拉起 App/容器/Agent，快登有效且非人工关闭时顺带拉 QQ', unit: '', def: true },
+  { key: 'system.watchdogFusePerDay', label: '每日闹钟拉活熔断', hint: '当天闹钟拉活超过此次数自动停手并告警，防高频重登泵', unit: '次', def: 5 },
+  { key: 'system.networkRecoveryWake', label: '网络切换轻同步', hint: 'Wi-Fi/流量切换时仅发不掐网的轻同步；有限模式默认关闭', unit: '', def: false },
+  { key: 'halfDead.heartbeatFreezeMs', label: '本地心跳硬冻结门槛', hint: '进程存活但本地 bot.json 停更超此时长判硬假死（零网络包、零风控）', unit: '秒', def: 180 },
+  { key: 'judge.msfDownHoldMs', label: 'MSF 断链持续门槛', hint: '内核明确报长连接断开需持续这么久才计入硬假死证据 ①', unit: '秒', def: 180 },
+  { key: 'judge.inboundSilenceMs', label: '入站静默证据门槛', hint: '判硬假死时要求同时至少这么久没有任何入站消息（证据 ②）', unit: '秒', def: 180 },
+  { key: 'halfDead.maxGentleAttempts', label: '温和唤醒次数上限', hint: '确认硬假死时先执行的纯安全唤醒次数（仅切前台+同步，绝不掐网）', unit: '次', def: 1 },
+  { key: 'relogin.cooldownMs', label: '自动快登冷却间隔', hint: '24 小时内最多 1 次复用快登重拉，失败后立即停手转人工', unit: '分钟', def: 1440 },
+  { key: 'halfDead.outboundSilenceMs', label: '静默观测结算窗口', hint: '累计在线达此时长结算一次静默象限（只记录观测，不杀进程）', unit: '分钟', def: 60 },
+  { key: 'judge.inboundSuspectMs', label: '入站疑似停滞窗口', hint: '超过此时长无入站仅记「疑似」，不触发重启', unit: '分钟', def: 60 },
+  { key: 'probe.mode', label: '主动发包探活模式', hint: '被动(默认)=零主动发包零风控；定时=按间隔发 SSO 探活包（不推荐）', unit: '', def: 'passive' },
+  { key: 'probe.intervalMs', label: '定时探活间隔', hint: '仅在显式开启「定时」探活模式时生效', unit: '秒', def: 300 },
+  { key: 'probe.msfDownIntervalMs', label: 'MSF 断链探测间隔', hint: '兼容保留项（有限模式走零发包本地计时）', unit: '秒', def: 60 },
+  { key: 'system.notifyAroundClock', label: '全天高优通知提醒', hint: '24 小时在快登失效/硬假死转人工时弹高优先级通知', unit: '', def: true },
+  { key: 'system.selfHealEnabled', label: '兼容总开关标记', hint: '由全局保活模式自动派生（off=false / limited=true）', unit: '', def: true },
 ]);
+
+/** 归一全局模式：支持旧版无 keepaliveMode 自动迁入 limited，且强制锁定 full 不可启用。 */
+export function normalizeMode(rawMode) {
+  const s = typeof rawMode === 'string' ? rawMode.trim().toLowerCase() : '';
+  if (!s) return { mode: DEFAULT_MODE, changed: false, reason: 'default-limited' };
+  if (s === MODES.OFF) return { mode: MODES.OFF, changed: false, reason: '' };
+  if (s === MODES.LIMITED) return { mode: MODES.LIMITED, changed: false, reason: '' };
+  if (s === MODES.FULL && FULL_MODE_LOCKED) {
+    return { mode: MODES.LIMITED, changed: true, reason: 'mode-locked' };
+  }
+  return { mode: DEFAULT_MODE, changed: true, reason: 'invalid-mode' };
+}
+
+/** 从完整 health-config.json 对象解析生效模式（自动将旧版 v1 迁入 limited）。 */
+export function resolveKeepAliveMode(cfgFile) {
+  if (!cfgFile || typeof cfgFile !== 'object') {
+    return { mode: DEFAULT_MODE, migratedFromV1: false, lockedRejected: false };
+  }
+  const topMode = cfgFile.keepaliveMode;
+  const nestedMode = cfgFile.keepalive?.system?.keepaliveMode;
+  const rawMode = (typeof topMode === 'string' && topMode.trim()) ? topMode : nestedMode;
+  if (!rawMode) {
+    // 旧版 v1 配置无 keepaliveMode：按 2026-12-01 拍板自动迁入 limited
+    return { mode: DEFAULT_MODE, migratedFromV1: true, lockedRejected: false };
+  }
+  const res = normalizeMode(rawMode);
+  return {
+    mode: res.mode,
+    migratedFromV1: false,
+    lockedRejected: res.reason === 'mode-locked',
+  };
+}
 
 function clampNumber(v, lim, def) {
   if (typeof v !== 'number' || !Number.isFinite(v)) return { value: def, clamped: false, reason: 'not-a-number' };
@@ -135,24 +178,36 @@ function setPath(obj, key, value) {
 }
 
 /**
- * 把任意（可能残缺/越界/被手改坏的）用户配置归一成**一定可用**的配置。
- *
- * @param {any} raw 用户配置（可为 null / 半截 / 含垃圾值）
- * @returns {{config: object, changes: Array<{key:string,from:any,to:any,reason:string}>}}
- *   `changes` 只包含**与默认值不同**或**被夹取**的键，供上层写 `CONFIG_CHANGED` 留痕。
+ * 把任意（可能残缺/越界/旧版 v1/试图启用 full 的）配置归一成一定可用的生效配置。
+ * 支持传入 `health-config.json` 整对象或仅传入其 `keepalive` 子对象。
  */
 export function normalize(raw) {
   const config = structuredClone(DEFAULTS);
   const changes = [];
   if (!raw || typeof raw !== 'object') return { config, changes };
 
-  // 先用默认值填充，再逐键覆盖；这样用户只写一个键也能用。
+  // 兼容整份 health-config.json 或仅传入 keepalive 子对象
+  const kaRaw = (raw.keepalive && typeof raw.keepalive === 'object') ? raw.keepalive : raw;
+  const topMode = typeof raw.keepaliveMode === 'string' ? raw.keepaliveMode : undefined;
+
   const keys = Object.keys(LIMITS);
   for (const key of keys) {
-    const incoming = getPath(raw, key);
+    let incoming = getPath(kaRaw, key);
+    if (key === 'system.keepaliveMode' && topMode !== undefined) incoming = topMode;
     if (incoming === undefined) continue;
     const lim = LIMITS[key];
     const def = getPath(DEFAULTS, key);
+
+    if (lim.type === 'mode') {
+      const r = normalizeMode(incoming);
+      setPath(config, key, r.mode);
+      if (r.changed) {
+        changes.push({ key, from: incoming, to: r.mode, reason: r.reason });
+      } else if (r.mode !== def) {
+        changes.push({ key, from: def, to: r.mode, reason: 'user' });
+      }
+      continue;
+    }
 
     if (lim.type === 'boolean') {
       if (typeof incoming !== 'boolean') {
@@ -177,7 +232,6 @@ export function normalize(raw) {
     const { value, clamped, reason } = clampNumber(incoming, lim, def);
     setPath(config, key, value);
     if (reason === 'not-a-number') {
-      // 垃圾值被忽略也必须留痕：否则用户以为自己的设置生效了（这对"让人自己调"是致命的）。
       changes.push({ key, from: incoming, to: def, reason: 'not-a-number' });
     } else if (clamped) {
       changes.push({ key, from: incoming, to: value, reason });
@@ -185,6 +239,9 @@ export function normalize(raw) {
       changes.push({ key, from: def, to: value, reason: 'user' });
     }
   }
+
+  // 模式与兼容键严格同步：off => selfHealEnabled=false；limited => selfHealEnabled=true
+  config.system.selfHealEnabled = config.system.keepaliveMode !== MODES.OFF;
   return { config, changes };
 }
 
@@ -203,28 +260,32 @@ export function isMsfOnline(msfStatus) {
 }
 
 /**
- * A1 的落地式：**常态不探**；只有下列任一成立时，才按下面对应的间隔去探。
- * @returns {{shouldProbe:boolean, intervalMs:number, reason:string}}
+ * 主动发包探活决策：
+ * - `off` 模式：永远不探；
+ * - `limited` + `passive`（默认）：**零主动发包探活**（MSF 断链走纯本地硬假死计时，绝不向腾讯发 `get_stranger_info`）；
+ * - 仅当用户在精准调配中显式切到 `probe.mode = 'interval'` 时，才按 `probe.intervalMs` 定时探活。
  */
-export function triggeredProbePlan(config, { msfStatus, outboundSilenceMs }) {
-  const mode = valueOf(config, 'probe.mode');
-  const msfDown = !isMsfOnline(msfStatus);
-  if (msfDown) {
-    return { shouldProbe: true, intervalMs: valueOf(config, 'probe.msfDownIntervalMs'), reason: 'msf-down' };
+export function triggeredProbePlan(config, { msfStatus, outboundSilenceMs } = {}) {
+  const mode = valueOf(config, 'system.keepaliveMode');
+  if (mode === MODES.OFF) {
+    return { shouldProbe: false, intervalMs: 0, reason: 'mode-off' };
   }
-  const silent = Number(outboundSilenceMs ?? 0);
-  if (silent >= valueOf(config, 'halfDead.outboundSilenceMs')) {
-    return { shouldProbe: true, intervalMs: valueOf(config, 'probe.intervalMs'), reason: 'outbound-silent' };
-  }
-  if (mode === 'interval') {
+  const probeMode = valueOf(config, 'probe.mode');
+  if (probeMode === 'interval') {
     return { shouldProbe: true, intervalMs: valueOf(config, 'probe.intervalMs'), reason: 'interval-mode' };
+  }
+  // 被动模式零发包：MSF 断链由本地 judgeDisconnect 严格判定，不再借探活发 SSO 包
+  if (!isMsfOnline(msfStatus)) {
+    return { shouldProbe: false, intervalMs: 0, reason: 'passive-msf-local-judge' };
   }
   return { shouldProbe: false, intervalMs: 0, reason: 'passive-idle' };
 }
 
 /**
- * A2 的落地式：三重证据是否**同时**成立。
- * 注意：`probeFailed` **故意不参与**——探活失败永远不能单独构成判死依据。
+ * 严格硬假死判据（有限模式核心，零风控）：
+ * 仅认两类硬事实，绝不以单次探活超时判死：
+ * - A. MSF 明确断链持续 ≥ judge.msfDownHoldMs (默认 3 分钟) + 入站静默 ≥ judge.inboundSilenceMs (默认 3 分钟) + 本地快登可用；
+ * - B. 本地文件心跳停更 ≥ halfDead.heartbeatFreezeMs（由 Android 外部看门狗结合 /proc 存活独立判定）。
  */
 export function judgeDisconnect(config, { msfDownHoldMs, inboundSilenceMs, canQuickLogin }) {
   const need = valueOf(config, 'judge.requireEvidence');

@@ -114,6 +114,25 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 Watchdog.setEnabled(ctx, p.optBoolean("enabled", true));
                 if (p.optBoolean("enabled", true) && !ContainerService.isRunning()) ContainerService.start(ctx);
                 return new JSONObject().put("enabled", Watchdog.isEnabled(ctx)).toString();
+            case "health.getConfig": {
+                File f = ctx.getFilesDir();
+                KeepAliveProfile prof = ContainerService.readKeepAliveProfile(f);
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("configJson", prof.toMergedJson(ContainerService.readHealthConfigRaw(f)))
+                        .put("dailyRestartsUsed", ContainerService.readDailyRestartCount(f))
+                        .toString();
+            }
+            case "health.setConfig": {
+                File f = ctx.getFilesDir();
+                KeepAliveProfile next = KeepAliveProfile.fromJson(p.optString("configJson", ""));
+                boolean ok = ContainerService.saveKeepAliveProfile(ctx, f, next, p.optString("summary", ""));
+                return new JSONObject()
+                        .put("ok", ok)
+                        .put("configJson", next.toMergedJson(ContainerService.readHealthConfigRaw(f)))
+                        .put("fullModeRejected", next.fullModeRejected)
+                        .toString();
+            }
 
             // ---- 机器人与绑定管理 ----
             case "bots.syncWrite": {
@@ -429,6 +448,9 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
             o.put("keepAlive", new JSONObject()
                     .put("score", ka.score)
                     .put("badge", ka.badge));
+            KeepAliveProfile kaProf = ContainerService.readKeepAliveProfile(files);
+            o.put("keepAliveConfigJson", kaProf.toMergedJson(ContainerService.readHealthConfigRaw(files)));
+            o.put("dailyRestartsUsed", ContainerService.readDailyRestartCount(files));
             // 扫描三平台异常告警摘要推往主力机
             for (BotRegistry.Bot bot : BotRegistry.list()) {
                 for (BotRegistry.Binding row : bot.bindings) {

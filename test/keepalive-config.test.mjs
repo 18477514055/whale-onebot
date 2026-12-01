@@ -1,117 +1,128 @@
-/**
- * 保活参数契约单测：默认值 / 用户覆盖 / 上下限夹取 / 不可调键 / A1 探活计划 / A2 三重证据。
- * 全部离线，无设备、无时间依赖。
- */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-
 import {
   DEFAULTS,
   LIMITS,
   DESCRIPTORS,
+  MODES,
+  FULL_MODE_LOCKED,
   normalize,
+  normalizeMode,
+  resolveKeepAliveMode,
   valueOf,
+  isMsfOnline,
   triggeredProbePlan,
-  judgeDisconnect,
+  judgeDisconnect
 } from '../android/health/keepalive-config.mjs';
 
-test('C1 空配置 ⇒ 全默认值，且不产生 changes', () => {
+test('C1 空配置 ⇒ 默认 limited 且不产生 changes', () => {
   const { config, changes } = normalize(null);
   assert.deepEqual(config, DEFAULTS);
+  assert.equal(config.system.keepaliveMode, MODES.LIMITED);
+  assert.equal(config.system.selfHealEnabled, true);
+  assert.equal(config.judge.msfDownHoldMs, 180_000);
+  assert.equal(config.halfDead.heartbeatFreezeMs, 180_000);
   assert.equal(changes.length, 0);
 });
 
 test('C2 用户覆盖单键 ⇒ 生效且 changes 记录 from/to', () => {
-  const { config, changes } = normalize({ halfDead: { outboundSilenceMs: 7_200_000 } });
-  assert.equal(valueOf(config, 'halfDead.outboundSilenceMs'), 7_200_000);
-  const c = changes.find((x) => x.key === 'halfDead.outboundSilenceMs');
-  assert.ok(c, 'changes 必须包含被改的键');
-  assert.equal(c.from, DEFAULTS.halfDead.outboundSilenceMs);
-  assert.equal(c.to, 7_200_000);
-  assert.equal(c.reason, 'user');
+  const { config, changes } = normalize({ probe: { mode: 'interval', intervalMs: 120_000 } });
+  assert.equal(config.probe.mode, 'interval');
+  assert.equal(config.probe.intervalMs, 120_000);
+  assert.equal(changes.length, 2);
 });
 
-test('C3 越界被夹到下界（探活间隔不得 < 60s）', () => {
-  const { config, changes } = normalize({ probe: { intervalMs: 5_000 } });
-  assert.equal(valueOf(config, 'probe.intervalMs'), 60_000);
-  assert.equal(changes.find((x) => x.key === 'probe.intervalMs').reason, 'below-min');
+test('C3 越界被夹到下界（探活间隔不得 < 60s，硬冻结不得 < 30s）', () => {
+  const { config, changes } = normalize({ probe: { intervalMs: 5_000 }, halfDead: { heartbeatFreezeMs: 5_000 } });
+  assert.equal(config.probe.intervalMs, 60_000);
+  assert.equal(config.halfDead.heartbeatFreezeMs, 30_000);
+  assert.ok(changes.some((c) => c.key === 'probe.intervalMs' && c.reason === 'below-min'));
+  assert.ok(changes.some((c) => c.key === 'halfDead.heartbeatFreezeMs' && c.reason === 'below-min'));
 });
 
 test('C4 越界被夹到上界', () => {
-  const { config } = normalize({ halfDead: { outboundSilenceMs: 999_999_999 } });
-  assert.equal(valueOf(config, 'halfDead.outboundSilenceMs'), LIMITS['halfDead.outboundSilenceMs'].max);
+  const { config, changes } = normalize({ system: { watchdogFusePerDay: 999 } });
+  assert.equal(config.system.watchdogFusePerDay, 20);
+  assert.ok(changes.some((c) => c.key === 'system.watchdogFusePerDay' && c.reason === 'above-max'));
 });
 
 test('C5 不可调键被强制回固定值（每日自动快登上限钉死 1 次）', () => {
-  const { config, changes } = normalize({ relogin: { maxPerDay: 50 } });
-  assert.equal(valueOf(config, 'relogin.maxPerDay'), 1);
-  assert.equal(changes.find((x) => x.key === 'relogin.maxPerDay').reason, 'fixed');
+  const { config, changes } = normalize({ relogin: { maxPerDay: 10 } });
+  assert.equal(config.relogin.maxPerDay, 1);
+  assert.equal(changes[0].reason, 'fixed');
 });
 
 test('C6 三重证据数不可调低', () => {
-  const { config } = normalize({ judge: { requireEvidence: 1 } });
-  assert.equal(valueOf(config, 'judge.requireEvidence'), 3);
+  const { config, changes } = normalize({ judge: { requireEvidence: 1 } });
+  assert.equal(config.judge.requireEvidence, 3);
+  assert.equal(changes[0].reason, 'fixed');
 });
 
 test('C7 垃圾值回落默认并留下原因', () => {
-  const { config, changes } = normalize({ probe: { mode: 'always', intervalMs: 'abc' } });
-  assert.equal(valueOf(config, 'probe.mode'), 'passive');
-  assert.equal(valueOf(config, 'probe.intervalMs'), DEFAULTS.probe.intervalMs);
-  assert.equal(changes.find((x) => x.key === 'probe.mode').reason, 'not-in-enum');
-  assert.equal(changes.find((x) => x.key === 'probe.intervalMs').reason, 'not-a-number');
+  const { config, changes } = normalize({ probe: { intervalMs: 'abc', mode: 'turbo' } });
+  assert.equal(config.probe.intervalMs, DEFAULTS.probe.intervalMs);
+  assert.equal(config.probe.mode, DEFAULTS.probe.mode);
+  assert.ok(changes.some((c) => c.key === 'probe.intervalMs' && c.reason === 'not-a-number'));
+  assert.ok(changes.some((c) => c.key === 'probe.mode' && c.reason === 'not-in-enum'));
 });
 
 test('C8 布尔键接受覆盖，非布尔回落', () => {
-  const a = normalize({ system: { notifyAroundClock: false } });
-  assert.equal(valueOf(a.config, 'system.notifyAroundClock'), false);
-  const b = normalize({ system: { notifyAroundClock: 'no' } });
-  assert.equal(valueOf(b.config, 'system.notifyAroundClock'), DEFAULTS.system.notifyAroundClock);
+  const { config, changes } = normalize({ system: { networkRecoveryWake: true, notifyAroundClock: 'yes' } });
+  assert.equal(config.system.networkRecoveryWake, true);
+  assert.equal(config.system.notifyAroundClock, true);
+  assert.ok(changes.some((c) => c.key === 'system.notifyAroundClock' && c.reason === 'not-boolean'));
 });
 
-test('C9 A1：MSF 正常 + 出站未超阈 + passive ⇒ 不探', () => {
+test('C9 全面模式（full）彻底锁定不可启用，强制降回 limited 并留痕', () => {
+  assert.equal(FULL_MODE_LOCKED, true);
+  const r = normalizeMode('full');
+  assert.equal(r.mode, MODES.LIMITED);
+  assert.equal(r.changed, true);
+  assert.equal(r.reason, 'mode-locked');
+  const { config, changes } = normalize({ keepaliveMode: 'full' });
+  assert.equal(config.system.keepaliveMode, MODES.LIMITED);
+  assert.ok(changes.some((c) => c.key === 'system.keepaliveMode' && c.reason === 'mode-locked'));
+});
+
+test('C10 旧版 v1 配置（无 keepaliveMode）自动迁入 limited；off 模式同步派生 selfHealEnabled=false', () => {
+  const v1 = resolveKeepAliveMode({ v: 1, silenceThresholdMs: 7200_000, selfHealEnabled: false });
+  assert.equal(v1.mode, MODES.LIMITED);
+  assert.equal(v1.migratedFromV1, true);
+  const { config: offCfg } = normalize({ keepaliveMode: 'off' });
+  assert.equal(offCfg.system.keepaliveMode, MODES.OFF);
+  assert.equal(offCfg.system.selfHealEnabled, false);
+});
+
+test('C11 零发包原则：有限默认(passive)下无论在线还是 MSF 断链都不主动发 SSO 探活包', () => {
   const { config } = normalize(null);
-  const plan = triggeredProbePlan(config, { msfStatus: '1', outboundSilenceMs: 60_000 });
-  assert.equal(plan.shouldProbe, false);
-  assert.equal(plan.reason, 'passive-idle');
+  assert.equal(triggeredProbePlan(config, { msfStatus: 'online', outboundSilenceMs: 0 }).shouldProbe, false);
+  assert.equal(triggeredProbePlan(config, { msfStatus: '2', outboundSilenceMs: 9_999_999 }).shouldProbe, false);
+  const { config: offCfg } = normalize({ keepaliveMode: 'off', probe: { mode: 'interval' } });
+  assert.equal(triggeredProbePlan(offCfg, { msfStatus: '2', outboundSilenceMs: 0 }).shouldProbe, false);
 });
 
-test('C10 A1：MSF≠1 ⇒ 立刻探，用断链间隔', () => {
-  const { config } = normalize(null);
-  const plan = triggeredProbePlan(config, { msfStatus: '2', outboundSilenceMs: 0 });
-  assert.equal(plan.shouldProbe, true);
-  assert.equal(plan.intervalMs, DEFAULTS.probe.msfDownIntervalMs);
-  assert.equal(plan.reason, 'msf-down');
-});
-
-test('C11 A1：出站静默到 60 分钟 ⇒ 触发一次探，原因是 outbound-silent', () => {
-  const { config } = normalize(null);
-  const plan = triggeredProbePlan(config, { msfStatus: '1', outboundSilenceMs: 3_600_000 });
-  assert.equal(plan.shouldProbe, true);
-  assert.equal(plan.reason, 'outbound-silent');
-});
-
-test('C12 A1：用户显式选 interval 模式 ⇒ 按间隔探（默认 5 分钟）', () => {
-  const { config } = normalize({ probe: { mode: 'interval' } });
-  const plan = triggeredProbePlan(config, { msfStatus: '1', outboundSilenceMs: 0 });
+test('C12 仅显式选择 interval 模式且非 off 时才按间隔主动探活', () => {
+  const { config } = normalize({ keepaliveMode: 'limited', probe: { mode: 'interval' } });
+  const plan = triggeredProbePlan(config, { msfStatus: 'online', outboundSilenceMs: 0 });
   assert.equal(plan.shouldProbe, true);
   assert.equal(plan.intervalMs, DEFAULTS.probe.intervalMs);
 });
 
-test('C13 A2：只有两重证据 ⇒ 不判死', () => {
+test('C13 严格硬假死判据：2 分钟未达默认 3 分钟门槛 ⇒ 不判死', () => {
   const { config } = normalize(null);
-  const r = judgeDisconnect(config, { msfDownHoldMs: 120_000, inboundSilenceMs: 0, canQuickLogin: true });
-  assert.equal(r.got, 2);
+  const r = judgeDisconnect(config, { msfDownHoldMs: 120_000, inboundSilenceMs: 120_000, canQuickLogin: true });
   assert.equal(r.dead, false);
+  assert.equal(r.got, 1);
 });
 
-test('C14 A2：三重同时成立 ⇒ 判死', () => {
+test('C14 严格硬假死判据：三重硬证据同时达 3 分钟 ⇒ 判死', () => {
   const { config } = normalize(null);
-  const r = judgeDisconnect(config, { msfDownHoldMs: 120_000, inboundSilenceMs: 300_000, canQuickLogin: true });
+  const r = judgeDisconnect(config, { msfDownHoldMs: 180_000, inboundSilenceMs: 180_000, canQuickLogin: true });
   assert.equal(r.dead, true);
   assert.deepEqual(r.evidence, { msfDownHeld: true, inboundSilent: true, quickLoginUsable: true });
 });
 
-test('C15 A2：快登不可用 ⇒ 永不判死（没有可执行的恢复手段）', () => {
+test('C15 快登不可用 ⇒ 永不判死', () => {
   const { config } = normalize(null);
   const r = judgeDisconnect(config, { msfDownHoldMs: 999_999, inboundSilenceMs: 999_999, canQuickLogin: false });
   assert.equal(r.dead, false);
@@ -126,27 +137,18 @@ test('C16 DESCRIPTORS 覆盖全部可调键，且每个都有 label 与默认值
     assert.ok(d.label && d.label.length > 0, `缺少 label: ${key}`);
     assert.notEqual(d.def, undefined, `缺少默认值: ${key}`);
   }
-  // 反向：描述符不许指向不存在的键
   for (const d of DESCRIPTORS) assert.ok(LIMITS[d.key], `描述符指向未知键: ${d.key}`);
 });
 
-test('C17 normalize 不改动传入对象（纯函数）', () => {
+test('C17 normalize 不改动传入对象（纯函数）且 isMsfOnline 兼容语义字符串', () => {
   const raw = { halfDead: { outboundSilenceMs: 1 } };
   const snapshot = JSON.stringify(raw);
   normalize(raw);
   assert.equal(JSON.stringify(raw), snapshot);
-});
-
-test('C18 A1：msfStatus 为 online/connected/proxy-online/1/true 均视为在线，不误触发 msf-down', () => {
-  const { config } = normalize(null);
   for (const st of ['1', 1, true, 'online', 'ONLINE', 'connected', 'proxy-online']) {
-    const plan = triggeredProbePlan(config, { msfStatus: st, outboundSilenceMs: 0 });
-    assert.equal(plan.shouldProbe, false, `状态 ${String(st)} 不应触发 msf-down`);
-    assert.equal(plan.reason, 'passive-idle');
+    assert.equal(isMsfOnline(st), true);
   }
   for (const down of ['2', 2, 'disconnected', 'login-disconnected']) {
-    const plan = triggeredProbePlan(config, { msfStatus: down, outboundSilenceMs: 0 });
-    assert.equal(plan.shouldProbe, true, `状态 ${String(down)} 应触发 msf-down`);
-    assert.equal(plan.reason, 'msf-down');
+    assert.equal(isMsfOnline(down), false);
   }
 });

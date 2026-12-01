@@ -184,27 +184,47 @@ function localDayKey(d = new Date()) {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
 }
 
-let selfHealCache = { checkedAt: 0, mtimeMs: -1, value: false };
+let selfHealCache = { checkedAt: 0, mtimeMs: -1, mode: 'limited', networkWake: false };
 
-function selfHealOn() {
+function readKeepAliveModeState() {
   const now = Date.now();
   // 2 秒内免重复 readFileSync，同时若文件 mtime 变化则立即穿透缓存
   if (now - selfHealCache.checkedAt < 2000) {
     try {
       const m = fs.statSync(HEALTH_CONFIG_FILE).mtimeMs;
-      if (m === selfHealCache.mtimeMs) return selfHealCache.value;
+      if (m === selfHealCache.mtimeMs) return selfHealCache;
     } catch {
-      if (selfHealCache.mtimeMs === -1) return selfHealCache.value;
+      if (selfHealCache.mtimeMs === -1) return selfHealCache;
     }
   }
   let mtimeMs = -1;
   try { mtimeMs = fs.statSync(HEALTH_CONFIG_FILE).mtimeMs; } catch {}
   const cfg = readHealthConfigFile();
-  let val = false;
-  if (typeof cfg?.selfHealEnabled === 'boolean') val = cfg.selfHealEnabled;
-  else if (typeof cfg?.keepalive?.system?.selfHealEnabled === 'boolean') val = cfg.keepalive.system.selfHealEnabled;
-  selfHealCache = { checkedAt: now, mtimeMs, value: val };
-  return val;
+  let mode = 'limited';
+  if (keepAliveModule && typeof keepAliveModule.resolveKeepAliveMode === 'function') {
+    mode = keepAliveModule.resolveKeepAliveMode(cfg).mode;
+  } else {
+    const raw = String(cfg?.keepaliveMode ?? cfg?.keepalive?.system?.keepaliveMode ?? '').trim().toLowerCase();
+    mode = raw === 'off' ? 'off' : 'limited';
+  }
+  const networkWake = mode !== 'off' && cfg?.keepalive?.system?.networkRecoveryWake === true;
+  selfHealCache = { checkedAt: now, mtimeMs, mode, networkWake };
+  return selfHealCache;
+}
+
+/** 当前全局保活模式：'off'（关闭） | 'limited'（有限，默认）；'full' 已硬锁不可启用。 */
+function currentKeepAliveMode() {
+  return readKeepAliveModeState().mode;
+}
+
+/** 兼容入口：仅当全局模式不为 off 时允许受控有限恢复。 */
+function selfHealOn() {
+  return currentKeepAliveMode() !== 'off';
+}
+
+/** 是否允许 Android 网络切换回调触发不掐网轻同步（有限模式默认关闭）。 */
+function networkRecoveryWakeOn() {
+  return readKeepAliveModeState().networkWake === true;
 }
 
 /** 总开关关着时，记一条可归因的"本可以动、但按裁定没动"事件（**按理由**各节流 10 分钟）。 */
@@ -244,8 +264,8 @@ function healthTodayFile() {
  * 用户「有权决定自己的设置」，但**危险上限不可调大**（见 keepalive-config.mjs 的 LIMITS）。
  */
 function applyKeepAliveConfig(ka, cfgFile) {
-  const raw = (cfgFile ?? readHealthConfigFile())?.keepalive;
-  const { config, changes } = ka.normalize(raw);
+  const fileObj = cfgFile ?? readHealthConfigFile();
+  const { config, changes } = ka.normalize(fileObj);
   KEEPALIVE = config;
   KEEPALIVE_FP = JSON.stringify(config);
   return { config, changes };
@@ -423,45 +443,11 @@ async function initHealth() {
         silenceLastVerdict.at = evObj?.tsWall || Date.now();
         // 结算事件已构造好，直接进队列（不再二次构造）
         try { healthLog?.emit(evObj); } catch {}
-        // ── B3（2026-11-29 裁定）：半死只做**温和**处置，绝不升级成重启 QQ。
-        //    `SILENT_NO_REPLY` = 在线态下连续 60 分钟一句话没说（D290 §4 的判据）。
-        //    温和唤醒 = switchToFront + startMsgSync，不掐网、不重启、不产生新的登录事件。
-        try {
-          if (evObj?.code === 'SILENT_NO_REPLY') {
-            // ★ D291：总开关关着 ⇒ 连"温和唤醒"也不做（它虽然不产生登录事件，但会动会话）。
-            if (!selfHealOn()) { noteSelfHealSkipped('halfdead_gentle_wake', { onlineMs: evObj?.snapshot?.onlineMs ?? null }); return; }
-            const limit = KEEPALIVE ? keepAliveModule.valueOf(KEEPALIVE, 'halfDead.maxGentleAttempts') : 3;
-            if (gentleWakeCount < limit) {
-              gentleWakeCount += 1;
-              log('HALFDEAD_GENTLE_WAKE ' + gentleWakeCount + '/' + limit);
-              void originalChat?.wakeSession?.({ networkStatus: currentWrapperNetworkStatus(), toggleNetwork: false, force: false })
-                .then((info) => {
-                  healthEmit({
-                    kind: 'action', code: 'HALFDEAD_GENTLE_WAKE', evidence: 'observed',
-                    rule: { id: 'halfDeadGentleWake', threshold: limit, actual: gentleWakeCount },
-                    snapshot: { phase: state.phase, msfStatus: state.msfStatus, outboundSilenceMs: evObj?.snapshot?.onlineMs ?? null },
-                    action: { name: 'wakeSession', params: { toggleNetwork: false, force: false } },
-                    detail: JSON.stringify(info ?? {}).slice(0, 200)
-                  });
-                })
-                .catch((e) => log('HALFDEAD_GENTLE_WAKE_ERR ' + (e?.message ?? e)));
-            } else if (gentleWakeCount === limit) {
-              // 到上限：只告警，**不再尝试任何恢复动作**（B4：不自动重启 QQ）
-              gentleWakeCount += 1;
-              healthEmit({
-                kind: 'decision', code: 'HALFDEAD_GAVE_UP', evidence: 'observed',
-                rule: { id: 'halfDeadGentleWake', threshold: limit, actual: gentleWakeCount - 1 },
-                snapshot: { phase: state.phase, msfStatus: state.msfStatus },
-                decision: 'notify_offline',
-                detail: '温和唤醒已达上限仍未恢复；按裁定不自动重启 QQ，等待人工介入'
-              });
-              log('HALFDEAD_GAVE_UP after ' + (gentleWakeCount - 1) + ' gentle wakes');
-            }
-          } else if (evObj?.code === 'SILENCE_NONE') {
-            // 恢复正常说话 → 计数复位，下次半死重新有配额
-            gentleWakeCount = 0;
-          }
-        } catch (e) { log('HALFDEAD hook failed: ' + (e?.message ?? e)); }
+        // ★ 2026-12-01 有限模式裁定：SILENT_NO_REPLY（60 分钟零出站）仅作只读观测与记录，
+        //   不再自动触发唤醒或重启（严格硬假死才动用有限恢复：本地心跳停更≥3m 或 MSF断链+零入站≥3m）。
+        if (evObj?.code === 'SILENCE_NONE') {
+          gentleWakeCount = 0;
+        }
       }
     });
     healthReady = true;
@@ -1215,18 +1201,20 @@ async function executeCommand(cmd) {
   }
   if (action === 'wake_session') {
     const wakeReason = String(cmd?.reason || '').trim();
-    if (wakeReason === 'network_available' && !selfHealOn()) {
-      noteSelfHealSkipped('network_recovery_wake', { reason: wakeReason });
-      return { ok: true, mode: 'skipped-self-heal-disabled' };
+    if (wakeReason === 'network_available' && !networkRecoveryWakeOn()) {
+      noteSelfHealSkipped('network_recovery_wake', { reason: wakeReason, mode: currentKeepAliveMode() });
+      return { ok: true, mode: 'skipped-network-wake-disabled' };
     }
     if (authenticated && originalChat) {
       try {
+        const gentleOnly = wakeReason === 'network_available' || wakeReason === 'limited_freeze_gentle';
         const info = await originalChat.wakeSession?.({
           networkStatus: currentWrapperNetworkStatus(),
-          toggleNetwork: isMsfDisconnectedStatus(state.msfStatus)
+          toggleNetwork: gentleOnly ? false : isMsfDisconnectedStatus(state.msfStatus),
+          force: false
         });
         state.lastWakeAt = Date.now();
-        log('CMD_WAKE_SESSION ' + JSON.stringify(info ?? {}));
+        log('CMD_WAKE_SESSION reason=' + wakeReason + ' ' + JSON.stringify(info ?? {}));
       } catch (e) {
         log('CMD_WAKE_SESSION_ERR ' + (e?.message ?? e));
       }
@@ -1489,82 +1477,146 @@ function msfLooksOnline() {
   return s === '1' || s === 'online' || s === 'connected' || s === 'proxy-online';
 }
 
-function scheduleMsfDisconnectRecovery(rawStatus) {
-  if (!msfDisconnectedSince) msfDisconnectedSince = Date.now();
-  // 立刻落盘 msfStatus，彻底消除 6 分钟绿灯盲窗
-  save(state.phase, { msfStatus: rawStatus });
-  // ★ D291：总开关关着 ⇒ 既不降级也不唤醒，只留证据（"卡死"本身要被观察，不能被自动修掉）。
-  if (!selfHealOn()) { noteSelfHealSkipped('msf_disconnect_recovery', { status: String(rawStatus ?? '') }); return; }
-  if (msfDisconnectTimer) return;
-  msfDisconnectTimer = setTimeout(async () => {
-    msfDisconnectTimer = null;
-    if (finished || !authenticated || !isMsfDisconnectedStatus(state.msfStatus)) return;
-    log('MSF_DISCONNECT_DEBOUNCE_FIRED status=' + state.msfStatus + ' -> marking degraded & running native wake');
-    save('degraded', {
-      msfStatus: state.msfStatus,
-      needsManualLogin: false,
-      offlineReason: 'msf_disconnected',
-      offlineMessage: 'QQ 长连接（MSF）已断开，正在尝试原生重连…'
-    });
-    if (!originalChat) return;
-    try {
+/** 有限模式硬假死恢复状态：跟踪本段断链已做的温和唤醒次数、末次温和唤醒时刻与告警闩锁。 */
+let limitedMsfGentleDone = 0;
+let limitedMsfGentleAt = 0;
+let limitedMsfAlerted = false;
+let limitedHardFreezeCheckBusy = false;
+
+function resetLimitedMsfRecovery() {
+  limitedMsfGentleDone = 0;
+  limitedMsfGentleAt = 0;
+  limitedMsfAlerted = false;
+}
+
+/**
+ * 有限模式零发包硬假死检测与克制三阶恢复（2026-12-01 拍板）：
+ * - 零主动 SSO 探活包（完全不打 get_stranger_info，零风控）；
+ * - 严格双重本地硬证据：MSF 明确断链持续 ≥ msfDownHoldMs(默认3分钟) 且 入站静默 ≥ inboundSilenceMs(默认3分钟)；
+ * - 克制三阶：① 先执行最多 maxGentleAttempts(默认1) 次纯安全温和唤醒（不掐网）；
+ *            ② 唤醒后 60 秒仍未恢复且本地有快登票据 + 24h 重拉配额(<1)可用 → 复用快登态重拉 1 次；
+ *            ③ 无票据或配额用尽 → 立刻标降级并触发高优告警，彻底停手转人工。
+ */
+async function evaluateLimitedMsfHardFreeze() {
+  if (finished || !authenticated || !originalChat || limitedHardFreezeCheckBusy) return;
+  if (!selfHealOn()) {
+    if (isMsfDisconnectedStatus(state.msfStatus) && msfDisconnectedSince > 0) {
+      noteSelfHealSkipped('limited_msf_hard_freeze', { downMs: Date.now() - msfDisconnectedSince });
+    }
+    return;
+  }
+  if (!isMsfDisconnectedStatus(state.msfStatus) || msfDisconnectedSince <= 0) {
+    resetLimitedMsfRecovery();
+    return;
+  }
+  limitedHardFreezeCheckBusy = true;
+  try {
+    const now = Date.now();
+    const holdMs = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'judge.msfDownHoldMs') : 180_000;
+    const silenceNeedMs = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'judge.inboundSilenceMs') : 180_000;
+    const maxGentle = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'halfDead.maxGentleAttempts') : 1;
+    const reloginMaxPerDay = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'relogin.maxPerDay') : 1;
+    const reloginCooldownMs = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'relogin.cooldownMs') : 86_400_000;
+
+    const downMs = now - msfDisconnectedSince;
+    const inboundRef = lastInboundAt > 0 ? lastInboundAt : (onlineSegmentStartAt > 0 ? onlineSegmentStartAt : msfDisconnectedSince);
+    const inboundSilentMs = Math.max(0, now - inboundRef);
+    if (downMs < holdMs || inboundSilentMs < silenceNeedMs) return;
+
+    // 阶 1：先做纯安全温和唤醒（绝不掐网，绝不 force）
+    if (limitedMsfGentleDone < maxGentle) {
+      if (limitedMsfGentleAt > 0 && now - limitedMsfGentleAt < 60_000) return;
+      limitedMsfGentleDone += 1;
+      limitedMsfGentleAt = now;
       const wakeInfo = await originalChat.wakeSession?.({
         networkStatus: currentWrapperNetworkStatus(),
-        // 2026-11-29 裁定（A2/B2）：MSF 报断开时只做**温和**恢复——不掐网、不强制。
-        // 断网重拨会把一次正常重连变成一次"设备断网又重连"的鉴权事件，是"越改越频繁被踢"的来源。
         toggleNetwork: false,
         force: false
       });
-      state.lastWakeAt = Date.now();
-      log('MSF_FAST_WAKE ' + JSON.stringify(wakeInfo ?? {}));
-      if (onebot) {
-        await new Promise((r) => setTimeout(r, 3500));
-        if (finished || !authenticated) return;
-        const targetUid = /^\d{5,15}$/.test(String(BOT_UIN || state.uin || '')) ? Number(BOT_UIN || state.uin) : 0;
-        const payload = targetUid > 0
-          ? { action: 'get_stranger_info', params: { user_id: targetUid } }
-          : { action: 'get_robot_uin_range', params: {} };
-        const probe = await probeOneBotAction(onebot.address.port, onebotToken, payload, 8000);
-        if (probe && probe.status === 'ok') {
-          msfDisconnectedSince = 0;
-          state.lastHealthyAt = Date.now();
-          state.lastMsfError = '';
-          originalChat.setMsfStatus?.('online');
-          originalChat.setProbeDegraded?.(false);
-          save(agentProc && agentProc.exitCode === null ? 'agent-running' : 'onebot-ready', {
-            msfStatus: 'online', offlineReason: '', offlineMessage: '', needsManualLogin: false
-          });
-          log('MSF_FAST_WAKE_RECOVERED probe=ok');
-        } else {
-          // ★★ 2026-11-29：原注释「探活未过即属假在线僵尸态，禁止洗白状态」的顾虑是对的，
-          //    但代价是**降级之后没有任何低成本路径能恢复**：`get_stranger_info` 偶发超时会
-          //    把一个内核明确回报在线的会话永久按在 degraded 上，机器人从此不说话（05:44 真机现场）。
-          //    改为：内核仍报在线（msfStatus==='1'）时只记录证据、不降级；只有内核也报断开才降级。
-          const msfStillOnline = msfLooksOnline();
-          healthEmit({
-            kind: 'judge', code: 'PROBE_FAIL_SUPPRESSED', evidence: 'observed',
-            rule: { id: 'fastWakeProbe', threshold: null, actual: String(probe?.error || probe?.retcode || 'unknown') },
-            snapshot: { phase: state.phase, msfStatus: state.msfStatus, msfStillOnline },
-            detail: msfStillOnline ? '唤醒后探活失败但内核仍在线→不降级' : '唤醒后探活失败且内核不在线→保持降级'
-          });
-          if (!msfStillOnline) {
-            originalChat.setProbeDegraded?.(true);
-            save('degraded', {
-              msfStatus: state.msfStatus,
-              needsManualLogin: false,
-              offlineReason: 'native_probe_failed',
-              offlineMessage: 'QQ 长连接原生唤醒后 SSO 探活未通过，等待看门狗进一步恢复…'
-            });
-          }
-          log('MSF_FAST_WAKE_PROBE_FAILED detail=' + String(probe?.error || probe?.retcode || 'unknown')
-            + ' msfStillOnline=' + msfStillOnline);
-        }
-      }
-    } catch (e) {
-      log('MSF_FAST_WAKE_ERR ' + (e?.message ?? e));
+      state.lastWakeAt = now;
+      log('LIMITED_GENTLE_WAKE ' + limitedMsfGentleDone + '/' + maxGentle
+        + ' downMs=' + downMs + ' inboundSilentMs=' + inboundSilentMs
+        + ' ' + JSON.stringify(wakeInfo ?? {}));
+      healthEmit({
+        kind: 'action', code: 'LIMITED_GENTLE_WAKE', evidence: 'observed',
+        rule: { id: 'limitedHardFreeze', threshold: holdMs, actual: downMs },
+        snapshot: { phase: state.phase, msfStatus: state.msfStatus, downMs, inboundSilentMs, attempt: limitedMsfGentleDone, maxGentle },
+        action: { name: 'wakeSession', params: { toggleNetwork: false, force: false } },
+        detail: '严格硬假死双证据成立（断链 ' + Math.round(downMs / 1000) + 's + 零入站 ' + Math.round(inboundSilentMs / 1000) + 's），执行第 ' + limitedMsfGentleDone + ' 次不掐网温和唤醒'
+      });
+      return;
     }
-  }, 15_000);
-  msfDisconnectTimer.unref?.();
+
+    // 温和唤醒后留 60 秒观察内核是否恢复
+    if (limitedMsfGentleAt > 0 && now - limitedMsfGentleAt < 60_000) return;
+    if (limitedMsfAlerted) return;
+
+    // 阶 2：温和唤醒无效 → 校验快登票据 + 24h 每日配额（硬上限 1 次/24h）
+    const ql = await probeQuickLoginAvailable();
+    const dailyStampFile = path.join(STATE, 'watchdog-restarts-daily.json');
+    const dailyHistory = readRestartHistory(dailyStampFile, now, 86_400_000);
+    const lastDailyAt = dailyHistory.length ? Math.max(...dailyHistory) : 0;
+    const dailyBudgetOk = dailyHistory.length < reloginMaxPerDay
+      && (!lastDailyAt || (now - lastDailyAt) >= reloginCooldownMs);
+
+    if (ql.available && dailyBudgetOk && !isMsfTicketInvalidError(state.lastMsfError)) {
+      limitedMsfAlerted = true;
+      try { recordRestartTimestamp(dailyStampFile, now, 86_400_000); } catch {}
+      healthEmit({
+        kind: 'decision', code: 'LIMITED_QUICK_REBUILD', evidence: 'observed',
+        rule: { id: 'limitedQuickRebuild', threshold: reloginMaxPerDay, actual: dailyHistory.length + 1 },
+        snapshot: { phase: state.phase, msfStatus: state.msfStatus, downMs, inboundSilentMs, restartsLast24h: dailyHistory.length + 1 },
+        decision: 'quick_restart',
+        detail: '严格硬假死且温和唤醒无效，使用 24h 唯一配额复用快登态重拉 QQ'
+      });
+      save('recovering', {
+        needsManualLogin: false,
+        offlineReason: 'limited_hard_freeze_rebuild',
+        offlineMessage: '检测到 QQ 长连接硬假死且温和唤醒未恢复，正在复用快登态重拉一次…'
+      });
+      await checkpointLoginDb('limited-hard-freeze-rebuild');
+      dumpBlackbox('limited-hard-freeze-rebuild-down-' + Math.round(downMs / 1000) + 's');
+      log('LIMITED_QUICK_REBUILD exiting for guarded quick-login recovery downMs=' + downMs);
+      process.exit(1);
+    }
+
+    // 阶 3：无快登票据、票据已失效或 24h 配额已用尽 → 立刻告警并彻底停手转人工
+    limitedMsfAlerted = true;
+    originalChat?.setProbeDegraded?.(true);
+    healthEmit({
+      kind: 'decision', code: 'WATCHDOG_NOTIFY_OFFLINE', evidence: 'observed',
+      rule: { id: 'limitedGiveUp', threshold: reloginMaxPerDay, actual: dailyHistory.length },
+      snapshot: { phase: state.phase, msfStatus: state.msfStatus, canQuickLogin: ql.available === true, dailyBudgetOk, downMs, inboundSilentMs },
+      decision: 'notify_offline',
+      detail: ql.available ? '24h 有限恢复配额已用尽，停手转人工' : '无可用快登票据，停手转人工'
+    });
+    dumpBlackbox('limited-give-up-msf-down');
+    save('degraded', {
+      canQuickLogin: Boolean(ql.available),
+      needsManualLogin: !ql.available,
+      offlineReason: ql.available ? 'limited_quota_exhausted' : 'session_expired_no_quick_login',
+      offlineMessage: ql.available
+        ? 'QQ 长连接持续中断且今日有限自动恢复配额已用尽，已停手保护登录态，请手动处理'
+        : 'QQ 长连接持续中断且本机无可用快登票据，请手动扫码重新上线'
+    });
+    log('LIMITED_GIVE_UP canQuick=' + ql.available + ' dailyBudgetOk=' + dailyBudgetOk);
+  } catch (e) {
+    log('LIMITED_HARD_FREEZE_ERR ' + (e?.message ?? e));
+  } finally {
+    limitedHardFreezeCheckBusy = false;
+  }
+}
+
+function scheduleMsfDisconnectRecovery(rawStatus) {
+  if (!msfDisconnectedSince) msfDisconnectedSince = Date.now();
+  // 立刻落盘 msfStatus，彻底消除绿灯盲窗；有限/关闭模式下绝不在 15s 内抢发唤醒或主动 SSO 探活
+  save(state.phase, { msfStatus: rawStatus });
+  if (!selfHealOn()) {
+    noteSelfHealSkipped('msf_disconnect_recovery', { status: String(rawStatus ?? '') });
+    return;
+  }
+  log('MSF_DISCONNECT_TRACKING status=' + String(rawStatus ?? '') + ' mode=' + currentKeepAliveMode()
+    + ' (等待严格硬假死双证据阈值，期间零主动探活发包)');
 }
 
 function initializeSession() {
@@ -1611,51 +1663,23 @@ function initializeSession() {
         scheduleMsfDisconnectRecovery(s);
       } else if (s === '1' || s === 'online' || s === 'connected') {
         msfDisconnectedSince = 0;
+        resetLimitedMsfRecovery();
         if (msfDisconnectTimer) { clearTimeout(msfDisconnectTimer); msfDisconnectTimer = null; }
         state.lastMsfError = '';
+        state.lastHealthyAt = Date.now();
         originalChat?.setMsfStatus?.('online');
+        originalChat?.setProbeDegraded?.(false);
         if (authenticated && state.phase === 'degraded') {
-          // 不盲信 onMSFStatusChange(1) 直接洗白 degraded（防范 15:28 实测的假在线僵尸态）；
-          // 立即执行一次真实 SSO 探活，确认收发通畅后再切回 agent-running。
-          if (onebot) {
-            void (async () => {
-              const targetUid = /^\d{5,15}$/.test(String(BOT_UIN || state.uin || '')) ? Number(BOT_UIN || state.uin) : 0;
-              const payload = targetUid > 0
-                ? { action: 'get_stranger_info', params: { user_id: targetUid } }
-                : { action: 'get_robot_uin_range', params: {} };
-              const probe = await probeOneBotAction(onebot.address.port, onebotToken, payload, 6000);
-              if (finished || !authenticated) return;
-              if (probe && probe.status === 'ok') {
-                state.lastHealthyAt = Date.now();
-                originalChat?.setProbeDegraded?.(false);
-                save(agentProc && agentProc.exitCode === null ? 'agent-running' : 'onebot-ready', {
-                  msfStatus: 'online', offlineReason: '', offlineMessage: '', needsManualLogin: false
-                });
-                log('MSF_RECOVERED_ONLINE status=' + s + ' probe=ok');
-              } else {
-                // ★★ 2026-11-29 修复（真机现场：扫码登录 9 分钟后 MSF 报 status=2 → 15s 后恢复成 1，
-                //    阶段却一直卡在 degraded/native_probe_failed，机器人从此不回话）：
-                //    **内核明确回报在线，就以内核为准。** 探活是坏尺子（`get_stranger_info` 偶发超时），
-                //    不能再用它二次否决内核的在线结论 —— 那会变成"降级容易、恢复难"，
-                //    等于自己把机器人永久按在 degraded 上。探活失败只作证据记录，不再阻断恢复。
-                state.lastHealthyAt = Date.now();
-                originalChat?.setProbeDegraded?.(false);
-                save(agentProc && agentProc.exitCode === null ? 'agent-running' : 'onebot-ready', {
-                  msfStatus: 'online', offlineReason: '', offlineMessage: '', needsManualLogin: false
-                });
-                healthEmit({
-                  kind: 'judge', code: 'MSF_ONLINE_TRUSTED', evidence: 'observed',
-                  rule: { id: 'msfOnlineCallback', threshold: null, actual: String(s) },
-                  snapshot: { phase: 'restore', probeFailed: String(probe?.error || probe?.retcode || 'unknown') },
-                  detail: '内核报在线→直接恢复阶段；探活失败仅记录不阻断'
-                });
-                log('MSF_ONLINE_TRUSTED status=' + s
-                  + ' probe=' + String(probe?.error || probe?.retcode || 'unknown') + '（探活失败但内核在线，据内核恢复）');
-              }
-            })();
-          }
-        } else {
-          state.lastHealthyAt = Date.now();
+          save(agentProc && agentProc.exitCode === null ? 'agent-running' : 'onebot-ready', {
+            msfStatus: 'online', offlineReason: '', offlineMessage: '', needsManualLogin: false
+          });
+          healthEmit({
+            kind: 'judge', code: 'MSF_ONLINE_TRUSTED', evidence: 'observed',
+            rule: { id: 'msfOnlineCallback', threshold: null, actual: String(s) },
+            snapshot: { phase: 'restore' },
+            detail: '内核明确报在线→零发包直接恢复阶段'
+          });
+          log('MSF_RECOVERED_ONLINE status=' + s + ' (zero-probe trust kernel)');
         }
       }
     },
@@ -1815,7 +1839,8 @@ async function startBot() {
       && msfDisconnectedSince > 0
       && (Date.now() - msfDisconnectedSince >= 15_000);
     if (authenticated && msfDownSustained && selfHealOn()) {
-      phase = 'degraded';
+      // 有限模式下每 30 秒由纯本地零发包检测器检查「MSF 断链持续≥3m + 零入站≥3m」严格硬假死
+      if (healthTick2 % 10 === 0) void evaluateLimitedMsfHardFreeze();
     } else if (authenticated && msfDownSustained && !selfHealOn()) {
       // ★ D291：总开关关着 ⇒ 不改 phase（不自己判"降级"），但把"长连接确实断了多久"记下来。
       noteSelfHealSkipped('heartbeat_force_degraded', { downMs: Date.now() - msfDisconnectedSince });
