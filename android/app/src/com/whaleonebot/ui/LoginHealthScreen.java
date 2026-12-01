@@ -241,43 +241,42 @@ final class LoginHealthScreen extends Screen {
         keepListBox = Ui.column(activity);
         keepCard.addView(keepListBox, topMargin(dp(Theme.S2)));
 
-        // 6. 静默时间线与诊断包（纯只读观测，与自动化开关解耦）
+        // 6. 故障、下线档案概览与双轨诊断包（Q6 拍板：精炼概览卡 + 进入独立全屏专页）
         LinearLayout tlCard = Ui.addCard(col, activity, t, Theme.S3);
         LinearLayout tlHead = Ui.row(activity);
-        tlHead.addView(Ui.strong(activity, "静默时间线与诊断包", Theme.T_CARD, t.textPrimary),
+        tlHead.addView(Ui.strong(activity, "故障与下线档案（测试观测）", Theme.T_CARD, t.textPrimary),
                 new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
         timelinePill = Ui.pill(activity, t, "读取中…", Ui.TONE_NEUTRAL);
         tlHead.addView(timelinePill, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
         tlCard.addView(tlHead, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
         tlCard.addView(Ui.text(activity,
-                        "按指纹分组记录事件与证据标记（关闭模式下观测照常运行）；证据缺失一律写「不知道」。点任一条展开前后 5 分钟上下文。",
-                        Theme.T_CAP, t.textSecondary),
-                topMargin(dp(4)));
+                "双轨全栈记录 QQ / 静默发送 / 进程容器 / B站抖音 / AI 核心故障（高价值档案永不自动删除，证据缺失一律写「不知道」）。",
+                Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
+
+        TextView openArchiveBtn = Ui.button(activity, t, "打开完整故障与下线档案（含错误码观测台） →", true);
+        openArchiveBtn.setOnClickListener(v -> shell.pushHealthArchive());
+        tlCard.addView(openArchiveBtn, topMargin(dp(Theme.S2)));
+
         timelineBox = Ui.column(activity);
         tlCard.addView(timelineBox, topMargin(dp(Theme.S2)));
         thrNote = Ui.text(activity, "", Theme.T_CAP, t.textSecondary);
         tlCard.addView(thrNote, topMargin(dp(Theme.S2)));
 
-        TextView exportBtn = Ui.button(activity, t, "导出诊断包", false);
-        exportBtn.setOnClickListener(v -> {
-            exportBtn.setEnabled(false);
-            exportBtn.setText("正在导出诊断包…");
-            final java.io.File files = activity.getFilesDir();
-            new Thread(() -> {
-                final java.io.File out = com.whaleonebot.HealthBundle.export(activity, files);
-                activity.runOnUiThread(() -> {
-                    exportBtn.setEnabled(true);
-                    exportBtn.setText("导出诊断包");
-                    if (out == null) {
-                        host().toast("导出失败：诊断目录不可写（不影响机器人运行）");
-                    } else {
-                        host().toast(com.whaleonebot.HealthBundle.describe(out)
-                                + " · 路径 " + out.getAbsolutePath());
-                    }
-                });
-            }, "whale-export-bundle").start();
-        });
-        tlCard.addView(exportBtn, topMargin(dp(Theme.S2)));
+        LinearLayout exportRow = Ui.row(activity);
+        TextView exportBtn = Ui.button(activity, t, "导出 24h 诊断包", false);
+        exportBtn.setOnClickListener(v -> triggerExportBundle(exportBtn, 1));
+        TextView export3Btn = Ui.button(activity, t, "3 天", false);
+        export3Btn.setOnClickListener(v -> triggerExportBundle(export3Btn, 3));
+        TextView export7Btn = Ui.button(activity, t, "7 天", false);
+        export7Btn.setOnClickListener(v -> triggerExportBundle(export7Btn, 7));
+        exportRow.addView(exportBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1.5f));
+        LinearLayout.LayoutParams e3lp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 0.85f);
+        e3lp.leftMargin = dp(6);
+        exportRow.addView(export3Btn, e3lp);
+        LinearLayout.LayoutParams e7lp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 0.85f);
+        e7lp.leftMargin = dp(6);
+        exportRow.addView(export7Btn, e7lp);
+        tlCard.addView(exportRow, topMargin(dp(Theme.S2)));
 
         lastSig = "";
         lastProfileSig = "";
@@ -659,6 +658,89 @@ final class LoginHealthScreen extends Screen {
         tuningBox.addView(row, topMargin(dp(4)));
     }
 
+    private void triggerExportBundle(final TextView btn, final int days) {
+        final CharSequence orig = btn.getText();
+        btn.setEnabled(false);
+        btn.setText("导出中…");
+        final java.io.File files = activity.getFilesDir();
+        final boolean remote = RemoteBridge.isRemote();
+        new Thread(() -> {
+            java.io.File out = null;
+            try {
+                if (remote) {
+                    RemoteControlManager rm = RemoteBridge.mgr();
+                    if (rm != null) {
+                        JSONObject res = rm.callActiveRpc("health.exportBundle",
+                                new JSONObject().put("rangeDays", days), 20000);
+                        if (res != null && res.optBoolean("ok", false)) {
+                            java.io.File dir = com.whaleonebot.HealthBundle.exportDir(activity, files);
+                            if (dir.isDirectory() || dir.mkdirs()) {
+                                String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+                                out = new java.io.File(dir, "remote-health-bundle-" + days + "d-" + stamp + ".txt");
+                                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out, false)) {
+                                    fos.write(res.optString("bundleText", "").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    out = com.whaleonebot.HealthBundle.export(activity, files, days);
+                }
+            } catch (Throwable ignored) {}
+            final java.io.File finalOut = out;
+            activity.runOnUiThread(() -> {
+                btn.setEnabled(true);
+                btn.setText(orig);
+                if (finalOut == null) {
+                    host().toast("导出失败：诊断目录不可写或远端无响应（不影响机器人运行）");
+                } else {
+                    host().toast(com.whaleonebot.HealthBundle.describe(finalOut)
+                            + " · 路径 " + finalOut.getAbsolutePath());
+                }
+            });
+        }, "whale-export-bundle").start();
+    }
+
+    private HealthArchiveEngine.Report cachedArchive;
+    private long cachedArchiveAt = 0L;
+    private boolean archiveFetching = false;
+
+    private void refreshArchiveSummaryAsync() {
+        final long now = System.currentTimeMillis();
+        if (archiveFetching || (cachedArchive != null && now - cachedArchiveAt < 5000L)) return;
+        archiveFetching = true;
+        final boolean remote = RemoteBridge.isRemote();
+        final java.io.File files = activity.getFilesDir();
+        new Thread(() -> {
+            HealthArchiveEngine.Report rep = null;
+            try {
+                if (remote) {
+                    RemoteControlManager rm = RemoteBridge.mgr();
+                    if (rm != null) {
+                        JSONObject res = rm.callActiveRpc("health.archive",
+                                new JSONObject().put("rangeDays", 7), 10000);
+                        if (res != null && res.optBoolean("ok", false)) {
+                            rep = HealthArchiveEngine.fromCompactJson(res.optString("archiveJson", ""));
+                        }
+                    }
+                } else {
+                    rep = HealthArchiveEngine.loadFromDir(
+                            com.whaleonebot.HealthEventWriter.healthDir(files), 7, System.currentTimeMillis());
+                }
+            } catch (Throwable ignored) {}
+            final HealthArchiveEngine.Report fRep = rep;
+            activity.runOnUiThread(() -> {
+                archiveFetching = false;
+                if (fRep != null) {
+                    cachedArchive = fRep;
+                    cachedArchiveAt = System.currentTimeMillis();
+                    lastSig = "";
+                    refresh();
+                }
+            });
+        }, "whale-lh-archive-preview").start();
+    }
+
     private ContainerService.HealthMirror readHealthMirrorQuiet() {
         try {
             return ContainerService.readHealthMirror(activity.getFilesDir());
@@ -707,6 +789,49 @@ final class LoginHealthScreen extends Screen {
                 topMargin(dp(2)));
         if (!health.note.isEmpty()) {
             timelineBox.addView(Ui.text(activity, "读取说明：" + health.note, Theme.T_CAP, t.textSecondary), topMargin(dp(2)));
+        }
+
+        // ★ v1.2.26：双轨聚合概览 + 最近 3 起双语事故预览（彻底不受 200 条旧缓冲冲刷影响，本机/远程一致）
+        refreshArchiveSummaryAsync();
+        if (cachedArchive != null) {
+            HealthArchiveEngine.Summary as = cachedArchive.summary;
+            timelineBox.addView(Ui.divider(activity, t));
+            timelineBox.addView(Ui.strong(activity,
+                            "近 7 天档案概览：今日下线 " + as.todayOffline + " · 报错 " + as.todayErrors
+                                    + " · 测试观测 " + as.todayObserved + " · 累计事故 " + as.totalIncidents + " 起",
+                            Theme.T_CAP, t.textPrimary),
+                    topMargin(dp(Theme.S1)));
+            timelineBox.addView(Ui.text(activity,
+                            "单次在线中位 " + HealthArchiveEngine.fmtDuration(as.medianOnlineMs)
+                                    + " · 最长 " + HealthArchiveEngine.fmtDuration(as.maxOnlineMs)
+                                    + " · 疑似静默 " + as.totalSuspectedOffline + " · 已标注 " + as.totalAnnotated,
+                            Theme.T_CAP, t.textSecondary),
+                    topMargin(dp(2)));
+            if (cachedArchive.incidents.isEmpty()) {
+                timelineBox.addView(Ui.text(activity, "近 7 天暂无聚合事故记录。", Theme.T_CAP, t.textTertiary),
+                        topMargin(dp(Theme.S1)));
+            } else {
+                int showN = Math.min(cachedArchive.incidents.size(), 3);
+                for (int i = 0; i < showN; i++) {
+                    HealthArchiveEngine.Incident inc = cachedArchive.incidents.get(i);
+                    timelineBox.addView(Ui.divider(activity, t));
+                    LinearLayout row = Ui.column(activity);
+                    row.setPadding(0, dp(4), 0, dp(4));
+                    row.setClickable(true);
+                    row.setOnClickListener(v -> shell.pushHealthArchive());
+                    row.addView(Ui.strong(activity,
+                            "[" + HealthArchiveEngine.severityLabelZh(inc.severity) + " · "
+                                    + HealthArchiveEngine.domainLabel(inc.domain) + "] " + inc.titleZh,
+                            Theme.T_CAP, t.textPrimary));
+                    String sub = inc.rawCodeKey + " ×" + inc.count
+                            + " · " + HealthArchiveEngine.fmtTime(inc.lastAt)
+                            + " · 证据：" + evidenceBadge(inc.evidence)
+                            + (inc.annotation != null ? (" · 已标[" + HealthArchiveEngine.annotationLabelZh(inc.annotation.label) + "]") : "");
+                    row.addView(Ui.text(activity, sub, Theme.T_CAP, t.textSecondary), topMargin(dp(2)));
+                    timelineBox.addView(row, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+                }
+            }
+            return;
         }
 
         if (health.events.isEmpty()) {

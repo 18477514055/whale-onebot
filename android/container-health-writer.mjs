@@ -31,8 +31,11 @@ try { fs.mkdirSync(outDir, { recursive: true }); } catch { /* 父目录不可写
 
 let currentDay = '';
 let fd = null;
+let trafficDay = '';
+let trafficFd = null;
 let writtenLines = 0;
 let writtenBytes = 0;
+let trafficWrittenLines = 0;
 let failedWrites = 0;
 
 function dayKey(d = new Date()) {
@@ -50,36 +53,56 @@ function ensureFd() {
   return fd;
 }
 
-function appendLines(lines) {
+function ensureTrafficFd() {
+  const day = dayKey();
+  if (trafficFd !== null && day === trafficDay) return trafficFd;
+  if (trafficFd !== null) { try { fs.closeSync(trafficFd); } catch {} trafficFd = null; }
+  trafficDay = day;
+  const file = path.join(outDir, `traffic-${day}.jsonl`);
+  trafficFd = fs.openSync(file, 'a');
+  return trafficFd;
+}
+
+function appendLines(lines, track = 'events') {
   if (!Array.isArray(lines) || lines.length === 0) return;
   const payload = lines.join('\n') + '\n';
   try {
-    const target = ensureFd();
+    const target = track === 'traffic' ? ensureTrafficFd() : ensureFd();
     fs.writeSync(target, payload);
-    writtenLines += lines.length;
+    if (track === 'traffic') {
+      trafficWrittenLines += lines.length;
+    } else {
+      writtenLines += lines.length;
+    }
     writtenBytes += Buffer.byteLength(payload);
   } catch (err) {
     failedWrites += 1;
     // 写不下去也不许阻塞父进程：只回一条状态，父进程会在下次 flush 重试。
-    process.send?.({ t: 'write-failed', detail: String(err?.message || err), failedWrites });
+    process.send?.({ t: 'write-failed', track, detail: String(err?.message || err), failedWrites });
   }
 }
 
 process.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
   if (msg.t === 'lines') {
-    appendLines(msg.lines);
+    appendLines(msg.lines, 'events');
     process.send?.({ t: 'ack', n: msg.lines.length, writtenLines, writtenBytes });
+    return;
+  }
+  if (msg.t === 'traffic') {
+    appendLines(msg.lines, 'traffic');
+    process.send?.({ t: 'ack-traffic', n: msg.lines.length, trafficWrittenLines, writtenBytes });
     return;
   }
   if (msg.t === 'rotate') {
     try { if (fd !== null) { fs.closeSync(fd); fd = null; currentDay = ''; } } catch {}
+    try { if (trafficFd !== null) { fs.closeSync(trafficFd); trafficFd = null; trafficDay = ''; } } catch {}
     process.send?.({ t: 'rotated' });
     return;
   }
   if (msg.t === 'stats') {
     process.send?.({
-      t: 'stats', outDir, currentDay, writtenLines, writtenBytes, failedWrites,
+      t: 'stats', outDir, currentDay, writtenLines, trafficWrittenLines, writtenBytes, failedWrites,
       files: (() => { try { return fs.readdirSync(outDir).filter((n) => n.endsWith('.jsonl')).length; } catch { return -1; } })()
     });
     return;
@@ -90,10 +113,12 @@ process.on('message', (msg) => {
 // 父进程（proot 带 --kill-on-exit）退出时随之退出，不留孤儿。
 process.on('disconnect', () => {
   try { if (fd !== null) fs.closeSync(fd); } catch {}
+  try { if (trafficFd !== null) fs.closeSync(trafficFd); } catch {}
   process.exit(0);
 });
 process.on('SIGTERM', () => {
   try { if (fd !== null) fs.closeSync(fd); } catch {}
+  try { if (trafficFd !== null) fs.closeSync(trafficFd); } catch {}
   process.exit(0);
 });
 

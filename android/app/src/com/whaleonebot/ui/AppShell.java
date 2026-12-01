@@ -198,6 +198,8 @@ public class AppShell {
     static final int P_DOUYIN_ACCOUNT = 31;
     /** 设置内的一键部署向导（支持多平台与本地/远程模式，完成后自动退回设置主页）。 */
     static final int P_DEPLOY_WIZARD = 64;
+    /** 全栈故障、下线档案与错误码观测台专页（v1.2.26）。 */
+    static final int P_HEALTH_ARCHIVE = 70;
     /** 原生高级运营与自有生态工作台（skills / mcp / content-ops / living-memory）。 */
     static final int P_NATIVE_MANAGE = 65;
     /** 独立「模型库」：集中管理 OpenAI 兼容服务商与 API Key。 */
@@ -219,6 +221,7 @@ public class AppShell {
     void pushWebSearch() { push(P_WEB_SEARCH, null); }
     void pushPersonaEdit(String personaId) { push(P_PERSONA_EDIT, personaId); }
     void pushLoginHealth() { push(P_LOGIN_HEALTH, null); }
+    void pushHealthArchive() { push(P_HEALTH_ARCHIVE, null); }
 
     final Activity activity;
     final Host host;
@@ -919,13 +922,16 @@ public class AppShell {
                 case P_LOGIN_HEALTH:
                     s = new LoginHealthScreen(this);
                     break;
+                case P_HEALTH_ARCHIVE:
+                    s = new HealthArchiveScreen(this);
+                    break;
                 default:
                     s = new HomeScreen(this);
                     break;
             }
             s.build();
             // 不缓存写配置页与动态状态页，防止子页保存后返回父页用内存旧副本覆写丢失 API Key 或陷入 P_NEWBOT 空态死锁
-            if (e != null && kind != P_BOTLIST && kind != P_NEWBOT && kind != P_ENV && kind != P_PLATFORMBOTS && kind != P_PLATFORMBOT && kind != P_BOT && kind != P_QQ && kind != P_BILI_ACCOUNT && kind != P_DOUYIN_ACCOUNT && kind != P_DEPLOY_WIZARD && kind != P_CORE_MANAGER && kind != P_EXTERNAL_ACCOUNT && kind != P_VERSION && kind != P_MODELS && kind != P_MODELPICK && kind != P_PROVIDER && kind != P_PERGROUP && kind != P_PERSONATPL && kind != P_KB && kind != P_NATIVE_MANAGE && kind != P_MODEL_LIBRARY && kind != P_WEB_SEARCH && kind != P_PERSONA_EDIT && kind != P_LOGIN_HEALTH) screenCache.put(e, s);
+            if (e != null && kind != P_BOTLIST && kind != P_NEWBOT && kind != P_ENV && kind != P_PLATFORMBOTS && kind != P_PLATFORMBOT && kind != P_BOT && kind != P_QQ && kind != P_BILI_ACCOUNT && kind != P_DOUYIN_ACCOUNT && kind != P_DEPLOY_WIZARD && kind != P_CORE_MANAGER && kind != P_EXTERNAL_ACCOUNT && kind != P_VERSION && kind != P_MODELS && kind != P_MODELPICK && kind != P_PROVIDER && kind != P_PERGROUP && kind != P_PERSONATPL && kind != P_KB && kind != P_NATIVE_MANAGE && kind != P_MODEL_LIBRARY && kind != P_WEB_SEARCH && kind != P_PERSONA_EDIT && kind != P_LOGIN_HEALTH && kind != P_HEALTH_ARCHIVE) screenCache.put(e, s);
             return s;
         } catch (Throwable t) {
             // 兜底：任何一页的构造 / 铺版失败都退成占位页，绝不把整个 App 崩掉。

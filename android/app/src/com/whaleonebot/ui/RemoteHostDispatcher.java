@@ -133,6 +133,40 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                         .put("fullModeRejected", next.fullModeRejected)
                         .toString();
             }
+            case "health.archive": {
+                File healthDir = com.whaleonebot.HealthEventWriter.healthDir(ctx.getFilesDir());
+                int rangeDays = p.optInt("rangeDays", 7);
+                HealthArchiveEngine.Report rep = HealthArchiveEngine.loadFromDir(healthDir, rangeDays, System.currentTimeMillis());
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("archiveJson", HealthArchiveEngine.toCompactJson(rep, 80, 40, 40))
+                        .toString();
+            }
+            case "health.annotate": {
+                File healthDir = com.whaleonebot.HealthEventWriter.healthDir(ctx.getFilesDir());
+                boolean ok = HealthArchiveEngine.appendAnnotation(
+                        healthDir,
+                        p.optString("incidentKey", ""),
+                        p.optString("code", ""),
+                        p.optString("label", ""),
+                        p.optString("note", ""),
+                        "remote",
+                        System.currentTimeMillis());
+                return new JSONObject().put("ok", ok).toString();
+            }
+            case "health.exportBundle": {
+                int rangeDays = p.optInt("rangeDays", 1);
+                String text = com.whaleonebot.HealthBundle.exportText(ctx, ctx.getFilesDir(), rangeDays);
+                if (text.length() > 180_000) {
+                    text = text.substring(0, 180_000) + "\n…(远端传输已截断，完整文件请在本机导出)";
+                }
+                return new JSONObject().put("ok", true).put("bundleText", text).toString();
+            }
+            case "health.clearTraffic": {
+                File healthDir = com.whaleonebot.HealthEventWriter.healthDir(ctx.getFilesDir());
+                int removed = HealthArchiveEngine.clearTrafficFiles(healthDir);
+                return new JSONObject().put("ok", true).put("removed", removed).toString();
+            }
 
             // ---- 机器人与绑定管理 ----
             case "bots.syncWrite": {

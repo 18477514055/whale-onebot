@@ -381,22 +381,173 @@ function healthSnapshot() {
   };
 }
 
+// 高频收发 1 分钟聚合桶（Q3/Q15：内存精确累计，每 60s 写 1 条到 traffic-YYYYMMDD.jsonl，
+// 彻底隔离于高价值事故轨 events-YYYYMMDD.jsonl，绝不冲爆 200 条 UI 缓冲与诊断包）
+let trafficBucket = {
+  startAt: Date.now(),
+  inboundBatches: 0,
+  inboundMessages: 0,
+  inboundProcessed: 0,
+  outboundAttempts: 0,
+  outboundOk: 0,
+  outboundFail: 0,
+  outboundBlocked: 0
+};
+let lastTrafficFlushAt = Date.now();
+
+// 测试观测 5 分钟伴随追踪器（Q2/Q7：记录未定案错误码如 -10004 及其后 5m 的客观伴随现象，绝不擅自改 phase）
+const activeObservations = [];
+let totalSsoErr10003Count = 0;
+
+function flushTrafficMinute(force = false) {
+  const now = Date.now();
+  if (!force && now - lastTrafficFlushAt < 60_000) return;
+  const b = trafficBucket;
+  const total = b.inboundBatches + b.inboundMessages + b.inboundProcessed
+    + b.outboundAttempts + b.outboundOk + b.outboundFail + b.outboundBlocked;
+  trafficBucket = {
+    startAt: now,
+    inboundBatches: 0,
+    inboundMessages: 0,
+    inboundProcessed: 0,
+    outboundAttempts: 0,
+    outboundOk: 0,
+    outboundFail: 0,
+    outboundBlocked: 0
+  };
+  lastTrafficFlushAt = now;
+  if (!total && !force) return;
+  const line = JSON.stringify({
+    v: 1,
+    tsWall: now,
+    tsMono: Math.round(process.uptime() * 1000),
+    bootId: BOOT_ID,
+    src: 'container',
+    kind: 'traffic',
+    code: 'TRAFFIC_MINUTE',
+    windowStartAt: b.startAt,
+    windowEndAt: now,
+    phase: state.phase,
+    msfStatus: String(state.msfStatus ?? ''),
+    ...b
+  });
+  const w = healthWriter;
+  if (w && w.connected === true) {
+    try { w.send({ t: 'traffic', lines: [line] }); return; } catch {}
+  }
+  try {
+    fs.mkdirSync(HEALTH_DIR, { recursive: true, mode: 0o700 });
+    fs.appendFileSync(path.join(HEALTH_DIR, 'traffic-' + localDayKey() + '.jsonl'), line + '\n', { mode: 0o600 });
+  } catch {}
+}
+
+function scheduleSsoAnomalyObservation(errCode, rawMsg) {
+  const now = Date.now();
+  if (activeObservations.some((o) => o.errCode === errCode && now - o.startedAt < 5 * 60_000)) return;
+  const snapCounts = (() => { try { return silence?.peek?.()?.counts || {}; } catch { return {}; } })();
+  const onlineMs = (() => { try { return Number(silence?.peek?.()?.onlineMs || 0); } catch { return 0; } })();
+  const obs = {
+    id: `obs-${now.toString(36)}-${errCode}`,
+    errCode,
+    startedAt: now,
+    base10003: totalSsoErr10003Count,
+    baseIn: Number(snapCounts.inboundMessages || 0),
+    baseOutOk: Number(snapCounts.outboundOk || 0),
+    baseOutFail: Number(snapCounts.outboundFail || 0),
+    basePhase: String(state.phase || ''),
+    baseMsf: String(state.msfStatus ?? ''),
+    onlineMsAtStart: onlineMs
+  };
+  activeObservations.push(obs);
+  if (activeObservations.length > 12) activeObservations.shift();
+
+  healthEmit({
+    kind: 'observation',
+    code: 'SSO_ANOMALY_OBSERVED',
+    domain: 'qq_auth',
+    experimental: true,
+    evidence: 'observed',
+    rule: { id: 'ssoAnomalyObserve', threshold: 300000, actual: errCode },
+    snapshot: {
+      phase: state.phase,
+      msfStatus: String(state.msfStatus ?? ''),
+      onlineMs,
+      inboundMessages: obs.baseIn,
+      outboundOk: obs.baseOutOk,
+      canQuickLogin: state.canQuickLogin === true,
+      obsId: obs.id
+    },
+    detail: `[测试观测] 捕获底层错误码 ${errCode}（未改动 phase，将在 5 分钟后汇总伴随现象）: ${String(rawMsg || '').slice(0, 80)}`
+  });
+
+  const timer = setTimeout(() => {
+    try {
+      const endCounts = (() => { try { return silence?.peek?.()?.counts || {}; } catch { return {}; } })();
+      const delta10003 = Math.max(0, totalSsoErr10003Count - obs.base10003);
+      const deltaIn = Math.max(0, Number(endCounts.inboundMessages || 0) - obs.baseIn);
+      const deltaOutOk = Math.max(0, Number(endCounts.outboundOk || 0) - obs.baseOutOk);
+      const deltaOutFail = Math.max(0, Number(endCounts.outboundFail || 0) - obs.baseOutFail);
+      const suspectedSilentOffline = (delta10003 >= 2 && deltaIn === 0) || isMsfDisconnectedStatus(state.msfStatus) || state.needsManualLogin === true;
+      healthEmit({
+        kind: 'observation',
+        code: 'SSO_ANOMALY_FOLLOWUP',
+        domain: 'qq_auth',
+        experimental: true,
+        evidence: 'observed',
+        rule: { id: 'ssoAnomalyFollowup', threshold: 300000, actual: delta10003 },
+        snapshot: {
+          phase: state.phase,
+          msfStatus: String(state.msfStatus ?? ''),
+          obsId: obs.id,
+          errCode,
+          delta10003,
+          deltaIn,
+          deltaOutOk,
+          deltaOutFail,
+          suspectedSilentOffline,
+          onlineMsAtStart: obs.onlineMsAtStart
+        },
+        detail: `[测试观测·5分钟伴随] 码=${errCode}：随后5m内 -10003×${delta10003} · 入站+${deltaIn} · 出站成功+${deltaOutOk} · 出站失败+${deltaOutFail} · msf=${state.msfStatus} · phase=${state.phase}${suspectedSilentOffline ? '（疑似伴随静默掉线，待人工校准）' : '（5m内未见明显中断）'}`
+      });
+    } catch {}
+  }, 5 * 60_000);
+  timer.unref?.();
+}
+
 /** 桥/协议层上报的出入站计数 → 静默状态机（只计数，不下结论）。 */
 function healthCountHook(code, extra) {
   try {
-    if (!silence) return;
     const n = Number(extra?.n) > 0 ? Number(extra.n) : 1;
     switch (code) {
-      case 'INBOUND_BATCH': silence.noteInboundBatch(n); lastInboundAt = Date.now(); break;
-      case 'INBOUND_MESSAGE': silence.noteInboundMessage(n); lastInboundAt = Date.now(); break;
-      case 'INBOUND_PROCESSED': silence.noteInboundProcessed(n); lastInboundAt = Date.now(); break;
-      case 'OUTBOUND_ATTEMPT': silence.noteOutboundAttempt(n); break;
+      case 'INBOUND_BATCH':
+        trafficBucket.inboundBatches += n;
+        if (silence) { silence.noteInboundBatch(n); lastInboundAt = Date.now(); }
+        break;
+      case 'INBOUND_MESSAGE':
+        trafficBucket.inboundMessages += n;
+        if (silence) { silence.noteInboundMessage(n); lastInboundAt = Date.now(); }
+        break;
+      case 'INBOUND_PROCESSED':
+        trafficBucket.inboundProcessed += n;
+        if (silence) { silence.noteInboundProcessed(n); lastInboundAt = Date.now(); }
+        break;
+      case 'OUTBOUND_ATTEMPT':
+        trafficBucket.outboundAttempts += n;
+        if (silence) silence.noteOutboundAttempt(n);
+        break;
       case 'OUTBOUND_OK':
-        silence.noteOutboundOk(n);
+        trafficBucket.outboundOk += n;
+        if (silence) silence.noteOutboundOk(n);
         state.lastOutboundOkAt = Date.now();
         break;
-      case 'OUTBOUND_FAIL': silence.noteOutboundFail(String(extra?.code ?? 'unknown')); break;
-      case 'OUTBOUND_BLOCKED': silence.noteBlocked(n); break;
+      case 'OUTBOUND_FAIL':
+        trafficBucket.outboundFail += n;
+        if (silence) silence.noteOutboundFail(String(extra?.code ?? 'unknown'));
+        break;
+      case 'OUTBOUND_BLOCKED':
+        trafficBucket.outboundBlocked += n;
+        if (silence) silence.noteBlocked(n);
+        break;
       default: break;
     }
   } catch { /* 计数永不影响主路径 */ }
@@ -404,9 +555,22 @@ function healthCountHook(code, extra) {
   //   此前 INBOUND_BATCH / INBOUND_MESSAGE 走 `healthSample`，会被 sampleThrottle(60s) 节流丢字，
   //   实测一天丢 138 个批次；而"有没有入站"恰恰是半死判据的输入，丢了就等于判据缺数据。
   //   现在**入站三量全部走事件通道**（永不丢），只有明确的高频观测（自检/心跳）才用采样。
-  try {
-    healthEmit({ kind: 'judge', code, evidence: 'observed', detail: String(extra?.action || '') });
-  } catch {}
+  if (code === 'OUTBOUND_FAIL' || code === 'OUTBOUND_BLOCKED') {
+    try {
+      const failCode = String(extra?.code ?? extra?.retcode ?? 'unknown');
+      const action = String(extra?.action || '');
+      const errMsg = String(extra?.message || extra?.wording || extra?.detail || '').slice(0, 140);
+      healthEmit({
+        kind: 'error',
+        code,
+        domain: 'qq_chat',
+        evidence: 'observed',
+        rule: { id: code === 'OUTBOUND_FAIL' ? 'outboundSendFail' : 'outboundBlocked', threshold: null, actual: failCode },
+        snapshot: { phase: state.phase, msfStatus: String(state.msfStatus ?? ''), action, failCode },
+        detail: `${action || 'send'} 失败 (code=${failCode})${errMsg ? '：' + errMsg : ''}`
+      });
+    } catch {}
+  }
 }
 
 async function initHealth() {
@@ -468,6 +632,7 @@ async function initHealth() {
         }
         const verdict = silence?.tick?.();
         if (verdict) { /* onSettlement 已 emit */ }
+        flushTrafficMinute(false);
       } catch {}
       try { flushHealth(); } catch {}
       // 阈值热更新：每 20 个 tick（≈60s）重读一次配置；变了就留痕（旧值→新值），历史可比性由此断点
@@ -827,22 +992,57 @@ function requestQrOnce(source = 'manual') {
   }
 }
 
-/** 进入需要人工介入的离线待机态（绝不自动刷码，通知宿主推送告警）。 */
+/** 进入需要人工介入的离线待机态（绝不自动刷码，通知宿主推送告警，并完整发射高价值下线事件）。 */
 function enterManualOffline(classified) {
+  const prevPhase = String(state.phase || '');
+  const onlineMs = (() => { try { return Number(silence?.peek?.()?.onlineMs || 0); } catch { return 0; } })();
   qrInFlight = false;
   clearQrArtifacts();
   const phase = classified?.phase || 'waiting-manual-login';
+  const reasonCode = String(classified?.code || 'needs_manual_login');
+  const reasonMsg = String(classified?.message || 'QQ 当前未在线，请选择上线方式重新登录');
+  // ★ v1.2.26 补齐硬断点 1：将所有真实离线入口完整落入高价值事故轨并结算在线段！
+  try {
+    if (silence && silence.online) {
+      const endEv = silence.onlineEnd();
+      if (endEv) healthEmit(endEv);
+    }
+    let evCode = 'MANUAL_LOGIN_REQUIRED';
+    if (phase === 'kicked-offline' || /kicked|1006501/i.test(reasonCode)) evCode = 'KICKED_OFFLINE';
+    else if (phase === 'token-expired' || /token_expired|140022015/i.test(reasonCode)) evCode = 'TOKEN_EXPIRED';
+    else if (phase === 'verify-required' || /verify|captcha/i.test(reasonCode)) evCode = 'VERIFY_REQUIRED';
+    else if (/quick_login/i.test(reasonCode)) evCode = 'QUICK_LOGIN_FAILED';
+    else if (/password/i.test(reasonCode)) evCode = 'PASSWORD_LOGIN_FAILED';
+    healthEmit({
+      kind: 'result',
+      code: evCode,
+      domain: 'qq_auth',
+      evidence: 'observed',
+      rule: { id: 'manualOffline', threshold: null, actual: reasonCode },
+      snapshot: {
+        phase,
+        prevPhase,
+        msfStatus: String(state.msfStatus ?? ''),
+        onlineMs,
+        canQuickLogin: false,
+        offlineReason: reasonCode
+      },
+      decision: 'notify_offline',
+      detail: `${reasonCode}：${reasonMsg.slice(0, 140)}`
+    });
+    flushHealth();
+  } catch {}
   save(phase, {
     uin: null,
     uid: null,
     canQuickLogin: false,
     needsManualLogin: true,
-    offlineReason: classified?.code || 'needs_manual_login',
-    offlineMessage: classified?.message || 'QQ 当前未在线，请选择上线方式重新登录',
+    offlineReason: reasonCode,
+    offlineMessage: reasonMsg,
     verifyUrl: classified?.verifyUrl || '',
     verifyAt: classified?.verifyUrl ? Date.now() : 0
   });
-  log('MANUAL_LOGIN_REQUIRED phase=' + phase + ' reason=' + (classified?.code || '') + ' msg=' + (classified?.message || ''));
+  log('MANUAL_LOGIN_REQUIRED phase=' + phase + ' reason=' + reasonCode + ' msg=' + reasonMsg);
 }
 
 async function tryQuickLogin() {
@@ -1686,13 +1886,22 @@ function initializeSession() {
     onMSFSsoError: (err) => {
       const msg = typeof err === 'object' ? JSON.stringify(err) : String(err ?? '');
       log('MSF onMSFSsoError ' + msg);
+      const is10003 = /-10003\b/.test(msg);
+      const is10004 = /-10004\b/.test(msg);
+      if (is10003) totalSsoErr10003Count += 1;
       healthEmit({
-        kind: 'judge', code: 'MSF_SSO_ERR', evidence: 'observed',
+        kind: 'judge', code: 'MSF_SSO_ERR', domain: 'qq_auth',
+        experimental: is10004 || is10003,
+        evidence: 'observed',
         rule: { id: 'msfSsoErr', threshold: null, actual: String(msg ?? '') },
         snapshot: { phase: state.phase, msfStatus: state.msfStatus },
         detail: String(msg ?? '').slice(0, 120)
       });
       state.lastMsfError = msg.slice(0, 200);
+      // ★ Q2/Q7 拍板：-10004 等未定案错误码先标明「测试观测」并开启 5 分钟伴随现象采集，绝不擅自改 phase
+      if (is10004) {
+        scheduleSsoAnomalyObservation('-10004', msg);
+      }
       if (/1006501|kicked/i.test(msg)) {
         authenticated = false;
         enterManualOffline(classifyLoginError('1006501', msg));
@@ -2360,6 +2569,7 @@ async function startAgent(child) {
   const agentEnv = {
     PATH: '/bin', HOME: '/agent/home', TMPDIR: '/agent/home/tmp', TZ: 'Asia/Shanghai',
     QQ_AGENT_DATA_DIR: '/agent/data',
+    WHALE_HEALTH_DIR: HEALTH_DIR,
     WHALE_ONEBOT_TEXT_TIMEOUT_MS: String(textTimeoutMs),
   };
   if (child && child.port && child.wsPort && onebotToken) {
@@ -2380,6 +2590,17 @@ async function startAgent(child) {
     log('AGENT_EXIT code=' + code + ' signal=' + sig);
     // 只有当前仍是该进程句柄时才触发自动重拉（避免被 reattach 替换掉的旧进程重复触发）
     if (agentProc !== proc) return;
+    if (!finished && (code !== 0 || sig)) {
+      healthEmit({
+        kind: 'error',
+        code: 'AGENT_EXIT_ABNORMAL',
+        domain: 'process',
+        evidence: 'observed',
+        rule: { id: 'agentExit', threshold: 0, actual: Number(code ?? -1) },
+        snapshot: { phase: state.phase, code, signal: sig || '' },
+        detail: `主 Agent 进程异常退出（code=${code} signal=${sig || 'none'}），5 秒后自动拉起`
+      });
+    }
     agentProc = null;
     agentInFlight = false;
     agentAttachedToken = '';

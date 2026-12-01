@@ -21,7 +21,11 @@ export const KIND = Object.freeze({
   RESULT: 'result',         // 动作结果
   SETTLEMENT: 'settlement', // 60 分钟结算段结论（四象限）
   CONFIG: 'config',         // 阈值/开关变更
-  SELFCHECK: 'selfcheck'    // 保活自检采样与跃迁
+  SELFCHECK: 'selfcheck',   // 保活自检采样与跃迁
+  TRAFFIC: 'traffic',       // 高频收发 1 分钟汇总（物理分流至 traffic-*.jsonl）
+  OBSERVATION: 'observation', // 测试观测（未定案错误码样本与 5 分钟伴随现象）
+  ERROR: 'error',           // 运行/发送/模型/工具/进程异常
+  PLATFORM: 'platform'      // 跨平台（B站/抖音）会话与风控事件
 });
 
 export const CODE = Object.freeze({
@@ -35,28 +39,52 @@ export const CODE = Object.freeze({
   LOCAL_FREEZE_CLEARED: 'LOCAL_FREEZE_CLEARED',
   ONLINE_SEGMENT_START: 'ONLINE_SEGMENT_START',
   ONLINE_SEGMENT_END: 'ONLINE_SEGMENT_END',
-  // 入站
+  // 入站 / 出站 / 高频汇总
   INBOUND_BATCH: 'INBOUND_BATCH',
   INBOUND_MESSAGE: 'INBOUND_MESSAGE',
   INBOUND_PROCESSED: 'INBOUND_PROCESSED',
-  // 出站
   OUTBOUND_ATTEMPT: 'OUTBOUND_ATTEMPT',
   OUTBOUND_OK: 'OUTBOUND_OK',
   OUTBOUND_FAIL: 'OUTBOUND_FAIL',
+  OUTBOUND_BLOCKED: 'OUTBOUND_BLOCKED',
+  TRAFFIC_MINUTE: 'TRAFFIC_MINUTE',
   // 探活与看门狗（沿用现有语义，不新增判据）
   PROBE_OK: 'PROBE_OK',
   PROBE_FAIL: 'PROBE_FAIL',
   WATCHDOG_WAKE: 'WATCHDOG_WAKE',
   WATCHDOG_QUICK_RESTART: 'WATCHDOG_QUICK_RESTART',
   WATCHDOG_NOTIFY_OFFLINE: 'WATCHDOG_NOTIFY_OFFLINE',
+  WATCHDOG_FUSE_TRIPPED: 'WATCHDOG_FUSE_TRIPPED',
   CONSOLE_WATCHDOG_RESTART: 'CONSOLE_WATCHDOG_RESTART',
-  // MSF / 登录事件
+  // MSF / 登录与下线全谱系
   MSF_STATUS_CHANGE: 'MSF_STATUS_CHANGE',
   MSF_SSO_ERR: 'MSF_SSO_ERR',
   MSF_DISCONNECT_DEBOUNCE: 'MSF_DISCONNECT_DEBOUNCE',
   KICKED_OFFLINE: 'KICKED_OFFLINE',
   TOKEN_EXPIRED: 'TOKEN_EXPIRED',
+  VERIFY_REQUIRED: 'VERIFY_REQUIRED',
   MANUAL_LOGIN_REQUIRED: 'MANUAL_LOGIN_REQUIRED',
+  QUICK_LOGIN_FAILED: 'QUICK_LOGIN_FAILED',
+  PASSWORD_LOGIN_FAILED: 'PASSWORD_LOGIN_FAILED',
+  // 测试观测（Q2/Q7：未定案错误码先采集样本与 5m 伴随，绝不擅自改 phase）
+  SSO_ANOMALY_OBSERVED: 'SSO_ANOMALY_OBSERVED',
+  SSO_ANOMALY_FOLLOWUP: 'SSO_ANOMALY_FOLLOWUP',
+  // 进程与人工操作
+  BOT_EXIT_ABNORMAL: 'BOT_EXIT_ABNORMAL',
+  AGENT_EXIT_ABNORMAL: 'AGENT_EXIT_ABNORMAL',
+  USER_STOP_QQ: 'USER_STOP_QQ',
+  USER_START_QQ: 'USER_START_QQ',
+  // 跨平台（B 站 / 抖音）
+  BILI_SESSION_EXPIRED: 'BILI_SESSION_EXPIRED',
+  BILI_ERROR: 'BILI_ERROR',
+  DOUYIN_SESSION_EXPIRED: 'DOUYIN_SESSION_EXPIRED',
+  DOUYIN_ERROR: 'DOUYIN_ERROR',
+  // AI 核心运行错误（src=agent）
+  AGENT_LLM_FAIL: 'AGENT_LLM_FAIL',
+  AGENT_TOOL_FAIL: 'AGENT_TOOL_FAIL',
+  AGENT_MEMORY_ERR: 'AGENT_MEMORY_ERR',
+  AGENT_SEND_BLOCKED: 'AGENT_SEND_BLOCKED',
+  AGENT_SEND_FAIL: 'AGENT_SEND_FAIL',
   // 自检 / 配置 / 基座
   SELFCHECK_SAMPLE: 'SELFCHECK_SAMPLE',
   SELFCHECK_FLIP: 'SELFCHECK_FLIP',
@@ -129,7 +157,8 @@ export function makeEvent({
   tsWall = Date.now(),
   tsMono = Number(process.hrtime.bigint() / 1000000n),
   rule = null, snapshot = null, decision = null, action = null, result = null,
-  evidence = EVIDENCE.OBSERVED, evidenceRef = '', reasonClass = '', unknown = '', detail = ''
+  evidence = EVIDENCE.OBSERVED, evidenceRef = '', reasonClass = '', unknown = '', detail = '',
+  experimental = false, domain = ''
 } = {}) {
   seqCounter = (seqCounter + 1) % 1e9;
   const ev = {
@@ -141,6 +170,8 @@ export function makeEvent({
     rule, snapshot, decision, action, result,
     evidence, evidenceRef, reasonClass, unknown, detail
   };
+  if (experimental === true) ev.experimental = true;
+  if (domain) ev.domain = String(domain).slice(0, 32);
   const problems = validateEvidence(ev);
   if (problems.length) {
     // 违反硬约束时不允许静默通过：降级为 unknown 并把问题写进 detail，绝不编造原因。

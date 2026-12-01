@@ -50,6 +50,13 @@ public class WatchdogReceiver extends BroadcastReceiver {
                 Log.w(TAG, "watchdog: 当日拉活已 " + count + " 次，超过熔断阈值 " + fuseLimit
                         + "，本次不再拉起（避免变成高频重登泵，请人工检查）");
                 if (count == fuseLimit + 1) {
+                    try {
+                        org.json.JSONObject r = new org.json.JSONObject().put("id", "watchdogFuse").put("threshold", fuseLimit).put("actual", count);
+                        org.json.JSONObject sn = new org.json.JSONObject().put("phase", "watchdog-fuse").put("count", count).put("limit", fuseLimit);
+                        HealthEventWriter.write(context.getFilesDir(), "decision", "WATCHDOG_FUSE_TRIPPED", r, sn,
+                                "observed", "", "", "",
+                                "系统保活闹钟当日拉活已达 " + count + "/" + fuseLimit + " 次触发熔断，停止自动拉起");
+                    } catch (Throwable ignored) {}
                     ContainerService.postOfflineNotification(context,
                             "系统保活闹钟已触发今日熔断",
                             "今日已被系统杀后台并拉活 " + fuseLimit + " 次，已停止自动拉起，请检查省电白名单。",

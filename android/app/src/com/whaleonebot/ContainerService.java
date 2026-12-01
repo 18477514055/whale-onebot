@@ -817,6 +817,10 @@ public class ContainerService extends Service {
         new Thread(() -> {
             pendingUserStartQq = false;
             botStopRequested = true;
+            try {
+                HealthEventWriter.write(app.getFilesDir(), "action", "USER_STOP_QQ",
+                        null, null, "observed", "", "", "", "用户手动点击关闭 QQ（已抑制自动拉起）");
+            } catch (Throwable ignored) {}
             stopBot();
             waitStaleClear(800L);
             android.util.Log.i("WhaleLog", "QQ_STOPPED_BY_USER（用户主动关闭；已抑制自动拉起）");
@@ -836,6 +840,10 @@ public class ContainerService extends Service {
         final Context app = c.getApplicationContext();
         new Thread(() -> {
             botStopRequested = false;
+            try {
+                HealthEventWriter.write(app.getFilesDir(), "action", "USER_START_QQ",
+                        null, null, "observed", "", "", "", "用户手动点击打开 QQ");
+            } catch (Throwable ignored) {}
             if (!running) {
                 pendingUserStartQq = true;
                 android.util.Log.i("WhaleLog", "QQ_START_BY_USER: 容器没在跑，先起容器（就绪后直接执行本次用户打开 QQ 请求）");
@@ -1026,6 +1034,15 @@ public class ContainerService extends Service {
                     //   于是再起一个，第三个再把第二个 SIGKILL（rc=137）。
                     if (botProc == np) botProc = null;
                     logLine("BOT: exit rc=" + rc);
+                    if (rc != 0 && !botStopRequested) {
+                        try {
+                            org.json.JSONObject r = new org.json.JSONObject().put("id", "botProcessExit").put("threshold", 0).put("actual", rc);
+                            org.json.JSONObject sn = new org.json.JSONObject().put("phase", "process-exit").put("rc", rc).put("botRestarts", botRestarts);
+                            HealthEventWriter.write(files, "error", "BOT_EXIT_ABNORMAL", r, sn,
+                                    "observed", "", "", "",
+                                    "QQ 机器人容器进程异常退出（rc=" + rc + (rc == 137 ? " · SIGKILL" : "") + "）");
+                        } catch (Throwable ignored) {}
+                    }
                     // ★ 2026-11-27：若退出前状态已是风控被踢/票据过期/待人工登录，严禁 8s 循环自动重启加重风控！
                     com.whaleonebot.ui.QqAuthState lastAuth = com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(files), botStateAgeMs(files));
                     if (lastAuth.isOfflineAlert()) {
@@ -1297,6 +1314,7 @@ public class ContainerService extends Service {
                         if (!running) continue;
                         final File files = svcFilesDir();
                         checkHeartbeatFreeze(files);
+                        if (tick % 2 == 0) samplePlatformHealthTransitions(files);
                         if (tick++ % 10 == 0) sampleSelfCheckOnce(files);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
@@ -1308,6 +1326,59 @@ public class ContainerService extends Service {
         th.setDaemon(true);
         selfCheckSampler = th;
         th.start();
+    }
+
+    private final java.util.Map<String, String> lastPlatformStates = new java.util.HashMap<>();
+
+    /**
+     * [layer: shell-android] 跨平台（B 站 / 抖音）会话状态跃迁采集（Q1 拍板）：
+     * 仅在状态跃迁至失效/风控/报错时记 1 条高价值事件，绝不重复刷屏。
+     */
+    private void samplePlatformHealthTransitions(File files) {
+        if (files == null) return;
+        try {
+            // 1. B 站托管槽位
+            for (com.whaleonebot.ui.BotRegistry.Bot b : com.whaleonebot.ui.BotRegistry.list()) {
+                for (com.whaleonebot.ui.BotRegistry.Binding row : b.bindings) {
+                    if (!row.hostedBili()) continue;
+                    String key = "bili:" + b.id + ":" + row.id;
+                    org.json.JSONObject bs = ContainerService.biliProtocolStatus(b.id, row.id);
+                    String st = bs == null ? "" : bs.optString("state", "");
+                    String prev = lastPlatformStates.get(key);
+                    lastPlatformStates.put(key, st);
+                    if (st.isEmpty() || st.equals(prev)) continue;
+                    if ("reauth_required".equals(st) || "expired".equals(st) || "error".equals(st)) {
+                        String code = "error".equals(st) ? "BILI_ERROR" : "BILI_SESSION_EXPIRED";
+                        String msg = bs == null ? "" : bs.optString("refreshSummary", bs.optString("error", ""));
+                        org.json.JSONObject sn = new org.json.JSONObject()
+                                .put("phase", st).put("platform", "bilibili")
+                                .put("bot", b.name).put("uid", row.accountId);
+                        HealthEventWriter.write(files, "platform", code,
+                                new org.json.JSONObject().put("id", "biliState").put("actual", st),
+                                sn, "observed", "", "", "",
+                                "B 站(" + b.name + " UID " + row.accountId + ") 状态变为 " + st + (msg.isEmpty() ? "" : "：" + msg));
+                    }
+                }
+                // 2. 抖音登录态
+                String dKey = "douyin:" + b.id;
+                com.whaleonebot.ui.DouyinSettings.SessionSummary dy =
+                        com.whaleonebot.ui.DouyinSettings.sessionSummary(this, b.id);
+                if (dy != null && dy.saved) {
+                    String st = dy.state == null ? "" : dy.state;
+                    String prev = lastPlatformStates.get(dKey);
+                    lastPlatformStates.put(dKey, st);
+                    if (!st.isEmpty() && !st.equals(prev) && ("expired".equals(st) || "error".equals(st))) {
+                        String code = "error".equals(st) ? "DOUYIN_ERROR" : "DOUYIN_SESSION_EXPIRED";
+                        org.json.JSONObject sn = new org.json.JSONObject()
+                                .put("phase", st).put("platform", "douyin").put("bot", b.name);
+                        HealthEventWriter.write(files, "platform", code,
+                                new org.json.JSONObject().put("id", "douyinState").put("actual", st),
+                                sn, "observed", "", "", "",
+                                "抖音(" + b.name + ") 状态变为 " + st + (dy.lastError == null || dy.lastError.isEmpty() ? "" : "：" + dy.lastError));
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
     }
 
     /** 读本地假死判定阈值（keepalive.halfDead.heartbeatFreezeMs，默认 180s）。 */

@@ -1,36 +1,44 @@
 package com.whaleonebot;
 
 import android.content.Context;
-import org.json.JSONObject;
+import com.whaleonebot.ui.HealthArchiveEngine;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
 /**
- * [layer: shell-android] 诊断包导出（D290 P3 的最后一项）。
+ * [layer: shell-android] 升级版双轨整机诊断包导出（v1.2.26 · Q11 拍板）。
  *
- * <p>目的：出问题后不用让人在手机上翻日志、也不用来回问「当时是什么状态」——
- * 一次导出就带齐：当前健康快照 + 最近事件（两个来源）+ 两份日志尾部。
- *
- * <p>★ 三条硬约束：
+ * <p>核心升级：
  * <ul>
- *   <li><b>脱敏</b>：{@code bot.json} 里含 OneBot token，导出前必须打码；任何 {@code token/password/secret/apikey}
- *       字段都不许进包。</li>
- *   <li><b>有界</b>：每份来源都有字节上限（事件 128KB、日志 64KB/份），避免一次导出拖死 UI。</li>
- *   <li><b>不猜</b>：包内只放「读到的东西 + 读不到的原因」，不写任何结论性推断。</li>
+ *   <li>支持按时间范围（24h / 3 天 / 7 天）聚合导出；</li>
+ *   <li>基于双轨数据源：自动过滤旧版逐条收发噪音行，彻底告别 128 KB 尾部被群聊流水冲爆；</li>
+ *   <li>内置稳定性统计总览、错误码观测与人工校准榜、跨平台与 AI 核心错误、人工标注原文与高频 1 分钟流量汇总；</li>
+ *   <li>同时提供 {@link #exportText(Context, File, int)} 供远程 P2P RPC {@code health.exportBundle} 直接返回脱敏文本；</li>
+ *   <li>坚守三条铁律：严格脱敏（绝不泄露 token/key/cookie）、有界读取、不编造推断。</li>
  * </ul>
  */
 public final class HealthBundle {
 
-    private static final int MAX_EVENTS_BYTES = 128 * 1024;
+    private static final int MAX_EVENTS_BYTES = 160 * 1024;
+    private static final int MAX_TRAFFIC_BYTES = 24 * 1024;
     private static final int MAX_LOG_BYTES = 64 * 1024;
     private static final Pattern SECRET_LINE = Pattern.compile(
             "(?i)\"(token|password|passwd|secret|apikey|api_key|psk|skey|cookie)\"\\s*:\\s*\"[^\"]*\"");
+    private static final Pattern SECRET_TOKEN = Pattern.compile(
+            "(?i)(sk-[A-Za-z0-9_-]{12,}|Bearer\\s+[A-Za-z0-9._-]{12,})");
 
     private HealthBundle() { }
 
@@ -43,80 +51,24 @@ public final class HealthBundle {
         return new File(files, "diagnostics");
     }
 
-    /**
-     * 生成诊断包并返回文件；任何异常都返回 null（调用方负责告诉用户「没成功」，不许假装成功）。
-     */
+    /** 兼容旧 2 参调用：默认导出最近 24 小时（1 天）双轨诊断包。 */
     public static File export(Context ctx, File files) {
+        return export(ctx, files, 1);
+    }
+
+    /** 按指定天数（1 / 3 / 7 天）生成双轨整机诊断包并返回文件；异常返回 null。 */
+    public static File export(Context ctx, File files, int rangeDays) {
         if (files == null) return null;
-        File out = null;
+        int safeDays = rangeDays <= 0 ? 1 : Math.min(30, rangeDays);
         try {
             File dir = exportDir(ctx, files);
             if (!dir.isDirectory() && !dir.mkdirs()) return null;
             String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
-            out = new File(dir, "health-bundle-" + stamp + ".txt");
-
-            StringBuilder sb = new StringBuilder(64 * 1024);
-            sb.append("=== Whale OneBot 诊断包 ===\n");
-            sb.append("生成时间: ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())).append('\n');
-            sb.append("说明: 本包含「健康快照 + 最近事件 + 日志尾部」。已对 token/secret 类字段打码。\n");
-            sb.append("说明: 内容全部来自实际读到的文件；读不到的部分会写明原因，不做任何推断。\n\n");
-
-            File qqState = new File(files, "rootfs/opt/whale/qq-state");
-
-            // 1) bot.json（脱敏后）
-            File botJson = new File(qqState, "bot.json");
-            sb.append("--- [1] bot.json（已脱敏）---\n");
-            String botRaw = readTail(botJson, 32 * 1024);
-            if (botRaw == null) {
-                sb.append("读不到: ").append(botJson.getAbsolutePath()).append(" 不存在或不可读\n");
-            } else {
-                sb.append(SECRET_LINE.matcher(botRaw).replaceAll("\"$1\":\"***\"")).append('\n');
-            }
-
-            // 2) 事件（容器侧 events-* 与 App 侧 android-events-*）
-            File healthDir = new File(qqState, "health");
-            sb.append("\n--- [2] 健康事件（尾部，最多 128KB/文件）---\n");
-            appendEvents(sb, healthDir, "events-");
-            appendEvents(sb, healthDir, "android-events-");
-
-            // 3) 阈值配置
-            File cfg = new File(qqState, "health-config.json");
-            sb.append("\n--- [3] 阈值配置 health-config.json ---\n");
-            String cfgRaw = readTail(cfg, 4096);
-            sb.append(cfgRaw == null ? "读不到（未设置过阈值，使用默认 60 分钟）\n" : cfgRaw + "\n");
-
-            // 4) 日志尾部
-            sb.append("\n--- [4] bot.log 尾部 ---\n");
-            String botLog = readTail(new File(qqState, "bot.log"), MAX_LOG_BYTES);
-            sb.append(botLog == null ? "读不到 bot.log\n" : SECRET_LINE.matcher(botLog).replaceAll("\"$1\":\"***\""));
-            sb.append("\n--- [5] container.log 尾部 ---\n");
-            String cLog = readTail(new File(files, "logs/container.log"), MAX_LOG_BYTES);
-            sb.append(cLog == null ? "读不到 logs/container.log\n" : SECRET_LINE.matcher(cLog).replaceAll("\"$1\":\"***\""));
-            sb.append('\n');
-
-            // 5) 保活自检（现场再跑一次，作为「导出那一刻」的对比基准）
-            sb.append("\n--- [6] 保活自检（导出瞬间）---\n");
-            try {
-                com.whaleonebot.ui.KeepAliveInspector.Summary s =
-                        com.whaleonebot.ui.KeepAliveInspector.inspect(ctx);
-                if (s == null) {
-                    sb.append("自检不可用（ctx 为空）\n");
-                } else {
-                    sb.append("得分 ").append(s.score).append(" · ").append(s.passedCount)
-                            .append('/').append(s.totalCount).append(" · ").append(s.badge).append('\n');
-                    for (com.whaleonebot.ui.KeepAliveInspector.CheckItem it : s.items) {
-                        sb.append("  [").append(it.ok ? "OK" : "NG").append("] ")
-                                .append(it.key).append(" — ").append(it.title)
-                                .append(it.ok ? "" : (" 原因: " + it.detail)).append('\n');
-                    }
-                }
-            } catch (Throwable t) {
-                sb.append("自检抛错: ").append(String.valueOf(t)).append('\n');
-            }
-
+            File out = new File(dir, "health-bundle-" + safeDays + "d-" + stamp + ".txt");
+            String text = exportText(ctx, files, safeDays);
             FileOutputStream fos = new FileOutputStream(out, false);
             try {
-                fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+                fos.write(text.getBytes(StandardCharsets.UTF_8));
                 fos.flush();
             } finally {
                 try { fos.close(); } catch (Throwable ignored) { }
@@ -128,7 +80,148 @@ public final class HealthBundle {
         }
     }
 
-    private static void appendEvents(StringBuilder sb, File healthDir, String prefix) {
+    /** 生成脱敏双轨诊断文本（供本机写文件与远程 P2P RPC 共用）。 */
+    public static String exportText(Context ctx, File files, int rangeDays) {
+        int safeDays = rangeDays <= 0 ? 1 : Math.min(30, rangeDays);
+        long now = System.currentTimeMillis();
+        StringBuilder sb = new StringBuilder(64 * 1024);
+        sb.append("=== Whale OneBot 双轨整机诊断包（v1.2.26 · 最近 ").append(safeDays).append(" 天）===\n");
+        sb.append("生成时间: ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date(now))).append('\n');
+        sb.append("说明: 已采用双轨数据源（高价值事故流与高频流量物理隔离），彻底避免群聊收发流水冲爆尾部。\n");
+        sb.append("说明: 已对 token/secret/apikey/cookie 自动脱敏；读不到的文件会写明路径与原因，绝不编造推断。\n\n");
+
+        if (files == null) {
+            sb.append("读不到: files 目录为空\n");
+            return sb.toString();
+        }
+
+        File qqState = new File(files, "rootfs/opt/whale/qq-state");
+        File healthDir = new File(qqState, "health");
+
+        // 0) 双轨稳定性统计总览 + 错误码观测与人工校准榜 + 近期聚合事故
+        sb.append("--- [0] 稳定性统计总览、错误码观测榜与近期事故 ---\n");
+        try {
+            HealthArchiveEngine.Report rep = HealthArchiveEngine.loadFromDir(healthDir, safeDays, now);
+            sb.append(HealthArchiveEngine.formatBundleSummary(rep)).append('\n');
+        } catch (Throwable t) {
+            sb.append("统计聚合异常: ").append(String.valueOf(t)).append('\n');
+        }
+
+        // 1) bot.json（脱敏后）
+        File botJson = new File(qqState, "bot.json");
+        sb.append("--- [1] bot.json（已脱敏）---\n");
+        String botRaw = readTail(botJson, 32 * 1024);
+        if (botRaw == null) {
+            sb.append("读不到: ").append(botJson.getAbsolutePath()).append(" 不存在或不可读\n");
+        } else {
+            sb.append(redact(botRaw)).append('\n');
+        }
+
+        // 2) 高价值健康事件流（容器 events-* / Android android-events-* / Agent agent-events-*，自动过滤收发噪音）
+        sb.append("\n--- [2] 高价值事故事件流（已滤除收发噪音，最近 ").append(safeDays).append(" 天，上限 160KB/轨）---\n");
+        appendFilteredHighValueEvents(sb, healthDir, "events-", safeDays, now);
+        appendFilteredHighValueEvents(sb, healthDir, "android-events-", safeDays, now);
+        appendFilteredHighValueEvents(sb, healthDir, "agent-events-", safeDays, now);
+
+        // 2b) 人工标注校准记录 + 高频 1 分钟流量汇总尾部
+        sb.append("\n--- [2b] 人工标注校准 annotations.jsonl ---\n");
+        String annRaw = readTail(new File(healthDir, "annotations.jsonl"), 32 * 1024);
+        sb.append(annRaw == null ? "（暂无人工标注）\n" : redact(annRaw));
+        sb.append("\n--- [2c] 高频收发 1 分钟汇总 traffic-*.jsonl（尾部 24KB）---\n");
+        appendLatestRaw(sb, healthDir, "traffic-", MAX_TRAFFIC_BYTES);
+
+        // 3) 阈值与保活模式配置
+        File cfg = new File(qqState, "health-config.json");
+        sb.append("\n--- [3] 保活与监测配置 health-config.json ---\n");
+        String cfgRaw = readTail(cfg, 8192);
+        sb.append(cfgRaw == null ? "读不到（未自定义配置，使用有限模式默认参数）\n" : redact(cfgRaw) + "\n");
+
+        // 4) 日志尾部
+        sb.append("\n--- [4] bot.log 尾部 ---\n");
+        String botLog = readTail(new File(qqState, "bot.log"), MAX_LOG_BYTES);
+        sb.append(botLog == null ? "读不到 bot.log\n" : redact(botLog));
+        sb.append("\n--- [5] container.log 尾部 ---\n");
+        String cLog = readTail(new File(files, "logs/container.log"), MAX_LOG_BYTES);
+        sb.append(cLog == null ? "读不到 logs/container.log\n" : redact(cLog));
+        sb.append('\n');
+
+        // 5) 保活自检（导出瞬间）
+        sb.append("\n--- [6] 保活自检（导出瞬间）---\n");
+        try {
+            com.whaleonebot.ui.KeepAliveInspector.Summary s =
+                    com.whaleonebot.ui.KeepAliveInspector.inspect(ctx);
+            if (s == null) {
+                sb.append("自检不可用（ctx 为空）\n");
+            } else {
+                sb.append("得分 ").append(s.score).append(" · ").append(s.passedCount)
+                        .append('/').append(s.totalCount).append(" · ").append(s.badge).append('\n');
+                for (com.whaleonebot.ui.KeepAliveInspector.CheckItem it : s.items) {
+                    sb.append("  [").append(it.ok ? "OK" : "NG").append("] ")
+                            .append(it.key).append(" — ").append(it.title)
+                            .append(it.ok ? "" : (" 原因: " + it.detail)).append('\n');
+                }
+            }
+        } catch (Throwable t) {
+            sb.append("自检抛错: ").append(String.valueOf(t)).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static void appendFilteredHighValueEvents(StringBuilder sb, File healthDir, String prefix, int rangeDays, long nowMs) {
+        File[] list = healthDir == null ? null : healthDir.listFiles();
+        List<File> matched = new ArrayList<File>();
+        String minDay = new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date(nowMs - (long) (rangeDays - 1) * 86_400_000L));
+        if (list != null) {
+            Arrays.sort(list, new Comparator<File>() {
+                @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+            });
+            for (File f : list) {
+                if (f == null || !f.isFile()) continue;
+                String n = f.getName();
+                if (!n.startsWith(prefix) || !n.endsWith(".jsonl")) continue;
+                if (n.startsWith("android-events-") != prefix.startsWith("android-")) continue;
+                if (n.startsWith("agent-events-") != prefix.startsWith("agent-")) continue;
+                int dot = n.lastIndexOf('.');
+                if (dot >= 8) {
+                    String dk = n.substring(dot - 8, dot);
+                    if (dk.matches("\\d{8}") && dk.compareTo(minDay) < 0) continue;
+                }
+                matched.add(f);
+            }
+        }
+        if (matched.isEmpty()) {
+            sb.append("\n# (无 ").append(prefix).append("*.jsonl)\n");
+            return;
+        }
+        List<String> kept = new ArrayList<String>();
+        int skippedNoise = 0;
+        for (File f : matched) {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.length() < 10) continue;
+                    if (isNoiseLine(line)) { skippedNoise++; continue; }
+                    kept.add(redact(line));
+                }
+            } catch (Throwable ignored) { }
+        }
+        sb.append("\n# ").append(prefix).append("*.jsonl（").append(matched.size()).append(" 个文件 · 高价值 ")
+                .append(kept.size()).append(" 条 · 已滤除收发/采样噪音 ").append(skippedNoise).append(" 条）\n");
+        int bytes = 0;
+        List<String> tail = new ArrayList<String>();
+        for (int i = kept.size() - 1; i >= 0; i--) {
+            String ln = kept.get(i);
+            int b = ln.length() + 1;
+            if (bytes + b > MAX_EVENTS_BYTES) break;
+            tail.add(ln);
+            bytes += b;
+        }
+        for (int i = tail.size() - 1; i >= 0; i--) {
+            sb.append(tail.get(i)).append('\n');
+        }
+    }
+
+    private static void appendLatestRaw(StringBuilder sb, File healthDir, String prefix, int maxBytes) {
         File[] list = healthDir == null ? null : healthDir.listFiles();
         File best = null;
         long bestMs = Long.MIN_VALUE;
@@ -137,16 +230,36 @@ public final class HealthBundle {
                 if (f == null || !f.isFile()) continue;
                 String n = f.getName();
                 if (!n.startsWith(prefix) || !n.endsWith(".jsonl")) continue;
-                if (n.startsWith("android-events-") != prefix.startsWith("android-")) continue;
                 long ms = f.lastModified();
                 if (ms >= bestMs) { bestMs = ms; best = f; }
             }
         }
-        sb.append("\n# ").append(best == null ? "(无 " + prefix + "*.jsonl)" : best.getName()).append('\n');
-        if (best == null) return;
-        String raw = readTail(best, MAX_EVENTS_BYTES);
-        sb.append(raw == null ? "读不到\n" : raw);
+        if (best == null) {
+            sb.append("（暂无 ").append(prefix).append("*.jsonl）\n");
+            return;
+        }
+        sb.append("# ").append(best.getName()).append('\n');
+        String raw = readTail(best, maxBytes);
+        sb.append(raw == null ? "读不到\n" : redact(raw));
         if (raw != null && !raw.endsWith("\n")) sb.append('\n');
+    }
+
+    private static boolean isNoiseLine(String line) {
+        return line.contains("\"code\":\"INBOUND_BATCH\"")
+                || line.contains("\"code\":\"INBOUND_MESSAGE\"")
+                || line.contains("\"code\":\"INBOUND_PROCESSED\"")
+                || line.contains("\"code\":\"OUTBOUND_ATTEMPT\"")
+                || line.contains("\"code\":\"OUTBOUND_OK\"")
+                || line.contains("\"code\":\"PROBE_OK\"")
+                || line.contains("\"code\":\"EVENT_DROPPED_SAMPLE\"")
+                || line.contains("\"code\":\"SELFCHECK_SAMPLE\"")
+                || line.contains("\"code\":\"TRAFFIC_MINUTE\"");
+    }
+
+    private static String redact(String raw) {
+        if (raw == null) return "";
+        String s = SECRET_LINE.matcher(raw).replaceAll("\"$1\":\"***\"");
+        return SECRET_TOKEN.matcher(s).replaceAll("***");
     }
 
     /** 读文件尾部（最多 maxBytes）；不存在/不可读返回 null（不返回空串，避免与“空文件”混淆）。 */
@@ -170,14 +283,10 @@ public final class HealthBundle {
         }
     }
 
-    /** 供 UI 用的一句话说明（导出成功后 toast 用）。 */
-    public static String describe(File out) {
-        if (out == null) return "导出失败：目录不可写";
-        JSONObject o = new JSONObject();
-        try {
-            o.put("path", out.getAbsolutePath());
-            o.put("bytes", out.length());
-        } catch (Throwable ignored) { }
-        return "已导出 " + out.getName() + "（" + out.length() + " 字节）";
+    /** 供 UI 展示的简短结果。 */
+    public static String describe(File f) {
+        if (f == null) return "导出失败";
+        long kb = Math.max(1L, f.length() / 1024L);
+        return "已导出 " + f.getName() + "（" + kb + " KB）";
     }
 }
