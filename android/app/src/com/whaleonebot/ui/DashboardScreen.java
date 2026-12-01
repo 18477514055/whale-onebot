@@ -59,6 +59,7 @@ final class DashboardScreen extends Screen {
     /** 最近一次成功拿到的树；null = 还没拿到。 */
     private Object status;
     private Object mood;
+    private Object lifeStream;
     /** 全部失败时的原因（连着上一条成功数据时不清空，避免闪回空白）。 */
     private String error;
 
@@ -138,9 +139,11 @@ final class DashboardScreen extends Screen {
                 String s1 = DashApi.get(port, "/api/status", HTTP_TIMEOUT_MS);
                 String s2 = DashApi.get(port, "/api/local/mood/overview", HTTP_TIMEOUT_MS);
                 String s3 = DashApi.get(port, "/api/local/intimacy/list?limit=10", INTIMACY_TIMEOUT_MS);
+                String s4 = DashApi.get(port, "/api/local/life-stream", HTTP_TIMEOUT_MS);
                 final Object st = parseOrNull(s1);
                 final Object md = parseOrNull(s2);
                 final Object in = parseOrNull(s3);
+                final Object lf = parseOrNull(s4);
                 final String err = st == null
                         ? (s1 == null ? "连不上运行端控制台（机器人没在跑？）" : "控制台返回的不是 JSON")
                         : null;
@@ -153,6 +156,7 @@ final class DashboardScreen extends Screen {
                             fetchedAt = System.currentTimeMillis();
                         }
                         if (md != null) mood = md;
+                        if (lf != null) lifeStream = lf;
                         if (in != null) {
                             intimacy = in;
                             intimacyError = null;
@@ -414,6 +418,10 @@ final class DashboardScreen extends Screen {
                 deviated > 0 ? sb.toString() : "各群与全局一致", Theme.T_CAP, t.textTertiary);
         note.setLineSpacing(dp(3), 1f);
         c.body.addView(note, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        String lifeSlice = ModelsScreen.U.s(BotConfigJson.get(lifeStream, "slice"));
+        if (lifeSlice.length() > 0) {
+            addRow(c.body, "此刻生活流", lifeSlice);
+        }
         return c.view;
     }
 

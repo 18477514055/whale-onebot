@@ -50,6 +50,8 @@ final class MemoryScreen extends Screen {
     private Object supersededTree;
     private Object vectorStatusTree;
     private Object importJobsTree;
+    private Object sleepStatusTree;
+    private Object kgStatusTree;
     private boolean toolBusy;
     private String toolNote;
     private String searchQuery = "";
@@ -881,19 +883,46 @@ final class MemoryScreen extends Screen {
         }
 
         for (int i = 0; i < entries.size(); i++) {
-            Map<String, Object> e = entries.get(i);
+            final Map<String, Object> e = entries.get(i);
+            final String memId = DashApi.str(e, "id");
             String type = typeLabel(DashApi.str(e, "type"));
             double importance = DashApi.num(e, "importance");
             long created = (long) DashApi.num(e, "createdAt");
             long recalls = (long) DashApi.num(e, "recallCount");
+            String srcRef = DashApi.str(BotConfigJson.get(e, "source"), "ref");
             String meta = DashApi.when(created)
                     + (Double.isNaN(importance) ? "" : (" · 重要度 " + String.format(java.util.Locale.US, "%.1f", importance)))
-                    + (recalls > 0 ? (" · 已巩固 " + recalls + " 次") : "");
+                    + (recalls > 0 ? (" · 已巩固 " + recalls + " 次") : "")
+                    + (srcRef.length() > 0 ? (" · 溯源 " + DashKit.cut(srcRef, 24)) : "");
             DashKit.Card c = DashKit.card(activity, t, "【" + type + "】", meta);
             String summary = DashApi.str(e, "summary");
             if (summary.length() > 0) DashKit.block(activity, t, c.body, summary);
             String content = DashApi.str(e, "content");
             if (content.length() > 0 && !content.equals(summary)) DashKit.block(activity, t, c.body, DashKit.cut(content, 160));
+            if (memId.length() > 0) {
+                LinearLayout row = Ui.row(activity);
+                TextView linkBtn = Ui.button(activity, t, "查看双向链接", false);
+                linkBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showMemoryLinks(memId);
+                    }
+                });
+                row.addView(linkBtn, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+                if (srcRef.startsWith("kb:") || srcRef.startsWith("bili:")) {
+                    TextView undoBtn = Ui.button(activity, t, "撤回内化", false);
+                    undoBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            confirmUndoInternalized(memId, DashApi.str(e, "summary"));
+                        }
+                    });
+                    LinearLayout.LayoutParams ulp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
+                    ulp.leftMargin = dp(Theme.S1);
+                    row.addView(undoBtn, ulp);
+                }
+                c.body.addView(row, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
+            }
             col.addView(c.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
         }
         return col;
@@ -924,6 +953,8 @@ final class MemoryScreen extends Screen {
                 final Object vec = DashApi.json(activity, "api/local/memory/vector-status", 10000);
                 final Object sup = DashApi.json(activity, "api/local/memory/superseded?limit=40", 10000);
                 final Object imp = DashApi.json(activity, "api/local/import/status", 10000);
+                final Object slp = DashApi.json(activity, "api/living-memory/sleep/status", 10000);
+                final Object kg = DashApi.json(activity, "api/living-memory/kg/status", 10000);
                 activity.runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -931,6 +962,8 @@ final class MemoryScreen extends Screen {
                         if (vec != null) vectorStatusTree = vec;
                         if (sup != null) supersededTree = sup;
                         if (imp != null) importJobsTree = imp;
+                        if (slp != null) sleepStatusTree = slp;
+                        if (kg != null) kgStatusTree = kg;
                         render();
                     }
                 });
@@ -1067,7 +1100,182 @@ final class MemoryScreen extends Screen {
         });
         sCard.body.addView(refTools, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
         col.addView(sCard.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+
+        // 卡 4：精力驱动睡眠巩固（A-MEM 双向链接 + 查后内化摘要）
+        long runsToday = sleepStatusTree == null ? 0L : (long) DashApi.num(sleepStatusTree, "runsToday");
+        long totalLinks = sleepStatusTree == null ? 0L : (long) DashApi.num(sleepStatusTree, "totalLinks");
+        DashKit.Card slCard = DashKit.card(activity, t, "睡眠期离线巩固（A-MEM & 查后内化）",
+                "今日 " + runsToday + " 次 · " + totalLinks + " 条链接");
+        List<Map<String, Object>> recentSleeps = DashApi.objects(BotConfigJson.get(sleepStatusTree, "recent"));
+        if (recentSleeps.isEmpty()) {
+            DashKit.kv(activity, t, slCard.body, "状态", "尚未执行过睡眠巩固（将在精力进入休息/困意阈值后每日自动执行 1 次，或点下方手动立即巩固）。");
+        } else {
+            Map<String, Object> latest = recentSleeps.get(0);
+            DashKit.kv(activity, t, slCard.body, "最近巩固",
+                    DashApi.ago((long) DashApi.num(latest, "createdAt")) + " · " + DashApi.str(latest, "summary"));
+        }
+        TextView sleepRunBtn = Ui.button(activity, t, toolBusy ? "处理中…" : "立即执行一次睡眠巩固", true);
+        Ui.enabled(sleepRunBtn, !toolBusy);
+        sleepRunBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                runManualSleepConsolidation();
+            }
+        });
+        slCard.body.addView(sleepRunBtn, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        col.addView(slCard.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+
+        // 卡 5：HippoRAG 多跳知识图谱 & 历史老记忆补全进度（支持暂停/继续）
+        String kgState = kgStatusTree == null ? "idle" : DashApi.str(kgStatusTree, "status");
+        long kgDone = kgStatusTree == null ? 0L : (long) DashApi.num(kgStatusTree, "edgeMemories");
+        long kgTotal = kgStatusTree == null ? 0L : (long) DashApi.num(kgStatusTree, "totalActive");
+        long kgEdges = kgStatusTree == null ? 0L : (long) DashApi.num(kgStatusTree, "edgeCount");
+        String kgBadge = "running".equals(kgState) ? "补建中" : ("paused".equals(kgState) ? "已暂停" : ("done".equals(kgState) ? "已完成" : "待补全"));
+        DashKit.Card kgCard = DashKit.card(activity, t, "多跳联想图谱（HippoRAG 老记忆补全）", kgBadge);
+        DashKit.kv(activity, t, kgCard.body, "图谱覆盖",
+                kgDone + " / " + kgTotal + " 条记忆已建边（共 " + kgEdges + " 条实体三元组）");
+        LinearLayout kgRow = Ui.row(activity);
+        TextView kgStartBtn = Ui.button(activity, t, "开始 / 继续补全一批", true);
+        Ui.enabled(kgStartBtn, !toolBusy);
+        kgStartBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                controlKgBackfill("start");
+            }
+        });
+        TextView kgPauseBtn = Ui.button(activity, t, "暂停", false);
+        Ui.enabled(kgPauseBtn, !toolBusy);
+        kgPauseBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                controlKgBackfill("pause");
+            }
+        });
+        kgRow.addView(kgStartBtn, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams kLp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
+        kLp.leftMargin = dp(Theme.S1);
+        kgRow.addView(kgPauseBtn, kLp);
+        kgCard.body.addView(kgRow, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        col.addView(kgCard.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
         return col;
+    }
+
+    private void runManualSleepConsolidation() {
+        if (toolBusy) return;
+        toolBusy = true;
+        toolNote = "正在执行睡眠期离线巩固（抽象 + 双向链接 + 查后内化）…";
+        render();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final DashApi.Resp resp = DashApi.post(DashApi.port(activity), "/api/living-memory/sleep/run", "{}", 120000);
+                activity.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        toolBusy = false;
+                        if (resp != null && resp.ok()) {
+                            toolNote = "睡眠巩固完成。";
+                            ModelsScreen.W.toast(activity, "睡眠巩固完成");
+                            loadToolsData();
+                        } else {
+                            toolNote = "睡眠巩固失败：" + (resp == null ? "连不上运行端" : resp.reason());
+                            render();
+                        }
+                    }
+                });
+            }
+        }, "dm-sleep-run").start();
+    }
+
+    private void controlKgBackfill(final String action) {
+        if (toolBusy) return;
+        toolBusy = true;
+        toolNote = "pause".equals(action) ? "正在暂停老记忆图谱补全…" : "正在补全一批老记忆图谱三元组…";
+        render();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String body = "{}";
+                try { body = new JSONObject().put("action", action).toString(); } catch (Throwable ignored) {}
+                final DashApi.Resp resp = DashApi.post(DashApi.port(activity), "/api/living-memory/kg/control", body, 60000);
+                activity.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        toolBusy = false;
+                        if (resp != null && resp.ok()) {
+                            toolNote = "pause".equals(action) ? "已暂停老记忆图谱补全。" : "已完成本批图谱三元组补全。";
+                            loadToolsData();
+                        } else {
+                            toolNote = "操作失败：" + (resp == null ? "连不上运行端" : resp.reason());
+                            render();
+                        }
+                    }
+                });
+            }
+        }, "dm-kg-ctrl").start();
+    }
+
+    private void showMemoryLinks(final String memId) {
+        if (scopeKey == null || scopeKey.length() == 0) return;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final Object tree = DashApi.json(activity,
+                        "api/living-memory/links?memoryId=" + memId + "&scopeKey=" + scopeKey, 10000);
+                activity.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        List<Map<String, Object>> links = DashApi.objects(BotConfigJson.get(tree, "links"));
+                        StringBuilder sb = new StringBuilder();
+                        if (links.isEmpty()) {
+                            sb.append("该记忆卡暂无 A-MEM 双向链接（可等待夜间睡眠巩固或点工具箱里的「立即执行睡眠巩固」生成）。");
+                        } else {
+                            for (int i = 0; i < links.size(); i++) {
+                                Map<String, Object> lk = links.get(i);
+                                sb.append("· [").append(DashApi.str(lk, "linkType")).append("] ")
+                                        .append(DashKit.cut(DashApi.str(lk, "targetSummary"), 60));
+                                String rat = DashApi.str(lk, "rationale");
+                                if (rat.length() > 0) sb.append("（").append(rat).append("）");
+                                sb.append('\n');
+                            }
+                        }
+                        ModelsScreen.W.infoDialog(activity, t, "A-MEM 双向关联记忆", sb.toString());
+                    }
+                });
+            }
+        }, "dm-mem-links").start();
+    }
+
+    private void confirmUndoInternalized(final String memId, final String summary) {
+        ModelsScreen.W.chooseDialog(activity, t, "撤回这条查后内化记忆？",
+                "删除后将不再在记忆库中出现（不影响原知识库资料）：\n「" + DashKit.cut(summary, 90) + "」",
+                new String[]{"确认撤回删除", "保留"},
+                new String[]{"yes", "no"},
+                "no",
+                new ModelsScreen.W.TextCb() {
+                    @Override
+                    public void onText(String value) {
+                        if (!"yes".equals(value)) return;
+                        new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                final DashApi.Result resp = DashApi.delete(activity,
+                                        "/api/living-memory/memories/" + memId, "{\"confirm\":true}", 10000);
+                                activity.runOnUiThread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (resp != null && resp.ok) {
+                                            ModelsScreen.W.toast(activity, "已撤回内化记忆");
+                                            loadLong();
+                                        } else {
+                                            ModelsScreen.W.toast(activity, "撤回失败：" + (resp == null ? "连不上运行端" : String.valueOf(resp.error)));
+                                        }
+                                    }
+                                });
+                            }
+                        }, "dm-undo-kb").start();
+                    }
+                });
     }
 
     private void runVectorBackfill() {

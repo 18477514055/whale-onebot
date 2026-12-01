@@ -81,6 +81,7 @@ final class IntimacyScreen extends Screen {
     // ---- 心情与精力 ----
     private Object moodOverviewTree;
     private Object moodTree;
+    private Object lifeStreamTree;
     private boolean moodLoading;
     private boolean moodBusy;
     private String moodError;
@@ -180,6 +181,7 @@ final class IntimacyScreen extends Screen {
             public void run() {
                 final Object ov = DashApi.json(activity, "api/local/mood/overview", MOOD_TIMEOUT_MS);
                 final Object lg = DashApi.json(activity, "api/local/mood/log?limit=30", MOOD_TIMEOUT_MS);
+                final Object lf = DashApi.json(activity, "api/local/life-stream", MOOD_TIMEOUT_MS);
                 activity.runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -190,6 +192,7 @@ final class IntimacyScreen extends Screen {
                             moodOverviewTree = ov;
                             moodTree = lg;
                         }
+                        if (lf != null) lifeStreamTree = lf;
                         render();
                     }
                 });
@@ -622,6 +625,22 @@ final class IntimacyScreen extends Screen {
                     double le = BotConfigJson.numOf(BotConfigJson.get(s, "local.energy"));
                     kv(curCard.body, DashKit.chatLabel(sc),
                             "心情 " + signedText(lm) + " · 精力 " + signedText(le));
+                }
+            }
+            if (lifeStreamTree != null) {
+                String slice = ModelsScreen.U.s(BotConfigJson.get(lifeStreamTree, "slice"));
+                if (slice.length() > 0) {
+                    kv(curCard.body, "此刻生活流", slice);
+                }
+                List<Map<String, Object>> rev = DashApi.objects(BotConfigJson.get(lifeStreamTree, "recentEvents"));
+                int showEv = Math.min(rev.size(), 3);
+                for (int i = 0; i < showEv; i++) {
+                    String ttl = DashApi.str(rev.get(i), "title");
+                    long at = (long) DashApi.num(rev.get(i), "at");
+                    if (ttl.length() > 0) {
+                        curCard.body.addView(tipLine("· " + DashApi.ago(at) + " " + DashKit.cut(ttl, 48)),
+                                mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(2)));
+                    }
                 }
             }
         } else if (moodLoading) {
