@@ -104,7 +104,7 @@ final class OpsScreen extends Screen {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final Object tree = DashApi.json(activity, "api/incidents", 15000);
+                final Object tree = DashApi.json(activity, "api/incidents/grouped?days=14&limit=40&state=open", 15000);
                 activity.runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -293,37 +293,57 @@ final class OpsScreen extends Screen {
     private View incidentFacet() {
         LinearLayout col = Ui.column(activity);
 
-        List<Map<String, Object>> list = DashApi.objects(BotConfigJson.get(incidents, "incidents"));
-        int open = 0;
-        int warn = 0;
-        for (int i = 0; i < list.size(); i++) {
-            if ("open".equals(DashApi.str(list.get(i), "state"))) open++;
-            if ("warning".equals(DashApi.str(list.get(i), "severity"))) warn++;
-        }
+        Map<String, Object> summary = BotConfigJson.asObject(BotConfigJson.get(incidents, "summary"));
+        List<Map<String, Object>> groups = DashApi.objects(BotConfigJson.get(incidents, "groups"));
+        long openGroups = summary == null ? groups.size() : (long) DashApi.num(summary, "openGroups");
+        long openHits = summary == null ? 0L : (long) DashApi.num(summary, "openHits");
+        long critHits = summary == null ? 0L : (long) DashApi.num(summary, "criticalHits");
+
         TextView sub = Ui.text(activity,
                 incidents == null ? (loading ? "读取中…" : (error == null ? "—" : error))
-                        : list.size() + " 条 · open " + open + " · warning " + warn,
+                        : openGroups + " 组归一化待处理 · 累计 " + openHits + " 次 · 严重 " + critHits,
                 Theme.T_CAP, t.textSecondary);
         sub.setLineSpacing(dp(3), 1f);
         col.addView(sub, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
-        DashKit.Card c = DashKit.card(activity, t, "异常", null);
-        if (list.isEmpty()) DashKit.kv(activity, t, c.body, "状态", "没有记录");
-        for (int i = 0; i < list.size(); i++) {
+        // 统一收口（Q5）：直达全局检测中心 & 一键确认全部堆积
+        LinearLayout opsBtns = Ui.row(activity);
+        TextView toMonBtn = Ui.button(activity, t, "前往检测中心处置 →", true);
+        toMonBtn.setOnClickListener(v -> shell.pushLoginHealth());
+        TextView ackAllBtn = Ui.button(activity, t, "一键归档历史堆积", false);
+        Ui.enabled(ackAllBtn, openHits > 0);
+        ackAllBtn.setOnClickListener(v -> new Thread(() -> {
+            DashApi.Resp r = DashApi.post(DashApi.port(activity), "/api/incidents/bulk-transition",
+                    "{\"action\":\"acknowledge\",\"fromState\":\"open\",\"resolution\":\"看板一键归档堆积\"}", 12000);
+            activity.runOnUiThread(() -> {
+                host().toast(r != null && r.ok() ? "已批量确认归档" : "操作失败");
+                if (r != null && r.ok()) loadIncidents();
+            });
+        }, "ops-bulk-ack").start());
+        opsBtns.addView(toMonBtn, new LinearLayout.LayoutParams(0, dp(38), 1.15f));
+        LinearLayout.LayoutParams b2lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        b2lp.leftMargin = dp(6);
+        opsBtns.addView(ackAllBtn, b2lp);
+        col.addView(opsBtns, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
+
+        DashKit.Card c = DashKit.card(activity, t, "归一化聊天与 AI 运行错误", null);
+        if (groups.isEmpty()) DashKit.kv(activity, t, c.body, "状态", "没有未解决的错误分组");
+        for (int i = 0; i < groups.size(); i++) {
             if (i > 0) DashKit.divider(activity, t, c.body);
-            final Map<String, Object> m = list.get(i);
+            final Map<String, Object> m = groups.get(i);
             String sev = DashApi.str(m, "severity");
-            String code = DashApi.str(m, "code");
-            String state = DashApi.str(m, "state");
-            long count = (long) DashApi.num(m, "count");
+            String semCode = DashApi.str(m, "semanticCode");
+            String pf = DashApi.str(m, "platform");
+            String titleZh = DashApi.str(m, "titleZh");
+            long count = (long) DashApi.num(m, "totalHits");
             long last = (long) DashApi.num(m, "lastAt");
             DashKit.row(activity, t, c.body,
-                    "[" + (sev.length() == 0 ? "?" : sev) + "] " + code + " · " + state,
-                    DashKit.cut(DashApi.str(m, "message"), 60) + " · 次数 " + count,
+                    "[" + (sev.length() == 0 ? "?" : sev) + " · " + pf + "] " + (titleZh.isEmpty() ? semCode : titleZh),
+                    semCode + " · ×" + count + " · " + DashKit.cut(DashApi.str(m, "latestMessage"), 50),
                     DashApi.ago(last), true, new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            showIncident(m);
+                            showGroupedIncident(m);
                         }
                     });
         }
@@ -331,21 +351,16 @@ final class OpsScreen extends Screen {
         return col;
     }
 
-    private void showIncident(Map<String, Object> m) {
+    private void showGroupedIncident(Map<String, Object> m) {
         StringBuilder sb = new StringBuilder();
-        sb.append(DashApi.str(m, "message")).append("\n\n");
-        sb.append("分类：").append(DashApi.str(m, "category")).append('\n');
-        sb.append("来源：").append(DashApi.str(m, "source")).append('\n');
-        String chat = DashApi.str(m, "chatKey");
-        if (chat.length() > 0) sb.append("会话：").append(DashKit.chatLabel(chat)).append('\n');
-        sb.append("状态：").append(DashApi.str(m, "state"))
-                .append(" · ").append(DashApi.str(m, "severity")).append('\n');
-        sb.append("次数：").append((long) DashApi.num(m, "count")).append('\n');
-        sb.append("首次：").append(DashApi.when((long) DashApi.num(m, "firstAt"))).append('\n');
-        sb.append("最近：").append(DashApi.when((long) DashApi.num(m, "lastAt"))).append('\n');
-        String resolution = DashApi.str(m, "resolution");
-        if (resolution.length() > 0) sb.append("\n处理：").append(resolution);
-        ModelsScreen.W.infoDialog(activity, t, DashApi.str(m, "code"), sb.toString());
+        sb.append(DashApi.str(m, "titleZh")).append(" (").append(DashApi.str(m, "semanticCode")).append(")\n\n");
+        sb.append("最近报错：").append(DashApi.str(m, "latestMessage")).append("\n\n");
+        sb.append("平台：").append(DashApi.str(m, "platform")).append(" · 来源：").append(DashApi.str(m, "source")).append('\n');
+        sb.append("严重度：").append(DashApi.str(m, "severity")).append(" · 累计次数：").append((long) DashApi.num(m, "totalHits")).append('\n');
+        sb.append("最近发生：").append(DashApi.when((long) DashApi.num(m, "lastAt"))).append('\n');
+        String adv = DashApi.str(m, "adviceZh");
+        if (!adv.isEmpty()) sb.append("\n建议处理：").append(adv);
+        ModelsScreen.W.infoDialog(activity, t, "错误分组详情", sb.toString());
     }
 
     // ---------------------------------------------------------------- ③ 用量

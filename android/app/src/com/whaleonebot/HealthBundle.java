@@ -130,6 +130,18 @@ public final class HealthBundle {
         sb.append("\n--- [2c] 高频收发 1 分钟汇总 traffic-*.jsonl（尾部 24KB）---\n");
         appendLatestRaw(sb, healthDir, "traffic-", MAX_TRAFFIC_BYTES);
 
+        // 2d) 聊天与 AI 执行错误汇总（来自改造后 incident-pilot.sqlite，含三层 cause 真因，Q7 拍板）
+        sb.append("\n--- [2d] 聊天与 AI 执行错误汇总（来自 incident-pilot · 最近 ").append(safeDays).append(" 天）---\n");
+        try {
+            int port = readAgentConsolePort(files);
+            String groupedJson = fetchLocalHttp(
+                    "http://127.0.0.1:" + port + "/api/incidents/grouped?days=" + safeDays + "&limit=30",
+                    2500);
+            sb.append(redact(HealthArchiveEngine.formatChatIncidentsForBundle(groupedJson)));
+        } catch (Throwable t) {
+            sb.append("读取聊天错误库失败（不影响其它段落）：").append(String.valueOf(t)).append('\n');
+        }
+
         // 3) 阈值与保活模式配置
         File cfg = new File(qqState, "health-config.json");
         sb.append("\n--- [3] 保活与监测配置 health-config.json ---\n");
@@ -254,6 +266,49 @@ public final class HealthBundle {
                 || line.contains("\"code\":\"EVENT_DROPPED_SAMPLE\"")
                 || line.contains("\"code\":\"SELFCHECK_SAMPLE\"")
                 || line.contains("\"code\":\"TRAFFIC_MINUTE\"");
+    }
+
+    private static int readAgentConsolePort(File files) {
+        if (files == null) return 41907;
+        try {
+            File cfg = new File(files, "rootfs/agent/data/config.json");
+            String text = readTail(cfg, 64 * 1024);
+            if (text != null) {
+                org.json.JSONObject root = new org.json.JSONObject(text);
+                org.json.JSONObject srv = root.optJSONObject("server");
+                int p = srv != null ? srv.optInt("port", 41907) : 41907;
+                if (p >= 1024 && p <= 65535) return p;
+            }
+        } catch (Throwable ignored) { }
+        return 41907;
+    }
+
+    private static String fetchLocalHttp(String urlStr, int timeoutMs) {
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL(urlStr).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            int code = conn.getResponseCode();
+            if (code != 200) return null;
+            try (java.io.InputStream is = conn.getInputStream();
+                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                int total = 0;
+                while ((n = is.read(buf)) > 0) {
+                    bos.write(buf, 0, n);
+                    total += n;
+                    if (total > 128 * 1024) break;
+                }
+                return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            }
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private static String redact(String raw) {

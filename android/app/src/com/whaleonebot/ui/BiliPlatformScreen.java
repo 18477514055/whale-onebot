@@ -99,6 +99,10 @@ final class BiliPlatformScreen extends Screen {
         col.addView(header(bot == null ? "找不到机器人" : bot.name + " · " + (config ? "配置" : dashboard ? "看板" : "启动")));
         if (bot == null) return;
 
+        TextView biliMonBtn = Ui.button(activity, t, "B 站独立检测与报错处置 →", false);
+        biliMonBtn.setOnClickListener(v -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_BILI));
+        col.addView(biliMonBtn, pad());
+
         String primaryBindingId = "default";
         int count = 0;
         for (BotRegistry.Binding row : bot.bindings) {

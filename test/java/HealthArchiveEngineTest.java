@@ -122,6 +122,12 @@ public final class HealthArchiveEngineTest {
             dir.delete();
         }
 
+        // 4. v1.2.27 诊断包 [2d] 聊天与 AI 执行错误格式化验证
+        String sampleGrouped = "{\"status\":{\"counts\":{\"open\":2132,\"critical\":71,\"acknowledged\":0,\"resolved\":0}},\"summary\":{\"totalGroups\":2,\"totalHits\":12,\"openHits\":12,\"criticalHits\":3,\"byPlatform\":{\"qq\":10,\"bilibili\":0,\"douyin\":0,\"agent\":2}},\"groups\":[{\"severity\":\"critical\",\"platform\":\"qq\",\"state\":\"open\",\"titleZh\":\"OneBot 发送网关超时 (HTTP 504 · 结果未知)\",\"semanticCode\":\"ONEBOT_HTTP_504\",\"source\":\"sender\",\"totalHits\":3,\"latestMessage\":\"OneBot send_group_msg HTTP 504\"}],\"chatControls\":[{\"chatKey\":\"group:200000003\",\"mode\":\"blocked\"}]}";
+        String bundle2d = HealthArchiveEngine.formatChatIncidentsForBundle(sampleGrouped);
+        check(bundle2d.contains("open=2132") && bundle2d.contains("ONEBOT_HTTP_504") && bundle2d.contains("group:200000003=blocked"),
+                "诊断包 [2d] 格式化应包含汇总计数、语义码分组与受控群闸门");
+
         System.out.println("HealthArchiveEngineTest OK (" + checks + " checks passed)");
     }
 

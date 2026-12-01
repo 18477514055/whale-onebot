@@ -1179,6 +1179,82 @@ public final class HealthArchiveEngine {
         return sb.toString();
     }
 
+    /**
+     * 将上游改造后的 /api/incidents/grouped JSON 格式化为双轨诊断包 [2d] 章节（Q7 拍板）。
+     * 展示归一化语义码排行与 Top 30 未解决/critical 详单（含三层 cause 真因），不挤占底层事件配额。
+     */
+    public static String formatChatIncidentsForBundle(String groupedJson) {
+        if (groupedJson == null || groupedJson.trim().isEmpty()) {
+            return "读不到（聊天运行端控制台未连接或未返回）\n";
+        }
+        Map<String, Object> root;
+        try {
+            root = BotConfigJson.asObject(BotConfigJson.parse(groupedJson));
+        } catch (Throwable ignored) {
+            return "解析 /api/incidents/grouped JSON 失败\n";
+        }
+        if (root == null) return "读不到有效 JSON 对象\n";
+
+        Map<String, Object> status = BotConfigJson.asObject(root.get("status"));
+        Map<String, Object> counts = status == null ? null : BotConfigJson.asObject(status.get("counts"));
+        Map<String, Object> summary = BotConfigJson.asObject(root.get("summary"));
+        Map<String, Object> byPf = summary == null ? null : BotConfigJson.asObject(summary.get("byPlatform"));
+        List<Object> groups = BotConfigJson.asArray(root.get("groups"));
+        List<Object> controls = BotConfigJson.asArray(root.get("chatControls"));
+
+        StringBuilder sb = new StringBuilder(2048);
+        if (counts != null) {
+            sb.append("数据库状态（incident-pilot.sqlite）：open=").append(longOf(counts.get("open")))
+                    .append(" · critical=").append(longOf(counts.get("critical")))
+                    .append(" · acknowledged=").append(longOf(counts.get("acknowledged")))
+                    .append(" · resolved=").append(longOf(counts.get("resolved"))).append('\n');
+        }
+        if (summary != null) {
+            sb.append("窗口聚合摘要：").append(longOf(summary.get("totalGroups"))).append(" 组（累计命中 ")
+                    .append(longOf(summary.get("totalHits"))).append(" 次 · 未解决 ")
+                    .append(longOf(summary.get("openHits"))).append(" 次 · critical ")
+                    .append(longOf(summary.get("criticalHits"))).append(" 次）\n");
+        }
+        if (byPf != null) {
+            sb.append("按平台未解决分布：QQ=").append(longOf(byPf.get("qq")))
+                    .append(" · B站=").append(longOf(byPf.get("bilibili")))
+                    .append(" · 抖音=").append(longOf(byPf.get("douyin")))
+                    .append(" · AI核心=").append(longOf(byPf.get("agent"))).append('\n');
+        }
+        if (controls != null && !controls.isEmpty()) {
+            sb.append("单群运行闸门（非 auto）：").append(controls.size()).append(" 个（");
+            for (int i = 0; i < Math.min(controls.size(), 10); i++) {
+                Map<String, Object> c = BotConfigJson.asObject(controls.get(i));
+                if (c == null) continue;
+                if (i > 0) sb.append("；");
+                sb.append(strOf(c.get("chatKey"))).append('=').append(strOf(c.get("mode")));
+            }
+            sb.append("）\n");
+        }
+
+        if (groups == null || groups.isEmpty()) {
+            sb.append("（窗口内暂无未忽略的聊天与 AI 执行错误）\n");
+            return sb.toString();
+        }
+        sb.append("\n[归一化错误分组排行（Top ").append(Math.min(groups.size(), 30)).append("）]\n");
+        int n = Math.min(groups.size(), 30);
+        for (int i = 0; i < n; i++) {
+            Map<String, Object> g = BotConfigJson.asObject(groups.get(i));
+            if (g == null) continue;
+            sb.append("  ").append(i + 1).append(". [").append(strOf(g.get("severity")))
+                    .append('/').append(strOf(g.get("platform")))
+                    .append('/').append(strOf(g.get("state"))).append("] ")
+                    .append(strOf(g.get("titleZh"))).append(" (")
+                    .append(strOf(g.get("semanticCode"))).append(" · src=").append(strOf(g.get("source")))
+                    .append(" · ×").append(longOf(g.get("totalHits"))).append(")\n");
+            String msg = strOf(g.get("latestMessage"));
+            if (!msg.isEmpty()) {
+                sb.append("     最近真因/样本：").append(cut(msg, 180)).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
     // ================================================================ 6. 内部解析与工具
 
     private static RawEvent parseEvent(String line) {

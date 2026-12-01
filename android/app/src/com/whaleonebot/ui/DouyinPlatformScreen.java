@@ -174,6 +174,10 @@ final class DouyinPlatformScreen extends Screen {
             loginCard.addView(openOfficial, topMargin(dp(Theme.S2)));
         }
 
+        TextView dyMonBtn = Ui.button(activity, t, "抖音独立检测与报错处置 →", false);
+        dyMonBtn.setOnClickListener(v -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_DOUYIN));
+        loginCard.addView(dyMonBtn, topMargin(dp(Theme.S2)));
+
         // ---------------- 2. 写操作分级权限（默认全部需要授权） ----------------
         content.addView(sectionLabel("写操作权限策略（安全默认：全部需要授权）"));
         LinearLayout permCard = Ui.addCard(content, activity, t, Theme.S1);

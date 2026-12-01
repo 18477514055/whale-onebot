@@ -182,6 +182,10 @@ final class BoundStartScreen extends Screen {
         manageSessBtn.setOnClickListener(v -> openSessionActionsSheet());
         healthCard.addView(manageSessBtn, topMargin(dp(Theme.S2)));
 
+        TextView qqMonitorBtn = Ui.button(activity, t, "QQ 独立检测与聊天报错处置 →", false);
+        qqMonitorBtn.setOnClickListener(v -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_QQ));
+        healthCard.addView(qqMonitorBtn, topMargin(dp(Theme.S1)));
+
         // ---------------- 2. 登录通道 ----------------
         col.addView(sectionLabel("QQ 登录"), sectionLp());
         loginCard = Ui.addCard(col, activity, t, 0);

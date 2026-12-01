@@ -81,7 +81,7 @@ final class LoginHealthScreen extends Screen {
         scroll.addView(col, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
 
         boolean remote = RemoteBridge.isRemote();
-        col.addView(header("登录健康与系统保活中心" + (remote ? "（远程）" : "")), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        col.addView(header("全局检测与系统保活中心" + (remote ? "（远程）" : "")), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
         // 1. ★ 顶置核心卡：三档全局保活模式（关闭 / 有限[默认] / 全面[暂锁定置灰]）+ 可折叠详细精准调配
         LinearLayout modeCard = Ui.addCard(col, activity, t, Theme.S3);
@@ -135,6 +135,15 @@ final class LoginHealthScreen extends Screen {
         tuningBox = Ui.column(activity);
         tuningBox.setVisibility(View.GONE);
         modeCard.addView(tuningBox, topMargin(dp(Theme.S2)));
+
+        // 1.5 「1+N」各平台独立检测入口卡（双向直达，实时呈现各平台未解决报错数）
+        LinearLayout subMonCard = Ui.addCard(col, activity, t, Theme.S3);
+        subMonCard.addView(Ui.strong(activity, "各平台独立检测页（点击深入专项排查与处置）", Theme.T_CARD, t.textPrimary));
+        subMonCard.addView(Ui.text(activity,
+                "全局中心汇总跨平台态势；各平台独立专页提供专属在线台账、测试观测、聊天报错处置闭环与待对账入口。",
+                Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
+        platformMonitorBox = Ui.column(activity);
+        subMonCard.addView(platformMonitorBox, topMargin(dp(Theme.S2)));
 
         // 2. 三平台在线健康与一键恢复卡
         LinearLayout platCard = Ui.addCard(col, activity, t, Theme.S3);
@@ -374,6 +383,7 @@ final class LoginHealthScreen extends Screen {
         if (!s.equals(lastSig)) {
             lastSig = s;
             renderPlatforms(contRun, qq);
+            renderPlatformMonitorGrid(contRun, qq);
             renderTimeline(health);
             if (thrNote != null) {
                 long ms = remote
@@ -701,7 +711,9 @@ final class LoginHealthScreen extends Screen {
         }, "whale-export-bundle").start();
     }
 
+    private LinearLayout platformMonitorBox;
     private HealthArchiveEngine.Report cachedArchive;
+    private Map<String, Object> cachedGroupedChat;
     private long cachedArchiveAt = 0L;
     private boolean archiveFetching = false;
 
@@ -713,6 +725,7 @@ final class LoginHealthScreen extends Screen {
         final java.io.File files = activity.getFilesDir();
         new Thread(() -> {
             HealthArchiveEngine.Report rep = null;
+            Map<String, Object> grp = null;
             try {
                 if (remote) {
                     RemoteControlManager rm = RemoteBridge.mgr();
@@ -727,12 +740,16 @@ final class LoginHealthScreen extends Screen {
                     rep = HealthArchiveEngine.loadFromDir(
                             com.whaleonebot.HealthEventWriter.healthDir(files), 7, System.currentTimeMillis());
                 }
+                Object gObj = DashApi.json(activity, "api/incidents/grouped?days=14&limit=15&state=open", 8000);
+                grp = BotConfigJson.asObject(gObj);
             } catch (Throwable ignored) {}
             final HealthArchiveEngine.Report fRep = rep;
+            final Map<String, Object> fGrp = grp;
             activity.runOnUiThread(() -> {
                 archiveFetching = false;
-                if (fRep != null) {
-                    cachedArchive = fRep;
+                if (fRep != null || fGrp != null) {
+                    if (fRep != null) cachedArchive = fRep;
+                    if (fGrp != null) cachedGroupedChat = fGrp;
                     cachedArchiveAt = System.currentTimeMillis();
                     lastSig = "";
                     refresh();
@@ -807,6 +824,19 @@ final class LoginHealthScreen extends Screen {
                                     + " · 疑似静默 " + as.totalSuspectedOffline + " · 已标注 " + as.totalAnnotated,
                             Theme.T_CAP, t.textSecondary),
                     topMargin(dp(2)));
+            if (cachedGroupedChat != null) {
+                Map<String, Object> cSum = BotConfigJson.asObject(cachedGroupedChat.get("summary"));
+                if (cSum != null) {
+                    long openG = (long) DashApi.num(cSum, "openGroups");
+                    long openH = (long) DashApi.num(cSum, "openHits");
+                    long critH = (long) DashApi.num(cSum, "criticalHits");
+                    timelineBox.addView(Ui.text(activity,
+                                    "聊天与 AI 运行错误（incident-pilot）：" + openG + " 组归一化待处理（累计 "
+                                            + openH + " 次" + (critH > 0 ? " · 严重待对账 " + critH : "") + "）",
+                                    Theme.T_CAP, critH > 0 ? (t.dark ? 0xFFFF8A80 : 0xFFC62828) : t.textSecondary),
+                            topMargin(dp(2)));
+                }
+            }
             if (cachedArchive.incidents.isEmpty()) {
                 timelineBox.addView(Ui.text(activity, "近 7 天暂无聚合事故记录。", Theme.T_CAP, t.textTertiary),
                         topMargin(dp(Theme.S1)));
@@ -1211,6 +1241,59 @@ final class LoginHealthScreen extends Screen {
         alp.leftMargin = dp(8);
         row.addView(act, alp);
         platBox.addView(row, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+    }
+
+    private void renderPlatformMonitorGrid(boolean contRun, QqAuthState qq) {
+        if (platformMonitorBox == null) return;
+        platformMonitorBox.removeAllViews();
+        Map<String, Object> sum = cachedGroupedChat == null ? null : BotConfigJson.asObject(cachedGroupedChat.get("summary"));
+        Map<String, Object> byPf = sum == null ? null : BotConfigJson.asObject(sum.get("byPlatform"));
+        long qqChatErr = byPf == null ? 0L : (long) DashApi.num(byPf, "qq");
+        long biliErr = byPf == null ? 0L : (long) DashApi.num(byPf, "bilibili");
+        long dyErr = byPf == null ? 0L : (long) DashApi.num(byPf, "douyin");
+        long aiErr = byPf == null ? 0L : (long) DashApi.num(byPf, "agent");
+
+        addMonitorEntryRow("QQ 独立检测页",
+                qq.snapshotStale ? "状态未知" : (qq.shortBadge(contRun) + (qqChatErr > 0 ? " · 聊天报错 " + qqChatErr : "")),
+                "连接态 · 在线时长台账 · -10004 测试观测 · 静默四象限 · 聊天报错与待对账",
+                qq.snapshotStale || qq.isOfflineAlert() || qqChatErr > 0,
+                () -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_QQ));
+        platformMonitorBox.addView(Ui.divider(activity, t));
+        addMonitorEntryRow("B 站独立检测页",
+                biliErr > 0 ? ("报错 " + biliErr + " 次") : "会话与工具正常",
+                "托管账号核验态 · Cookie/风控跃迁 · 巡看/分享/评论/私信报错处置",
+                biliErr > 0,
+                () -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_BILI));
+        platformMonitorBox.addView(Ui.divider(activity, t));
+        addMonitorEntryRow("抖音独立检测页",
+                dyErr > 0 ? ("报错 " + dyErr + " 次") : "会话与工具正常",
+                "Cookie 保活核验 · 失效跃迁 · 浏览与作品解析报错处置",
+                dyErr > 0,
+                () -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_DOUYIN));
+        platformMonitorBox.addView(Ui.divider(activity, t));
+        addMonitorEntryRow("AI 核心与容器系统检测页",
+                aiErr > 0 ? ("AI 报错 " + aiErr + " 次") : "运行自检正常",
+                "大模型限流/超时 · 工具/插件/记忆错误 · 容器进程(rc=137) · 系统保活自检",
+                aiErr > 0,
+                () -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_AI_SYSTEM));
+    }
+
+    private void addMonitorEntryRow(String title, String badge, String sub, boolean warn, Runnable onClick) {
+        LinearLayout row = Ui.row(activity);
+        row.setPadding(0, dp(6), 0, dp(6));
+        row.setClickable(true);
+        row.setOnClickListener(v -> onClick.run());
+        LinearLayout left = Ui.column(activity);
+        LinearLayout head = Ui.row(activity);
+        head.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary),
+                new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        TextView pill = Ui.pill(activity, t, badge, warn ? Ui.TONE_WARN : Ui.TONE_NEUTRAL);
+        applyPillTone(pill, warn);
+        head.addView(pill, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        left.addView(head, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        left.addView(Ui.text(activity, sub + "  →", Theme.T_CAP, t.textSecondary), topMargin(dp(2)));
+        row.addView(left, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        platformMonitorBox.addView(row, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
     }
 
     private void recoverAllValid() {
