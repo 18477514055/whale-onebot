@@ -6,6 +6,8 @@ import path from 'node:path';
 import {
   createNativeWatchdogState,
   createAgentConsoleWatchdogState,
+  createSsoTicketStormTracker,
+  extractMsfTicketErrorCode,
   isMsfTicketInvalidError,
   isMsfDisconnectedStatus,
   extractLoginChallengeFields,
@@ -413,6 +415,36 @@ try {
     passed += 1;
     console.log(`PASS [${passed}]: probeTcpConnectivity 准确区分可达与不可达 TCP 端点`);
   })();
+
+  check('连续 MSF 票据失效风暴追踪器：单次 -10004 不误报、连环 -10003 达阈值+入站静默即判死、仅真实收发可清零', () => {
+    assert.equal(extractMsfTicketErrorCode('{"ret":-10003}'), '-10003');
+    assert.equal(extractMsfTicketErrorCode('-10004'), '-10004');
+    assert.equal(extractMsfTicketErrorCode('1502'), '');
+    assert.equal(isMsfTicketInvalidError('code=-10003'), true);
+
+    const tracker = createSsoTicketStormTracker({ minCount: 3 });
+    const t0 = 1_700_000_000_000;
+    // 单次 -10004 不构成风暴
+    assert.equal(tracker.noteError('-10004', t0), true);
+    assert.equal(tracker.evaluate({ now: t0 + 300_000, inboundSilentMs: 300_000 }).dead, false);
+
+    // 连续两次 -10003 构成 3 次风暴，但入站未静默前绝不误判死
+    assert.equal(tracker.noteError('-10003', t0 + 60_000), true);
+    assert.equal(tracker.noteError('-10003', t0 + 180_000), true);
+    assert.equal(tracker.evaluate({ now: t0 + 190_000, inboundSilentMs: 30_000 }).stormActive, true);
+    assert.equal(tracker.evaluate({ now: t0 + 190_000, inboundSilentMs: 30_000 }).dead, false);
+
+    // 持续 ≥3 分钟 且 入站静默 ≥3 分钟 → 实锤静默掉线
+    const hit = tracker.evaluate({ now: t0 + 200_000, inboundSilentMs: 200_000 });
+    assert.equal(hit.dead, true);
+    assert.equal(hit.lastCode, '-10003');
+    assert.equal(hit.count, 3);
+
+    // 仅真实健康消息到来才清零风暴
+    assert.equal(tracker.noteHealthy(t0 + 205_000), true);
+    assert.equal(tracker.snapshot(t0 + 205_000).count, 0);
+    assert.equal(tracker.evaluate({ now: t0 + 400_000, inboundSilentMs: 400_000 }).dead, false);
+  });
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

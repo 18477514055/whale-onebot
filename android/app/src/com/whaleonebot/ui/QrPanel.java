@@ -75,6 +75,7 @@ final class QrPanel extends LinearLayout {
         // ---------- 倒计时（保持在位，撑住布局，避免码消失时页面跳动） ----------
         count = Ui.text(shell.activity, "", Theme.T_CAP, t.toneStrong);
         count.setGravity(Gravity.CENTER);
+        count.setMinWidth(Ui.dp(shell.activity, 112));
         count.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         count.setLetterSpacing(0.04f);
         count.setBackground(Drawables.round(Ui.alpha(t.accent, t.dark ? 0.18f : 0.16f),
@@ -101,8 +102,8 @@ final class QrPanel extends LinearLayout {
                 img.setImageBitmap(b);
                 shown = b;
             }
-            img.setVisibility(View.VISIBLE);
-            placeholder.setVisibility(View.GONE);
+            if (img.getVisibility() != View.VISIBLE) img.setVisibility(View.VISIBLE);
+            if (placeholder.getVisibility() != View.GONE) placeholder.setVisibility(View.GONE);
 
             long left = Math.max(0L, shell.host.qrLeftSeconds());
             int sec = (int) Math.min(Integer.MAX_VALUE, left);
@@ -110,15 +111,15 @@ final class QrPanel extends LinearLayout {
                 count.setText(sec + " 秒后过期");
                 lastSec = sec;
             }
-            count.setVisibility(View.VISIBLE);
+            if (count.getVisibility() != View.VISIBLE) count.setVisibility(View.VISIBLE);
         } else {
             if (shown != null) {
                 img.setImageDrawable(null);
                 shown = null;
             }
-            img.setVisibility(View.GONE);
-            placeholder.setVisibility(View.VISIBLE);
-            count.setVisibility(View.INVISIBLE);
+            if (img.getVisibility() != View.GONE) img.setVisibility(View.GONE);
+            if (placeholder.getVisibility() != View.VISIBLE) placeholder.setVisibility(View.VISIBLE);
+            if (count.getVisibility() != View.INVISIBLE) count.setVisibility(View.INVISIBLE);
             lastSec = -1;
 
             String h = hintText();

@@ -198,6 +198,17 @@ test('detectPostTurnLearningNeed skips ordinary chatter with zero LLM calls', ()
   assert.equal(d.shouldRun, false);
 });
 
+test('BoundStartScreen stops fullScroll/selectable focus bounce and orchestrator stays silent on errors', () => {
+  const bss = fs.readFileSync('android/app/src/com/whaleonebot/ui/BoundStartScreen.java', 'utf8');
+  assert.ok(!bss.includes('fullScroll('), 'BoundStartScreen must not call fullScroll(FOCUS_DOWN)');
+  assert.ok(!bss.includes('setTextIsSelectable(true)'), 'BoundStartScreen logText must not be selectable/focusable');
+  assert.ok(bss.includes('FOCUS_BLOCK_DESCENDANTS'), 'logScroll must block descendant focus stealing');
+
+  const orch = fs.readFileSync('input/agent-app/src/core/orchestrator.js', 'utf8');
+  assert.ok(!orch.includes('刚走神了，你再说一遍'), 'orchestrator must not emit 刚走神了 fallback phrase');
+  assert.ok(!orch.includes('嗯？漏看了，再说一次'), 'orchestrator must not emit re-ask fallback phrase');
+});
+
 test.after(() => {
   fs.rmSync(tmpDataDir, { recursive: true, force: true });
 });

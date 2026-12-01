@@ -24,6 +24,11 @@ public final class QqAuthState {
     public final long qrAt;
     public final String msfStatus;
     public final long lastHealthyAt;
+    public final String lastMsfError;
+    public final long lastMsfErrorAt;
+    public final long ssoTicketErrorCount;
+    public final long ssoTicketStormSince;
+    public final long lastInboundAt;
     public final String clientVer;
     public final String hostname;
     public final String kernelRelease;
@@ -114,6 +119,27 @@ public final class QqAuthState {
             String silenceVerdict, long onlineMs, long inboundMessages,
             long outboundOk, long outboundFail, long lastOutboundOkAt,
             String writerState, long heartbeatAgeMs, long snapshotAgeMs, boolean snapshotStale) {
+        this(phase, uin, canQuickLogin, needsManualLogin, offlineReason, offlineMessage,
+                verifyUrl, verifyAt, qrAt, msfStatus, lastHealthyAt,
+                clientVer, hostname, kernelRelease, error,
+                silenceVerdict, onlineMs, inboundMessages, outboundOk, outboundFail,
+                lastOutboundOkAt, writerState, heartbeatAgeMs, snapshotAgeMs, snapshotStale,
+                "", 0L, 0L, 0L, 0L);
+    }
+
+    /**
+     * 全参数构造器（含快照新鲜度与 MSF 票据失效风暴字段）。
+     */
+    public QqAuthState(
+            String phase, String uin, boolean canQuickLogin, boolean needsManualLogin,
+            String offlineReason, String offlineMessage, String verifyUrl, long verifyAt,
+            long qrAt, String msfStatus, long lastHealthyAt,
+            String clientVer, String hostname, String kernelRelease, String error,
+            String silenceVerdict, long onlineMs, long inboundMessages,
+            long outboundOk, long outboundFail, long lastOutboundOkAt,
+            String writerState, long heartbeatAgeMs, long snapshotAgeMs, boolean snapshotStale,
+            String lastMsfError, long lastMsfErrorAt,
+            long ssoTicketErrorCount, long ssoTicketStormSince, long lastInboundAt) {
         this.phase = safe(phase);
         this.uin = safe(uin);
         this.canQuickLogin = canQuickLogin;
@@ -125,6 +151,11 @@ public final class QqAuthState {
         this.qrAt = qrAt;
         this.msfStatus = safe(msfStatus);
         this.lastHealthyAt = lastHealthyAt;
+        this.lastMsfError = safe(lastMsfError);
+        this.lastMsfErrorAt = nonNeg(lastMsfErrorAt);
+        this.ssoTicketErrorCount = nonNeg(ssoTicketErrorCount);
+        this.ssoTicketStormSince = nonNeg(ssoTicketStormSince);
+        this.lastInboundAt = nonNeg(lastInboundAt);
         this.clientVer = safe(clientVer);
         this.hostname = safe(hostname);
         this.kernelRelease = safe(kernelRelease);
@@ -185,7 +216,12 @@ public final class QqAuthState {
                     str(doc, "health.writer.state"),
                     num(doc, "health.heartbeat.ageMs", 0L),
                     snapshotAgeMs,
-                    stale
+                    stale,
+                    str(doc, "lastMsfError"),
+                    num(doc, "lastMsfErrorAt", 0L),
+                    num(doc, "health.sso.ticketErrorCount", 0L),
+                    num(doc, "health.sso.ticketStormSince", 0L),
+                    num(doc, "health.lastInboundAt", 0L)
             );
         } catch (Throwable ignored) {
             return empty();
@@ -222,12 +258,26 @@ public final class QqAuthState {
                 || "login-disconnected".equals(low);
     }
 
-    /** 当前是否真正处于已登录在线态（不再轻信磁盘陈旧 identity.json，且 MSF 明确断开时不报假在线）。 */
+    /**
+     * 底层 MSF 会话票据是否持续失效（-10003 / -10004 连环报错）。
+     *
+     * <p>用于根治「msfStatus 仍假报 1、但服务端已判定小号下线且连续刷 -10003」时，全界面继续绿灯假在线的盲区。
+     */
+    public boolean isSsoTicketInvalid() {
+        if (snapshotStale) return false;
+        if (ssoTicketErrorCount >= 3L) return true;
+        // 兼容老版 bot.json 无 health.sso 段时：仅对明确无 A2 票据（-10003）直接标异常；
+        // 单个 -10004 须等 ssoTicketErrorCount>=3 才标，防止单次偶发误报。
+        return ssoTicketErrorCount == 0L && ssoTicketStormSince == 0L && "-10003".equals(lastMsfError);
+    }
+
+    /** 当前是否真正处于已登录在线态（不再轻信磁盘陈旧 identity.json，且 MSF 断开或票据失效时不报假在线）。 */
     public boolean isOnline() {
         // ★ 快照过期 ⇒ 一律不算在线。进程死后 bot.json 会冻结在"最后一刻的在线态"，
         //   照着它说"已登录"就是拿尸体当活人（2026-11-30 11:49 现场：进程 00:32 就没了）。
         if (snapshotStale) return false;
         if (isMsfDisconnected()) return false;
+        if (isSsoTicketInvalid()) return false;
         return !uin.isEmpty() && ("authenticated".equals(phase)
                 || "initializing-session".equals(phase)
                 || "starting-session".equals(phase)
@@ -258,7 +308,7 @@ public final class QqAuthState {
         if (!containerRunning) return LEVEL_OFFLINE_ACTION;
         if (isOnline()) return LEVEL_ONLINE;
         if (isFatalError() || isOfflineAlert()) return LEVEL_OFFLINE_ACTION;
-        if ("degraded".equals(phase) || isMsfDisconnected()) return LEVEL_DEGRADED;
+        if ("degraded".equals(phase) || isMsfDisconnected() || isSsoTicketInvalid()) return LEVEL_DEGRADED;
         return LEVEL_CONNECTING;
     }
 
@@ -276,6 +326,7 @@ public final class QqAuthState {
         if ("quick-login".equals(phase)) return "免扫码快登中…";
         if ("waiting-manual-login".equals(phase)) return "已掉线 · 待重新上线";
         if (isMsfDisconnected()) return "长连接断开 · 重连中";
+        if (isSsoTicketInvalid()) return "票据异常 · " + (lastMsfError.isEmpty() ? "-10003" : lastMsfError);
         if ("degraded".equals(phase)) return "连接波动 · 重连中";
         return "启动中…";
     }
@@ -294,6 +345,11 @@ public final class QqAuthState {
         if ("token-expired".equals(phase)) return "QQ 快登令牌已过期（140022015），请选择按需扫码或账密重新上线。";
         if ("verify-required".equals(phase)) return "腾讯安全中心要求完成滑块或新设备校验，请点击下方按钮打开验证页。";
         if (isMsfDisconnected()) return "QQ 原生通道（MSF）已断开，正在尝试原生重连，也可点击「L1 · QQ 进程内热重连」立即恢复。";
+        if (isSsoTicketInvalid()) {
+            String err = lastMsfError.isEmpty() ? "-10003" : lastMsfError;
+            String cnt = ssoTicketErrorCount > 0 ? ("（连续 " + ssoTicketErrorCount + " 次）") : "";
+            return "QQ 底层持续返回会话票据失效 " + err + cnt + "，小号可能已在服务端静默掉线，建议点击「热重连」或重新扫码。";
+        }
         if ("degraded".equals(phase)) return "QQ 原生通道探活波动，已保留当前会话并进行温和重连（绝不盲杀重启）。";
         if ("waiting-manual-login".equals(phase)) return "当前未登录 QQ，按需选择下方任意上线方式（已关闭后台自动刷码）。";
         return "正在初始化 QQ 原生环境…";

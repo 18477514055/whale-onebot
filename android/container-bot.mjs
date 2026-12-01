@@ -15,6 +15,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   createNativeWatchdogState,
   createAgentConsoleWatchdogState,
+  createSsoTicketStormTracker,
+  extractMsfTicketErrorCode,
   isMsfTicketInvalidError,
   isMsfDisconnectedStatus,
   extractLoginChallengeFields,
@@ -122,6 +124,7 @@ const state = {
   qrAt: 0,
   msfStatus: 'init',
   lastMsfError: '',
+  lastMsfErrorAt: 0,
   lastHealthyAt: 0,
   lastWakeAt: 0,
   clientVer: CLIENT_VER,
@@ -373,7 +376,17 @@ function healthSnapshot() {
       }
     },
     heartbeat: { mtime, ageMs: mtime > 0 ? Math.max(0, Date.now() - mtime) : 0 },
+    lastInboundAt: Number(lastInboundAt || 0),
     lastOutboundOkAt: Number(state.lastOutboundOkAt || 0),
+    sso: (() => {
+      const snap = ssoStorm.snapshot();
+      return {
+        ticketErrorCount: snap.count,
+        ticketStormSince: snap.firstErrAt,
+        lastErrorCode: snap.lastCode,
+        lastErrorAt: snap.lastErrAt
+      };
+    })(),
     events: { todayFile: healthTodayFile(), writtenLines: healthWrittenLines },
     // 当前**生效**的保活参数（已归一 + 夹取）。UI 用它显示"我现在到底是这么跑的"，
     // 而不是用界面上的草稿值——两者可能因为夹取/回落而不一致。
@@ -398,6 +411,7 @@ let lastTrafficFlushAt = Date.now();
 // 测试观测 5 分钟伴随追踪器（Q2/Q7：记录未定案错误码如 -10004 及其后 5m 的客观伴随现象，绝不擅自改 phase）
 const activeObservations = [];
 let totalSsoErr10003Count = 0;
+const ssoStorm = createSsoTicketStormTracker({ minCount: 3 });
 
 function flushTrafficMinute(force = false) {
   const now = Date.now();
@@ -487,7 +501,12 @@ function scheduleSsoAnomalyObservation(errCode, rawMsg) {
       const deltaIn = Math.max(0, Number(endCounts.inboundMessages || 0) - obs.baseIn);
       const deltaOutOk = Math.max(0, Number(endCounts.outboundOk || 0) - obs.baseOutOk);
       const deltaOutFail = Math.max(0, Number(endCounts.outboundFail || 0) - obs.baseOutFail);
-      const suspectedSilentOffline = (delta10003 >= 2 && deltaIn === 0) || isMsfDisconnectedStatus(state.msfStatus) || state.needsManualLogin === true;
+      const stormSnap = ssoStorm.snapshot();
+      const suspectedSilentOffline = (delta10003 >= 2 && deltaIn === 0)
+        || (obs.baseIn >= 5 && deltaIn === 0 && deltaOutOk === 0)
+        || (stormSnap.count >= 3 && deltaIn === 0)
+        || isMsfDisconnectedStatus(state.msfStatus)
+        || state.needsManualLogin === true;
       healthEmit({
         kind: 'observation',
         code: 'SSO_ANOMALY_FOLLOWUP',
@@ -526,6 +545,10 @@ function healthCountHook(code, extra) {
       case 'INBOUND_MESSAGE':
         trafficBucket.inboundMessages += n;
         if (silence) { silence.noteInboundMessage(n); lastInboundAt = Date.now(); }
+        if (ssoStorm.noteHealthy(lastInboundAt || Date.now())) {
+          state.lastMsfError = '';
+          state.lastMsfErrorAt = 0;
+        }
         break;
       case 'INBOUND_PROCESSED':
         trafficBucket.inboundProcessed += n;
@@ -539,6 +562,10 @@ function healthCountHook(code, extra) {
         trafficBucket.outboundOk += n;
         if (silence) silence.noteOutboundOk(n);
         state.lastOutboundOkAt = Date.now();
+        if (ssoStorm.noteHealthy(state.lastOutboundOkAt)) {
+          state.lastMsfError = '';
+          state.lastMsfErrorAt = 0;
+        }
         break;
       case 'OUTBOUND_FAIL':
         trafficBucket.outboundFail += n;
@@ -1500,6 +1527,8 @@ async function hotReconnectInProcess(reason = 'manual') {
         if (probe && probe.status === 'ok') {
           state.lastHealthyAt = Date.now();
           state.lastMsfError = '';
+          state.lastMsfErrorAt = 0;
+          ssoStorm.noteHealthy(state.lastHealthyAt);
           msfDisconnectedSince = 0;
           if (msfDisconnectTimer) { clearTimeout(msfDisconnectTimer); msfDisconnectTimer = null; }
           originalChat.setMsfStatus?.('online');
@@ -1678,51 +1707,99 @@ function msfLooksOnline() {
   return s === '1' || s === 'online' || s === 'connected' || s === 'proxy-online';
 }
 
-/** 有限模式硬假死恢复状态：跟踪本段断链已做的温和唤醒次数、末次温和唤醒时刻与告警闩锁。 */
+/** 有限模式硬假死恢复状态：跟踪本段断链/票据风暴已做的温和唤醒次数、末次温和唤醒时刻与告警闩锁。 */
 let limitedMsfGentleDone = 0;
 let limitedMsfGentleAt = 0;
 let limitedMsfAlerted = false;
 let limitedHardFreezeCheckBusy = false;
+let limitedSsoDegradedEmitted = false;
 
 function resetLimitedMsfRecovery() {
   limitedMsfGentleDone = 0;
   limitedMsfGentleAt = 0;
   limitedMsfAlerted = false;
+  limitedSsoDegradedEmitted = false;
 }
 
 /**
- * 有限模式零发包硬假死检测与克制三阶恢复（2026-12-01 拍板）：
+ * 有限模式零发包硬假死与连续 MSF 票据失效风暴检测（2026-12-01 升级）：
  * - 零主动 SSO 探活包（完全不打 get_stranger_info，零风控）；
- * - 严格双重本地硬证据：MSF 明确断链持续 ≥ msfDownHoldMs(默认3分钟) 且 入站静默 ≥ inboundSilenceMs(默认3分钟)；
- * - 克制三阶：① 先执行最多 maxGentleAttempts(默认1) 次纯安全温和唤醒（不掐网）；
- *            ② 唤醒后 60 秒仍未恢复且本地有快登票据 + 24h 重拉配额(<1)可用 → 复用快登态重拉 1 次；
- *            ③ 无票据或配额用尽 → 立刻标降级并触发高优告警，彻底停手转人工。
+ * - 严格双重本地硬证据（二选一）：
+ *   ① MSF 明确断链持续 ≥ msfDownHoldMs(默认3分钟) 且 入站静默 ≥ inboundSilenceMs(默认3分钟)；
+ *   ② 连续 MSF 票据失效错码风暴（-10003/-10004 ≥ 3 次未获任何入站/出站恢复）持续 ≥ msfDownHoldMs 且 入站静默 ≥ inboundSilenceMs（消除 `msfStatus=1` 假在线绿灯盲区）；
+ * - 若判定为连续票据失效风暴，**不论自愈模式如何**都先如实脱离虚假 `agent-running` 绿灯态；
+ * - 仅当 `selfHealOn()`（limited 模式）时执行克制三阶恢复（1 次不掐网温和唤醒 → 24h 唯一配额快登重拉 → 停手告警转人工）。
  */
 async function evaluateLimitedMsfHardFreeze() {
   if (finished || !authenticated || !originalChat || limitedHardFreezeCheckBusy) return;
-  if (!selfHealOn()) {
-    if (isMsfDisconnectedStatus(state.msfStatus) && msfDisconnectedSince > 0) {
-      noteSelfHealSkipped('limited_msf_hard_freeze', { downMs: Date.now() - msfDisconnectedSince });
-    }
-    return;
-  }
-  if (!isMsfDisconnectedStatus(state.msfStatus) || msfDisconnectedSince <= 0) {
+  const now = Date.now();
+  const holdMs = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'judge.msfDownHoldMs') : 180_000;
+  const silenceNeedMs = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'judge.inboundSilenceMs') : 180_000;
+  const inboundRef = lastInboundAt > 0 ? lastInboundAt : (onlineSegmentStartAt > 0 ? onlineSegmentStartAt : msfDisconnectedSince);
+  const inboundSilentMs = inboundRef > 0 ? Math.max(0, now - inboundRef) : 0;
+
+  const msfDownActive = isMsfDisconnectedStatus(state.msfStatus) && msfDisconnectedSince > 0;
+  const msfDownMs = msfDownActive ? (now - msfDisconnectedSince) : 0;
+  const msfHardTrigger = msfDownActive && msfDownMs >= holdMs && inboundSilentMs >= silenceNeedMs;
+
+  const stormEval = ssoStorm.evaluate({
+    now,
+    inboundSilentMs,
+    holdMs,
+    inboundSilenceNeedMs: silenceNeedMs
+  });
+  const stormTrigger = stormEval.dead;
+
+  if (!msfDownActive && !stormEval.stormActive) {
     resetLimitedMsfRecovery();
     return;
   }
+
+  if (!selfHealOn()) {
+    if (msfHardTrigger) {
+      noteSelfHealSkipped('limited_msf_hard_freeze', { downMs: msfDownMs });
+    }
+    if (stormTrigger) {
+      noteSelfHealSkipped('limited_sso_ticket_storm', { code: stormEval.lastCode, count: stormEval.count, holdMs: stormEval.activeDurationMs });
+      if (!limitedSsoDegradedEmitted) {
+        limitedSsoDegradedEmitted = true;
+        save('degraded', {
+          offlineReason: 'msf_ticket_invalid_' + (stormEval.lastCode || '-10003'),
+          offlineMessage: 'QQ 底层连续返回会话票据失效（' + (stormEval.lastCode || '-10003') + ' ×' + stormEval.count + '）且已长期无入站，实际可能已静默掉线（保活已设为关闭，请手动处理）'
+        });
+      }
+    }
+    return;
+  }
+
+  if (!msfHardTrigger && !stormTrigger) return;
+
   limitedHardFreezeCheckBusy = true;
   try {
-    const now = Date.now();
-    const holdMs = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'judge.msfDownHoldMs') : 180_000;
-    const silenceNeedMs = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'judge.inboundSilenceMs') : 180_000;
     const maxGentle = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'halfDead.maxGentleAttempts') : 1;
     const reloginMaxPerDay = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'relogin.maxPerDay') : 1;
     const reloginCooldownMs = KEEPALIVE && keepAliveModule ? keepAliveModule.valueOf(KEEPALIVE, 'relogin.cooldownMs') : 86_400_000;
+    const triggerKind = stormTrigger && !msfHardTrigger ? 'sso_ticket_storm' : 'msf_hard_freeze';
+    const downMs = msfHardTrigger ? msfDownMs : stormEval.activeDurationMs;
 
-    const downMs = now - msfDisconnectedSince;
-    const inboundRef = lastInboundAt > 0 ? lastInboundAt : (onlineSegmentStartAt > 0 ? onlineSegmentStartAt : msfDisconnectedSince);
-    const inboundSilentMs = Math.max(0, now - inboundRef);
-    if (downMs < holdMs || inboundSilentMs < silenceNeedMs) return;
+    if (stormTrigger && !limitedSsoDegradedEmitted) {
+      limitedSsoDegradedEmitted = true;
+      originalChat?.setProbeDegraded?.(true);
+      const errCode = stormEval.lastCode || '-10003';
+      healthEmit({
+        kind: 'judge', code: 'SSO_TICKET_STORM_OFFLINE', domain: 'qq_auth', evidence: 'observed',
+        rule: { id: 'ssoTicketStorm', threshold: holdMs, actual: stormEval.activeDurationMs },
+        snapshot: { phase: state.phase, msfStatus: state.msfStatus, errCode, count: stormEval.count, inboundSilentMs },
+        detail: '连续 ' + stormEval.count + ' 次 MSF 票据失效（' + errCode + '）持续 ' + Math.round(stormEval.activeDurationMs / 1000)
+          + 's 且零入站 ' + Math.round(inboundSilentMs / 1000) + 's → 脱离假在线绿灯，进入有限恢复'
+      });
+      save('degraded', {
+        offlineReason: 'msf_ticket_invalid_' + errCode,
+        offlineMessage: 'QQ 底层连续票据失效（' + errCode + ' ×' + stormEval.count + '）且已静默，正尝试有限恢复…'
+      });
+      log('SSO_TICKET_STORM_OFFLINE code=' + errCode + ' count=' + stormEval.count
+        + ' durMs=' + stormEval.activeDurationMs + ' inboundSilentMs=' + inboundSilentMs);
+    }
 
     // 阶 1：先做纯安全温和唤醒（绝不掐网，绝不 force）
     if (limitedMsfGentleDone < maxGentle) {
@@ -1736,14 +1813,17 @@ async function evaluateLimitedMsfHardFreeze() {
       });
       state.lastWakeAt = now;
       log('LIMITED_GENTLE_WAKE ' + limitedMsfGentleDone + '/' + maxGentle
-        + ' downMs=' + downMs + ' inboundSilentMs=' + inboundSilentMs
+        + ' kind=' + triggerKind + ' downMs=' + downMs + ' inboundSilentMs=' + inboundSilentMs
         + ' ' + JSON.stringify(wakeInfo ?? {}));
       healthEmit({
         kind: 'action', code: 'LIMITED_GENTLE_WAKE', evidence: 'observed',
         rule: { id: 'limitedHardFreeze', threshold: holdMs, actual: downMs },
-        snapshot: { phase: state.phase, msfStatus: state.msfStatus, downMs, inboundSilentMs, attempt: limitedMsfGentleDone, maxGentle },
+        snapshot: { phase: state.phase, msfStatus: state.msfStatus, kind: triggerKind, downMs, inboundSilentMs, attempt: limitedMsfGentleDone, maxGentle },
         action: { name: 'wakeSession', params: { toggleNetwork: false, force: false } },
-        detail: '严格硬假死双证据成立（断链 ' + Math.round(downMs / 1000) + 's + 零入站 ' + Math.round(inboundSilentMs / 1000) + 's），执行第 ' + limitedMsfGentleDone + ' 次不掐网温和唤醒'
+        detail: (triggerKind === 'sso_ticket_storm'
+          ? '连续票据失效风暴（' + (stormEval.lastCode || '-10003') + ' ×' + stormEval.count + '）且零入站 ' + Math.round(inboundSilentMs / 1000) + 's'
+          : '严格硬假死双证据成立（断链 ' + Math.round(downMs / 1000) + 's + 零入站 ' + Math.round(inboundSilentMs / 1000) + 's）')
+          + '，执行第 ' + limitedMsfGentleDone + ' 次不掐网温和唤醒'
       });
       return;
     }
@@ -1759,48 +1839,60 @@ async function evaluateLimitedMsfHardFreeze() {
     const lastDailyAt = dailyHistory.length ? Math.max(...dailyHistory) : 0;
     const dailyBudgetOk = dailyHistory.length < reloginMaxPerDay
       && (!lastDailyAt || (now - lastDailyAt) >= reloginCooldownMs);
+    const canRebuild = ql.available && dailyBudgetOk
+      && (triggerKind === 'sso_ticket_storm' || !isMsfTicketInvalidError(state.lastMsfError));
 
-    if (ql.available && dailyBudgetOk && !isMsfTicketInvalidError(state.lastMsfError)) {
+    if (canRebuild) {
       limitedMsfAlerted = true;
       try { recordRestartTimestamp(dailyStampFile, now, 86_400_000); } catch {}
       healthEmit({
         kind: 'decision', code: 'LIMITED_QUICK_REBUILD', evidence: 'observed',
         rule: { id: 'limitedQuickRebuild', threshold: reloginMaxPerDay, actual: dailyHistory.length + 1 },
-        snapshot: { phase: state.phase, msfStatus: state.msfStatus, downMs, inboundSilentMs, restartsLast24h: dailyHistory.length + 1 },
+        snapshot: { phase: state.phase, msfStatus: state.msfStatus, kind: triggerKind, downMs, inboundSilentMs, restartsLast24h: dailyHistory.length + 1 },
         decision: 'quick_restart',
-        detail: '严格硬假死且温和唤醒无效，使用 24h 唯一配额复用快登态重拉 QQ'
+        detail: (triggerKind === 'sso_ticket_storm' ? '连续票据失效且温和唤醒无效' : '严格硬假死且温和唤醒无效')
+          + '，使用 24h 唯一配额复用快登态重拉 QQ'
       });
       save('recovering', {
         needsManualLogin: false,
-        offlineReason: 'limited_hard_freeze_rebuild',
-        offlineMessage: '检测到 QQ 长连接硬假死且温和唤醒未恢复，正在复用快登态重拉一次…'
+        offlineReason: triggerKind === 'sso_ticket_storm'
+          ? ('msf_ticket_invalid_' + (stormEval.lastCode || '-10003'))
+          : 'limited_hard_freeze_rebuild',
+        offlineMessage: triggerKind === 'sso_ticket_storm'
+          ? '检测到连续 MSF 票据失效（' + (stormEval.lastCode || '-10003') + '），正在复用快登态重拉重建会话…'
+          : '检测到 QQ 长连接硬假死且温和唤醒未恢复，正在复用快登态重拉一次…'
       });
       await checkpointLoginDb('limited-hard-freeze-rebuild');
-      dumpBlackbox('limited-hard-freeze-rebuild-down-' + Math.round(downMs / 1000) + 's');
-      log('LIMITED_QUICK_REBUILD exiting for guarded quick-login recovery downMs=' + downMs);
+      dumpBlackbox('limited-' + triggerKind + '-down-' + Math.round(downMs / 1000) + 's');
+      log('LIMITED_QUICK_REBUILD exiting for guarded quick-login recovery kind=' + triggerKind + ' downMs=' + downMs);
       process.exit(1);
     }
 
-    // 阶 3：无快登票据、票据已失效或 24h 配额已用尽 → 立刻告警并彻底停手转人工
+    // 阶 3：无快登票据或 24h 配额已用尽 → 立刻告警并彻底停手转人工
     limitedMsfAlerted = true;
     originalChat?.setProbeDegraded?.(true);
+    const ticketErr = stormEval.lastCode || extractMsfTicketErrorCode(state.lastMsfError);
     healthEmit({
       kind: 'decision', code: 'WATCHDOG_NOTIFY_OFFLINE', evidence: 'observed',
       rule: { id: 'limitedGiveUp', threshold: reloginMaxPerDay, actual: dailyHistory.length },
-      snapshot: { phase: state.phase, msfStatus: state.msfStatus, canQuickLogin: ql.available === true, dailyBudgetOk, downMs, inboundSilentMs },
+      snapshot: { phase: state.phase, msfStatus: state.msfStatus, kind: triggerKind, ticketErr, canQuickLogin: ql.available === true, dailyBudgetOk, downMs, inboundSilentMs },
       decision: 'notify_offline',
-      detail: ql.available ? '24h 有限恢复配额已用尽，停手转人工' : '无可用快登票据，停手转人工'
+      detail: !ql.available ? '无可用快登票据，停手转人工' : '24h 有限恢复配额已用尽，停手转人工'
     });
-    dumpBlackbox('limited-give-up-msf-down');
+    dumpBlackbox('limited-give-up-' + triggerKind);
     save('degraded', {
       canQuickLogin: Boolean(ql.available),
       needsManualLogin: !ql.available,
-      offlineReason: ql.available ? 'limited_quota_exhausted' : 'session_expired_no_quick_login',
-      offlineMessage: ql.available
-        ? 'QQ 长连接持续中断且今日有限自动恢复配额已用尽，已停手保护登录态，请手动处理'
-        : 'QQ 长连接持续中断且本机无可用快登票据，请手动扫码重新上线'
+      offlineReason: ticketErr
+        ? ('msf_ticket_invalid_' + ticketErr)
+        : (ql.available ? 'limited_quota_exhausted' : 'session_expired_no_quick_login'),
+      offlineMessage: ticketErr
+        ? ('QQ 会话票据持续失效（' + ticketErr + '），自动恢复受限或已用尽配额，账号已静默下线，请点此重新上线')
+        : (ql.available
+          ? 'QQ 长连接持续中断且今日有限自动恢复配额已用尽，已停手保护登录态，请手动处理'
+          : 'QQ 长连接持续中断且本机无可用快登票据，请手动扫码重新上线')
     });
-    log('LIMITED_GIVE_UP canQuick=' + ql.available + ' dailyBudgetOk=' + dailyBudgetOk);
+    log('LIMITED_GIVE_UP kind=' + triggerKind + ' canQuick=' + ql.available + ' dailyBudgetOk=' + dailyBudgetOk);
   } catch (e) {
     log('LIMITED_HARD_FREEZE_ERR ' + (e?.message ?? e));
   } finally {
@@ -1864,13 +1956,17 @@ function initializeSession() {
         scheduleMsfDisconnectRecovery(s);
       } else if (s === '1' || s === 'online' || s === 'connected') {
         msfDisconnectedSince = 0;
-        resetLimitedMsfRecovery();
+        const activeStorm = ssoStorm.snapshot().count >= 3;
+        if (!activeStorm) {
+          resetLimitedMsfRecovery();
+          state.lastMsfError = '';
+          state.lastMsfErrorAt = 0;
+          state.lastHealthyAt = Date.now();
+          originalChat?.setProbeDegraded?.(false);
+        }
         if (msfDisconnectTimer) { clearTimeout(msfDisconnectTimer); msfDisconnectTimer = null; }
-        state.lastMsfError = '';
-        state.lastHealthyAt = Date.now();
         originalChat?.setMsfStatus?.('online');
-        originalChat?.setProbeDegraded?.(false);
-        if (authenticated && state.phase === 'degraded') {
+        if (authenticated && state.phase === 'degraded' && !activeStorm) {
           save(agentProc && agentProc.exitCode === null ? 'agent-running' : 'onebot-ready', {
             msfStatus: 'online', offlineReason: '', offlineMessage: '', needsManualLogin: false
           });
@@ -1887,21 +1983,31 @@ function initializeSession() {
     onMSFSsoError: (err) => {
       const msg = typeof err === 'object' ? JSON.stringify(err) : String(err ?? '');
       log('MSF onMSFSsoError ' + msg);
-      const is10003 = /-10003\b/.test(msg);
-      const is10004 = /-10004\b/.test(msg);
+      const ticketCode = extractMsfTicketErrorCode(msg);
+      const is10003 = ticketCode === '-10003' || /-10003\b/.test(msg);
+      const is10004 = ticketCode === '-10004' || /-10004\b/.test(msg);
       if (is10003) totalSsoErr10003Count += 1;
+      const now = Date.now();
+      if (ticketCode) ssoStorm.noteError(ticketCode, now);
       healthEmit({
         kind: 'judge', code: 'MSF_SSO_ERR', domain: 'qq_auth',
         experimental: is10004 || is10003,
         evidence: 'observed',
         rule: { id: 'msfSsoErr', threshold: null, actual: String(msg ?? '') },
-        snapshot: { phase: state.phase, msfStatus: state.msfStatus },
+        snapshot: { phase: state.phase, msfStatus: state.msfStatus, stormCount: ssoStorm.snapshot(now).count },
         detail: String(msg ?? '').slice(0, 120)
       });
-      state.lastMsfError = msg.slice(0, 200);
-      // ★ Q2/Q7 拍板：-10004 等未定案错误码先标明「测试观测」并开启 5 分钟伴随现象采集，绝不擅自改 phase
+      state.lastMsfError = ticketCode || msg.slice(0, 200);
+      state.lastMsfErrorAt = now;
+      // ★ Q2/Q7 拍板：-10004 等未定案错误码先标明「测试观测」并开启 5 分钟伴随现象采集，绝不擅自改 phase；
+      //   连续 3 次 -10003/-10004 风暴同步起观测并立即落盘状态，避免 msfStatus=1 假在线蒙蔽 UI。
       if (is10004) {
         scheduleSsoAnomalyObservation('-10004', msg);
+      } else if (is10003 && ssoStorm.snapshot(now).count === 3) {
+        scheduleSsoAnomalyObservation('-10003', msg);
+      }
+      if (ssoStorm.snapshot(now).count >= 3) {
+        save(state.phase, { lastMsfError: state.lastMsfError, lastMsfErrorAt: state.lastMsfErrorAt });
       }
       if (/1006501|kicked/i.test(msg)) {
         authenticated = false;
@@ -2048,8 +2154,9 @@ async function startBot() {
     const msfDownSustained = isMsfDisconnectedStatus(state.msfStatus)
       && msfDisconnectedSince > 0
       && (Date.now() - msfDisconnectedSince >= 15_000);
-    if (authenticated && msfDownSustained && selfHealOn()) {
-      // 有限模式下每 30 秒由纯本地零发包检测器检查「MSF 断链持续≥3m + 零入站≥3m」严格硬假死
+    const ssoStormPresent = ssoStorm.snapshot().count >= 3;
+    if (authenticated && (msfDownSustained || ssoStormPresent)) {
+      // 有限模式下每 30 秒由纯本地零发包检测器检查「MSF 断链/票据风暴 + 零入站≥3m」严格硬假死（关闭模式仅标降级不动作）
       if (healthTick2 % 10 === 0) void evaluateLimitedMsfHardFreeze();
     } else if (authenticated && msfDownSustained && !selfHealOn()) {
       // ★ D291：总开关关着 ⇒ 不改 phase（不自己判"降级"），但把"长连接确实断了多久"记下来。
@@ -2066,8 +2173,8 @@ async function startBot() {
     //    今晚的现场是 —— 内核 100ms 内就从 2 恢复到 1，我们也确实恢复过一次；
     //    但 5 秒后的唤醒探活因为 `state.msfStatus` 被写成 `'online'` 而判成"内核不在线"，
     //    又把它按回 degraded，之后**两个小时没有任何路径能捞回来**（机器人一句话不说）。
-    //    ⇒ degraded 不能是单向门：每 3 秒对账一次，只要内核明确在线且已持续 ≥120 秒，就拉回来。
-    if (phase === 'degraded' && authenticated && msfLooksOnline() && selfHealOn()
+    //    ⇒ degraded 不能是单向门：每 3 秒对账一次，只要内核明确在线且已持续 ≥120 秒且无持续票据风暴，就拉回来。
+    if (phase === 'degraded' && authenticated && msfLooksOnline() && !ssoStormPresent && selfHealOn()
         && (state.offlineReason === 'native_probe_failed' || state.offlineReason === 'msf_disconnected')) {
       if (!degradedSinceAt) degradedSinceAt = Date.now();
       else if (Date.now() - degradedSinceAt >= 120_000) {
@@ -2145,6 +2252,9 @@ async function startBot() {
         });
         state.lastHealthyAt = Date.now();
         state.lastMsfError = '';
+        state.lastMsfErrorAt = 0;
+        ssoStorm.noteHealthy(state.lastHealthyAt);
+        resetLimitedMsfRecovery();
         msfDisconnectedSince = 0;
         if (msfDisconnectTimer) { clearTimeout(msfDisconnectTimer); msfDisconnectTimer = null; }
         originalChat?.setMsfStatus?.('online');

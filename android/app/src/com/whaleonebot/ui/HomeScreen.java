@@ -499,7 +499,8 @@ final class HomeScreen extends Screen {
         if (qqAlertPill != null) {
             boolean contRun = host().containerRunning();
             QqAuthState st = host().qqAuthState();
-            boolean showAlert = contRun && (st.isOfflineAlert() || "degraded".equals(st.phase) || st.isMsfDisconnected());
+            boolean showAlert = contRun && (st.isOfflineAlert() || "degraded".equals(st.phase)
+                    || st.isMsfDisconnected() || st.isSsoTicketInvalid() || st.snapshotStale);
             if (showAlert) {
                 String badge = st.shortBadge(true);
                 if (!badge.contentEquals(qqAlertPill.getText())) qqAlertPill.setText(badge);
@@ -548,7 +549,9 @@ final class HomeScreen extends Screen {
         if (healthSummaryText == null || healthScorePill == null) return;
         boolean contRun = host().containerRunning();
         QqAuthState qq = host().qqAuthState();
-        String qqState = !contRun ? "未启" : (qq.isOnline() ? "在线" : (qq.isOfflineAlert() ? "需上线" : "波动"));
+        String qqState = !contRun ? "未启" : (qq.isOnline() ? "在线"
+                : (qq.isOfflineAlert() ? "需上线"
+                : (qq.isSsoTicketInvalid() ? "票据异常" : (qq.isMsfDisconnected() ? "长连断开" : "波动"))));
 
         int biliTotal = 0, biliOk = 0;
         int dySaved = 0, dyExpired = 0;
@@ -589,8 +592,9 @@ final class HomeScreen extends Screen {
         String line = "QQ:" + qqState + "  ·  B站:" + biliState + "  ·  抖音:" + dyState + "  ·  " + netBadge;
         if (!line.contentEquals(healthSummaryText.getText())) healthSummaryText.setText(line);
 
-        boolean warn = proxyWarn || score < 70 || (contRun && qq.isOfflineAlert()) || dyExpired > 0;
-        String pillText = proxyWarn ? "⚠ 代理劫持" : ("保活 " + score + "分");
+        boolean qqBroken = contRun && (qq.isOfflineAlert() || qq.isSsoTicketInvalid() || qq.isMsfDisconnected() || "degraded".equals(qq.phase));
+        boolean warn = proxyWarn || score < 70 || qqBroken || dyExpired > 0;
+        String pillText = proxyWarn ? "⚠ 代理劫持" : (qqBroken ? ("⚠ QQ" + (qq.isSsoTicketInvalid() ? "票据异常" : "异常")) : ("保活 " + score + "分"));
         if (!pillText.contentEquals(healthScorePill.getText())) healthScorePill.setText(pillText);
         healthScorePill.setBackground(Drawables.round(
                 warn ? 0x28D9534F : Ui.alpha(t.accent, 0.16f),

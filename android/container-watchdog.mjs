@@ -32,10 +32,87 @@ export function isInteractiveOrOfflinePhase(phase) {
   return NON_RESTARTABLE_PHASES.has(String(phase || '').trim());
 }
 
+/** 从任意 MSF 错误文本提取 NTQQ 会话票据失效码（-10003 / -10004）；未命中返回空串。 */
+export function extractMsfTicketErrorCode(raw) {
+  const m = /(?:^|[^\d-])(-1000[34])\b/.exec(String(raw ?? '').trim());
+  return m ? m[1] : '';
+}
+
 /** 识别 NTQQ MSF 会话票据失效错误（-10004 A2/D2 失效、-10003 未登录/无 A2）：温和 wake 无法自愈，需靠免扫码快登重建会话。 */
 export function isMsfTicketInvalidError(code) {
-  const s = String(code ?? '').trim();
+  const s = extractMsfTicketErrorCode(code);
   return s === '-10003' || s === '-10004';
+}
+
+/**
+ * 连续 MSF 票据失效风暴追踪器（根治 `-10003`/`-10004` 连环报错但 `msfStatus` 仍假报 `'1'` 的静默掉线）：
+ * - 只有 `-10003` / `-10004` 会累加连续错码计数；
+ * - MSF 瞬时抖动回调 `onMSFStatusChange 1` 绝不清零风暴；
+ * - 只有真实健康证据（入站消息、成功出站或主动探活/热重连成功）才会重置风暴。
+ */
+export function createSsoTicketStormTracker({
+  minCount = 3,
+  defaultHoldMs = 180_000,
+  defaultInboundSilenceMs = 180_000
+} = {}) {
+  let count = 0;
+  let firstErrAt = 0;
+  let lastErrAt = 0;
+  let lastCode = '';
+  let lastHealthyAt = 0;
+
+  return {
+    noteError(rawCode, now = Date.now()) {
+      const code = extractMsfTicketErrorCode(rawCode);
+      if (!code) return false;
+      if (firstErrAt <= 0) firstErrAt = now;
+      count += 1;
+      lastErrAt = now;
+      lastCode = code;
+      return true;
+    },
+    noteHealthy(now = Date.now()) {
+      const wasActive = count > 0 || firstErrAt > 0;
+      count = 0;
+      firstErrAt = 0;
+      lastErrAt = 0;
+      lastCode = '';
+      lastHealthyAt = now;
+      return wasActive;
+    },
+    snapshot(now = Date.now()) {
+      return {
+        count,
+        firstErrAt,
+        lastErrAt,
+        lastCode,
+        lastHealthyAt,
+        activeDurationMs: firstErrAt > 0 ? Math.max(0, now - firstErrAt) : 0
+      };
+    },
+    evaluate({
+      now = Date.now(),
+      inboundSilentMs = 0,
+      holdMs = defaultHoldMs,
+      inboundSilenceNeedMs = defaultInboundSilenceMs
+    } = {}) {
+      const activeDurationMs = firstErrAt > 0 ? Math.max(0, now - firstErrAt) : 0;
+      const stormActive = count >= minCount;
+      const held = stormActive && activeDurationMs >= holdMs;
+      const inboundSilent = Number(inboundSilentMs || 0) >= inboundSilenceNeedMs;
+      return {
+        stormActive,
+        held,
+        inboundSilent,
+        dead: held && inboundSilent,
+        count,
+        firstErrAt,
+        lastErrAt,
+        lastCode,
+        activeDurationMs
+      };
+    }
+  };
 }
 
 /** 识别 NTQQ MSF 长连接断开态（onMSFStatusChange 2 = kDisconnected，或 login-disconnected）。 */

@@ -185,7 +185,7 @@ final class PlatformMonitorScreen extends Screen {
             QqAuthState qq = host().qqAuthState();
             boolean contRun = host().containerRunning();
             boolean warn = qq.snapshotStale || !contRun || qq.isOfflineAlert()
-                    || "degraded".equals(qq.phase) || qq.isMsfDisconnected();
+                    || "degraded".equals(qq.phase) || qq.isMsfDisconnected() || qq.isSsoTicketInvalid();
             LinearLayout head = Ui.row(activity);
             head.addView(Ui.strong(activity, "1. QQ 通道实时状态", Theme.T_BODY, t.textPrimary),
                     new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));

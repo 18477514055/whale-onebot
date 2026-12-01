@@ -62,6 +62,23 @@ public final class QqAuthStateTest {
                 "{\"phase\":\"agent-running\",\"uin\":\"100000001\",\"msfStatus\":\"login-disconnected\"}");
         check(loginDisc.isMsfDisconnected() && !loginDisc.isOnline(), "login-disconnected must not report online");
 
+        // msfStatus 仍假报 "1"，但连环 -10003 票据失效风暴激活（且未恢复）时，严禁显示在线
+        QqAuthState storm = QqAuthState.parseBotJson(
+                "{\"phase\":\"agent-running\",\"uin\":\"100000001\",\"msfStatus\":\"1\","
+                        + "\"lastMsfError\":\"-10003\",\"health\":{\"sso\":{\"ticketErrorCount\":5,\"ticketStormSince\":1700000000000}}}");
+        check(storm.isSsoTicketInvalid(), "continuous -10003 storm marks ticket invalid");
+        check(!storm.isOnline(), "sso ticket storm must not report green online");
+        check(storm.healthLevel(true) == QqAuthState.LEVEL_DEGRADED, "sso storm level degraded");
+        check(storm.shortBadge(true).contains("票据异常") && storm.shortBadge(true).contains("-10003"),
+                "sso storm badge surfaces -10003");
+        check(storm.detailMessage(true).contains("静默掉线"), "sso storm detail explains silent offline");
+
+        // 单次 -10004 且无连续风暴（ticketErrorCount=1）不得误报掉线
+        QqAuthState single10004 = QqAuthState.parseBotJson(
+                "{\"phase\":\"agent-running\",\"uin\":\"100000001\",\"msfStatus\":\"1\","
+                        + "\"lastMsfError\":\"-10004\",\"health\":{\"sso\":{\"ticketErrorCount\":1,\"ticketStormSince\":1700000000000}}}");
+        check(!single10004.isSsoTicketInvalid() && single10004.isOnline(), "single -10004 must not false-alarm offline");
+
         // bot-start-failed 等致命崩溃态必须明确标红告警并展示真实 error，严禁显示「启动中…」
         QqAuthState fatal = QqAuthState.parseBotJson(
                 "{\"phase\":\"bot-start-failed\",\"uin\":\"\",\"error\":\"IDENTITY_REJECTED\",\"offlineReason\":\"bot-start-failed\"}");

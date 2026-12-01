@@ -1133,7 +1133,8 @@ final class LoginHealthScreen extends Screen {
         // ★ 2026-11-30：快照过期（进程死了但 bot.json 冻结在最后一刻）时，这一行**不许**显示"在线/正常"，
         //   只能显示"不知道"。否则就会出现用户看到的那种矛盾：设备明明已掉线，界面还说已登录。
         boolean qqStale = qq.snapshotStale;
-        boolean qqWarn = qqStale || !contRun || qq.isOfflineAlert() || "degraded".equals(qq.phase) || qq.isMsfDisconnected();
+        boolean qqWarn = qqStale || !contRun || qq.isOfflineAlert() || "degraded".equals(qq.phase)
+                || qq.isMsfDisconnected() || qq.isSsoTicketInvalid();
         String qqBadge = qqStale ? "数据已过期 · 不知道" : qq.shortBadge(contRun);
         String qqDetail = qqStale
                 ? (qq.snapshotNote() + "\n最后已知：phase=" + qq.phase + (qq.uin.isEmpty() ? "" : " · uin=" + qq.uin))
@@ -1256,7 +1257,8 @@ final class LoginHealthScreen extends Screen {
         addMonitorEntryRow("QQ 独立检测页",
                 qq.snapshotStale ? "状态未知" : (qq.shortBadge(contRun) + (qqChatErr > 0 ? " · 聊天报错 " + qqChatErr : "")),
                 "连接态 · 在线时长台账 · -10004 测试观测 · 静默四象限 · 聊天报错与待对账",
-                qq.snapshotStale || qq.isOfflineAlert() || qqChatErr > 0,
+                qq.snapshotStale || qq.isOfflineAlert() || qq.isSsoTicketInvalid() || qq.isMsfDisconnected()
+                        || "degraded".equals(qq.phase) || qqChatErr > 0,
                 () -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_QQ));
         platformMonitorBox.addView(Ui.divider(activity, t));
         addMonitorEntryRow("B 站独立检测页",

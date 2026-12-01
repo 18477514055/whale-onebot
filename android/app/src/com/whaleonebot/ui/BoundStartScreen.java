@@ -72,9 +72,14 @@ final class BoundStartScreen extends Screen {
     private CheckBox cbRemember;
 
     // 实时日志
+    private ScrollView outerScroll;
     private TextView logText;
     private ScrollView logScroll;
     private String lastLog;
+    private int lastVerifyVis = -1;
+    private int lastSavedCredVis = -1;
+    private String lastSavedCredUin = "";
+    private String lastFoldLabel = "";
 
     private int activeTab = 0; // 0 = 一键拉起 QQ / 按需扫码, 1 = 账密登录
     private boolean manualExpandWhenOnline = false;
@@ -94,6 +99,13 @@ final class BoundStartScreen extends Screen {
         root.removeAllViews();
         ScrollView scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
+        scroll.setDescendantFocusability(android.view.ViewGroup.FOCUS_BEFORE_DESCENDANTS);
+        scroll.setFocusableInTouchMode(true);
+        outerScroll = scroll;
+        lastVerifyVis = -1;
+        lastSavedCredVis = -1;
+        lastSavedCredUin = "";
+        lastFoldLabel = "";
         root.addView(scroll);
 
         LinearLayout col = Ui.column(activity);
@@ -392,10 +404,17 @@ final class BoundStartScreen extends Screen {
         boolean qrShowing = false;
         try { qrShowing = shell.host.qrLive(); } catch (Throwable ignored) { }
         if (loginFoldBtn != null) {
-            loginFoldBtn.setVisibility(stableOnline ? View.VISIBLE : View.GONE);
-            loginFoldBtn.setText(manualExpandWhenOnline
+            int wantFoldVis = stableOnline ? View.VISIBLE : View.GONE;
+            if (loginFoldBtn.getVisibility() != wantFoldVis) {
+                loginFoldBtn.setVisibility(wantFoldVis);
+            }
+            String foldLabel = manualExpandWhenOnline
                     ? "收起重新登录面板"
-                    : ("QQ 已在线（" + (st == null ? "" : st.uin) + "）· 展开多通道登录面板"));
+                    : ("QQ 已在线（" + (st == null ? "" : st.uin) + "）· 展开多通道登录面板");
+            if (!foldLabel.equals(lastFoldLabel)) {
+                lastFoldLabel = foldLabel;
+                loginFoldBtn.setText(foldLabel);
+            }
         }
         if (loginBody != null) {
             boolean wantVisible = !stableOnline || manualExpandWhenOnline || qrShowing;
@@ -557,11 +576,12 @@ final class BoundStartScreen extends Screen {
         boolean running = host().containerRunning();
         QqAuthState auth = host().qqAuthState();
         String uin = host().loginUin();
-        boolean logged = auth.isOnline() || (uin != null && uin.length() > 0);
+        boolean logged = auth.isOnline();
         int level = auth.healthLevel(running);
 
         // 1. 刷新顶部健康卡
         String sig = running + "|" + auth.phase + "|" + auth.uin + "|" + auth.offlineReason + "|" + auth.offlineMessage + "|" + auth.verifyUrl
+                + "|msf:" + auth.msfStatus + "|" + auth.lastMsfError + "|" + auth.ssoTicketErrorCount
                 + "|stale:" + auth.snapshotStale + ":" + (auth.snapshotAgeMs / 30000L);
         if (!sig.equals(lastHealthSig)) {
             lastHealthSig = sig;
@@ -602,10 +622,14 @@ final class BoundStartScreen extends Screen {
             syncOnlineCollapse(auth);
         }
 
-        // 2. 滑块/新设备验证横幅
+        // 2. 滑块/新设备验证横幅（仅状态变化时刷新 Visibility，避免每秒触发外层重排抖动）
         if (verifyBanner != null) {
             boolean hasVerify = auth.hasVerifyChallenge();
-            verifyBanner.setVisibility(hasVerify ? View.VISIBLE : View.GONE);
+            int wantVerify = hasVerify ? View.VISIBLE : View.GONE;
+            if (lastVerifyVis != wantVerify) {
+                lastVerifyVis = wantVerify;
+                verifyBanner.setVisibility(wantVerify);
+            }
             if (hasVerify && !auth.verifyUrl.equals(lastVerifyUrlPrompted)) {
                 lastVerifyUrlPrompted = auth.verifyUrl;
                 host().toast("QQ 登录需要安全滑块验证，请点击顶部高亮按钮完成");
@@ -624,12 +648,19 @@ final class BoundStartScreen extends Screen {
         if (saveBtn != null) Ui.enabled(saveBtn, qrLive);
         if (qr != null) qr.refresh();
 
-        // 4. 记住密码快捷卡片
+        // 4. 记住密码快捷卡片（仅状态或账号变化时更新，避免每秒 setText 触发 ScrollView 跳动）
         QqCredentialVault.Summary cred = host().savedCredSummary();
         if (savedCredBox != null) {
-            savedCredBox.setVisibility(cred != null && cred.hasSaved ? View.VISIBLE : View.GONE);
-            if (cred != null && cred.hasSaved && savedCredLabel != null) {
-                savedCredLabel.setText("已加密记住账号：" + cred.uin);
+            boolean showSaved = cred != null && cred.hasSaved;
+            int wantSaved = showSaved ? View.VISIBLE : View.GONE;
+            if (lastSavedCredVis != wantSaved) {
+                lastSavedCredVis = wantSaved;
+                savedCredBox.setVisibility(wantSaved);
+            }
+            String uinText = showSaved && cred.uin != null ? cred.uin : "";
+            if (showSaved && savedCredLabel != null && !uinText.equals(lastSavedCredUin)) {
+                lastSavedCredUin = uinText;
+                savedCredLabel.setText("已加密记住账号：" + uinText);
             }
         }
 
@@ -659,8 +690,9 @@ final class BoundStartScreen extends Screen {
             }
             if (sb.length() > 0) sb.append("\n");
             String bindState = verified ? "已验证连接"
-                    : (v.localQQ() && logged ? ("本机在线 " + (auth.isOnline() ? auth.uin : uin))
-                    : (auth.isOfflineAlert() ? auth.shortBadge(running) : (v.accountId.isEmpty() ? "待登录" : "未验证连接")));
+                    : (v.localQQ() && auth.isOnline() ? ("本机在线 " + auth.uin)
+                    : ((auth.isOfflineAlert() || auth.isSsoTicketInvalid() || auth.isMsfDisconnected() || "degraded".equals(auth.phase))
+                        ? auth.shortBadge(running) : (v.accountId.isEmpty() ? "待登录" : "未验证连接")));
             sb.append(v.label()).append("：").append(bindState);
         }
         if (dashboard && sb.length() == 0) sb.append("尚未添加 QQ 账号");
@@ -670,15 +702,25 @@ final class BoundStartScreen extends Screen {
             previous = s;
         }
 
-        // 6. 实时运行日志（bot.log + container.log）
+        // 6. 实时运行日志（bot.log + container.log）：只滚内层 logScroll，绝不调 fullScroll 抢焦点把外层页面拽下去
         if (logText != null) {
             String logs = buildLogs();
             if (!logs.equals(lastLog)) {
                 lastLog = logs;
+                final int savedOuterY = outerScroll != null ? outerScroll.getScrollY() : -1;
                 logText.setText(logs);
-                if (logScroll != null) logScroll.post(() -> {
-                    if (logScroll.getChildCount() > 0) logScroll.fullScroll(View.FOCUS_DOWN);
-                });
+                if (logScroll != null) {
+                    logScroll.post(() -> {
+                        if (logScroll.getChildCount() > 0) {
+                            View child = logScroll.getChildAt(0);
+                            int targetY = Math.max(0, child.getBottom() + logScroll.getPaddingBottom() - logScroll.getHeight());
+                            logScroll.scrollTo(0, targetY);
+                        }
+                        if (outerScroll != null && savedOuterY >= 0 && outerScroll.getScrollY() != savedOuterY) {
+                            outerScroll.scrollTo(0, savedOuterY);
+                        }
+                    });
+                }
             }
         }
     }
@@ -811,7 +853,11 @@ final class BoundStartScreen extends Screen {
         logText = Ui.mono(activity, Theme.T_MONO, t.logText);
         logText.setTextSize(11f);
         logText.setLineSpacing(dp(2), 1f);
-        logText.setTextIsSelectable(true);
+        // 禁止 logText 作为可聚焦选区节点，避免每次 setText/布局刷新触发外层 ScrollView 自动滚到底部窜动；上方已提供「复制」「导出」按钮
+        logText.setFocusable(false);
+        logText.setFocusableInTouchMode(false);
+        logScroll.setFocusable(false);
+        logScroll.setDescendantFocusability(android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         logScroll.addView(logText, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
         lbox.addView(logScroll, Ui.llp(MATCH_PARENT, dp(200)));
         logCard.addView(lbox, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
