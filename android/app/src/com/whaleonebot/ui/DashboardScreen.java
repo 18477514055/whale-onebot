@@ -347,6 +347,49 @@ final class DashboardScreen extends Screen {
         c.body.addView(bar("精力", energyV, ""),
                 marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
 
+        // P1：PAD 三维情感状态 + 社交电量 B + 睡眠压力 S + 硬调制预览
+        double padP = BotConfigJson.numOf(BotConfigJson.get(mood, "pad.p"));
+        double padA = BotConfigJson.numOf(BotConfigJson.get(mood, "pad.a"));
+        double padD = BotConfigJson.numOf(BotConfigJson.get(mood, "pad.d"));
+        double battery = BotConfigJson.numOf(BotConfigJson.get(mood, "pad.socialBattery"));
+        double sleepP = BotConfigJson.numOf(BotConfigJson.get(mood, "pad.sleepPressure"));
+        String quadLabel = ModelsScreen.U.s(BotConfigJson.get(mood, "pad.quadrant.label"));
+        if (!Double.isNaN(padP)) {
+            if (quadLabel.length() > 0) {
+                addRow(c.body, "PAD 象限", quadLabel);
+            }
+            c.body.addView(padAxisBar("愉悦度 P", padP),
+                    marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+            c.body.addView(padAxisBar("唤醒度 A", padA),
+                    marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
+            c.body.addView(padAxisBar("掌控感 D", padD),
+                    marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
+            if (!Double.isNaN(battery)) {
+                String sleepTag = Double.isNaN(sleepP) ? ""
+                        : ("困意 " + Math.round(Math.max(0, Math.min(1, sleepP)) * 100) + "%");
+                c.body.addView(bar("社交电量", battery, sleepTag),
+                        marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+            }
+            double maxB = BotConfigJson.numOf(BotConfigJson.get(mood, "modulation.maxBubbles"));
+            double maxC = BotConfigJson.numOf(BotConfigJson.get(mood, "modulation.maxChars"));
+            double dScale = BotConfigJson.numOf(BotConfigJson.get(mood, "modulation.delayScale"));
+            double tDelta = BotConfigJson.numOf(BotConfigJson.get(mood, "modulation.tempDelta"));
+            double pFactor = BotConfigJson.numOf(BotConfigJson.get(mood, "modulation.participationFactor"));
+            if (!Double.isNaN(maxB)) {
+                StringBuilder modSb = new StringBuilder();
+                modSb.append("气泡≤").append((int) Math.round(maxB));
+                if (!Double.isNaN(maxC)) modSb.append(" · 字数≤").append((int) Math.round(maxC));
+                if (!Double.isNaN(dScale)) modSb.append(String.format(java.util.Locale.US, " · 节奏%.2fx", dScale));
+                if (!Double.isNaN(tDelta) && Math.abs(tDelta) >= 0.005) {
+                    modSb.append(String.format(java.util.Locale.US, " · 温度%+.2f", tDelta));
+                }
+                if (!Double.isNaN(pFactor) && pFactor < 0.99) {
+                    modSb.append(" · 群插话×").append(Math.round(pFactor * 100)).append('%');
+                }
+                addRow(c.body, "生效调制", modSb.toString());
+            }
+        }
+
         // 分群偏移：只有 local 真的偏离 0 才值得列（本机实测各群都是 0 ⇒ 与全局一致）
         List<Object> scopes = BotConfigJson.asArray(BotConfigJson.get(mood, "scopes"));
         int deviated = 0;
@@ -397,6 +440,41 @@ final class DashboardScreen extends Screen {
 
         LinearLayout fill = Ui.row(activity);
         fill.setBackground(Drawables.round(pct >= 60 ? t.accent : Ui.alpha(t.accent, 0.75f),
+                0, 0, dp(3)));
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0, MATCH_PARENT);
+        flp.weight = (float) Math.max(0.02, pct / 100f);
+        track.addView(fill, flp);
+        LinearLayout.LayoutParams restLp = new LinearLayout.LayoutParams(0, MATCH_PARENT);
+        restLp.weight = (float) Math.max(0.0001, 1 - pct / 100f);
+        track.addView(new View(activity), restLp);
+
+        col.addView(track, trackLp);
+        return col;
+    }
+
+    /** PAD 单维（-1.0 ~ +1.0）映射为 0~100 细条并显示带符号原值。 */
+    private View padAxisBar(String label, double axisValue) {
+        double clamped = Math.max(-1.0, Math.min(1.0, axisValue));
+        double pct = (clamped + 1.0) * 50.0;
+        String signed = String.format(java.util.Locale.US, "%+.2f", clamped);
+        LinearLayout col = Ui.column(activity);
+
+        LinearLayout head = Ui.row(activity);
+        TextView name = Ui.text(activity, label, Theme.T_CAP, t.textSecondary);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0, WRAP_CONTENT);
+        nlp.weight = 1f;
+        head.addView(name, nlp);
+        head.addView(Ui.text(activity, signed, Theme.T_CAP, t.textPrimary),
+                Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        col.addView(head, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+
+        LinearLayout track = Ui.row(activity);
+        track.setBackground(Drawables.round(Ui.alpha(t.textPrimary, 0.10f), 0, 0, dp(3)));
+        LinearLayout.LayoutParams trackLp = Ui.llp(MATCH_PARENT, dp(5));
+        trackLp.topMargin = dp(4);
+
+        LinearLayout fill = Ui.row(activity);
+        fill.setBackground(Drawables.round(clamped >= 0 ? t.accent : Ui.alpha(t.accent, 0.65f),
                 0, 0, dp(3)));
         LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0, MATCH_PARENT);
         flp.weight = (float) Math.max(0.02, pct / 100f);

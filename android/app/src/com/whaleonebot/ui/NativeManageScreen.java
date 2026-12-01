@@ -32,6 +32,7 @@ final class NativeManageScreen extends Screen {
     private final String mode;
     private LinearLayout content;
     private int contentTab = 0; // content-ops 子页签：0 群梗 / 1 表情包 / 2 动态与日报
+    private boolean showHistoricalMemories = false; // P1：是否显示双时间轴中已过时（superseded）的历史记忆
     private boolean busy = false;
     private String lastRecallSummary = "";
 
@@ -108,7 +109,9 @@ final class NativeManageScreen extends Screen {
                     }
                 } else if ("living-memory".equals(mode)) {
                     DashApi.Result r1 = DashApi.get(activity, "/api/living-memory/status", 10000);
-                    DashApi.Result r2 = DashApi.get(activity, "/api/living-memory/memories?limit=25", 10000);
+                    String memPath = "/api/living-memory/memories?limit=25"
+                            + (showHistoricalMemories ? "&includeHistorical=1" : "");
+                    DashApi.Result r2 = DashApi.get(activity, memPath, 10000);
                     p1 = r1.data;
                     p2 = r2.data;
                     if (!r1.ok) err = r1.error;
@@ -524,14 +527,41 @@ final class NativeManageScreen extends Screen {
 
     private void renderStickersTab() {
         Map<String, Object> m = BotConfigJson.asObject(primaryData);
-        List<Object> list = m == null ? null : BotConfigJson.asArray(m.get("items"));
+        List<Object> list = m == null ? null : BotConfigJson.asArray(m.get("entries"));
+        if (list == null && m != null) list = BotConfigJson.asArray(m.get("items"));
         if (list == null && m != null) list = BotConfigJson.asArray(m.get("stickers"));
+        Map<String, Object> tagger = m == null ? null : BotConfigJson.asObject(m.get("padTagger"));
 
         LinearLayout card = Ui.addCard(content, activity, t, Theme.S2);
-        card.addView(Ui.strong(activity, "表情包管理与 AI 批量分析", Theme.T_BODY, t.textPrimary));
-        TextView analyzeBtn = Ui.button(activity, t, "触发 AI 分析未标注表情包", true);
+        card.addView(Ui.strong(activity, "表情包管理与 PAD 情绪向量精标", Theme.T_BODY, t.textPrimary));
+        if (tagger != null) {
+            long tagged = (long) DashApi.num(tagger, "tagged");
+            long total = (long) DashApi.num(tagger, "total");
+            boolean running = Boolean.TRUE.equals(tagger.get("running"));
+            boolean paused = Boolean.TRUE.equals(tagger.get("paused"));
+            String stLabel = running ? "后台精标中…" : (paused ? "已暂停" : (total > 0 && tagged >= total ? "已全部完成" : "待启动"));
+            int pct = total > 0 ? (int) Math.round(tagged * 100.0 / total) : 0;
+            card.addView(Ui.text(activity,
+                    "PAD 精标进度：" + tagged + " / " + total + "（" + pct + "% · " + stLabel + "）",
+                    Theme.T_CAP, t.textSecondary), mt(dp(6)));
+
+            LinearLayout padRow = Ui.row(activity);
+            TextView startBtn = Ui.button(activity, t, paused ? "继续 PAD 精标" : "启动/继续 PAD 精标", !running);
+            startBtn.setOnClickListener(v -> postJsonAndReload("/api/assets/stickers/pad-tagger",
+                    "{\"action\":\"resume\"}", "已触发后台 PAD 表情精标"));
+            TextView pauseBtn = Ui.button(activity, t, "暂停精标", false);
+            pauseBtn.setOnClickListener(v -> postJsonAndReload("/api/assets/stickers/pad-tagger",
+                    "{\"action\":\"pause\"}", "已暂停后台 PAD 精标"));
+            padRow.addView(startBtn, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.3f));
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.9f);
+            pLp.leftMargin = dp(Theme.S1);
+            padRow.addView(pauseBtn, pLp);
+            card.addView(padRow, mt(dp(Theme.S2)));
+        }
+
+        TextView analyzeBtn = Ui.button(activity, t, "触发 AI 分析未标注表情包", tagger == null);
         analyzeBtn.setOnClickListener(v -> postJsonAndReload("/api/assets/stickers/analyze", "{\"limit\":10}", "已触发表情包 AI 分析"));
-        card.addView(analyzeBtn, mt(dp(Theme.S2)));
+        card.addView(analyzeBtn, mt(dp(Theme.S1)));
 
         if (list == null || list.isEmpty()) {
             card.addView(Ui.text(activity, "暂无已收藏的表情包。", Theme.T_CAP, t.textTertiary), mt(dp(Theme.S2)));
@@ -542,9 +572,45 @@ final class NativeManageScreen extends Screen {
             if (it == null) continue;
             card.addView(Ui.divider(activity, t));
             final String id = DashApi.str(it, "id", "");
-            String desc = DashApi.str(it, "description", DashApi.str(it, "label", "未标注表情"));
+            String desc = DashApi.str(it, "desc",
+                    DashApi.str(it, "localNote",
+                            DashApi.str(it, "description",
+                                    DashApi.str(it, "label", "未标注表情"))));
+            if (desc.isEmpty()) desc = "未标注表情";
+            StringBuilder meta = new StringBuilder();
+            Map<String, Object> pv = BotConfigJson.asObject(it.get("padVector"));
+            if (pv != null) {
+                double pp = BotConfigJson.numOf(pv.get("p"));
+                double pa = BotConfigJson.numOf(pv.get("a"));
+                double pd = BotConfigJson.numOf(pv.get("d"));
+                if (!Double.isNaN(pp) && !Double.isNaN(pa) && !Double.isNaN(pd)) {
+                    meta.append(String.format(java.util.Locale.US, "PAD(%+.1f, %+.1f, %+.1f)", pp, pa, pd));
+                }
+            }
+            List<Object> scenes = BotConfigJson.asArray(it.get("sceneTags"));
+            if (scenes != null && !scenes.isEmpty()) {
+                if (meta.length() > 0) meta.append(" · ");
+                int sMax = Math.min(scenes.size(), 3);
+                for (int j = 0; j < sMax; j++) {
+                    if (j > 0) meta.append('/');
+                    meta.append(String.valueOf(scenes.get(j)));
+                }
+            }
+            long useCount = (long) DashApi.num(it, "useCount");
+            long lastUsed = (long) DashApi.num(it, "lastUsedAt");
+            if (useCount > 0) {
+                if (meta.length() > 0) meta.append(" · ");
+                meta.append("用过 ").append(useCount).append(" 次");
+                if (lastUsed > 0) meta.append("（").append(DashApi.when(lastUsed)).append("）");
+            }
+
             LinearLayout r = Ui.row(activity);
-            r.addView(Ui.text(activity, desc, Theme.T_CAP, t.textPrimary), new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+            LinearLayout left = Ui.column(activity);
+            left.addView(Ui.text(activity, desc, Theme.T_CAP, t.textPrimary), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+            if (meta.length() > 0) {
+                left.addView(Ui.text(activity, meta.toString(), Theme.T_CAP, t.textTertiary), mt(dp(2)));
+            }
+            r.addView(left, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
             if (!id.isEmpty()) {
                 TextView del = Ui.button(activity, t, "删", false);
                 del.setOnClickListener(v -> deleteAndReload("/api/assets/stickers/" + id, "", "已删除表情包"));
@@ -677,12 +743,15 @@ final class NativeManageScreen extends Screen {
             recallCard.addView(Ui.text(activity, lastRecallSummary, Theme.T_CAP, t.textPrimary), mt(dp(Theme.S2)));
         }
 
-        // 记忆条目列表 + 手动录入
+        // 记忆条目列表 + 手动录入 + 双时间轴历史开关
         Map<String, Object> memObj = BotConfigJson.asObject(secondaryData);
-        List<Object> items = memObj == null ? null : BotConfigJson.asArray(memObj.get("items"));
+        List<Object> items = memObj == null ? null : BotConfigJson.asArray(memObj.get("entries"));
+        if (items == null && memObj != null) items = BotConfigJson.asArray(memObj.get("items"));
         if (items == null && memObj != null) items = BotConfigJson.asArray(memObj.get("memories"));
         LinearLayout listCard = Ui.addCard(content, activity, t, Theme.S2);
         listCard.addView(Ui.strong(activity, "最近长期记忆（" + (items == null ? 0 : items.size()) + "）", Theme.T_BODY, t.textPrimary));
+
+        LinearLayout actionRow = Ui.row(activity);
         TextView addMem = Ui.button(activity, t, "＋ 手动录入", false);
         addMem.setOnClickListener(v -> ModelsScreen.W.textDialog(activity, t, "录入长期记忆",
                 "填写需要长期记住的事实或约定", "", InputType.TYPE_CLASS_TEXT, true,
@@ -690,7 +759,17 @@ final class NativeManageScreen extends Screen {
                 txt -> postJsonAndReload("/api/living-memory/memories",
                         "{\"scopeKey\":\"owner-global\",\"type\":\"fact\",\"summary\":" + jsonStr(DashKit.cut(txt.trim(), 80))
                                 + ",\"content\":" + jsonStr(txt.trim()) + "}", "已录入长期记忆")));
-        listCard.addView(addMem, mt(dp(Theme.S2)));
+        TextView histToggle = Ui.button(activity, t,
+                showHistoricalMemories ? "含历史已过时 ✓" : "含历史已过时", showHistoricalMemories);
+        histToggle.setOnClickListener(v -> {
+            showHistoricalMemories = !showHistoricalMemories;
+            reload();
+        });
+        actionRow.addView(addMem, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.15f);
+        hLp.leftMargin = dp(Theme.S1);
+        actionRow.addView(histToggle, hLp);
+        listCard.addView(actionRow, mt(dp(Theme.S2)));
 
         if (items != null) {
             for (int i = 0; i < Math.min(items.size(), 25); i++) {
@@ -699,20 +778,67 @@ final class NativeManageScreen extends Screen {
                 listCard.addView(Ui.divider(activity, t));
                 final String id = DashApi.str(it, "id", "");
                 String txt = DashApi.str(it, "summary", DashApi.str(it, "content", ""));
-                boolean archived = "archived".equalsIgnoreCase(DashApi.str(it, "status", ""));
+                String statusStr = DashApi.str(it, "status", "active");
+                boolean archived = "archived".equalsIgnoreCase(statusStr);
+                boolean superseded = "superseded".equalsIgnoreCase(statusStr);
+                boolean inactive = archived || superseded;
+
+                // ACT-R 清晰度与双时间轴标注
+                String clarityPrefix = "";
+                StringBuilder meta = new StringBuilder();
+                Map<String, Object> actr = BotConfigJson.asObject(it.get("actr"));
+                if (actr != null && !inactive) {
+                    String clarity = DashApi.str(actr, "clarity", "");
+                    String clarityLabel = DashApi.str(actr, "clarityLabel", "");
+                    if (!clarityLabel.isEmpty()) clarityPrefix = "[" + clarityLabel + "] ";
+                    else if ("clear".equalsIgnoreCase(clarity) || "vivid".equalsIgnoreCase(clarity)) clarityPrefix = "[清晰记得] ";
+                    else if ("fuzzy".equalsIgnoreCase(clarity) || "vague".equalsIgnoreCase(clarity)) clarityPrefix = "[隐约记得] ";
+                    double actScore = BotConfigJson.numOf(actr.get("activation"));
+                    if (!Double.isNaN(actScore)) {
+                        meta.append(String.format(java.util.Locale.US, "ACT-R %.2f", actScore));
+                    }
+                }
+                long vFrom = (long) DashApi.num(it, "validFrom");
+                long vTo = (long) DashApi.num(it, "validTo");
+                if (vFrom > 0 || vTo > 0) {
+                    if (meta.length() > 0) meta.append(" · ");
+                    meta.append("生效 ");
+                    meta.append(vFrom > 0 ? formatYearMonth(vFrom) : "早期");
+                    meta.append(" ~ ");
+                    meta.append(vTo > 0 ? formatYearMonth(vTo) : "至今");
+                }
+                if (superseded) {
+                    if (meta.length() > 0) meta.append(" · ");
+                    meta.append("已被新事实替代（留痕可恢复）");
+                }
+
+                String statusPrefix = archived ? "[已归档] " : (superseded ? "[已过时] " : clarityPrefix);
                 LinearLayout r = Ui.row(activity);
-                r.addView(Ui.text(activity, (archived ? "[已归档] " : "") + txt, Theme.T_CAP,
-                        archived ? t.textTertiary : t.textPrimary), new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+                LinearLayout left = Ui.column(activity);
+                left.addView(Ui.text(activity, statusPrefix + txt, Theme.T_CAP,
+                        inactive ? t.textTertiary : t.textPrimary), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+                if (meta.length() > 0) {
+                    left.addView(Ui.text(activity, meta.toString(), Theme.T_CAP, t.textTertiary), mt(dp(2)));
+                }
+                r.addView(left, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
                 if (!id.isEmpty()) {
-                    TextView act = Ui.button(activity, t, archived ? "恢复" : "归档", false);
+                    TextView act = Ui.button(activity, t, inactive ? "恢复" : "归档", false);
                     act.setOnClickListener(v -> postJsonAndReload(
-                            "/api/living-memory/memories/" + id + (archived ? "/restore" : "/archive"),
-                            "{\"confirm\":true}", archived ? "已恢复记忆" : "已归档记忆"));
+                            "/api/living-memory/memories/" + id + (inactive ? "/restore" : "/archive"),
+                            "{\"confirm\":true}", inactive ? "已恢复记忆" : "已归档记忆"));
                     r.addView(act, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
                 }
                 listCard.addView(r, mt(dp(Theme.S1)));
             }
         }
+    }
+
+    private static String formatYearMonth(long ms) {
+        if (ms <= 0) return "";
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        cal.setTimeInMillis(ms);
+        return String.format(java.util.Locale.US, "%04d-%02d",
+                cal.get(java.util.Calendar.YEAR), cal.get(java.util.Calendar.MONTH) + 1);
     }
 
     private void saveLivingMemoryMode(boolean enabled, String lmMode) {

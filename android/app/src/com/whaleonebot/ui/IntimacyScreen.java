@@ -580,6 +580,37 @@ final class IntimacyScreen extends Screen {
             if (!Double.isNaN(ev)) {
                 kv(curCard.body, "当前精力", numText(ev) + " / 100（" + energyDesc(ev) + (sleeping ? " · 休息时段" : "") + "）");
             }
+            // P1：PAD 象限、三维数值、社交电量与生效调制
+            double padP = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "pad.p"));
+            double padA = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "pad.a"));
+            double padD = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "pad.d"));
+            double battery = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "pad.socialBattery"));
+            double sleepP = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "pad.sleepPressure"));
+            String quadLabel = ModelsScreen.U.s(BotConfigJson.get(moodOverviewTree, "pad.quadrant.label"));
+            String quadSum = ModelsScreen.U.s(BotConfigJson.get(moodOverviewTree, "pad.quadrant.summary"));
+            if (!Double.isNaN(padP)) {
+                kv(curCard.body, "PAD 象限",
+                        (quadLabel.length() > 0 ? quadLabel : "自然平稳")
+                                + String.format(Locale.US, "（P%+.2f · A%+.2f · D%+.2f）", padP, padA, padD));
+                if (!Double.isNaN(battery)) {
+                    String sText = Double.isNaN(sleepP) ? "" : (" · 睡眠压力 " + Math.round(sleepP * 100) + "%");
+                    kv(curCard.body, "社交电量", numText(battery) + " / 100" + sText);
+                }
+                double pFactor = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "modulation.participationFactor"));
+                double dScale = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "modulation.delayScale"));
+                double maxB = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "modulation.maxBubbles"));
+                double tDelta = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "modulation.tempDelta"));
+                if (!Double.isNaN(maxB)) {
+                    String modDesc = "气泡≤" + (int) Math.round(maxB)
+                            + (Double.isNaN(dScale) ? "" : String.format(Locale.US, " · 节奏%.2fx", dScale))
+                            + (Double.isNaN(tDelta) || Math.abs(tDelta) < 0.005 ? "" : String.format(Locale.US, " · 温度%+.2f", tDelta))
+                            + (Double.isNaN(pFactor) || pFactor >= 0.99 ? "" : (" · 群插话×" + Math.round(pFactor * 100) + "%"));
+                    kv(curCard.body, "硬调制生效", modDesc);
+                }
+                if (quadSum.length() > 0) {
+                    curCard.body.addView(tipLine(quadSum), mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(4)));
+                }
+            }
             List<Object> scopes = BotConfigJson.asArray(BotConfigJson.get(moodOverviewTree, "scopes"));
             if (scopes != null && !scopes.isEmpty()) {
                 int max = Math.min(scopes.size(), 4);
