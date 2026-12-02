@@ -16,9 +16,11 @@ import {
   createNativeWatchdogState,
   createAgentConsoleWatchdogState,
   createSsoTicketStormTracker,
+  createHealthAnomalyTracker,
   extractMsfTicketErrorCode,
   isMsfTicketInvalidError,
   isMsfDisconnectedStatus,
+  isMsfZeroStatus,
   extractLoginChallengeFields,
   classifyLoginError,
   sanitizeVerifyUrl,
@@ -34,21 +36,39 @@ import {
   probeTcpConnectivity
 } from './container-watchdog.mjs';
 
-// 支持多 QQ 机器人按槽位隔离状态目录（--slot=<botId>）；默认空槽位兼容老路径 /opt/whale/qq-state
+// 支持多 QQ 机器人按槽位隔离状态目录（--slot=<botId>）以及 Linux 原生宿主环境变量覆盖；
+// 未传 WHALE_* 时 100% 兼容 Android proot 默认路径 /opt/whale/qq-state 等。
 const SLOT_ARG = (process.argv.find((a) => a.startsWith('--slot=')) || '').slice('--slot='.length).replace(/[^A-Za-z0-9_-]/g, '');
-const STATE = SLOT_ARG ? path.join('/opt/whale/qq-state-slots', SLOT_ARG) : '/opt/whale/qq-state';
+const WHALE_HOME = process.env.WHALE_HOME ? path.resolve(process.env.WHALE_HOME) : '';
+const IS_LINUX_NATIVE = String(process.env.WHALE_RUNTIME || '').toLowerCase() === 'linux' || Boolean(WHALE_HOME);
+const STATE = process.env.WHALE_STATE_DIR
+  ? path.resolve(process.env.WHALE_STATE_DIR)
+  : (WHALE_HOME
+    ? (SLOT_ARG ? path.join(WHALE_HOME, 'qq-state-slots', SLOT_ARG) : path.join(WHALE_HOME, 'qq-state'))
+    : (SLOT_ARG ? path.join('/opt/whale/qq-state-slots', SLOT_ARG) : '/opt/whale/qq-state'));
 const GLOBAL = path.join(STATE, 'global');
 const CMD_FILE = path.join(STATE, 'cmd.json');
 const CTL_FILE = path.join(STATE, '.ctl.json');
 const BLACKBOX_FILE = path.join(STATE, 'blackbox.log');
-const PROJECT = '/qq-onebot';
-const RUNTIME = SLOT_ARG ? path.join(STATE, 'runtime') : path.join(PROJECT, 'runtime');
-const LOADER = '/opt/whale/native/loader.node';
-const WRAPPER = '/opt/QQ/resources/app/wrapper.node';
+const PROJECT = process.env.WHALE_PROJECT_DIR ? path.resolve(process.env.WHALE_PROJECT_DIR) : '/qq-onebot';
+const RUNTIME = process.env.WHALE_RUNTIME_DIR
+  ? path.resolve(process.env.WHALE_RUNTIME_DIR)
+  : ((SLOT_ARG || IS_LINUX_NATIVE) ? path.join(STATE, 'runtime') : path.join(PROJECT, 'runtime'));
+const QQ_ROOT = process.env.WHALE_QQ_DIR ? path.resolve(process.env.WHALE_QQ_DIR) : '/opt/QQ';
+const LOADER = process.env.WHALE_LOADER_PATH ? path.resolve(process.env.WHALE_LOADER_PATH) : '/opt/whale/native/loader.node';
+const WRAPPER = process.env.WHALE_WRAPPER_PATH ? path.resolve(process.env.WHALE_WRAPPER_PATH) : path.join(QQ_ROOT, 'resources/app/wrapper.node');
+const DEVICE_DIR = process.env.WHALE_DEVICE_DIR ? path.resolve(process.env.WHALE_DEVICE_DIR) : (WHALE_HOME ? path.join(WHALE_HOME, 'device') : '/opt/whale/device');
+const AGENT_APP_DIR = process.env.WHALE_AGENT_APP_DIR ? path.resolve(process.env.WHALE_AGENT_APP_DIR) : '/input/agent-app';
+const AGENT_DATA_DIR = process.env.WHALE_AGENT_DATA_DIR ? path.resolve(process.env.WHALE_AGENT_DATA_DIR) : (WHALE_HOME ? path.join(WHALE_HOME, 'agent-data') : '/agent/data');
+const AGENT_HOME_DIR = process.env.WHALE_AGENT_HOME_DIR ? path.resolve(process.env.WHALE_AGENT_HOME_DIR) : (WHALE_HOME ? path.join(WHALE_HOME, 'agent-home') : '/agent/home');
+const HEALTH_WRITER_SCRIPT = process.env.WHALE_HEALTH_WRITER ? path.resolve(process.env.WHALE_HEALTH_WRITER) : '/opt/whale/container-health-writer.mjs';
+const CHILD_PATH_ENV = process.env.WHALE_CHILD_PATH || (IS_LINUX_NATIVE ? (process.env.PATH || '/usr/local/bin:/usr/bin:/bin') : '/bin');
+const INSTANCE_LOCK_ONLY = process.env.WHALE_INSTANCE_LOCK_ONLY === '1' || IS_LINUX_NATIVE;
 
 function detectClientVersion() {
   try {
-    const raw = JSON.parse(fs.readFileSync('/opt/QQ/resources/app/package.json', 'utf8'));
+    const pkgFile = process.env.WHALE_QQ_PACKAGE_JSON ? path.resolve(process.env.WHALE_QQ_PACKAGE_JSON) : path.join(QQ_ROOT, 'resources/app/package.json');
+    const raw = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
     const v = String(raw?.version || '').trim();
     if (/^\d+\.\d+\.\d+-\d+$/.test(v)) return v;
   } catch { /* fallback */ }
@@ -58,13 +78,13 @@ const CLIENT_VER = detectClientVersion();
 const CLIENT_APP_VER = CLIENT_VER.split('-')[0];
 const CLIENT_BUILD = CLIENT_VER.split('-')[1] || '';
 const CLIENT_QUA = 'V1_LNX_NQ_' + CLIENT_APP_VER + '_' + CLIENT_BUILD + '_GW_B';
-const MACHINE_ID = readStableMachineId('/opt/whale/device');
+const MACHINE_ID = readStableMachineId(DEVICE_DIR);
 
 const resolvedAccount = resolveContainerAccount({
   env: process.env,
   stateDir: STATE,
-  agentConfigFile: '/agent/data/config.json',
-  accountFile: '/qq-onebot/src/config/account.mjs',
+  agentConfigFile: path.join(AGENT_DATA_DIR, 'config.json'),
+  accountFile: path.join(PROJECT, 'src/config/account.mjs'),
 });
 let BOT_UIN = resolvedAccount.botUin;
 const OWNER_UIN = resolvedAccount.ownerUin;
@@ -130,6 +150,7 @@ const state = {
   clientVer: CLIENT_VER,
   hostname: os.hostname(),
   kernelRelease: os.release(),
+  pwdLoginStatus: null,
 };
 let finished = false;
 let switchAccountPending = false;
@@ -306,7 +327,7 @@ function healthSample(partial) {
 
 async function startHealthWriter() {
   try {
-    const script = '/opt/whale/container-health-writer.mjs';
+    const script = HEALTH_WRITER_SCRIPT;
     if (!fs.existsSync(script)) { healthWriterState = 'absent'; return; }
     fs.mkdirSync(HEALTH_DIR, { recursive: true, mode: 0o700 });
     const child = spawn(process.execPath, [script, '--whale-health-writer', HEALTH_DIR], {
@@ -388,6 +409,7 @@ function healthSnapshot() {
       };
     })(),
     events: { todayFile: healthTodayFile(), writtenLines: healthWrittenLines },
+    anomaly: healthAnomaly.snapshot(Date.now()),
     // 当前**生效**的保活参数（已归一 + 夹取）。UI 用它显示"我现在到底是这么跑的"，
     // 而不是用界面上的草稿值——两者可能因为夹取/回落而不一致。
     keepalive: KEEPALIVE
@@ -412,6 +434,7 @@ let lastTrafficFlushAt = Date.now();
 const activeObservations = [];
 let totalSsoErr10003Count = 0;
 const ssoStorm = createSsoTicketStormTracker({ minCount: 3 });
+const healthAnomaly = createHealthAnomalyTracker();
 
 function flushTrafficMinute(force = false) {
   const now = Date.now();
@@ -542,14 +565,24 @@ function healthCountHook(code, extra) {
         trafficBucket.inboundBatches += n;
         if (silence) { silence.noteInboundBatch(n); lastInboundAt = Date.now(); }
         break;
-      case 'INBOUND_MESSAGE':
+      case 'INBOUND_MESSAGE': {
+        const nowIn = Date.now();
         trafficBucket.inboundMessages += n;
-        if (silence) { silence.noteInboundMessage(n); lastInboundAt = Date.now(); }
-        if (ssoStorm.noteHealthy(lastInboundAt || Date.now())) {
+        if (silence) { silence.noteInboundMessage(n); lastInboundAt = nowIn; }
+        state.lastHealthyAt = nowIn;
+        healthAnomaly.noteInbound(nowIn);
+        resetLimitedMsfRecovery();
+        originalChat?.setProbeDegraded?.(false);
+        if (ssoStorm.noteHealthy(lastInboundAt || nowIn)) {
           state.lastMsfError = '';
           state.lastMsfErrorAt = 0;
         }
+        if (authenticated && state.phase === 'degraded') {
+          const nextP = (agentProc && agentProc.exitCode === null) ? 'agent-running' : 'onebot-ready';
+          save(nextP, { offlineReason: '', offlineMessage: '', needsManualLogin: false });
+        }
         break;
+      }
       case 'INBOUND_PROCESSED':
         trafficBucket.inboundProcessed += n;
         if (silence) { silence.noteInboundProcessed(n); lastInboundAt = Date.now(); }
@@ -558,18 +591,29 @@ function healthCountHook(code, extra) {
         trafficBucket.outboundAttempts += n;
         if (silence) silence.noteOutboundAttempt(n);
         break;
-      case 'OUTBOUND_OK':
+      case 'OUTBOUND_OK': {
+        const nowOk = Date.now();
         trafficBucket.outboundOk += n;
         if (silence) silence.noteOutboundOk(n);
-        state.lastOutboundOkAt = Date.now();
+        state.lastOutboundOkAt = nowOk;
+        state.lastHealthyAt = nowOk;
+        healthAnomaly.noteOutboundOk(nowOk);
+        resetLimitedMsfRecovery();
+        originalChat?.setProbeDegraded?.(false);
         if (ssoStorm.noteHealthy(state.lastOutboundOkAt)) {
           state.lastMsfError = '';
           state.lastMsfErrorAt = 0;
         }
+        if (authenticated && state.phase === 'degraded') {
+          const nextP = (agentProc && agentProc.exitCode === null) ? 'agent-running' : 'onebot-ready';
+          save(nextP, { offlineReason: '', offlineMessage: '', needsManualLogin: false });
+        }
         break;
+      }
       case 'OUTBOUND_FAIL':
         trafficBucket.outboundFail += n;
         if (silence) silence.noteOutboundFail(String(extra?.code ?? 'unknown'));
+        healthAnomaly.noteOutboundFail(String(extra?.code ?? extra?.retcode ?? 'unknown'), Date.now());
         break;
       case 'OUTBOUND_BLOCKED':
         trafficBucket.outboundBlocked += n;
@@ -723,7 +767,7 @@ async function checkpointLoginDb(reason = 'periodic') {
 }
 
 async function writeKbStats() {
-  const libDir = '/agent/data/knowledge-lib';
+  const libDir = path.join(AGENT_DATA_DIR, 'knowledge-lib');
   const libFile = path.join(libDir, 'libraries.json');
   const idx = path.join(libDir, 'index.sqlite');
   try {
@@ -750,7 +794,7 @@ async function writeKbStats() {
 }
 
 function readMemoryCount(DatabaseSync) {
-  const file = '/agent/data/memory-vec.sqlite';
+  const file = path.join(AGENT_DATA_DIR, 'memory-vec.sqlite');
   try {
     if (!fs.existsSync(file)) return null;
     const db = new DatabaseSync(file, { readOnly: true });
@@ -765,7 +809,7 @@ setTimeout(() => { void writeKbStats(); }, 6000).unref();
 function pickOneBotPorts() {
   const reserved = new Set();
   try {
-    const cfg = JSON.parse(fs.readFileSync('/agent/data/config.json', 'utf8'));
+    const cfg = JSON.parse(fs.readFileSync(path.join(AGENT_DATA_DIR, 'config.json'), 'utf8'));
     const p = Number(cfg?.server?.port);
     if (Number.isInteger(p) && p > 0) reserved.add(p);
   } catch {}
@@ -805,6 +849,44 @@ function ancestorPids() {
 }
 
 function ensureSingleInstance() {
+  // ★ Linux 原生模式（WHALE_INSTANCE_LOCK_ONLY=1）：绝不扫全机 /proc 误杀其他实例，
+  //   改由数据目录下的原子 PID 排他锁（bot.lock）保证单实例隔离。
+  if (INSTANCE_LOCK_ONLY) {
+    const lockFile = path.join(STATE, 'bot.lock');
+    const tmp = `${lockFile}.${process.pid}.tmp`;
+    const payload = JSON.stringify({ pid: process.pid, startedAt: Date.now(), stateDir: STATE }) + '\n';
+    for (let i = 0; i < 2; i += 1) {
+      try {
+        fs.writeFileSync(tmp, payload, { mode: 0o600, flag: 'wx' });
+        try {
+          fs.linkSync(tmp, lockFile);
+          process.once('exit', () => { try { fs.unlinkSync(lockFile); } catch {} });
+          log('单实例目录锁已获取：' + lockFile + ' pid=' + process.pid);
+          return [];
+        } catch (e) {
+          if (e?.code !== 'EEXIST') throw e;
+          let oldPid = 0;
+          try {
+            const raw = fs.readFileSync(lockFile, 'utf8').trim();
+            oldPid = raw.startsWith('{') ? Number(JSON.parse(raw)?.pid) || 0 : Number(raw) || 0;
+          } catch {}
+          if (oldPid > 1 && oldPid !== process.pid) {
+            let alive = false;
+            try { process.kill(oldPid, 0); alive = true; } catch (ke) { alive = ke?.code === 'EPERM'; }
+            if (alive) {
+              try { process.kill(oldPid, 'SIGTERM'); } catch {}
+              try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); } catch {}
+              try { process.kill(oldPid, 'SIGKILL'); } catch {}
+            }
+          }
+          try { fs.unlinkSync(lockFile); } catch {}
+        }
+      } finally {
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+    }
+    return [];
+  }
   const self = process.pid;
   const ancestors = ancestorPids();
   const victims = [];
@@ -845,6 +927,7 @@ ensureSingleInstance();
   const selfStart = starttime(process.pid);
   const ancestors = ancestorPids();
   const sweep = () => {
+    if (INSTANCE_LOCK_ONLY) return;
     let entries = [];
     try { entries = fs.readdirSync('/proc'); } catch { return; }
     for (const d of entries) {
@@ -1119,23 +1202,92 @@ async function tryQuickLogin() {
   }
 }
 
-/** 原生账密登录（wrapper.node passwordLogin；密码绝不写盘/打日志，仅单次内存提交）。 */
-async function performPasswordLogin(rawUin, rawPassword, captchaExtra = null) {
-  if (authenticated) {
-    log('passwordLogin skipped: already authenticated');
-    return;
+let activePwdRequestId = '';
+function updatePwdLoginStatus(status, { requestId = activePwdRequestId, uin = '', code = '', message = '', verifyUrl = '' } = {}) {
+  const next = {
+    requestId: String(requestId || ''),
+    uin: String(uin || ''),
+    status: String(status || ''),
+    code: String(code || ''),
+    message: String(message || ''),
+    verifyUrl: String(verifyUrl || ''),
+    at: Date.now()
+  };
+  state.pwdLoginStatus = next;
+  if (status === 'succeeded' || status === 'failed' || status === 'verify-required' || status === 'skipped') {
+    try {
+      healthEmit({
+        kind: 'result',
+        code: 'PASSWORD_LOGIN_RESULT',
+        domain: 'qq_auth',
+        evidence: 'observed',
+        rule: { id: 'passwordLogin', threshold: null, actual: status },
+        snapshot: { requestId: next.requestId, uin: next.uin, status: next.status, errCode: next.code, hasVerify: Boolean(next.verifyUrl) },
+        detail: `账密登录(${next.uin || '?'}) -> ${next.status}${next.code ? ' [' + next.code + ']' : ''}：${next.message.slice(0, 120)}`
+      });
+    } catch {}
   }
+  return next;
+}
+
+/** 平滑释放旧 QQ 协议会话（保留 Agent 与 B 站进程不断），用于强制重登或账密替换登录。 */
+async function releaseQqSessionOnly(reason = 'replace') {
+  try { originalChat?.close?.(); } catch {}
+  try { await onebot?.close?.(); } catch {}
+  onebot = null;
+  originalChat = null;
+  authenticated = false;
+  initStarted = false;
+  initAccepted = false;
+  botStarting = false;
+  clearQrArtifacts();
+  ssoStorm.noteHealthy(Date.now());
+  resetLimitedMsfRecovery();
+  healthAnomaly.noteForceRelogin();
+  try { if (silence?.online) { const e = silence.onlineEnd(); if (e) healthEmit(e); } } catch {}
+  await checkpointLoginDb(reason);
+}
+
+async function waitForLoginConnected(timeoutMs = 8000) {
+  if (loginConnected) return true;
+  try { login.connect(); } catch {}
+  const deadline = Date.now() + timeoutMs;
+  while (!loginConnected && Date.now() < deadline && !finished) {
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return loginConnected;
+}
+
+/** 原生账密登录（wrapper.node passwordLogin；密码绝不写盘/打日志，仅单次内存提交）。 */
+async function performPasswordLogin(rawUin, rawPassword, captchaExtra = null, options = {}) {
+  const reqId = String(options?.requestId || activePwdRequestId || '');
+  if (reqId) activePwdRequestId = reqId;
   const uin = cleanUin(rawUin);
+  const forceReplace = options?.force === true;
+  if (authenticated) {
+    if (!forceReplace) {
+      log('passwordLogin skipped: already authenticated');
+      const st = updatePwdLoginStatus('skipped', { requestId: reqId, uin: uin || state.uin || '', code: 'already_authenticated', message: '当前 QQ 会话仍在线，已跳过覆盖（如需重登请勾选/使用强制替换重登）' });
+      save(state.phase, { pwdLoginStatus: st });
+      return;
+    }
+    log('PWD_LOGIN_FORCE_REPLACE releasing old QQ session uin=' + (state.uin || uin) + ' while keeping Agent & Bili online');
+    updatePwdLoginStatus('replacing-session', { requestId: reqId, uin, message: '正在平滑释放旧 QQ 会话并使用新账密重登（Agent 与 B 站不断线）…' });
+    await releaseQqSessionOnly('password_login_replace');
+  }
   if (!uin) {
+    updatePwdLoginStatus('failed', { requestId: reqId, uin: rawUin, code: 'invalid_uin', message: '请输入有效的机器人 QQ 号' });
     enterManualOffline({ code: 'invalid_uin', phase: 'waiting-manual-login', message: '请输入有效的机器人 QQ 号' });
     return;
   }
   if (OWNER_UIN && uin === OWNER_UIN) {
     log('BLOCKED passwordLogin attempt on OWNER_UIN');
+    updatePwdLoginStatus('failed', { requestId: reqId, uin, code: 'unexpected_owner_identity', message: '安全防线拦截：禁止使用主号登录机器人' });
     enterManualOffline({ code: 'unexpected_owner_identity', phase: 'waiting-manual-login', message: '安全防线拦截：禁止使用主号登录机器人' });
     return;
   }
   if (typeof login.passwordLogin !== 'function') {
+    updatePwdLoginStatus('failed', { requestId: reqId, uin, code: 'password_login_unsupported', message: '当前 QQ 客户端原生库未暴露 passwordLogin 接口，请改用一键拉起 QQ 或扫码' });
     enterManualOffline({ code: 'password_login_unsupported', phase: 'waiting-manual-login', message: '当前 QQ 客户端原生库未暴露 passwordLogin 接口，请改用一键拉起 QQ 或扫码' });
     return;
   }
@@ -1143,6 +1295,7 @@ async function performPasswordLogin(rawUin, rawPassword, captchaExtra = null) {
     ? createHash('md5').update(String(rawPassword), 'utf8').digest('hex')
     : (pendingPwdLogin && pendingPwdLogin.uin === uin ? pendingPwdLogin.passwordMd5 : '');
   if (!md5) {
+    updatePwdLoginStatus('failed', { requestId: reqId, uin, code: 'empty_password', message: '密码不能为空' });
     enterManualOffline({ code: 'empty_password', phase: 'waiting-manual-login', message: '密码不能为空' });
     return;
   }
@@ -1153,35 +1306,49 @@ async function performPasswordLogin(rawUin, rawPassword, captchaExtra = null) {
   const nextRand = String(captchaExtra?.randStr || prev?.proofWaterRand || '').trim();
   const nextSid = String(captchaExtra?.sid || prev?.proofWaterSid || '').trim();
   const nextNewDevSig = String(captchaExtra?.newDeviceLoginSig || prev?.newDeviceLoginSig || '').trim();
+  const nextNewDevCheckSig = String(captchaExtra?.newDeviceCheckSig || prev?.newDeviceCheckSig || '').trim();
   const nextUnusualSig = String(captchaExtra?.unusualDeviceCheckSig || prev?.unusualDeviceCheckSig || '').trim();
+  const nextDevSucceedSig = String(captchaExtra?.deviceCheckSucceedSig || prev?.deviceCheckSucceedSig || '').trim();
+  const nextUnusualSucceedSig = String(captchaExtra?.unusualDeviceCheckSucceedSig || prev?.unusualDeviceCheckSucceedSig || '').trim();
   const nextRegSig = String(captchaExtra?.registerSucceedSig || prev?.registerSucceedSig || '').trim();
 
   pendingPwdLogin = {
     uin,
+    requestId: reqId,
     passwordMd5: md5,
     step,
     proofWaterRand: nextRand,
     proofWaterSid: nextSid,
     newDeviceLoginSig: nextNewDevSig,
+    newDeviceCheckSig: nextNewDevCheckSig,
     unusualDeviceCheckSig: nextUnusualSig,
+    deviceCheckSucceedSig: nextDevSucceedSig,
+    unusualDeviceCheckSucceedSig: nextUnusualSucceedSig,
     registerSucceedSig: nextRegSig
   };
   clearQrArtifacts();
+  updatePwdLoginStatus('attempting', {
+    requestId: reqId,
+    uin,
+    message: captchaExtra ? '正在提交安全验证并继续账密登录…' : '正在向 QQ 提交账密登录…'
+  });
   save('pwd-logging-in', {
     needsManualLogin: true,
     offlineReason: '',
-    offlineMessage: captchaExtra ? '正在提交安全验证并继续账密登录…' : '正在向 QQ 提交账密登录…',
+    offlineMessage: state.pwdLoginStatus.message,
     verifyUrl: '',
     verifyAt: 0
   });
-  log('passwordLogin attempting uin=' + uin + ' step=' + step + (captchaExtra ? ' (with captcha/device sig)' : ''));
+  log('passwordLogin attempting uin=' + uin + ' step=' + step
+    + ' hasTicket=' + Boolean(captchaExtra?.ticket)
+    + ' hasSid=' + Boolean(nextSid)
+    + ' hasNewDev=' + Boolean(nextNewDevSig || nextNewDevCheckSig || nextDevSucceedSig)
+    + ' hasUnusual=' + Boolean(nextUnusualSig || nextUnusualSucceedSig));
   try {
     if (!loginConnected) {
-      try { login.connect(); } catch {}
+      await waitForLoginConnected(8000);
     }
-    // ★ 2026-11-27/28 真机 wrapper.node 符号表核对后的精确 LoginInfo 字段：
-    //   uin / passwordMd5 / step / proofWaterSig / proofWaterRand / proofWaterSid /
-    //   newDeviceLoginSig / unusualDeviceCheckSig / registerSucceedSig
+    // ★ 2026-11-27/28 + 12-02 真机 wrapper.node 符号表核对后的精确 LoginInfo 字段
     const req = {
       uin,
       passwordMd5: md5,
@@ -1193,42 +1360,66 @@ async function performPasswordLogin(rawUin, rawPassword, captchaExtra = null) {
       unusualDeviceCheckSig: nextUnusualSig,
       registerSucceedSig: nextRegSig
     };
+    if (nextNewDevCheckSig) req.newDeviceCheckSig = nextNewDevCheckSig;
+    if (nextDevSucceedSig) req.deviceCheckSucceedSig = nextDevSucceedSig;
+    if (nextUnusualSucceedSig) req.unusualDeviceCheckSucceedSig = nextUnusualSucceedSig;
     const r = await login.passwordLogin(req);
     const ch = extractLoginChallengeFields(r);
     if (ch.result === '0' && !ch.errMsg && !ch.verifyUrl) {
       log('passwordLogin accepted uin=' + uin);
+      updatePwdLoginStatus('succeeded', { requestId: reqId, uin, code: '0', message: '账密校验通过，正在建立 QQ 原生会话…' });
       return;
     }
-    // 保留服务端下发的新设备/滑块辅助签名以供下一轮 step 递进携带
+    // 保留服务端下发的新设备/滑块辅助签名与 step 以供下一轮 step 递进携带
     if (pendingPwdLogin && pendingPwdLogin.uin === uin) {
+      if (ch.nextStep !== null && ch.nextStep > pendingPwdLogin.step) pendingPwdLogin.step = ch.nextStep;
       if (ch.proofWaterRand) pendingPwdLogin.proofWaterRand = ch.proofWaterRand;
       if (ch.proofWaterSid) pendingPwdLogin.proofWaterSid = ch.proofWaterSid;
       if (ch.newDeviceLoginSig) pendingPwdLogin.newDeviceLoginSig = ch.newDeviceLoginSig;
+      if (ch.newDeviceCheckSig) pendingPwdLogin.newDeviceCheckSig = ch.newDeviceCheckSig;
       if (ch.unusualDeviceCheckSig) pendingPwdLogin.unusualDeviceCheckSig = ch.unusualDeviceCheckSig;
+      if (ch.deviceCheckSucceedSig) pendingPwdLogin.deviceCheckSucceedSig = ch.deviceCheckSucceedSig;
+      if (ch.unusualDeviceCheckSucceedSig) pendingPwdLogin.unusualDeviceCheckSucceedSig = ch.unusualDeviceCheckSucceedSig;
       if (ch.registerSucceedSig) pendingPwdLogin.registerSucceedSig = ch.registerSucceedSig;
     }
+    let verifyHost = '';
+    try { if (ch.verifyUrl) { const vu = new URL(ch.verifyUrl); verifyHost = vu.hostname + vu.pathname; } } catch {}
     log('passwordLogin result=' + JSON.stringify(r?.result ?? null)
+      + ' errStep=' + String(ch.nextStep ?? '')
       + ' errMsg=' + JSON.stringify(ch.errMsg.slice(0, 120))
-      + ' hasVerify=' + Boolean(ch.verifyUrl)
-      + ' hasNewDevSig=' + Boolean(ch.newDeviceLoginSig)
-      + ' hasUnusualSig=' + Boolean(ch.unusualDeviceCheckSig));
-    enterManualOffline(classifyLoginError(ch.result, ch.errMsg, ch.verifyUrl));
+      + ' errKeys=' + (ch.errKeys?.join(',') || '')
+      + ' verifyHost=' + verifyHost
+      + ' hasSid=' + Boolean(ch.proofWaterSid)
+      + ' hasNewDevSig=' + Boolean(ch.newDeviceLoginSig || ch.newDeviceCheckSig || ch.deviceCheckSucceedSig)
+      + ' hasUnusualSig=' + Boolean(ch.unusualDeviceCheckSig || ch.unusualDeviceCheckSucceedSig));
+    const classified = classifyLoginError(ch.result, ch.errMsg, ch.verifyUrl);
+    updatePwdLoginStatus(classified.verifyUrl ? 'verify-required' : 'failed', {
+      requestId: reqId, uin, code: ch.result || classified.code, message: classified.message, verifyUrl: classified.verifyUrl
+    });
+    enterManualOffline(classified);
   } catch (e) {
     log('passwordLogin threw ' + e.message);
-    enterManualOffline(classifyLoginError('', e?.message || '账密登录调用异常'));
+    const classified = classifyLoginError('', e?.message || '账密登录调用异常');
+    updatePwdLoginStatus('failed', { requestId: reqId, uin, code: classified.code, message: classified.message });
+    enterManualOffline(classified);
   }
 }
 
 async function handleSubmitCaptcha(cmd) {
   const ticket = String(cmd?.ticket ?? '').trim();
-  const randStr = String(cmd?.randStr ?? '').trim();
+  const randStr = String(cmd?.randStr ?? cmd?.randstr ?? '').trim();
   const sid = String(cmd?.sid ?? '').trim();
   const newDeviceLoginSig = String(cmd?.newDeviceLoginSig ?? '').trim();
+  const newDeviceCheckSig = String(cmd?.newDeviceCheckSig ?? '').trim();
   const unusualDeviceCheckSig = String(cmd?.unusualDeviceCheckSig ?? '').trim();
-  log('submit_captcha received hasTicket=' + Boolean(ticket)
+  const deviceCheckSucceedSig = String(cmd?.deviceCheckSucceedSig ?? '').trim();
+  const unusualDeviceCheckSucceedSig = String(cmd?.unusualDeviceCheckSucceedSig ?? '').trim();
+  log('submit_captcha received hasPending=' + Boolean(pendingPwdLogin)
+    + ' hasTicket=' + Boolean(ticket)
     + ' hasRand=' + Boolean(randStr)
-    + ' hasNewDev=' + Boolean(newDeviceLoginSig)
-    + ' hasUnusual=' + Boolean(unusualDeviceCheckSig));
+    + ' hasSid=' + Boolean(sid)
+    + ' hasNewDev=' + Boolean(newDeviceLoginSig || newDeviceCheckSig || deviceCheckSucceedSig)
+    + ' hasUnusual=' + Boolean(unusualDeviceCheckSig || unusualDeviceCheckSucceedSig));
   if (typeof login.verifyCaptchaTicket === 'function' && ticket) {
     try {
       await login.verifyCaptchaTicket({ ticket, randstr: randStr, randStr, sid });
@@ -1237,20 +1428,28 @@ async function handleSubmitCaptcha(cmd) {
       log('verifyCaptchaTicket threw ' + e.message);
     }
   }
-  if (pendingPwdLogin && (ticket || newDeviceLoginSig || unusualDeviceCheckSig)) {
+  if (pendingPwdLogin && pendingPwdLogin.uin && pendingPwdLogin.passwordMd5) {
+    // 即使客户端未回传 ticket（如 ti.qq.com 扫码/短信服务端核验完成后点击「我已验证」），也必须携带内存保存的 sid/deviceSig 推进 step 继续登录，绝不能退回 step=0！
     await performPasswordLogin(pendingPwdLogin.uin, '', {
       ticket,
       randStr,
       sid,
       newDeviceLoginSig,
-      unusualDeviceCheckSig
+      newDeviceCheckSig,
+      unusualDeviceCheckSig,
+      deviceCheckSucceedSig,
+      unusualDeviceCheckSucceedSig
     });
   } else {
+    const reqId = activePwdRequestId || String(cmd?.requestId || '');
+    const msg = '容器已重启或登录上下文已失效，请重新点击一次「提交账密登录」';
+    updatePwdLoginStatus('failed', { requestId: reqId, uin: state.pwdLoginStatus?.uin || BOT_UIN || '', code: 'pending_pwd_expired', message: msg });
     save('waiting-manual-login', {
       verifyUrl: '',
       verifyAt: 0,
       needsManualLogin: true,
-      offlineMessage: '验证已提交，如尚未上线请再次点击登录'
+      offlineReason: 'pending_pwd_expired',
+      offlineMessage: msg
     });
   }
 }
@@ -1270,6 +1469,8 @@ function onAuthenticatedCommon(value, source) {
     });
     return;
   }
+  const wasPwdLogin = Boolean(pendingPwdLogin && pendingPwdLogin.uin === ver.uin) || source === 'password-or-native';
+  const pwdReqId = pendingPwdLogin?.requestId || activePwdRequestId;
   switchAccountPending = false;
   pendingPwdLogin = null;
   BOT_UIN = ver.uin;
@@ -1284,6 +1485,10 @@ function onAuthenticatedCommon(value, source) {
   state.offlineMessage = '';
   state.verifyUrl = '';
   state.verifyAt = 0;
+  state.lastHealthyAt = Date.now();
+  if (wasPwdLogin) {
+    updatePwdLoginStatus('succeeded', { requestId: pwdReqId, uin: ver.uin, code: '0', message: '账密登录成功（' + ver.uin + '），正在接入 QQ 会话…' });
+  }
   clearQrArtifacts();
   try {
     fs.writeFileSync(path.join(STATE, 'identity.json'),
@@ -1356,10 +1561,21 @@ const listener = {
         if (ch.proofWaterRand) pendingPwdLogin.proofWaterRand = ch.proofWaterRand;
         if (ch.proofWaterSid) pendingPwdLogin.proofWaterSid = ch.proofWaterSid;
         if (ch.newDeviceLoginSig) pendingPwdLogin.newDeviceLoginSig = ch.newDeviceLoginSig;
+        if (ch.newDeviceCheckSig) pendingPwdLogin.newDeviceCheckSig = ch.newDeviceCheckSig;
         if (ch.unusualDeviceCheckSig) pendingPwdLogin.unusualDeviceCheckSig = ch.unusualDeviceCheckSig;
+        if (ch.deviceCheckSucceedSig) pendingPwdLogin.deviceCheckSucceedSig = ch.deviceCheckSucceedSig;
+        if (ch.unusualDeviceCheckSucceedSig) pendingPwdLogin.unusualDeviceCheckSucceedSig = ch.unusualDeviceCheckSucceedSig;
         if (ch.registerSucceedSig) pendingPwdLogin.registerSucceedSig = ch.registerSucceedSig;
       }
-      enterManualOffline(classifyLoginError(ch.result, ch.errMsg || '账密登录失败', ch.verifyUrl));
+      const classified = classifyLoginError(ch.result, ch.errMsg || '账密登录失败', ch.verifyUrl);
+      updatePwdLoginStatus(classified.verifyUrl ? 'verify-required' : 'failed', {
+        requestId: pendingPwdLogin?.requestId || activePwdRequestId,
+        uin: pendingPwdLogin?.uin || state.uin || '',
+        code: ch.result || classified.code,
+        message: classified.message,
+        verifyUrl: classified.verifyUrl
+      });
+      enterManualOffline(classified);
     }
   },
   onLoginConnected() {
@@ -1420,8 +1636,11 @@ async function executeCommand(cmd) {
     return;
   }
   if (action === 'password_login') {
-    await performPasswordLogin(cmd.uin, cmd.password);
-    return;
+    await performPasswordLogin(cmd.uin, cmd.password, null, {
+      force: cmd.force !== false,
+      requestId: cmd.requestId || ''
+    });
+    return { ok: true, status: state.pwdLoginStatus };
   }
   if (action === 'submit_captcha') {
     await handleSubmitCaptcha(cmd);
@@ -1751,7 +1970,7 @@ async function evaluateLimitedMsfHardFreeze() {
   const stormTrigger = stormEval.dead;
 
   if (!msfDownActive && !stormEval.stormActive) {
-    resetLimitedMsfRecovery();
+    // ★ 2026-12-02 Q2：绝不在 onMSFStatusChange 翻回 1 的瞬间重置温和唤醒计数，必须等真实入站/出站健康或明确探活成功后再重置。
     return;
   }
 
@@ -1801,11 +2020,14 @@ async function evaluateLimitedMsfHardFreeze() {
         + ' durMs=' + stormEval.activeDurationMs + ' inboundSilentMs=' + inboundSilentMs);
     }
 
-    // 阶 1：先做纯安全温和唤醒（绝不掐网，绝不 force）
+    // 阶 1：先做纯安全温和唤醒（绝不掐网，绝不 force），并强制截断静默窗口 & 启动 5m 唤醒后哑火审计
     if (limitedMsfGentleDone < maxGentle) {
       if (limitedMsfGentleAt > 0 && now - limitedMsfGentleAt < 60_000) return;
       limitedMsfGentleDone += 1;
       limitedMsfGentleAt = now;
+      const wakeResetEv = silence?.resetForReconnect?.('limited_gentle_wake');
+      if (wakeResetEv) healthEmit(wakeResetEv);
+      healthAnomaly.noteGentleWake(now);
       const wakeInfo = await originalChat.wakeSession?.({
         networkStatus: currentWrapperNetworkStatus(),
         toggleNetwork: false,
@@ -1950,23 +2172,27 @@ function initializeSession() {
         detail: JSON.stringify(status ?? null).slice(0, 60)
       });
       const s = typeof status === 'object' ? JSON.stringify(status) : String(status ?? '');
+      const now = Date.now();
       state.msfStatus = s;
       originalChat?.setMsfStatus?.(s);
+      healthAnomaly.noteMsfStatus(s, now);
       if (isMsfDisconnectedStatus(s)) {
         scheduleMsfDisconnectRecovery(s);
+      } else if (isMsfZeroStatus(s)) {
+        // 持续 0 由 healthAnomaly 追踪；不在 1s 内抢判，仅落盘以便观测
+        save(state.phase, { msfStatus: s });
       } else if (s === '1' || s === 'online' || s === 'connected') {
         msfDisconnectedSince = 0;
         const activeStorm = ssoStorm.snapshot().count >= 3;
-        if (!activeStorm) {
-          resetLimitedMsfRecovery();
-          state.lastMsfError = '';
-          state.lastMsfErrorAt = 0;
-          state.lastHealthyAt = Date.now();
-          originalChat?.setProbeDegraded?.(false);
-        }
+        const anomalyEval = healthAnomaly.evaluate(now);
+        // ★ 2026-12-02 Q2：空抖动 0->1 / 2->1 绝不刷新 state.lastHealthyAt，也不清零唤醒恢复与出站连败审计！
+        //   只有真实入站 / 成功出站 / 明确探活成功才会清除异常标记与续命 lastHealthyAt。
         if (msfDisconnectTimer) { clearTimeout(msfDisconnectTimer); msfDisconnectTimer = null; }
         originalChat?.setMsfStatus?.('online');
-        if (authenticated && state.phase === 'degraded' && !activeStorm) {
+        if (authenticated && state.phase === 'degraded' && !activeStorm && !anomalyEval.anyDegraded
+            && !String(state.offlineReason || '').startsWith('post_wake_')
+            && !String(state.offlineReason || '').startsWith('outbound_fail_')
+            && !String(state.offlineReason || '').startsWith('msf_zero_')) {
           save(agentProc && agentProc.exitCode === null ? 'agent-running' : 'onebot-ready', {
             msfStatus: 'online', offlineReason: '', offlineMessage: '', needsManualLogin: false
           });
@@ -1974,7 +2200,7 @@ function initializeSession() {
             kind: 'judge', code: 'MSF_ONLINE_TRUSTED', evidence: 'observed',
             rule: { id: 'msfOnlineCallback', threshold: null, actual: String(s) },
             snapshot: { phase: 'restore' },
-            detail: '内核明确报在线→零发包直接恢复阶段'
+            detail: '内核明确报在线→恢复显示阶段（未刷新 lastHealthyAt，等待真实收发证实）'
           });
           log('MSF_RECOVERED_ONLINE status=' + s + ' (zero-probe trust kernel)');
         }
@@ -2155,6 +2381,32 @@ async function startBot() {
       && msfDisconnectedSince > 0
       && (Date.now() - msfDisconnectedSince >= 15_000);
     const ssoStormPresent = ssoStorm.snapshot().count >= 3;
+    const anomalyNow = authenticated ? healthAnomaly.evaluate(Date.now()) : null;
+    if (authenticated && anomalyNow?.anyDegraded) {
+      // ★ 2026-12-02 Q1/Q2 保守纯观测：唤醒后哑火 / 持续 MSF=0 / 连出 1504 只如实标为疑似掉线并推送通知，绝不自动快登重启！
+      const reason = anomalyNow.reason;
+      if (state.offlineReason !== reason || phase !== 'degraded') {
+        const detailMsg = anomalyNow.postWakeSilentSuspected
+          ? '温和唤醒后 msf 虽翻回在线，但观察期仍零入站/零出站，可能已静默哑火（纯观测保号，未自动重启）'
+          : (anomalyNow.outboundFailActive
+            ? `近期消息发送连续失败（${anomalyNow.lastOutboundFailCode || '1504'} ×${anomalyNow.outboundFailCount} 且无成功出站），实际可能已掉线`
+            : `QQ 长连接持续处于未知中间态（MSF=0 已持续 ${Math.round(anomalyNow.msfZeroHeldMs / 1000)}s），可能已静默断连`);
+        const evCode = anomalyNow.postWakeSilentSuspected
+          ? 'POST_WAKE_SILENT_OFFLINE'
+          : (anomalyNow.outboundFailActive ? 'OUTBOUND_FAIL_STREAK' : 'MSF_ZERO_SUSTAINED');
+        healthEmit({
+          kind: 'judge', code: evCode, domain: 'qq_auth', evidence: 'observed',
+          rule: { id: reason, threshold: null, actual: anomalyNow.outboundFailActive ? anomalyNow.outboundFailCount : anomalyNow.msfZeroHeldMs },
+          snapshot: { phase: state.phase, msfStatus: state.msfStatus, anomaly: healthAnomaly.snapshot() },
+          decision: 'notify_offline_observe_only',
+          detail: detailMsg
+        });
+        originalChat?.setProbeDegraded?.(true);
+        phase = 'degraded';
+        save('degraded', { offlineReason: reason, offlineMessage: detailMsg });
+        log('CONSERVATIVE_ANOMALY_DEGRADED reason=' + reason + ' ' + detailMsg);
+      }
+    }
     if (authenticated && (msfDownSustained || ssoStormPresent)) {
       // 有限模式下每 30 秒由纯本地零发包检测器检查「MSF 断链/票据风暴 + 零入站≥3m」严格硬假死（关闭模式仅标降级不动作）
       if (healthTick2 % 10 === 0) void evaluateLimitedMsfHardFreeze();
@@ -2582,8 +2834,8 @@ let biliWorkerProc = null;
 let biliWorkerTries = 0;
 function startBiliWorker() {
   if (biliWorkerProc || biliWorkerTries >= 5) return;
-  const entry = '/input/agent-app/src/features/bili-behavior/worker.mjs';
-  const dataDir = '/agent/data';
+  const entry = path.join(AGENT_APP_DIR, 'src/features/bili-behavior/worker.mjs');
+  const dataDir = AGENT_DATA_DIR;
   if (!fs.existsSync(entry)) return;
   let endpoint = false;
   try { endpoint = fs.existsSync(path.join(dataDir, 'bili-protocol.json')); } catch { endpoint = false; }
@@ -2591,9 +2843,9 @@ function startBiliWorker() {
   biliWorkerTries++;
   const out = fs.openSync(path.join(RUNTIME, 'bili-worker.log'), 'a', 0o600);
   biliWorkerProc = spawn(process.execPath, [entry, dataDir], {
-    cwd: '/input/agent-app',
+    cwd: AGENT_APP_DIR,
     stdio: ['ignore', out, out],
-    env: { PATH: '/bin', HOME: '/agent/home', TMPDIR: '/agent/home/tmp', TZ: 'Asia/Shanghai',
+    env: { PATH: CHILD_PATH_ENV, HOME: AGENT_HOME_DIR, TMPDIR: path.join(AGENT_HOME_DIR, 'tmp'), TZ: 'Asia/Shanghai',
       QQ_AGENT_DATA_DIR: dataDir },
   });
   log('BILI_WORKER_STARTED pid=' + biliWorkerProc.pid);
@@ -2636,11 +2888,16 @@ async function startAgent(child) {
   agentSpawning = true;
   agentInFlight = true;
   agentAttempts++;
-  const appDir = '/input/agent-app';
+  const appDir = AGENT_APP_DIR;
   const entry = path.join(appDir, 'src/server.js');
   if (!fs.existsSync(entry)) { log('agent entry missing: ' + entry); save('agent-missing'); agentSpawning = false; agentInFlight = false; return; }
 
-  const cfgFile = '/agent/data/config.json';
+  fs.mkdirSync(AGENT_DATA_DIR, { recursive: true, mode: 0o700 });
+  const cfgFile = path.join(AGENT_DATA_DIR, 'config.json');
+  if (!fs.existsSync(cfgFile)) {
+    const defPort = Number(process.env.WHALE_AGENT_PORT) || 41907;
+    fs.writeFileSync(cfgFile, JSON.stringify({ server: { host: '127.0.0.1', port: defPort }, runtime: { mode: 'active', paused: false } }, null, 2) + '\n', { mode: 0o600 });
+  }
   const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
   const before = { mode: cfg.runtime?.mode, paused: cfg.runtime?.paused };
   const UPDATE_REPO = 'https://github.com/18477514055/whale-onebot.git';
@@ -2657,32 +2914,36 @@ async function startAgent(child) {
   fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2) + '\n');
   log('agent config patched onebot=' + (child ? (child.port + '/' + child.wsPort) : 'detached') + ' runtime=' + JSON.stringify(before));
   try {
-    const victims = [];
-    for (const d of fs.readdirSync('/proc')) {
-      if (!/^\d+$/.test(d)) continue;
-      const pid = Number(d);
-      if (pid === process.pid || pid === process.ppid) continue;
-      let cmd = '';
-      try { cmd = fs.readFileSync('/proc/' + d + '/cmdline', 'utf8'); } catch { continue; }
-      if (!cmd.includes('--whale-binding-worker') && cmd.includes('agent-app/src/server.js')) { try { process.kill(pid, 'SIGKILL'); victims.push(pid); } catch {} }
+    if (!INSTANCE_LOCK_ONLY) {
+      const victims = [];
+      for (const d of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(d)) continue;
+        const pid = Number(d);
+        if (pid === process.pid || pid === process.ppid) continue;
+        let cmd = '';
+        try { cmd = fs.readFileSync('/proc/' + d + '/cmdline', 'utf8'); } catch { continue; }
+        if (!cmd.includes('--whale-binding-worker') && cmd.includes('agent-app/src/server.js')) { try { process.kill(pid, 'SIGKILL'); victims.push(pid); } catch {} }
+      }
+      if (victims.length) log('killed residual agents: ' + victims.join(','));
+      await new Promise(r => setTimeout(r, 1200));
     }
-    if (victims.length) log('killed residual agents: ' + victims.join(','));
-    await new Promise(r => setTimeout(r, 1200));
-    fs.rmSync('/agent/data/.server.lock', { force: true });
+    fs.rmSync(path.join(AGENT_DATA_DIR, '.server.lock'), { force: true });
   } catch (e) { log('agent cleanup failed: ' + e.message); }
 
-  fs.mkdirSync('/agent/home/tmp', { recursive: true });
+  const agentTmpDir = path.join(AGENT_HOME_DIR, 'tmp');
+  fs.mkdirSync(agentTmpDir, { recursive: true });
   const out = fs.openSync(path.join(RUNTIME, 'agent-stdout.log'), 'a', 0o600);
   const err = fs.openSync(path.join(RUNTIME, 'agent-stderr.log'), 'a', 0o600);
   const cfgTextTimeout = Number(cfg.onebot?.textTimeoutMs);
   const textTimeoutMs = Number.isSafeInteger(cfgTextTimeout) && cfgTextTimeout >= 1000 && cfgTextTimeout <= 600000
     ? cfgTextTimeout : 120000;
   const agentEnv = {
-    PATH: '/bin', HOME: '/agent/home', TMPDIR: '/agent/home/tmp', TZ: 'Asia/Shanghai',
-    QQ_AGENT_DATA_DIR: '/agent/data',
+    PATH: CHILD_PATH_ENV, HOME: AGENT_HOME_DIR, TMPDIR: agentTmpDir, TZ: 'Asia/Shanghai',
+    QQ_AGENT_DATA_DIR: AGENT_DATA_DIR,
     WHALE_HEALTH_DIR: HEALTH_DIR,
     WHALE_ONEBOT_TEXT_TIMEOUT_MS: String(textTimeoutMs),
   };
+  if (process.env.QQ_SQLITE_VEC_PATH) agentEnv.QQ_SQLITE_VEC_PATH = process.env.QQ_SQLITE_VEC_PATH;
   if (child && child.port && child.wsPort && onebotToken) {
     agentEnv.WHALE_ONEBOT_TOKEN = onebotToken;
     agentEnv.WHALE_ONEBOT_WS_URL = 'ws://127.0.0.1:' + child.wsPort;

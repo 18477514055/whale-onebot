@@ -7,9 +7,11 @@ import {
   createNativeWatchdogState,
   createAgentConsoleWatchdogState,
   createSsoTicketStormTracker,
+  createHealthAnomalyTracker,
   extractMsfTicketErrorCode,
   isMsfTicketInvalidError,
   isMsfDisconnectedStatus,
+  isMsfZeroStatus,
   extractLoginChallengeFields,
   classifyLoginError,
   sanitizeVerifyUrl,
@@ -239,21 +241,31 @@ try {
     // 已有 1 次重启距今 3m (>= 2m 冷却) → 再次放行 quick_restart
     assert.equal(wd.recordFailure({ phase: 'agent-running', uptimeMs: 600_000, now: t0 + 390_000, canQuickLogin: true, msfTicketInvalid: true, recentRestarts: [t0 + 180_000] }), 'quick_restart');
 
-    // 提取多步新设备与防水墙验证字段
+    // 提取多步新设备与防水墙验证字段（含 verifyUrl sid 自动兜底、errInfo.step 与 tipsTitle 兜底文案）
     const ch = extractLoginChallengeFields({
       result: 1,
       loginErrorInfo: {
-        errMsg: '新设备验证',
-        proofWaterUrl: 'https://ti.qq.com/safe/verify?sid=s1',
+        step: 2,
+        tipsTitle: '新设备安全验证',
+        tipsContent: '请完成一次验证后继续',
+        proofWaterUrl: 'https://ti.qq.com/safe/verify?sid=s1#extra=1',
         proofWaterRand: 'r1',
-        proofWaterSid: 's1',
         newDeviceLoginSig: 'nd_sig_1',
-        unusualDeviceCheckSig: 'ud_sig_1'
+        newDeviceCheckSig: 'nd_chk_1',
+        unusualDeviceCheckSig: 'ud_sig_1',
+        deviceCheckSucceedSig: 'dev_ok_1',
+        unusualDeviceCheckSucceedSig: 'ud_ok_1'
       }
     });
-    assert.equal(ch.verifyUrl, 'https://ti.qq.com/safe/verify?sid=s1');
+    assert.equal(ch.nextStep, 2);
+    assert.equal(ch.errMsg, '新设备安全验证 · 请完成一次验证后继续');
+    assert.equal(ch.verifyUrl, 'https://ti.qq.com/safe/verify?sid=s1#extra=1');
+    assert.equal(ch.proofWaterSid, 's1');
     assert.equal(ch.newDeviceLoginSig, 'nd_sig_1');
+    assert.equal(ch.newDeviceCheckSig, 'nd_chk_1');
     assert.equal(ch.unusualDeviceCheckSig, 'ud_sig_1');
+    assert.equal(ch.deviceCheckSucceedSig, 'dev_ok_1');
+    assert.equal(ch.unusualDeviceCheckSucceedSig, 'ud_ok_1');
   });
 
   check('MSF 长连接断链（status=2/disconnected）开启 allowMsfDisconnectRecovery 时先 wake 再限频 quick_restart，无快登绝不重启', () => {
@@ -444,6 +456,54 @@ try {
     assert.equal(tracker.noteHealthy(t0 + 205_000), true);
     assert.equal(tracker.snapshot(t0 + 205_000).count, 0);
     assert.equal(tracker.evaluate({ now: t0 + 400_000, inboundSilentMs: 400_000 }).dead, false);
+  });
+
+  check('真机假绿灯与哑火追踪器：持续 MSF=0 / 连出 1504 / 温和唤醒后哑火与空抖动隔离', () => {
+    assert.equal(isMsfZeroStatus('0'), true);
+    assert.equal(isMsfZeroStatus(0), true);
+    assert.equal(isMsfZeroStatus('connecting'), true);
+    assert.equal(isMsfZeroStatus('1'), false);
+
+    const anom = createHealthAnomalyTracker({
+      msfZeroHoldMs: 60_000,
+      outboundFailThreshold: 2,
+      postWakeObserveMs: 300_000
+    });
+    const t0 = 1_700_000_000_000;
+
+    // 1) MSF=0 瞬态 30s 不误报，持续 ≥60s 判 msf_zero_sustained
+    anom.noteMsfStatus('0', t0);
+    assert.equal(anom.evaluate(t0 + 30_000).anyDegraded, false);
+    const evZero = anom.evaluate(t0 + 60_000);
+    assert.equal(evZero.msfZeroHeld, true);
+    assert.equal(evZero.anyDegraded, true);
+    assert.equal(evZero.reason, 'msf_zero_sustained');
+
+    // 2) 空抖动 MSF=1 只结束 MSF=0 计时，若此时叠加温和唤醒观察期，则空回调 1 绝不解除唤醒后哑火
+    anom.noteGentleWake(t0 + 65_000);
+    anom.noteMsfStatus('1', t0 + 70_000);
+    assert.equal(anom.evaluate(t0 + 200_000).postWakeSilentSuspected, false);
+    const evWakeDead = anom.evaluate(t0 + 365_000);
+    assert.equal(evWakeDead.postWakeSilentSuspected, true);
+    assert.equal(evWakeDead.anyDegraded, true);
+    assert.equal(evWakeDead.reason, 'post_wake_silent_zombie');
+
+    // 3) 连续出站 1504 ≥2 次 → outbound_fail_streak_1504；只有真实入站/出站 OK 才能解除
+    anom.noteInbound(t0 + 370_000);
+    assert.equal(anom.evaluate(t0 + 371_000).anyDegraded, false);
+    anom.noteOutboundFail('1504', t0 + 380_000);
+    assert.equal(anom.evaluate(t0 + 381_000).outboundFailActive, false);
+    anom.noteOutboundFail('1504', t0 + 385_000);
+    const evFail = anom.evaluate(t0 + 386_000);
+    assert.equal(evFail.outboundFailActive, true);
+    assert.equal(evFail.outboundFailCount, 2);
+    assert.equal(evFail.reason, 'outbound_fail_streak_1504');
+    // noteMsfStatus('1') 绝不清除出站连败
+    anom.noteMsfStatus('1', t0 + 387_000);
+    assert.equal(anom.evaluate(t0 + 388_000).outboundFailActive, true);
+    // 真实出站成功清零
+    anom.noteOutboundOk(t0 + 390_000);
+    assert.equal(anom.evaluate(t0 + 391_000).anyDegraded, false);
   });
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

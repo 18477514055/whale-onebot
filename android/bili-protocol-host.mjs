@@ -2,14 +2,16 @@
 // protocol, NOT a log/status stream. Java intercepts persist_session before projection.
 import fs from 'node:fs';import path from 'node:path';import {randomUUID} from 'node:crypto';import {pathToFileURL} from 'node:url';
 const uid=x=>typeof x==='string'&&/^[1-9]\d*$/.test(x)&&Number.isSafeInteger(+x);
-function installationId(selfId){const dir='/opt/whale/bili-protocol/device-ids';fs.mkdirSync(dir,{recursive:true,mode:0o700});const target=path.join(dir,selfId+'.uuid');if(!fs.existsSync(target))fs.writeFileSync(target,randomUUID(),{flag:'wx',mode:0o600});return fs.readFileSync(target,'utf8');}
+const BILI_ROOT=process.env.WHALE_BILI_PROTOCOL_DIR?path.resolve(process.env.WHALE_BILI_PROTOCOL_DIR):'/opt/whale/bili-protocol';
+const BILI_SRC_ROOT=process.env.WHALE_BILI_SRC_DIR?path.resolve(process.env.WHALE_BILI_SRC_DIR):path.join(BILI_ROOT,'src/platforms/bilibili');
+function installationId(selfId){const dir=path.join(BILI_ROOT,'device-ids');fs.mkdirSync(dir,{recursive:true,mode:0o700});const target=path.join(dir,selfId+'.uuid');if(!fs.existsSync(target))fs.writeFileSync(target,randomUUID(),{flag:'wx',mode:0o600});return fs.readFileSync(target,'utf8');}
 export async function startOwnedProtocol({selfId,peerId,token,savedCookie,refreshMeta,interactive=false,allowAccountWrites=false},{openClient,startService,signal,onQr,onPersist,onRefreshMeta,deviceId}={}){
  if(!uid(selfId)||peerId!=null&&(!uid(peerId)||peerId===selfId)||!/^[-_A-Za-z0-9]{40,128}$/.test(token||'')||typeof interactive!=='boolean')throw Error('invalid_configuration');
  if(savedCookie===undefined&&!interactive)throw Error('reauth_required');
- if(!openClient){({openOwnedBiliClient:openClient}=await import('/opt/whale/bili-protocol/src/platforms/bilibili/authorized-client.mjs'));deviceId??=installationId(selfId);}
+ if(!openClient){({openOwnedBiliClient:openClient}=await import(pathToFileURL(path.join(BILI_SRC_ROOT,'authorized-client.mjs')).href));deviceId??=installationId(selfId);}
  const client=await openClient({selfId,peerId,deviceId,onQr,onPersist,onRefreshMeta,refreshMeta,signal,savedCookie,interactive});if(!client||signal?.aborted)throw Error('authorization_required');
  try{
-  if(!startService)({startBiliService:startService}=await import('/opt/whale/bili-protocol/src/platforms/bilibili/service.mjs'));
+  if(!startService)({startBiliService:startService}=await import(pathToFileURL(path.join(BILI_SRC_ROOT,'service.mjs')).href));
   // Bridge.start validates this client's one-shot freshly checked identity before serving.
   // ★ 写动作（bili_send_comment 这类）是否注册，由 App 的 input.allowAccountWrites 决定，默认 false：
   //   默认不注册时调用会得到 1404（动作不存在）—— 这是实测踩过的坑（2026-11-22，设备上 approved 一条草稿发不出去）。
@@ -29,7 +31,7 @@ export async function startOwnedProtocol({selfId,peerId,token,savedCookie,refres
 // message peer or worker until the parent commits the verified account to its slot.
 export async function enrollOwnedAccount(input,{openClient,signal,onQr,onEnrolled,onRefreshMeta}={}){
  if(!input||input.enroll!==true||input.interactive!==true||Object.keys(input).some(k=>!['enroll','interactive'].includes(k))||typeof onEnrolled!=='function'||signal?.aborted)throw Error('invalid_configuration');
- if(!openClient)({openOwnedBiliClient:openClient}=await import('/opt/whale/bili-protocol/src/platforms/bilibili/authorized-client.mjs'));
+ if(!openClient)({openOwnedBiliClient:openClient}=await import(pathToFileURL(path.join(BILI_SRC_ROOT,'authorized-client.mjs')).href));
  let cookie,claimed,meta,client;try{
   client=await openClient({enroll:true,interactive:true,signal,onQr,onRefreshMeta:m=>{meta=m;},onPersist:(c,id)=>{if(cookie!==undefined||typeof c!=='string'||!uid(id))throw Error('authorization_failed');cookie=c;claimed=id;}});
   if(!client||!cookie||signal?.aborted)throw Error('authorization_failed');

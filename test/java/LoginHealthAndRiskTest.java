@@ -24,7 +24,7 @@ public final class LoginHealthAndRiskTest {
     }
 
     private static void testTailscaleVsGlobalProxy() {
-        check(NetworkRiskLogic.isTailscaleCgnatIp("100.122.52.103"), "100.122.52.103 is Tailscale CGNAT");
+        check(NetworkRiskLogic.isTailscaleCgnatIp("100.64.0.103"), "100.64.0.103 is Tailscale CGNAT");
         check(!NetworkRiskLogic.isTailscaleCgnatIp("192.168.1.15"), "LAN IP is not Tailscale");
         check(NetworkRiskLogic.isFakeIpAddress("198.18.0.2"), "198.18.0.2 is fake-IP");
         check(!NetworkRiskLogic.isFakeIpAddress("223.5.5.5"), "Alidns is not fake-IP");
@@ -33,7 +33,7 @@ public final class LoginHealthAndRiskTest {
         NetworkRiskLogic.Report ts = NetworkRiskLogic.classify(
                 true, true, false,
                 "tun0",
-                Arrays.asList("100.122.52.103", "fd7a:115c:a1e0::123"),
+                Arrays.asList("100.64.0.103", "fd7a:115c:a1e0::123"),
                 Collections.singletonList("223.5.5.5"),
                 false, true
         );

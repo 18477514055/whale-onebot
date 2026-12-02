@@ -87,6 +87,35 @@ public final class QqAuthStateTest {
         check(fatal.healthLevel(true) == QqAuthState.LEVEL_OFFLINE_ACTION, "fatal error raises action level");
         check(fatal.shortBadge(true).contains("启动异常"), "fatal badge says 启动异常");
         check(fatal.detailMessage(true).contains("IDENTITY_REJECTED"), "fatal detail surfaces real error");
+
+        // 2026-12-02 新增：唤醒后哑火 / MSF=0>=60s / 连出1504>=2 与账密实时回执字段解析
+        QqAuthState postWakeDead = QqAuthState.parseBotJson(
+                "{\"phase\":\"agent-running\",\"uin\":\"100000001\",\"msfStatus\":\"1\","
+                        + "\"health\":{\"anomaly\":{\"postWakeSilentSuspected\":true,\"msfZeroHeldMs\":0,\"outboundFailCount\":0}}}");
+        check(postWakeDead.isAnomalyDegraded(), "postWakeSilentSuspected triggers anomaly degraded");
+        check(!postWakeDead.isOnline(), "postWakeSilentSuspected must not report green online");
+        check(postWakeDead.healthLevel(true) == QqAuthState.LEVEL_DEGRADED, "postWakeSilentSuspected raises degraded level");
+        check(postWakeDead.silenceAlertBadge().contains("唤醒后零入站"), "silenceAlertBadge highlights wake silence");
+        check(postWakeDead.shortBadge(true).contains("哑火"), "shortBadge mentions 疑似哑火");
+
+        QqAuthState fail1504 = QqAuthState.parseBotJson(
+                "{\"phase\":\"agent-running\",\"uin\":\"100000001\",\"msfStatus\":\"1\","
+                        + "\"health\":{\"anomaly\":{\"outboundFailCount\":3,\"lastOutboundFailCode\":\"1504\"}}}");
+        check(fail1504.isAnomalyDegraded() && !fail1504.isOnline(), "1504 streak turns off green online");
+        check(fail1504.shortBadge(true).contains("1504"), "shortBadge shows outbound fail code 1504");
+
+        QqAuthState msfZero = QqAuthState.parseBotJson(
+                "{\"phase\":\"agent-running\",\"uin\":\"100000001\",\"msfStatus\":\"0\","
+                        + "\"health\":{\"anomaly\":{\"msfZeroHeldMs\":75000}}}");
+        check(msfZero.isAnomalyDegraded() && !msfZero.isOnline(), "sustained msf=0 >=60s marks degraded");
+        check(msfZero.silenceAlertBadge().contains("MSF=0"), "silenceAlertBadge notes MSF=0 hold");
+
+        QqAuthState pwd = QqAuthState.parseBotJson(
+                "{\"phase\":\"verify-required\",\"pwdLoginStatus\":{\"requestId\":\"req-1\",\"status\":\"verify_required\",\"message\":\"需要安全滑块验证\",\"uin\":\"100000001\",\"at\":1700000123}}");
+        check("req-1".equals(pwd.pwdLoginRequestId), "pwdLoginRequestId parsed");
+        check("verify_required".equals(pwd.pwdLoginStatus), "pwdLoginStatus parsed");
+        check("需要安全滑块验证".equals(pwd.pwdLoginMessage), "pwdLoginMessage parsed");
+        check("100000001".equals(pwd.pwdLoginUin), "pwdLoginUin parsed");
     }
 
     private static void testVerifyAndDeepLinkSafety() {

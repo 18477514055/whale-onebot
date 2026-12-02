@@ -106,6 +106,9 @@ public final class RemoteControlManager {
         public volatile String biliAlertMsg = "";
         public volatile String douyinAlertTitle = "";
         public volatile String douyinAlertMsg = "";
+        public volatile String remoteHostOs = "";
+        public volatile String activeBotId = "";
+        public volatile String doctorJson = "";
         public volatile long updatedAt = 0;
     }
 
@@ -554,6 +557,12 @@ public final class RemoteControlManager {
             snap.qqClientVersion = qv.isEmpty() ? null : qv;
             snap.appVersionName = o.optString("appVersionName", "");
             snap.appVersionCode = o.optInt("appVersionCode", 0);
+            snap.remoteHostOs = o.optString("hostOs", o.optString("os", ""));
+            snap.activeBotId = o.optString("activeBotId", "");
+            if (o.has("doctor")) {
+                JSONObject docObj = o.optJSONObject("doctor");
+                if (docObj != null) snap.doctorJson = docObj.toString();
+            }
             if (o.has("loginLog")) snap.loginLog = o.optString("loginLog", "");
             if (o.has("containerLog")) snap.containerLog = o.optString("containerLog", "");
             if (o.has("loginLogHash")) snap.loginLogHash = o.optString("loginLogHash", "");
@@ -580,8 +589,10 @@ public final class RemoteControlManager {
             } else if ("kicked-offline".equals(st.phase)
                     || "token-expired".equals(st.phase)
                     || "verify-required".equals(st.phase)
-                    || ("degraded".equals(st.phase) && st.needsManualLogin)) {
-                String sig = st.phase + "|" + st.offlineReason + "|" + st.verifyAt;
+                    || st.isSsoTicketInvalid()
+                    || st.isAnomalyDegraded()
+                    || ("degraded".equals(st.phase) && (st.needsManualLogin || !st.offlineReason.isEmpty()))) {
+                String sig = st.phase + "|" + st.offlineReason + "|" + st.verifyAt + "|" + st.isSsoTicketInvalid() + "|" + st.isAnomalyDegraded();
                 String prev = lastPeerOfflineAlert.put(peerId + "|qq", sig);
                 if (!sig.equals(prev)) {
                     com.whaleonebot.ContainerService.postPlatformAlertNotification(

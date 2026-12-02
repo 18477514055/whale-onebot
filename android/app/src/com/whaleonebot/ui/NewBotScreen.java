@@ -23,7 +23,45 @@ final class NewBotScreen extends Screen {
         int p = dp(Theme.S4);
         col.setPadding(p, dp(Theme.S3 + 4), p, p);
         scroll.addView(col, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
-        col.addView(header("新建机器人"), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        col.addView(header(RemoteBridge.isRemote() ? "在远端设备新建机器人" : "新建机器人"), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+
+        if (RemoteBridge.isRemote()) {
+            com.whaleonebot.remote.RemoteControlManager rm = RemoteBridge.mgr();
+            String hOs = rm == null ? "" : rm.activeSnapshot().remoteHostOs;
+            if ("linux".equalsIgnoreCase(hOs) || "windows".equalsIgnoreCase(hOs)) {
+                LinearLayout idCard = Ui.addCard(col, activity, t, Theme.S3);
+                idCard.addView(Ui.strong(activity, "远端桌面 / 服务器快速建机（" + hOs + "）", Theme.T_CARD, t.textPrimary));
+                final EditText rName = field(idCard, "机器人名称", "例如：Linux 节点新助手", true);
+                final EditText rPersona = field(idCard, "人设提示词（选填）", "描述说话风格与角色设定", false);
+                TextView createRemoteBtn = Ui.button(activity, t, "在远端节点一键创建并切为活跃", true);
+                createRemoteBtn.setOnClickListener(v -> {
+                    String bn = rName.getText() == null ? "" : rName.getText().toString().trim();
+                    if (bn.isEmpty()) { rName.setError("请填写名称"); return; }
+                    createRemoteBtn.setEnabled(false);
+                    new Thread(() -> {
+                        try {
+                            org.json.JSONArray pa = new org.json.JSONArray().put("qq").put("bili").put("douyin");
+                            org.json.JSONObject r = RemoteBridge.rpcSync("bots.create",
+                                    new org.json.JSONObject().put("name", bn).put("persona", rPersona.getText().toString()).put("platforms", pa), 15000);
+                            if (rm != null) rm.triggerSnapshotRefresh();
+                            activity.runOnUiThread(() -> {
+                                createRemoteBtn.setEnabled(true);
+                                if (r != null && r.optBoolean("ok", false)) {
+                                    host().toast("已创建远端机器人「" + bn + "」");
+                                    shell.popTo(AppShell.P_BOTLIST);
+                                } else {
+                                    host().toast("创建失败：" + (r == null ? "无响应" : r.optString("error", "未知错误")));
+                                }
+                            });
+                        } catch (Throwable ex) {
+                            activity.runOnUiThread(() -> { createRemoteBtn.setEnabled(true); host().toast("创建异常：" + ex.getMessage()); });
+                        }
+                    }, "remote-new-bot").start();
+                });
+                col.addView(createRemoteBtn, topMargin(Theme.S3));
+                return;
+            }
+        }
 
         List<CoreInventory.Instance> free = new ArrayList<>();
         for (CoreInventory.Instance c : BotRegistry.cores()) if (c.ownerId.isEmpty()) free.add(c);

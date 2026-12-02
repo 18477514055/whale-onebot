@@ -376,9 +376,11 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
                     org.json.JSONObject params = new org.json.JSONObject()
                             .put("uin", cleanUin)
                             .put("password", password)
-                            .put("remember", remember);
+                            .put("remember", remember)
+                            .put("force", true)
+                            .put("requestId", "pwd-" + System.currentTimeMillis());
                     org.json.JSONObject res = r.callActiveRpc("login.password", params, 12000);
-                    final String msg = res.optString("msg", "已提交账密登录");
+                    final String msg = res.optString("msg", "已提交账密登录，请查看下方实时回执");
                     runOnUiThread(() -> toast(msg));
                     r.triggerSnapshotRefresh();
                 } catch (Throwable t) {
@@ -395,8 +397,10 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
                     .put("action", "password_login")
                     .put("uin", cleanUin)
                     .put("password", password)
+                    .put("force", true)
+                    .put("requestId", "pwd-" + System.currentTimeMillis())
                     .put("at", System.currentTimeMillis()));
-            toast("正在提交账密登录（密码绝不打日志）…");
+            toast("正在提交账密登录，结果将在下方回执区实时更新…");
         } catch (Throwable ex) {
             toast("提交账密登录失败：" + ex.getMessage());
         }

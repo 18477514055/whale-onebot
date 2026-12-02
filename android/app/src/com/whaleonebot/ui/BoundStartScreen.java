@@ -67,6 +67,9 @@ final class BoundStartScreen extends Screen {
     private LinearLayout savedCredBox;
     private TextView savedCredLabel;
     private TextView savedLoginBtn;
+    private LinearLayout pwdReceiptBox;
+    private TextView pwdReceiptText;
+    private String lastPwdReceiptSig = "";
     private EditText etUin;
     private EditText etPwd;
     private CheckBox cbRemember;
@@ -339,6 +342,15 @@ final class BoundStartScreen extends Screen {
             });
         });
         pwdChannelPane.addView(submitPwdBtn, topMargin(dp(Theme.S2)));
+
+        // 实时账密提交回执条（显示正在替换旧会话/成功/失败原因/滑块状态）
+        pwdReceiptBox = Ui.column(activity);
+        pwdReceiptBox.setBackground(Drawables.round(t.ghostFill, t.accent, dp(1), dp(Theme.R_BTN)));
+        pwdReceiptBox.setPadding(dp(Theme.S3), dp(Theme.S2), dp(Theme.S3), dp(Theme.S2));
+        pwdReceiptText = Ui.text(activity, "", Theme.T_CAP, t.textPrimary);
+        pwdReceiptBox.addView(pwdReceiptText, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        pwdReceiptBox.setVisibility(View.GONE);
+        pwdChannelPane.addView(pwdReceiptBox, topMargin(dp(Theme.S2)));
         loginBody.addView(pwdChannelPane, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
         syncTabs();
 
@@ -580,8 +592,10 @@ final class BoundStartScreen extends Screen {
         int level = auth.healthLevel(running);
 
         // 1. 刷新顶部健康卡
+        String silBadge = auth.silenceAlertBadge();
         String sig = running + "|" + auth.phase + "|" + auth.uin + "|" + auth.offlineReason + "|" + auth.offlineMessage + "|" + auth.verifyUrl
                 + "|msf:" + auth.msfStatus + "|" + auth.lastMsfError + "|" + auth.ssoTicketErrorCount
+                + "|anom:" + auth.isAnomalyDegraded() + ":" + silBadge
                 + "|stale:" + auth.snapshotStale + ":" + (auth.snapshotAgeMs / 30000L);
         if (!sig.equals(lastHealthSig)) {
             lastHealthSig = sig;
@@ -595,10 +609,11 @@ final class BoundStartScreen extends Screen {
                 }
                 if (healthDetail != null) healthDetail.setText(auth.snapshotNote() + "\n最后已知：phase=" + auth.phase);
             } else {
-            int tone = level == QqAuthState.LEVEL_ONLINE ? Ui.TONE_OK
-                    : (level == QqAuthState.LEVEL_OFFLINE_ACTION || level == QqAuthState.LEVEL_DEGRADED ? Ui.TONE_WARN : Ui.TONE_NEUTRAL);
+            boolean extraSilWarn = !silBadge.isEmpty();
+            int tone = (level == QqAuthState.LEVEL_ONLINE && !extraSilWarn) ? Ui.TONE_OK
+                    : (level == QqAuthState.LEVEL_OFFLINE_ACTION || level == QqAuthState.LEVEL_DEGRADED || extraSilWarn ? Ui.TONE_WARN : Ui.TONE_NEUTRAL);
             if (healthPill != null) {
-                healthPill.setText(auth.shortBadge(running));
+                healthPill.setText(auth.isOnline() && extraSilWarn ? silBadge : auth.shortBadge(running));
                 healthPill.setBackground(Drawables.round(
                         tone == Ui.TONE_OK ? Ui.alpha(t.accent, 0.16f)
                                 : (tone == Ui.TONE_WARN ? 0x26D9534F : t.ghostFill),
@@ -661,6 +676,31 @@ final class BoundStartScreen extends Screen {
             if (showSaved && savedCredLabel != null && !uinText.equals(lastSavedCredUin)) {
                 lastSavedCredUin = uinText;
                 savedCredLabel.setText("已加密记住账号：" + uinText);
+            }
+        }
+
+        // 4.2 实时账密提交回执（直接呈现于登录表单下方，并在状态跃迁为终态时弹窗/Toast）
+        if (pwdReceiptBox != null && pwdReceiptText != null) {
+            boolean showPwdRec = !auth.pwdLoginStatus.isEmpty();
+            pwdReceiptBox.setVisibility(showPwdRec ? View.VISIBLE : View.GONE);
+            if (showPwdRec) {
+                String recSig = auth.pwdLoginRequestId + "|" + auth.pwdLoginStatus + "|" + auth.pwdLoginAt + "|" + auth.pwdLoginMessage;
+                if (!recSig.equals(lastPwdReceiptSig)) {
+                    boolean firstSeen = lastPwdReceiptSig.isEmpty();
+                    lastPwdReceiptSig = recSig;
+                    boolean ok = "succeeded".equals(auth.pwdLoginStatus);
+                    boolean err = "failed".equals(auth.pwdLoginStatus) || "skipped".equals(auth.pwdLoginStatus);
+                    int stroke = err ? 0x99D9534F : (ok ? (t.dark ? 0xFF34D399 : 0xFF16A34A) : t.accent);
+                    int fill = err ? 0x1ED9534F : t.ghostFill;
+                    pwdReceiptBox.setBackground(Drawables.round(fill, stroke, dp(1), dp(Theme.R_BTN)));
+                    String prefix = ok ? "✓ 账密成功：" : ("verify-required".equals(auth.pwdLoginStatus) ? "⚠ 需安全校验："
+                            : (err ? "✕ 账密未通过：" : "⏳ 处理中："));
+                    String msg = prefix + (auth.pwdLoginMessage.isEmpty() ? auth.pwdLoginStatus : auth.pwdLoginMessage);
+                    pwdReceiptText.setText(msg);
+                    if (!firstSeen && ("succeeded".equals(auth.pwdLoginStatus) || "failed".equals(auth.pwdLoginStatus) || "verify-required".equals(auth.pwdLoginStatus))) {
+                        host().toast(msg);
+                    }
+                }
             }
         }
 

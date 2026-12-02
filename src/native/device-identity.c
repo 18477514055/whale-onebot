@@ -31,6 +31,10 @@ static const char *pick(const char *env, const char *dflt) {
     return (v && *v) ? v : dflt;
 }
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 int gethostname(char *name, size_t len) {
     if (!name || !len) return -1;
     const char *h = pick("WHALE_FAKE_HOSTNAME", WHALE_FAKE_HOST);
@@ -59,3 +63,7 @@ int uname(struct utsname *buf) {
     }
     return r;
 }
+
+#ifdef __cplusplus
+}
+#endif

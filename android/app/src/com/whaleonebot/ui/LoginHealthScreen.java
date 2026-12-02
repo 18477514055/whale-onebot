@@ -778,15 +778,19 @@ final class LoginHealthScreen extends Screen {
         QqAuthState auth = health.auth;
         if (timelinePill != null) {
             String badge;
+            String silAlert = auth.silenceAlertBadge();
             if (!auth.hasHealthData() && health.events.isEmpty()) {
                 badge = "无健康数据";
+            } else if (!silAlert.isEmpty()) {
+                badge = silAlert;
             } else if (auth.silenceVerdict.isEmpty()) {
                 badge = "待结算";
             } else {
                 badge = silenceLabel(auth.silenceVerdict);
             }
             timelinePill.setText(badge);
-            applyPillTone(timelinePill, "SILENT_NO_REPLY".equals(auth.silenceVerdict)
+            applyPillTone(timelinePill, !silAlert.isEmpty() || auth.isAnomalyDegraded()
+                    || "SILENT_NO_REPLY".equals(auth.silenceVerdict)
                     || "INBOUND_STALL_SUSPECT".equals(auth.silenceVerdict)
                     || !health.note.isEmpty());
         }
@@ -1134,7 +1138,7 @@ final class LoginHealthScreen extends Screen {
         //   只能显示"不知道"。否则就会出现用户看到的那种矛盾：设备明明已掉线，界面还说已登录。
         boolean qqStale = qq.snapshotStale;
         boolean qqWarn = qqStale || !contRun || qq.isOfflineAlert() || "degraded".equals(qq.phase)
-                || qq.isMsfDisconnected() || qq.isSsoTicketInvalid();
+                || qq.isMsfDisconnected() || qq.isSsoTicketInvalid() || qq.isAnomalyDegraded() || !qq.silenceAlertBadge().isEmpty();
         String qqBadge = qqStale ? "数据已过期 · 不知道" : qq.shortBadge(contRun);
         String qqDetail = qqStale
                 ? (qq.snapshotNote() + "\n最后已知：phase=" + qq.phase + (qq.uin.isEmpty() ? "" : " · uin=" + qq.uin))
@@ -1258,6 +1262,7 @@ final class LoginHealthScreen extends Screen {
                 qq.snapshotStale ? "状态未知" : (qq.shortBadge(contRun) + (qqChatErr > 0 ? " · 聊天报错 " + qqChatErr : "")),
                 "连接态 · 在线时长台账 · -10004 测试观测 · 静默四象限 · 聊天报错与待对账",
                 qq.snapshotStale || qq.isOfflineAlert() || qq.isSsoTicketInvalid() || qq.isMsfDisconnected()
+                        || qq.isAnomalyDegraded() || !qq.silenceAlertBadge().isEmpty()
                         || "degraded".equals(qq.phase) || qqChatErr > 0,
                 () -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_QQ));
         platformMonitorBox.addView(Ui.divider(activity, t));

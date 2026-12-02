@@ -121,6 +121,121 @@ export function isMsfDisconnectedStatus(status) {
   return s === '2' || s === 'disconnected' || s === 'kdisconnected' || s === 'login-disconnected';
 }
 
+/** 识别 NTQQ MSF 中间悬空态（onMSFStatusChange 0 = connecting/unknown）；短暂瞬态正常，持续 >= 60s 须判为疑似挂起。 */
+export function isMsfZeroStatus(status) {
+  const s = String(status ?? '').trim().toLowerCase();
+  return s === '0' || s === 'connecting';
+}
+
+/**
+ * 真机假绿灯/哑火异常状态追踪器（2026-12-02 保守纯观测口径）：
+ * 1) 捕获持续 MSF=0 (>= 60s) 与连续出站失败（如 1504 >= 2 次且期间无成功出站）；
+ * 2) 捕获 LIMITED_GENTLE_WAKE 把 msfStatus 翻回 '1' 后，观察期(默认 5m)仍零入站/零成功出站的「唤醒后哑火」；
+ * 3) 空抖动 onMSFStatusChange 1 绝不刷新真实健康时间（lastTrueHealthyAt），也不清除温和唤醒审计与出站失败连击。
+ */
+export function createHealthAnomalyTracker({
+  msfZeroHoldMs = 60_000,
+  outboundFailThreshold = 2,
+  postWakeObserveMs = 5 * 60_000
+} = {}) {
+  let msfZeroSince = 0;
+  let outboundFailCount = 0;
+  let lastOutboundFailCode = '';
+  let lastOutboundFailAt = 0;
+  let postWakeAt = 0;
+  let postWakePending = false;
+  let postWakeAlerted = false;
+  let lastTrueHealthyAt = 0;
+
+  return {
+    noteMsfStatus(status, now = Date.now()) {
+      if (isMsfZeroStatus(status)) {
+        if (!msfZeroSince) msfZeroSince = now;
+        return;
+      }
+      msfZeroSince = 0;
+    },
+    noteInbound(now = Date.now()) {
+      lastTrueHealthyAt = Math.max(lastTrueHealthyAt, now);
+      outboundFailCount = 0;
+      lastOutboundFailCode = '';
+      if (postWakePending && now > postWakeAt) {
+        postWakePending = false;
+        postWakeAlerted = false;
+      }
+    },
+    noteOutboundOk(now = Date.now()) {
+      lastTrueHealthyAt = Math.max(lastTrueHealthyAt, now);
+      outboundFailCount = 0;
+      lastOutboundFailCode = '';
+      if (postWakePending && now > postWakeAt) {
+        postWakePending = false;
+        postWakeAlerted = false;
+      }
+    },
+    noteOutboundFail(code = '', now = Date.now()) {
+      outboundFailCount += 1;
+      lastOutboundFailCode = String(code ?? '').trim() || 'unknown';
+      lastOutboundFailAt = now;
+    },
+    noteGentleWake(now = Date.now()) {
+      postWakeAt = now;
+      postWakePending = true;
+      postWakeAlerted = false;
+    },
+    noteForceRelogin() {
+      msfZeroSince = 0;
+      outboundFailCount = 0;
+      lastOutboundFailCode = '';
+      lastOutboundFailAt = 0;
+      postWakeAt = 0;
+      postWakePending = false;
+      postWakeAlerted = false;
+    },
+    markPostWakeAlerted() {
+      postWakeAlerted = true;
+    },
+    evaluate(now = Date.now()) {
+      const msfZeroHeldMs = msfZeroSince > 0 ? Math.max(0, now - msfZeroSince) : 0;
+      const msfZeroHeld = msfZeroSince > 0 && msfZeroHeldMs >= msfZeroHoldMs;
+      const outboundFailActive = outboundFailCount >= outboundFailThreshold;
+      const postWakeElapsedMs = postWakePending && postWakeAt > 0 ? Math.max(0, now - postWakeAt) : 0;
+      const postWakeSilentSuspected = postWakePending && postWakeAt > 0 && postWakeElapsedMs >= postWakeObserveMs;
+      const anyDegraded = postWakeSilentSuspected || outboundFailActive || msfZeroHeld;
+      let reason = '';
+      if (postWakeSilentSuspected) reason = 'post_wake_silent_zombie';
+      else if (outboundFailActive) reason = 'outbound_fail_streak_' + (lastOutboundFailCode || 'err');
+      else if (msfZeroHeld) reason = 'msf_zero_sustained';
+      return {
+        msfZeroHeld,
+        msfZeroHeldMs,
+        outboundFailActive,
+        outboundFailCount,
+        lastOutboundFailCode,
+        postWakeSilentSuspected,
+        postWakeElapsedMs,
+        postWakeAlerted,
+        anyDegraded,
+        reason
+      };
+    },
+    snapshot(now = Date.now()) {
+      const ev = this.evaluate(now);
+      return {
+        msfZeroSince,
+        msfZeroHeldMs: ev.msfZeroHeldMs,
+        outboundFailCount,
+        lastOutboundFailCode,
+        lastOutboundFailAt,
+        postWakeAt,
+        postWakePending,
+        postWakeSilentSuspected: ev.postWakeSilentSuspected,
+        lastTrueHealthyAt
+      };
+    }
+  };
+}
+
 /**
  * 原生通道零误杀看门狗状态机（2026-11-27 升级：兼顾「无快登绝不误杀」与「有快登遇到 MSF -10003/-10004 票据失效自动免扫码自愈」）：
  * - 连续 fail 2 次 → 返回 'wake'（进程内温和唤醒，不重登）；
@@ -239,14 +354,42 @@ export function extractLoginChallengeFields(resp) {
   const errInfo = resp?.loginErrorInfo || {};
   const rawUrl = errInfo?.proofWaterUrl || errInfo?.verifyUrl || errInfo?.jumpUrl
     || resp?.proofWaterUrl || resp?.verifyUrl || resp?.jumpUrl || '';
+  const verifyUrl = sanitizeVerifyUrl(rawUrl);
+  let urlSid = '';
+  if (verifyUrl) {
+    try {
+      const parsed = new URL(verifyUrl);
+      urlSid = parsed.searchParams.get('proofWaterSid') || parsed.searchParams.get('sid') || '';
+      if (!urlSid && parsed.hash) {
+        const hp = new URLSearchParams(parsed.hash.replace(/^#\/?/, ''));
+        urlSid = hp.get('proofWaterSid') || hp.get('sid') || '';
+      }
+    } catch {}
+  }
+  const tipsMsg = [errInfo?.tipsTitle, errInfo?.tipsContent, errInfo?.jumpWord]
+    .map((x) => String(x ?? '').trim())
+    .filter(Boolean)
+    .join(' · ');
+  const errMsg = String(errInfo?.errMsg ?? resp?.errMsg ?? '').trim() || tipsMsg;
+  const rawStep = errInfo?.step ?? resp?.step;
+  const nextStep = (rawStep !== undefined && rawStep !== null && rawStep !== '' && Number.isFinite(Number(rawStep)))
+    ? Number(rawStep)
+    : null;
   return {
     result: String(resp?.result ?? resp?.errCode ?? '').trim(),
-    errMsg: String(errInfo?.errMsg ?? resp?.errMsg ?? '').trim(),
-    verifyUrl: sanitizeVerifyUrl(rawUrl),
-    proofWaterRand: String(errInfo?.proofWaterRand || resp?.proofWaterRand || '').trim(),
-    proofWaterSid: String(errInfo?.proofWaterSid || resp?.proofWaterSid || '').trim(),
+    errMsg,
+    nextStep,
+    verifyUrl,
+    errKeys: Object.keys(errInfo),
+    proofWaterRand: String(errInfo?.proofWaterRand || resp?.proofWaterRand || errInfo?.randStr || resp?.randStr || '').trim(),
+    proofWaterSid: String(errInfo?.proofWaterSid || resp?.proofWaterSid || errInfo?.sid || resp?.sid || urlSid).trim(),
     newDeviceLoginSig: String(errInfo?.newDeviceLoginSig || resp?.newDeviceLoginSig || '').trim(),
+    newDeviceCheckSig: String(errInfo?.newDeviceCheckSig || resp?.newDeviceCheckSig || '').trim(),
     unusualDeviceCheckSig: String(errInfo?.unusualDeviceCheckSig || resp?.unusualDeviceCheckSig || '').trim(),
+    unusualDeviceQrSig: String(errInfo?.unusualDeviceQrSig || resp?.unusualDeviceQrSig || '').trim(),
+    newDevicePullQrCodeSig: String(errInfo?.newDevicePullQrCodeSig || resp?.newDevicePullQrCodeSig || '').trim(),
+    deviceCheckSucceedSig: String(errInfo?.deviceCheckSucceedSig || resp?.deviceCheckSucceedSig || '').trim(),
+    unusualDeviceCheckSucceedSig: String(errInfo?.unusualDeviceCheckSucceedSig || resp?.unusualDeviceCheckSucceedSig || '').trim(),
     registerSucceedSig: String(errInfo?.registerSucceedSig || resp?.registerSucceedSig || '').trim()
   };
 }

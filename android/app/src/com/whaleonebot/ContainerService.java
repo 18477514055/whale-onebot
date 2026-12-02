@@ -1595,8 +1595,10 @@ public class ContainerService extends Service {
                             || "token-expired".equals(st.phase)
                             || "verify-required".equals(st.phase)
                             || st.isSsoTicketInvalid()
+                            || st.isAnomalyDegraded()
                             || ("degraded".equals(st.phase) && (st.needsManualLogin || (st.offlineReason != null && !st.offlineReason.isEmpty())))) {
-                        String sig = st.phase + "|" + st.offlineReason + "|" + st.verifyAt + "|" + st.isSsoTicketInvalid() + "|" + st.lastMsfError;
+                        String sig = st.phase + "|" + st.offlineReason + "|" + st.verifyAt + "|" + st.isSsoTicketInvalid()
+                                + "|" + st.isAnomalyDegraded() + "|" + st.lastMsfError + "|" + st.lastOutboundFailCode;
                         if (!sig.equals(lastAlertSignature)) {
                             lastAlertSignature = sig;
                             postOfflineNotification(

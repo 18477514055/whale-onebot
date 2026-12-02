@@ -499,10 +499,12 @@ final class HomeScreen extends Screen {
         if (qqAlertPill != null) {
             boolean contRun = host().containerRunning();
             QqAuthState st = host().qqAuthState();
+            String silWarn = st.silenceAlertBadge();
             boolean showAlert = contRun && (st.isOfflineAlert() || "degraded".equals(st.phase)
-                    || st.isMsfDisconnected() || st.isSsoTicketInvalid() || st.snapshotStale);
+                    || st.isMsfDisconnected() || st.isSsoTicketInvalid() || st.isAnomalyDegraded()
+                    || !silWarn.isEmpty() || st.snapshotStale);
             if (showAlert) {
-                String badge = st.shortBadge(true);
+                String badge = (!st.isOnline() || st.snapshotStale) ? st.shortBadge(true) : silWarn;
                 if (!badge.contentEquals(qqAlertPill.getText())) qqAlertPill.setText(badge);
                 qqAlertPill.setBackground(Drawables.round(0x28D9534F, 0xA8D9534F, dp(1), dp(Theme.R_PILL)));
                 qqAlertPill.setTextColor(t.dark ? 0xFFFF8A80 : 0xFFC62828);
@@ -549,9 +551,11 @@ final class HomeScreen extends Screen {
         if (healthSummaryText == null || healthScorePill == null) return;
         boolean contRun = host().containerRunning();
         QqAuthState qq = host().qqAuthState();
-        String qqState = !contRun ? "未启" : (qq.isOnline() ? "在线"
+        String silWarn = qq.silenceAlertBadge();
+        String qqState = !contRun ? "未启" : (qq.isOnline() ? (silWarn.isEmpty() ? "在线" : silWarn)
                 : (qq.isOfflineAlert() ? "需上线"
-                : (qq.isSsoTicketInvalid() ? "票据异常" : (qq.isMsfDisconnected() ? "长连断开" : "波动"))));
+                : (qq.isAnomalyDegraded() ? qq.shortBadge(true)
+                : (qq.isSsoTicketInvalid() ? "票据异常" : (qq.isMsfDisconnected() ? "长连断开" : "波动")))));
 
         int biliTotal = 0, biliOk = 0;
         int dySaved = 0, dyExpired = 0;
@@ -592,9 +596,13 @@ final class HomeScreen extends Screen {
         String line = "QQ:" + qqState + "  ·  B站:" + biliState + "  ·  抖音:" + dyState + "  ·  " + netBadge;
         if (!line.contentEquals(healthSummaryText.getText())) healthSummaryText.setText(line);
 
-        boolean qqBroken = contRun && (qq.isOfflineAlert() || qq.isSsoTicketInvalid() || qq.isMsfDisconnected() || "degraded".equals(qq.phase));
+        boolean qqBroken = contRun && (qq.isOfflineAlert() || qq.isSsoTicketInvalid() || qq.isMsfDisconnected()
+                || qq.isAnomalyDegraded() || !silWarn.isEmpty() || "degraded".equals(qq.phase));
         boolean warn = proxyWarn || score < 70 || qqBroken || dyExpired > 0;
-        String pillText = proxyWarn ? "⚠ 代理劫持" : (qqBroken ? ("⚠ QQ" + (qq.isSsoTicketInvalid() ? "票据异常" : "异常")) : ("保活 " + score + "分"));
+        String pillText = proxyWarn ? "⚠ 代理劫持"
+                : (qqBroken ? (qq.isSsoTicketInvalid() ? "⚠ QQ票据异常"
+                : (!silWarn.isEmpty() ? silWarn : ("⚠ QQ" + (qq.isAnomalyDegraded() ? "疑似哑火" : "异常"))))
+                : ("保活 " + score + "分"));
         if (!pillText.contentEquals(healthScorePill.getText())) healthScorePill.setText(pillText);
         healthScorePill.setBackground(Drawables.round(
                 warn ? 0x28D9534F : Ui.alpha(t.accent, 0.16f),

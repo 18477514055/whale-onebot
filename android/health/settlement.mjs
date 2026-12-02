@@ -210,7 +210,31 @@ export function createSilenceTracker({
     tick,
     settled,
 
-    /** 供 UI/事件快照用的即时摘要（不影响累计）。 */
+    /** 断链唤醒后截断/重置静默统计窗口，禁止将断链前旧计数与唤醒后零流量拼出假 SILENCE_NONE。 */
+    resetForReconnect(reason = 'gentle_wake') {
+      const prevOnlineMs = accumulatedMs;
+      const hadCounts = counters.inboundMessages > 0 || counters.outboundOk > 0 || counters.outboundFail > 0;
+      accumulatedMs = 0;
+      Object.assign(counters, freshCounters());
+      if (online) {
+        const now = clock();
+        onlineSince = now;
+        lastNoteAt = now;
+        hasBase = true;
+      } else {
+        lastNoteAt = 0;
+        hasBase = false;
+      }
+      return makeEvent({
+        src, bootId, kind: KIND.JUDGE, code: 'WAKE_WINDOW_RESET',
+        evidence: EVIDENCE.OBSERVED,
+        rule: { id: 'wakeWindowReset', threshold: thresholdMs, actual: prevOnlineMs },
+        snapshot: { phase: 'wake-reset', reason: String(reason || 'gentle_wake'), prevOnlineMs, hadCounts },
+        detail: `唤醒后重置静默统计窗口（截断此前累计 ${Math.round(prevOnlineMs / 1000)}s 旧计数）`
+      });
+    },
+
+    /** 即时摘要（不影响累计）。 */
     peek() {
       return {
         online,

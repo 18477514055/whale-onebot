@@ -172,27 +172,49 @@ public final class QqVerifyWebView {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                injectVerifyHook(view);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 if (checkUrlForTicket(url, finishExtended)) return;
-                // 监听腾讯防水墙与安全中心多种回调（postMessage / capDestroy / mqq.ui.popBack / webkit handler）
+                injectVerifyHook(view);
+            }
+
+            private void injectVerifyHook(WebView view) {
+                // 在页面初始化阶段与加载完毕均注入桥接桩、XHR/fetch 响应嗅探、postMessage 与 mqq/capDestroy 监听
                 view.evaluateJavascript(
                         "(function(){try{"
-                                + "if(!window.__whaleHooked){window.__whaleHooked=1;"
-                                + "var emit=function(d){try{if(!d)return;"
-                                + "if(typeof d==='string'){try{d=JSON.parse(d);}catch(_){return;}}"
+                                + "var emit=window.__whaleEmit||(window.__whaleEmit=function(d){try{if(!d)return;"
+                                + "if(typeof d==='string'){var tr=d.trim();if(tr.indexOf('{')===0){try{d=JSON.parse(tr);}catch(_){return;}}"
+                                + "else if(tr.indexOf('=')>0){var sp=new URLSearchParams(tr.replace(/^[?#]/,''));var obj={};sp.forEach(function(v,k){obj[k]=v;});d=obj;}else{return;}}"
+                                + "if(d&&d.data&&typeof d.data==='object')d=Object.assign({},d,d.data);"
+                                + "if(d&&d.result&&typeof d.result==='object')d=Object.assign({},d,d.result);"
                                 + "var b=window.WhaleCaptchaBridge;if(!b)return;"
                                 + "var t=d.ticket||d.sig||d.proofWaterSig||'';"
                                 + "var r=d.randstr||d.randStr||d.proofWaterRand||'';"
                                 + "var s=d.sid||d.proofWaterSid||'';"
-                                + "var nd=d.newDeviceLoginSig||d.new_device_login_sig||'';"
-                                + "var ud=d.unusualDeviceCheckSig||d.unusual_device_check_sig||'';"
+                                + "var nd=d.newDeviceLoginSig||d.new_device_login_sig||d.deviceCheckSucceedSig||d.newDeviceCheckSig||'';"
+                                + "var ud=d.unusualDeviceCheckSig||d.unusual_device_check_sig||d.unusualDeviceCheckSucceedSig||'';"
                                 + "if(t||nd||ud){b.onDeviceResult(String(t),String(r),String(s),String(nd),String(ud));}"
-                                + "}catch(_){}};"
+                                + "}catch(_){}});"
+                                + "if(!window.__whaleHooked){window.__whaleHooked=1;"
                                 + "window.addEventListener('message',function(e){emit(e.data);});"
-                                + "var origPop=window.mqq&&window.mqq.ui&&window.mqq.ui.popBack;"
-                                + "if(window.mqq&&window.mqq.ui){window.mqq.ui.popBack=function(arg){emit(arg);if(origPop)return origPop.apply(this,arguments);};}"
+                                + "if(!window.mqq){window.mqq={ui:{},data:{}};}else{window.mqq.ui=window.mqq.ui||{};}"
+                                + "var origPop=window.mqq.ui.popBack;"
+                                + "window.mqq.ui.popBack=function(arg){emit(arg);if(origPop)return origPop.apply(this,arguments);};"
+                                + "var origClose=window.mqq.ui.closeWebViews;"
+                                + "window.mqq.ui.closeWebViews=function(arg){emit(arg);if(origClose)return origClose.apply(this,arguments);};"
+                                + "var origInv=window.mqq.invoke;"
+                                + "window.mqq.invoke=function(ns,api,arg){try{if(arg)emit(arg);}catch(_){}if(typeof origInv==='function')return origInv.apply(this,arguments);};"
                                 + "var origCap=window.capDestroy;"
                                 + "window.capDestroy=function(arg){emit(arg);if(origCap)return origCap.apply(this,arguments);};"
+                                + "var origCb=window.capCallback;"
+                                + "window.capCallback=function(arg){emit(arg);if(origCb)return origCb.apply(this,arguments);};"
+                                + "var origSend=XMLHttpRequest.prototype.send;"
+                                + "XMLHttpRequest.prototype.send=function(){this.addEventListener('load',function(){try{if(this.responseText&&this.responseText.indexOf('{')===0&&(this.responseText.indexOf('ticket')>=0||this.responseText.indexOf('newDevice')>=0||this.responseText.indexOf('unusualDevice')>=0))emit(this.responseText);}catch(_){}});return origSend.apply(this,arguments);};"
+                                + "if(window.fetch){var origFetch=window.fetch;window.fetch=function(){return origFetch.apply(this,arguments).then(function(res){try{res.clone().text().then(function(txt){if(txt&&txt.indexOf('{')===0&&(txt.indexOf('ticket')>=0||txt.indexOf('newDevice')>=0||txt.indexOf('unusualDevice')>=0))emit(txt);}).catch(function(){});}catch(_){}return res;});};}"
                                 + "}}catch(_){}})();", null);
             }
 
@@ -240,14 +262,46 @@ public final class QqVerifyWebView {
             String ticket = firstParam(u, "ticket", "sig", "proofWaterSig");
             String rand = firstParam(u, "randstr", "randStr", "proofWaterRand");
             String sid = firstParam(u, "sid", "proofWaterSid");
-            String newDev = firstParam(u, "newDeviceLoginSig", "new_device_login_sig");
-            String unusual = firstParam(u, "unusualDeviceCheckSig", "unusual_device_check_sig");
+            String newDev = firstParam(u, "newDeviceLoginSig", "new_device_login_sig", "deviceCheckSucceedSig", "newDeviceCheckSig");
+            String unusual = firstParam(u, "unusualDeviceCheckSig", "unusual_device_check_sig", "unusualDeviceCheckSucceedSig");
+            // 兼容 #fragment 参数（部分安全中心跳转把票据放进 URL hash）
+            String frag = u.getEncodedFragment();
+            if (frag != null && !frag.isEmpty()) {
+                Uri fu = Uri.parse("https://qq.com/?" + frag.replaceFirst("^/", ""));
+                if (ticket.isEmpty()) ticket = firstParam(fu, "ticket", "sig", "proofWaterSig");
+                if (rand.isEmpty()) rand = firstParam(fu, "randstr", "randStr", "proofWaterRand");
+                if (sid.isEmpty()) sid = firstParam(fu, "sid", "proofWaterSid");
+                if (newDev.isEmpty()) newDev = firstParam(fu, "newDeviceLoginSig", "new_device_login_sig", "deviceCheckSucceedSig");
+                if (unusual.isEmpty()) unusual = firstParam(fu, "unusualDeviceCheckSig", "unusual_device_check_sig", "unusualDeviceCheckSucceedSig");
+            }
+            // 兼容 jsbridge://ui/closeWebViews?p=%7B...%7D 等 JSON 载荷参数
+            for (String jk : new String[]{"p", "data", "result"}) {
+                String rawJson = u.getQueryParameter(jk);
+                if (rawJson != null && rawJson.trim().startsWith("{")) {
+                    try {
+                        org.json.JSONObject jo = new org.json.JSONObject(rawJson);
+                        if (ticket.isEmpty()) ticket = optFirst(jo, "ticket", "sig", "proofWaterSig");
+                        if (rand.isEmpty()) rand = optFirst(jo, "randstr", "randStr", "proofWaterRand");
+                        if (sid.isEmpty()) sid = optFirst(jo, "sid", "proofWaterSid");
+                        if (newDev.isEmpty()) newDev = optFirst(jo, "newDeviceLoginSig", "new_device_login_sig", "deviceCheckSucceedSig", "newDeviceCheckSig");
+                        if (unusual.isEmpty()) unusual = optFirst(jo, "unusualDeviceCheckSig", "unusual_device_check_sig", "unusualDeviceCheckSucceedSig");
+                    } catch (Throwable ignored) {}
+                }
+            }
             if (!ticket.isEmpty() || !newDev.isEmpty() || !unusual.isEmpty()) {
                 sink.accept(new String[]{ticket, rand, sid, newDev, unusual});
                 return true;
             }
         } catch (Throwable ignored) {}
         return false;
+    }
+
+    private static String optFirst(org.json.JSONObject jo, String... keys) {
+        for (String k : keys) {
+            String v = jo.optString(k, "").trim();
+            if (!v.isEmpty()) return v;
+        }
+        return "";
     }
 
     private static String firstParam(Uri u, String... keys) {

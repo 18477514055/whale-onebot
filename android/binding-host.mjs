@@ -27,7 +27,7 @@ export function projectManifest(registry, botId, { ports = [] } = {}) {
   });
   return {version:1,botId,runtimeKind:bot.runtimeKind,bindings};
 }
-export async function launchBoundHost({bot,tokens,runId,companion=false,installedCoreId}, {root='/opt/whale/bindings',entry='/input/agent-app/src/binding-supervisor.mjs',data='/agent/data/bots',mountedApp='/opt/whale/instance-app',stateBase='/opt/whale/instance-data',fixedState=false,spawnSupervisor=spawn}={}) {
+export async function launchBoundHost({bot,tokens,runId,companion=false,installedCoreId}, {root=process.env.WHALE_BINDINGS_DIR||'/opt/whale/bindings',entry=process.env.WHALE_BINDING_SUPERVISOR||'/input/agent-app/src/binding-supervisor.mjs',data=process.env.WHALE_BOTS_DATA_DIR||'/agent/data/bots',mountedApp=process.env.WHALE_MOUNTED_APP_DIR||'/opt/whale/instance-app',stateBase=process.env.WHALE_INSTANCE_STATE_DIR||'/opt/whale/instance-data',fixedState=false,spawnSupervisor=spawn}={}) {
   let instance;
   if(installedCoreId!==undefined){
     requireValue(typeof installedCoreId==='string'&&/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(installedCoreId)&&!companion&&bot?.bindings?.length===1);

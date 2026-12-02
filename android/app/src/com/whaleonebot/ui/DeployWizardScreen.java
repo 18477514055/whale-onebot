@@ -389,8 +389,29 @@ final class DeployWizardScreen extends Screen {
     private void runFetchQq() {
         if (busyAction) return;
         if (RemoteBridge.isRemote()) {
-            host().toast("远端 QQ 客户端请前往「环境配置」一键拉取或本机推送 .deb");
-            shell.pushEnv();
+            busyAction = true;
+            busyMessage = "正在通知远端设备从官方源拉取并安装 QQ 客户端…";
+            renderStep();
+            new Thread(() -> {
+                boolean installed = false;
+                String detail = "";
+                try {
+                    org.json.JSONObject r = RemoteBridge.rpcSync("env.downloadQqOfficial", null, 180000);
+                    installed = r != null && r.optBoolean("ok", false);
+                    detail = r == null ? "远端请求超时" : r.optString("detail", "");
+                    if (RemoteBridge.mgr() != null) RemoteBridge.mgr().triggerSnapshotRefresh();
+                } catch (Throwable ex) {
+                    detail = ex.getMessage() == null ? "拉取异常" : ex.getMessage();
+                }
+                final boolean ok = installed;
+                final String finalErr = detail;
+                activity.runOnUiThread(() -> {
+                    busyAction = false;
+                    busyMessage = "";
+                    host().toast(ok ? "远端 QQ 客户端已安装就绪" : ("远端安装 QQ 未完成：" + (finalErr.isEmpty() ? "可前往环境页传 .deb" : finalErr)));
+                    renderStep();
+                });
+            }, "wizard-remote-qq").start();
             return;
         }
         busyAction = true;
@@ -848,6 +869,31 @@ final class DeployWizardScreen extends Screen {
         if (problem != null) {
             host().toast(problem);
             return false;
+        }
+        if (RemoteBridge.isRemote()) {
+            com.whaleonebot.remote.RemoteControlManager rm = RemoteBridge.mgr();
+            String hOs = rm == null ? "" : rm.activeSnapshot().remoteHostOs;
+            if ("linux".equalsIgnoreCase(hOs) || "windows".equalsIgnoreCase(hOs)) {
+                try {
+                    org.json.JSONArray arr = new org.json.JSONArray();
+                    for (String p : selectedPlatforms) arr.put(BotRegistry.P_BILIBILI.equals(p) ? "bili" : p);
+                    org.json.JSONObject r = RemoteBridge.rpcSync("bots.create",
+                            new org.json.JSONObject().put("name", draftName).put("persona", draftPersona).put("platforms", arr), 15000);
+                    if (r != null && r.optBoolean("ok", false)) {
+                        String newId = r.optString("activeBotId", "");
+                        if (newId.isEmpty() && r.optJSONObject("bot") != null) newId = r.optJSONObject("bot").optString("id", "");
+                        if (!newId.isEmpty()) createdBotId = newId;
+                        if (rm != null) rm.triggerSnapshotRefresh();
+                        host().toast("已在远端节点创建机器人「" + draftName + "」");
+                        return true;
+                    }
+                    host().toast("远端建机失败：" + (r == null ? "无响应" : r.optString("error", "未知错误")));
+                    return false;
+                } catch (Throwable ex) {
+                    host().toast("远端建机异常：" + ex.getMessage());
+                    return false;
+                }
+            }
         }
         CoreInventory.Instance free = firstFreeCore();
         if (free == null) {

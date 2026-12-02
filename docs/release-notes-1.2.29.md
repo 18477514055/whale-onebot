@@ -26,7 +26,7 @@
 - Node 定向回归测试（`container-watchdog` / `keepalive-config` / `learning-loop-v1229` / `update-chain-v1228` / `incident-pilot-v1227` / `health-archive-v1226`）：**35/35** 全部通过。
 - Java 纯逻辑测试（`scripts/run-java-logic-tests.mjs`）：19 个测试类全部通过（含 `QqAuthStateTest` 36 项断言）。
 - 健康事件基座离线验收（`scripts/verify-health-base.mjs`）：**24/24** 全部通过（含 175 个 Java 源码真编译）。
-- 真机验证（`marble` `100.122.52.103:41387`）：已将 `1.2.29 (12030)` Debug APK（MD5 一致：`5617baca56a60d5e63e497b9d894f4a9`）及 9 份热更新核心 JS 源码推送并核验启动，`bot.json` 正确识别过期快登票据停留在 `token-expired` 且无 `AndroidRuntime` 致命报错。
+- 真机验证（`marble` `100.64.0.103:41387`）：已将 `1.2.29 (12030)` Debug APK（MD5 一致：`5617baca56a60d5e63e497b9d894f4a9`）及 9 份热更新核心 JS 源码推送并核验启动，`bot.json` 正确识别过期快登票据停留在 `token-expired` 且无 `AndroidRuntime` 致命报错。
 
 ## 本版未验证部分（P11 据实列出）
 1. 尚未在测试机执行真实扫码重登后的在线期 `-10003` 连环风暴实景注入与自动 1x/24h 重拉验证。

@@ -51,10 +51,45 @@ final class BotListScreen extends Screen {
 
         col.addView(header("机器人与核心"), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
-        TextView crumb = Ui.text(activity, "设置 / 机器人与核心", Theme.T_CAP, t.textTertiary);
+        TextView crumb = Ui.text(activity, RemoteBridge.isRemote() ? "远程主控 / 机器人与核心" : "设置 / 机器人与核心", Theme.T_CAP, t.textTertiary);
         LinearLayout.LayoutParams clp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
         clp.topMargin = dp(Theme.S1);
         col.addView(crumb, clp);
+
+        if (RemoteBridge.isRemote()) {
+            com.whaleonebot.remote.RemoteControlManager rm = RemoteBridge.mgr();
+            com.whaleonebot.remote.RemoteStore.PairedPeer peer = rm == null ? null : rm.activePeer();
+            com.whaleonebot.remote.RemoteControlManager.RemoteSnapshot snap = rm == null ? null : rm.activeSnapshot();
+            String hOs = snap == null ? "" : snap.remoteHostOs;
+            String osTag = "linux".equalsIgnoreCase(hOs) ? "🐧 Linux/WSL2 节点"
+                    : ("windows".equalsIgnoreCase(hOs) ? "🪟 Windows 节点" : "📱 远端手机");
+            LinearLayout rBanner = Ui.addCard(col, activity, t, Theme.S2);
+            rBanner.addView(Ui.strong(activity, osTag + " · " + (peer == null ? "远端" : peer.displayName()), Theme.T_BODY, t.toneStrong));
+            rBanner.addView(Ui.text(activity,
+                    ("linux".equalsIgnoreCase(hOs) || "windows".equalsIgnoreCase(hOs))
+                            ? "可在手机上直接为该桌面/服务器节点新建或切换活跃机器人、安装 QQ、调整全量配置。"
+                            : "正在管理该已配对手机上的机器人与核心库存，支持远程下载核心、补装插件与建机。",
+                    Theme.T_CAP, t.textSecondary), marginTop(Theme.S1));
+            if ("linux".equalsIgnoreCase(hOs) && snap != null && !snap.doctorJson.isEmpty()) {
+                TextView docBtn = Ui.button(activity, t, "查看 Linux 5 项开机自检（whale doctor）", false);
+                final String rawDoc = snap.doctorJson;
+                docBtn.setOnClickListener(v -> {
+                    try {
+                        org.json.JSONObject jo = new org.json.JSONObject(rawDoc);
+                        org.json.JSONArray arr = jo.optJSONArray("checks");
+                        StringBuilder sb = new StringBuilder("总评：").append(jo.optString("overall", "unknown").toUpperCase()).append("\n\n");
+                        if (arr != null) for (int i = 0; i < arr.length(); i++) {
+                            org.json.JSONObject it = arr.optJSONObject(i);
+                            if (it != null) sb.append(it.optString("name")).append("：").append(it.optString("status")).append("\n  ").append(it.optString("detail")).append("\n");
+                        }
+                        PromptSheet.showConfirm(activity, "Linux 宿主机 5 项自检", sb.toString().trim(), "关闭", null, "");
+                    } catch (Throwable ex) {
+                        host().toast("自检解析失败");
+                    }
+                });
+                rBanner.addView(docBtn, marginTop(Theme.S2));
+            }
+        }
 
         // 1. 机器人列表优先置顶（主角先行）
         List<BotRegistry.Bot> bots = BotRegistry.list();
@@ -161,7 +196,7 @@ final class BotListScreen extends Screen {
         left.addView(Ui.text(activity, Ui.coreMetaLine(c), Theme.T_CAP, t.textSecondary), marginTop(4));
 
         List<String> ps = CoreManagerScreen.platforms(c);
-        if (!ps.isEmpty() && CoreManagerScreen.managed(c)) {
+        if (!ps.isEmpty() && CoreManagerScreen.managed(c) && !RemoteBridge.isRemote()) {
             LinearLayout chips = Ui.row(activity);
             java.io.File active = null;
             try { active = com.whaleonebot.install.CoreInstaller.active(activity.getFilesDir(), c.id); }

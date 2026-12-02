@@ -7,6 +7,9 @@ android/out/
 android/out-ui/
 android/out-config/
 android/.build-*/
+desktop/dist-electron/
+*.exe
+*.AppImage
 android/app/assets/*.so
 android/app/assets/proot
 android/app/assets/busybox

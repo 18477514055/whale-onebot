@@ -61,6 +61,18 @@ public final class QqAuthState {
     /** 快照已过期（默认阈值 120 秒）：**不许**再据此判断"在线/正常"，只能显示"不知道/已过期"。 */
     public final boolean snapshotStale;
 
+    // —— 2026-12-02 新增：唤醒后哑火 / 持续 MSF=0 / 连出 1504 与账密实时回执字段（全部带安全默认值，兼容旧构造器） ——
+    public final long lastWakeAt;
+    public final long msfZeroHeldMs;
+    public final long outboundFailStreak;
+    public final String lastOutboundFailCode;
+    public final boolean postWakeSilentSuspected;
+    public final String pwdLoginRequestId;
+    public final String pwdLoginStatus;
+    public final String pwdLoginMessage;
+    public final String pwdLoginUin;
+    public final long pwdLoginAt;
+
     public QqAuthState(
             String phase, String uin, boolean canQuickLogin, boolean needsManualLogin,
             String offlineReason, String offlineMessage, String verifyUrl, long verifyAt,
@@ -140,6 +152,30 @@ public final class QqAuthState {
             String writerState, long heartbeatAgeMs, long snapshotAgeMs, boolean snapshotStale,
             String lastMsfError, long lastMsfErrorAt,
             long ssoTicketErrorCount, long ssoTicketStormSince, long lastInboundAt) {
+        this(phase, uin, canQuickLogin, needsManualLogin, offlineReason, offlineMessage,
+                verifyUrl, verifyAt, qrAt, msfStatus, lastHealthyAt,
+                clientVer, hostname, kernelRelease, error,
+                silenceVerdict, onlineMs, inboundMessages, outboundOk, outboundFail,
+                lastOutboundOkAt, writerState, heartbeatAgeMs, snapshotAgeMs, snapshotStale,
+                lastMsfError, lastMsfErrorAt, ssoTicketErrorCount, ssoTicketStormSince, lastInboundAt,
+                0L, 0L, 0L, "", false, "", "", "", "", 0L);
+    }
+
+    /** 全参数构造器（含假绿灯异常审计与账密登录实时回执）。 */
+    public QqAuthState(
+            String phase, String uin, boolean canQuickLogin, boolean needsManualLogin,
+            String offlineReason, String offlineMessage, String verifyUrl, long verifyAt,
+            long qrAt, String msfStatus, long lastHealthyAt,
+            String clientVer, String hostname, String kernelRelease, String error,
+            String silenceVerdict, long onlineMs, long inboundMessages,
+            long outboundOk, long outboundFail, long lastOutboundOkAt,
+            String writerState, long heartbeatAgeMs, long snapshotAgeMs, boolean snapshotStale,
+            String lastMsfError, long lastMsfErrorAt,
+            long ssoTicketErrorCount, long ssoTicketStormSince, long lastInboundAt,
+            long lastWakeAt, long msfZeroHeldMs, long outboundFailStreak,
+            String lastOutboundFailCode, boolean postWakeSilentSuspected,
+            String pwdLoginRequestId, String pwdLoginStatus, String pwdLoginMessage,
+            String pwdLoginUin, long pwdLoginAt) {
         this.phase = safe(phase);
         this.uin = safe(uin);
         this.canQuickLogin = canQuickLogin;
@@ -156,6 +192,16 @@ public final class QqAuthState {
         this.ssoTicketErrorCount = nonNeg(ssoTicketErrorCount);
         this.ssoTicketStormSince = nonNeg(ssoTicketStormSince);
         this.lastInboundAt = nonNeg(lastInboundAt);
+        this.lastWakeAt = nonNeg(lastWakeAt);
+        this.msfZeroHeldMs = nonNeg(msfZeroHeldMs);
+        this.outboundFailStreak = nonNeg(outboundFailStreak);
+        this.lastOutboundFailCode = safe(lastOutboundFailCode);
+        this.postWakeSilentSuspected = postWakeSilentSuspected;
+        this.pwdLoginRequestId = safe(pwdLoginRequestId);
+        this.pwdLoginStatus = safe(pwdLoginStatus);
+        this.pwdLoginMessage = safe(pwdLoginMessage);
+        this.pwdLoginUin = safe(pwdLoginUin);
+        this.pwdLoginAt = nonNeg(pwdLoginAt);
         this.clientVer = safe(clientVer);
         this.hostname = safe(hostname);
         this.kernelRelease = safe(kernelRelease);
@@ -221,7 +267,17 @@ public final class QqAuthState {
                     num(doc, "lastMsfErrorAt", 0L),
                     num(doc, "health.sso.ticketErrorCount", 0L),
                     num(doc, "health.sso.ticketStormSince", 0L),
-                    num(doc, "health.lastInboundAt", 0L)
+                    num(doc, "health.lastInboundAt", 0L),
+                    num(doc, "lastWakeAt", 0L),
+                    num(doc, "health.anomaly.msfZeroHeldMs", 0L),
+                    num(doc, "health.anomaly.outboundFailCount", 0L),
+                    str(doc, "health.anomaly.lastOutboundFailCode"),
+                    bool(doc, "health.anomaly.postWakeSilentSuspected", false),
+                    str(doc, "pwdLoginStatus.requestId"),
+                    str(doc, "pwdLoginStatus.status"),
+                    str(doc, "pwdLoginStatus.message"),
+                    str(doc, "pwdLoginStatus.uin"),
+                    num(doc, "pwdLoginStatus.at", 0L)
             );
         } catch (Throwable ignored) {
             return empty();
@@ -271,13 +327,38 @@ public final class QqAuthState {
         return ssoTicketErrorCount == 0L && ssoTicketStormSince == 0L && "-10003".equals(lastMsfError);
     }
 
-    /** 当前是否真正处于已登录在线态（不再轻信磁盘陈旧 identity.json，且 MSF 断开或票据失效时不报假在线）。 */
+    /** 是否命中保守纯观测异常（唤醒后哑火 / 持续 MSF=0 / 连续发送失败 1504）：绝不能报纯绿在线。 */
+    public boolean isAnomalyDegraded() {
+        if (snapshotStale) return false;
+        return postWakeSilentSuspected
+                || outboundFailStreak >= 2L
+                || msfZeroHeldMs >= 60_000L
+                || offlineReason.startsWith("post_wake_")
+                || offlineReason.startsWith("outbound_fail_")
+                || offlineReason.startsWith("msf_zero_");
+    }
+
+    /** 独立静默/哑火预警短文案（供手机与桌面控制台角标使用）；正常返回空串。 */
+    public String silenceAlertBadge() {
+        if (snapshotStale) return "";
+        if (postWakeSilentSuspected || offlineReason.startsWith("post_wake_")) return "⚠ 唤醒后零入站";
+        if (outboundFailStreak >= 2L || offlineReason.startsWith("outbound_fail_")) {
+            return "⚠ 发送连败" + (lastOutboundFailCode.isEmpty() ? "" : "(" + lastOutboundFailCode + ")");
+        }
+        if (msfZeroHeldMs >= 60_000L || offlineReason.startsWith("msf_zero_")) return "⚠ 长连挂起(MSF=0)";
+        if ("INBOUND_STALL_SUSPECT".equals(silenceVerdict)) return "⚠ 疑似入站停滞";
+        if ("SILENT_NO_REPLY".equals(silenceVerdict)) return "⚠ 静默无回复";
+        return "";
+    }
+
+    /** 当前是否真正处于已登录在线态（不再轻信磁盘陈旧 identity.json，且 MSF 断开、票据失效或唤醒后哑火/持续异常时不报假在线）。 */
     public boolean isOnline() {
         // ★ 快照过期 ⇒ 一律不算在线。进程死后 bot.json 会冻结在"最后一刻的在线态"，
         //   照着它说"已登录"就是拿尸体当活人（2026-11-30 11:49 现场：进程 00:32 就没了）。
         if (snapshotStale) return false;
         if (isMsfDisconnected()) return false;
         if (isSsoTicketInvalid()) return false;
+        if (isAnomalyDegraded()) return false;
         return !uin.isEmpty() && ("authenticated".equals(phase)
                 || "initializing-session".equals(phase)
                 || "starting-session".equals(phase)
@@ -308,7 +389,7 @@ public final class QqAuthState {
         if (!containerRunning) return LEVEL_OFFLINE_ACTION;
         if (isOnline()) return LEVEL_ONLINE;
         if (isFatalError() || isOfflineAlert()) return LEVEL_OFFLINE_ACTION;
-        if ("degraded".equals(phase) || isMsfDisconnected() || isSsoTicketInvalid()) return LEVEL_DEGRADED;
+        if ("degraded".equals(phase) || isMsfDisconnected() || isSsoTicketInvalid() || isAnomalyDegraded()) return LEVEL_DEGRADED;
         return LEVEL_CONNECTING;
     }
 
@@ -327,6 +408,11 @@ public final class QqAuthState {
         if ("waiting-manual-login".equals(phase)) return "已掉线 · 待重新上线";
         if (isMsfDisconnected()) return "长连接断开 · 重连中";
         if (isSsoTicketInvalid()) return "票据异常 · " + (lastMsfError.isEmpty() ? "-10003" : lastMsfError);
+        if (postWakeSilentSuspected || offlineReason.startsWith("post_wake_")) return "疑似哑火 · 唤醒后零入站";
+        if (outboundFailStreak >= 2L || offlineReason.startsWith("outbound_fail_")) {
+            return "发送连败 · " + (lastOutboundFailCode.isEmpty() ? "1504" : lastOutboundFailCode);
+        }
+        if (msfZeroHeldMs >= 60_000L || offlineReason.startsWith("msf_zero_")) return "长连挂起 · MSF=0";
         if ("degraded".equals(phase)) return "连接波动 · 重连中";
         return "启动中…";
     }

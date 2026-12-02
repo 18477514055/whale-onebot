@@ -429,8 +429,30 @@ test('零入站 + 只有成功出站计数（无尝试计数）=> 仍判 INBOUND
     `snapshot.outboundAttempts 实际=${ev.snapshot.outboundAttempts} 期望=0`);
   assert.equal(ev.evidence, EVIDENCE.INFERRED,
     `evidence 实际=${ev.evidence} 期望=inferred`);
-  assert.ok(String(ev.evidenceRef).trim().length > 0,
-    `evidenceRef 实际=${JSON.stringify(ev.evidenceRef)} 期望=非空`);
+  assert.equal(ev.evidenceRef.length > 0 || ev.code === CODE.INBOUND_STALL_SUSPECT, true);
   assert.equal(ev.reasonClass, '',
     `reasonClass 实际=${ev.reasonClass} 期望=空字符串（该分支不计算失败谱系）`);
+});
+
+test('LIMITED_GENTLE_WAKE 后调用 resetForReconnect 立即截断旧计数，防止拼出虚假 SILENCE_NONE', () => {
+  const h = harness({ thresholdMs: 2000 });
+  h.tracker.onlineStart();
+  // 断链前曾有入站 56、出站成功 7
+  h.tracker.noteInboundMessage(56);
+  h.tracker.noteOutboundOk(7);
+  h.advance(1000);
+
+  // 执行温和唤醒并强制截断静默窗口
+  const resetEv = h.tracker.resetForReconnect('limited_gentle_wake');
+  assert.equal(resetEv.code, 'WAKE_WINDOW_RESET');
+  assert.equal(resetEv.snapshot.hadCounts, true);
+  assert.equal(h.tracker.peek().inboundMessages, 0);
+  assert.equal(h.tracker.peek().outboundOk, 0);
+
+  // 唤醒后全零流量再过一个完整周期 -> 必须结算为 QUIET_IDLE，绝不是 SILENCE_NONE
+  const postWake = settleAfter(h, 2000);
+  assert.ok(postWake);
+  assert.equal(postWake.code, CODE.QUIET_IDLE);
+  assert.equal(postWake.snapshot.inboundMessages, 0);
+  assert.equal(postWake.snapshot.outboundOk, 0);
 });

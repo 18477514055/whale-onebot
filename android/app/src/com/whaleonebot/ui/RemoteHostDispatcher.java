@@ -173,6 +173,40 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 boolean ok = BotRegistry.applyIncomingRemoteSnapshot(p.optString("snapshot", ""));
                 return new JSONObject().put("ok", ok).toString();
             }
+            case "bots.create": {
+                String bName = p.optString("name", "新机器人").trim();
+                String bPersona = p.optString("persona", "");
+                JSONArray pArr = p.optJSONArray("platforms");
+                java.util.List<String> plats = new java.util.ArrayList<String>();
+                if (pArr != null) {
+                    for (int i = 0; i < pArr.length(); i++) {
+                        String pl = pArr.optString(i, "");
+                        if ("bili".equals(pl)) pl = BotRegistry.P_BILIBILI;
+                        if (!pl.isEmpty() && !plats.contains(pl)) plats.add(pl);
+                    }
+                }
+                if (plats.isEmpty()) plats.add(BotRegistry.P_QQ);
+                CoreInventory.Instance freeCore = null;
+                for (CoreInventory.Instance c : BotRegistry.cores()) {
+                    if (c.ownerId == null || c.ownerId.isEmpty()) { freeCore = c; break; }
+                }
+                if (freeCore == null) {
+                    return new JSONObject().put("ok", false).put("error", "被控手机暂无空闲核心，请先点击「一键下载推荐核心」").toString();
+                }
+                BotRegistry.Bot nb = BotRegistry.createOnCore(freeCore.id, bName, bPersona, plats);
+                if (nb == null) {
+                    return new JSONObject().put("ok", false).put("error", "创建失败（可能存在同名机器人或核心不支持所选平台）").toString();
+                }
+                return new JSONObject().put("ok", true).put("botId", nb.id).put("name", nb.name).toString();
+            }
+            case "bots.delete": {
+                String targetId = p.optString("botId", "");
+                BotRegistry.Bot target = BotRegistry.get(targetId);
+                boolean ok = target != null && BotRegistry.releaseOwner(target.coreInstanceId, target.id);
+                return new JSONObject().put("ok", ok).toString();
+            }
+            case "bots.setActive":
+                return new JSONObject().put("ok", true).put("activeBotId", p.optString("botId", "")).toString();
             case "bots.setBindingToken":
                 ContainerService.setBindingToken(ctx, p.optString("botId"), p.optString("bindingId"), p.optString("token"));
                 return "{\"ok\":true}";
@@ -421,6 +455,7 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         long prevQrMtime = req == null ? -1L : req.optLong("qrMtime", -1L);
 
         JSONObject o = new JSONObject();
+        o.put("hostOs", "android");
         o.put("containerRunning", ContainerService.isRunning());
         o.put("botRunning", ContainerService.botRunning(ctx));
         String botStateJson = ContainerService.readBotStateJson(files);
@@ -554,10 +589,12 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 .put("action", "password_login")
                 .put("uin", uin)
                 .put("password", password)
+                .put("force", p.optBoolean("force", true))
+                .put("requestId", p.optString("requestId", "pwd-" + System.currentTimeMillis()))
                 .put("at", System.currentTimeMillis());
         boolean sent = ContainerService.sendBotCommand(ctx, cmd);
         return new JSONObject().put("ok", sent)
-                .put("msg", sent ? "已通过加密通道提交账密登录（密码绝不打日志）" : "发送登录指令失败").toString();
+                .put("msg", sent ? "已通过加密通道提交账密登录，结果将在下方回执区实时更新（密码绝不打日志）" : "发送登录指令失败").toString();
     }
 
     private String handleSavedPasswordLogin() throws Exception {
@@ -571,6 +608,8 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 .put("action", "password_login")
                 .put("uin", cred.uin)
                 .put("password", cred.password)
+                .put("force", true)
+                .put("requestId", "pwd-" + System.currentTimeMillis())
                 .put("at", System.currentTimeMillis());
         boolean sent = ContainerService.sendBotCommand(ctx, cmd);
         return new JSONObject().put("ok", sent)
