@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const files=[];
 function walk(dir){for(const entry of fs.readdirSync(path.join(root,dir),{withFileTypes:true})){const file=path.join(dir,entry.name);if(entry.isDirectory())walk(file);else if(entry.isFile())files.push(file);else throw new Error('Unexpected source link');}}
-for(const dir of ['src','test','scripts','docs','experiments'])walk(dir);
+for(const dir of ['src','test','scripts','docs','runtime-core','linux/daemon','linux/p2p','linux/cli','desktop/deploy','experiments']){if(fs.existsSync(path.join(root,dir)))walk(dir);}
 // 仓库里必须存在的根文件。开发记录（AGENTS.md / admin-change-log.md / 审计与实测）
 // 按「仓库只放源码」的规矩只在本地 `_notes/`（已 gitignore），因此不在这张清单里；
 // 换来的是 LICENSE —— 对外发布的仓库没有它就不合规。

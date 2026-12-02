@@ -16,8 +16,8 @@
 - 本共享Windows/WSL工作区额外按锁文件SHA512补齐Linux可选包，避免裁掉Windows安装；记录见evidence/sharp-shared-install.json。普通单平台部署使用npm ci --ignore-scripts --include=optional即可，跨平台安装状态仍须分别实测。
 - Windows MSVC/SDK候选工具来自微软官方归档，获取与校验记录留在本机开发环境；不运行安装器、不分发这些工具，也不将STL开源许可扩展为全部工具包的分发授权。
 
-资料中的实验成功与本轮真实验证明确区分，详见docs。本工程源码以 MIT 发布（见根目录 `LICENSE`）；
-第三方组件的许可各以其上游文本为准，本文件只做标注，不代替上游许可。
+资料中的实验成功与本轮真实验证明确区分，详见 docs。本工程原创源码自全仓开源版起（协议端 `v1.0.0`、桌面/Linux/Windows 壳 `v1.3.0`、Android 壳 `v1.2.32` 起）采用 **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** 发布（见根目录 `LICENSE`）；既往已公开发布的 `v1.2.31` 及更早版本仍按发布当时的 MIT 许可证持续有效。
+第三方组件及上游衍生部分（包括下方来自 `sakurawwwxh/qq-agent-plus` / `K0nd1us/QQ-agent` 的 MIT 衍生代码）均各自完整保留其原许可证与版权声明，不因主仓改用 AGPL-3.0 而剥离或覆盖其原有许可。
 
 ## 运行端（业务程序）：改造自 qq-agent-plus
 

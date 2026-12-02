@@ -3,8 +3,8 @@
   "version": "1.0.1",
   "private": true,
   "type": "module",
-  "license": "MIT",
-  "description": "Independent OneBot 11 server and isolated QQ bridge engineering project",
+  "license": "AGPL-3.0-only",
+  "description": "Cross-platform self-hosted chat bot runtime and standalone OneBot 11 protocol server (whale-onebot)",
   "engines": {
     "node": ">=24.0.0"
   },

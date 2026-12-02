@@ -1,0 +1,66 @@
+{
+  "name": "whale-onebot-desktop",
+  "version": "1.3.0",
+  "description": "Whale OneBot 跨端桌面控制台（支持 Windows / Linux / WSL2 免配对本机直控与多端 P2P 并控）",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "start": "electron .",
+    "pack:win": "electron-builder --win portable --x64",
+    "pack:win-dir": "electron-builder --win dir --x64",
+    "pack:linux": "electron-builder --linux AppImage --x64"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.whaleonebot.desktop",
+    "productName": "Whale OneBot",
+    "directories": {
+      "output": "dist-electron"
+    },
+    "files": [
+      "main.mjs",
+      "preload.cjs",
+      "deploy/**/*",
+      "icons/**/*"
+    ],
+    "extraResources": [
+      { "from": "../linux/daemon", "to": "app-runtime/linux/daemon" },
+      { "from": "../linux/p2p", "to": "app-runtime/linux/p2p" },
+      { "from": "../linux/cli", "to": "app-runtime/linux/cli" },
+      { "from": "../linux/web-ui/dist", "to": "app-runtime/linux/web-ui/dist" },
+      { "from": "../runtime-core", "to": "app-runtime/runtime-core" },
+      { "from": "../src", "to": "app-runtime/src", "filter": ["**/*", "!**/*.node", "!**/*.so", "!**/*.dll", "!**/*.exe"] },
+      { "from": "../android", "to": "app-runtime/android", "filter": ["container-*.mjs", "bili-protocol-host.mjs", "binding-host.mjs", "health/**/*", "app/assets/core-release-pin.json"] },
+      { "from": "../windows/native/x64", "to": "app-runtime/windows/native/x64", "filter": ["loader.node", "onebot-node-host.dll"] },
+      { "from": "../.tmp/desktop-win-runtime", "to": "app-runtime/runtime", "filter": ["node.exe"] },
+      { "from": "../package.json", "to": "app-runtime/package.json" },
+      { "from": "../node_modules/ws", "to": "app-runtime/node_modules/ws" },
+      { "from": "../node_modules/sharp", "to": "app-runtime/node_modules/sharp" },
+      { "from": "../node_modules/detect-libc", "to": "app-runtime/node_modules/detect-libc" },
+      { "from": "../node_modules/semver", "to": "app-runtime/node_modules/semver" },
+      { "from": "../node_modules/@img/colour", "to": "app-runtime/node_modules/@img/colour" },
+      { "from": "../node_modules/@img/sharp-win32-x64", "to": "app-runtime/node_modules/@img/sharp-win32-x64" },
+      { "from": "../input/agent-app", "to": "app-runtime/input/agent-app", "filter": ["**/*", "!data/**", "!sessions/**", "!logs/**", "!node_modules/**", "!**/*.db", "!**/*.sqlite"] },
+      { "from": "../.tools/agent-app-prod-modules/node_modules", "to": "app-runtime/input/agent-app/node_modules" }
+    ],
+    "win": {
+      "icon": "icons/whale-onebot-app.ico",
+      "target": [
+        { "target": "portable", "arch": ["x64"] }
+      ]
+    },
+    "portable": {
+      "artifactName": "Whale-OneBot-${version}-win-x64-portable.exe"
+    },
+    "linux": {
+      "icon": "icons/app-icon.png",
+      "category": "Utility",
+      "target": ["AppImage"]
+    }
+  }
+}

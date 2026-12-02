@@ -36,14 +36,25 @@ public final class ComponentIndexTest {
             + "\"url\":\"https://github.com/o/r/releases/download/v1.1.8/env-1.1.8.tar.gz\"}}]}";
 
     public static void main(String[] args) throws Exception {
+        // ★ D297：默认按手机端解析 —— 服务端虽已切视图，这里再挡一道，
+        //   即便读到全量索引，手机端也不显示 desktopProtocol。
         ComponentIndex v2 = ComponentIndex.of(V2);
         check(v2.schemaVersion() == 2, "v2 schemaVersion");
         check(v2.group(ComponentIndex.GROUP_ENVIRONMENT).size() == 1, "v2 environment 1 条");
         check(v2.group(ComponentIndex.GROUP_CORE).size() == 1, "v2 core 1 条");
         check(v2.group(ComponentIndex.GROUP_PLUGIN).size() == 1, "v2 plugin 1 条（sha256 非法那条被丢掉）");
         check(v2.group(ComponentIndex.GROUP_BACKEND).size() == 1, "v2 backend 1 条（bilibili 空数组不产出条目）");
-        check(v2.group(ComponentIndex.GROUP_DESKTOP).size() == 1, "v2 desktop 1 条");
-        check(v2.all().size() == 5, "v2 合计 5 条");
+        check(v2.group(ComponentIndex.GROUP_DESKTOP).size() == 0, "v2 手机端不显示 desktopProtocol");
+        check(v2.all().size() == 4, "v2 手机端合计 4 条");
+
+        // ★ D297：电脑端视图 —— 无 environment，有 desktopProtocol，共享部件仍在
+        ComponentIndex v2d = ComponentIndex.of(V2, ComponentIndex.PLATFORM_DESKTOP);
+        check(v2d.group(ComponentIndex.GROUP_ENVIRONMENT).size() == 0, "v2 电脑端不显示 environment");
+        check(v2d.group(ComponentIndex.GROUP_CORE).size() == 1, "v2 电脑端有共享 core");
+        check(v2d.group(ComponentIndex.GROUP_PLUGIN).size() == 1, "v2 电脑端有共享 plugin");
+        check(v2d.group(ComponentIndex.GROUP_BACKEND).size() == 1, "v2 电脑端有共享 backend");
+        check(v2d.group(ComponentIndex.GROUP_DESKTOP).size() == 1, "v2 电脑端显示 desktopProtocol 1 条");
+        check(v2d.all().size() == 4, "v2 电脑端合计 4 条");
 
         ComponentIndex.Entry core = v2.pick(ComponentIndex.GROUP_CORE, "", null);
         check(core != null && "1.1.8".equals(core.version), "pick core 最新");

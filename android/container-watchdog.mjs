@@ -2,8 +2,10 @@
 // 1. 协议端原生通道零误杀看门狗（绝不盲目杀进程把在线会话踢进扫码态：先核验快登可用性）
 // 2. agent 控制台独立看门狗（只精准重启假死的 agentProc，保住 QQ 登录态与 OneBot 进程）
 // 3. 登录失败分类、安全 verifyUrl 提取、稳定 machineId 派生、脱敏占位符免疫与禁登主号防线
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 /** 不允许看门狗自动重启的交互/离线阶段（防 140022015 / 1006501 循环重启与刷码）。 */
@@ -513,12 +515,23 @@ export function sanitizeQrUrl(raw) {
 
 /** 从设备伪造目录读取稳定 32 位十六进制 machineId，保证跨重启一致。 */
 export function readStableMachineId(deviceDir = '/opt/whale/device') {
-  for (const p of [path.join(deviceDir, 'machine-id'), '/etc/machine-id']) {
+  const customFile = path.join(deviceDir, 'machine-id');
+  for (const p of [customFile, '/etc/machine-id']) {
     try {
       const s = fs.readFileSync(p, 'utf8').trim().toLowerCase();
       if (/^[0-9a-f]{16,64}$/.test(s)) return s.slice(0, 32);
     } catch { /* try next */ }
   }
+  // Windows 或无 /etc/machine-id 容器：在 deviceDir 持久化一份稳定 32 位 hex machine-id
+  try {
+    fs.mkdirSync(deviceDir, { recursive: true });
+    const generated = crypto.createHash('sha256')
+      .update(`${os.hostname()}:${os.platform()}:${os.arch()}:${deviceDir}`)
+      .digest('hex')
+      .slice(0, 32);
+    fs.writeFileSync(customFile, generated + '\n', 'utf8');
+    return generated;
+  } catch { /* fallback */ }
   return '';
 }
 

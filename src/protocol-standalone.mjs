@@ -1,0 +1,546 @@
+#!/usr/bin/env node
+/**
+ * [layer: protocol] Whale OneBot 独立协议端入口（v1.0.0 · 与 NapCat / SnowLuma 同类独立产物）。
+ *
+ * 特点：
+ * - 零内置 Agent 核心依赖，开放标准 OneBot 11 HTTP + 正向 WS + 反向 WS，供 NoneBot2 / Koishi / 自研框架直连；
+ * - 支持直接 `node src/protocol-standalone.mjs` 或编译为 Node 24 SEA 单可执行文件下载即跑；
+ * - SEA 模式下自动将内嵌的自研原生 shim 释放到数据目录缓存（绝不包含任何腾讯二进制）；
+ * - QQ 运行时支持复用本机已装 QQ、本地 `.deb`/`.exe` 免安装解包或一键从官方源拉取。
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { OneBotCore } from './core.mjs';
+import { createOneBotService } from './service.mjs';
+import { createOriginalChatBridge } from './host/original-chat-bridge.mjs';
+import { createTransport } from './transport/index.mjs';
+import { prepareReverseWebSocket } from './transport/outbound.mjs';
+import { formatAgentPlusActions } from './transport/server.mjs';
+import { renderQrTerminal } from '../runtime-core/qr-terminal.mjs';
+import {
+  findInstalledQqAppDir,
+  installOfficialQq,
+  unpackDebRootless,
+  unpackWindowsExeRootless
+} from '../linux/daemon/qq-client.mjs';
+
+export const PROTOCOL_VERSION = '1.0.0';
+
+function getSeaModule() {
+  try {
+    // 兼容 CJS SEA 与 ESM 两种运行方式
+    const req = typeof require === 'function' ? require : createRequire(import.meta.url);
+    const sea = req('node:sea');
+    if (sea && typeof sea.isSea === 'function' && sea.isSea()) return sea;
+  } catch {}
+  return null;
+}
+
+function defaultDataDir(env = process.env) {
+  if (env.WHALE_PROTOCOL_HOME && env.WHALE_PROTOCOL_HOME.trim()) {
+    return path.resolve(env.WHALE_PROTOCOL_HOME.trim());
+  }
+  if (process.platform === 'win32') {
+    const base = env.LOCALAPPDATA ? path.resolve(env.LOCALAPPDATA) : path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(base, 'whale-onebot-protocol');
+  }
+  const base = env.XDG_DATA_HOME ? path.resolve(env.XDG_DATA_HOME) : path.join(os.homedir(), '.local', 'share');
+  return path.join(base, 'whale-onebot-protocol');
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    command: 'serve',
+    help: false,
+    version: false,
+    offline: false,
+    qr: false,
+    qrOnceExit: false,
+    host: process.env.WHALE_ONEBOT_HOST || '127.0.0.1',
+    port: Number(process.env.WHALE_ONEBOT_PORT || 3000),
+    wsPort: process.env.WHALE_ONEBOT_WS_PORT ? Number(process.env.WHALE_ONEBOT_WS_PORT) : null,
+    wsPath: process.env.WHALE_ONEBOT_WS_PATH || '/',
+    token: process.env.WHALE_ONEBOT_TOKEN || '',
+    reverseWs: [],
+    dataDir: defaultDataDir(),
+    qqAppDir: process.env.WHALE_QQ_APP_DIR || '',
+    debPath: '',
+    exePath: '',
+    agentPlusCompat: process.env.WHALE_ONEBOT_AGENT_PLUS_COMPAT === '1',
+    selfId: Number(process.env.WHALE_ONEBOT_SELF_ID || 100000001)
+  };
+  if (process.env.WHALE_ONEBOT_REVERSE_WS_URL) {
+    opts.reverseWs.push(process.env.WHALE_ONEBOT_REVERSE_WS_URL);
+  }
+  const rest = [...argv];
+  if (rest[0] && ['serve', 'qq-install', 'version', 'help'].includes(rest[0])) {
+    opts.command = rest.shift();
+  }
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    const next = () => (i + 1 < rest.length ? rest[++i] : '');
+    if (a === '-h' || a === '--help') opts.help = true;
+    else if (a === '-v' || a === '--version') opts.version = true;
+    else if (a === '--offline') opts.offline = true;
+    else if (a === '--qr') opts.qr = true;
+    else if (a === '--qr-once-exit') { opts.qr = true; opts.qrOnceExit = true; }
+    else if (a === '--agent-plus-compat') opts.agentPlusCompat = true;
+    else if (a === '--host') opts.host = next() || '127.0.0.1';
+    else if (a === '--port') opts.port = Number(next());
+    else if (a === '--ws-port') opts.wsPort = Number(next());
+    else if (a === '--ws-path') opts.wsPath = next() || '/';
+    else if (a === '--token') opts.token = next();
+    else if (a === '--reverse-ws') { const u = next(); if (u) opts.reverseWs.push(u); }
+    else if (a === '--data-dir') opts.dataDir = path.resolve(next());
+    else if (a === '--qq-dir') opts.qqAppDir = path.resolve(next());
+    else if (a === '--deb') opts.debPath = path.resolve(next());
+    else if (a === '--exe') opts.exePath = path.resolve(next());
+    else if (a === '--self-id') opts.selfId = Number(next());
+  }
+  return opts;
+}
+
+function ensureToken(dataDir, explicitToken) {
+  if (explicitToken && explicitToken.length >= 16) return explicitToken;
+  const tokenFile = path.join(dataDir, 'onebot.token');
+  if (fs.existsSync(tokenFile)) {
+    const saved = fs.readFileSync(tokenFile, 'utf8').trim();
+    if (saved.length >= 16) return saved;
+  }
+  fs.mkdirSync(dataDir, { recursive: true });
+  const fresh = crypto.randomBytes(24).toString('hex');
+  fs.writeFileSync(tokenFile, fresh + '\n', { mode: 0o600 });
+  return fresh;
+}
+
+function readOrCreateMachineId(dataDir) {
+  const file = path.join(dataDir, 'device', 'machine-id');
+  try {
+    const s = fs.readFileSync(file, 'utf8').trim().toLowerCase();
+    if (/^[0-9a-f]{16,64}$/.test(s)) return s.slice(0, 32);
+  } catch {}
+  if (process.platform === 'linux') {
+    try {
+      const s = fs.readFileSync('/etc/machine-id', 'utf8').trim().toLowerCase();
+      if (/^[0-9a-f]{16,64}$/.test(s)) return s.slice(0, 32);
+    } catch {}
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const mid = crypto.createHash('sha256')
+    .update(`${os.hostname()}:${process.platform}:${process.arch}:${dataDir}`)
+    .digest('hex')
+    .slice(0, 32);
+  fs.writeFileSync(file, mid + '\n', 'utf8');
+  return mid;
+}
+
+/**
+ * 若当前运行在 Node 24 SEA 单可执行文件中，将内嵌的自研原生扩展与运行时共享库
+ * 释放到 `<dataDir>/native-cache/<ver>/<platform>-<arch>/`（幂等、绝不含腾讯二进制）。
+ */
+function materializeNativeAssets(dataDir) {
+  const sea = getSeaModule();
+  if (!sea) {
+    // 源码运行模式：直接定位仓内 native 目录
+    const here = path.resolve(typeof __dirname !== 'undefined' ? __dirname : path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+    const nativeDir = process.platform === 'win32'
+      ? path.join(here, 'windows', 'native', 'x64')
+      : path.join(here, 'linux', 'native', process.arch === 'arm64' ? 'arm64' : 'x64');
+    const runtimeLibDir = process.env.WHALE_RUNTIME_LIB_DIR || path.join(here, 'runtime', 'lib');
+    return { isSea: false, nativeDir, runtimeLibDir: fs.existsSync(runtimeLibDir) ? runtimeLibDir : '' };
+  }
+
+  const cacheBase = path.join(dataDir, 'native-cache', PROTOCOL_VERSION, `${process.platform}-${process.arch}`);
+  const nativeDir = path.join(cacheBase, 'native');
+  const runtimeLibDir = path.join(cacheBase, 'lib');
+  fs.mkdirSync(nativeDir, { recursive: true });
+  fs.mkdirSync(runtimeLibDir, { recursive: true });
+
+  const keys = typeof sea.getAssetKeys === 'function' ? sea.getAssetKeys() : [];
+  for (const key of keys) {
+    let target = '';
+    if (key.startsWith('native/')) {
+      target = path.join(nativeDir, key.slice('native/'.length));
+    } else if (key.startsWith('lib/')) {
+      target = path.join(runtimeLibDir, key.slice('lib/'.length));
+    } else {
+      continue;
+    }
+    const raw = Buffer.from(sea.getRawAsset(key));
+    if (!fs.existsSync(target) || fs.statSync(target).size !== raw.length) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, raw);
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(target, 0o755); } catch {}
+      }
+    }
+  }
+  return {
+    isSea: true,
+    nativeDir,
+    runtimeLibDir: fs.readdirSync(runtimeLibDir).length ? runtimeLibDir : ''
+  };
+}
+
+function ensureLinuxRuntimeReexec(nativeDir, runtimeLibDir) {
+  if (process.platform !== 'linux' || process.env.WHALE_PROTOCOL_REEXEC === '1') return;
+  const preload = [];
+  const devSo = path.join(nativeDir, 'libwhale-device.so');
+  if (fs.existsSync(devSo)) preload.push(devSo);
+  const gnutlsCands = [
+    '/usr/lib/x86_64-linux-gnu/libgnutls.so.30',
+    '/usr/lib/aarch64-linux-gnu/libgnutls.so.30',
+    runtimeLibDir ? path.join(runtimeLibDir, 'libgnutls.so.30') : ''
+  ].filter(Boolean);
+  for (const g of gnutlsCands) {
+    if (fs.existsSync(g)) { preload.push(g); break; }
+  }
+  const needLib = Boolean(runtimeLibDir && !(process.env.LD_LIBRARY_PATH || '').includes(runtimeLibDir));
+  const needPreload = preload.some((p) => !(process.env.LD_PRELOAD || '').includes(p));
+  if (!needLib && !needPreload) return;
+
+  const env = {
+    ...process.env,
+    WHALE_PROTOCOL_REEXEC: '1',
+    WHALE_FAKE_HOSTNAME: process.env.WHALE_FAKE_HOSTNAME || `deb-${process.arch === 'arm64' ? 'arm64' : 'x64'}-${crypto.createHash('sha256').update(os.hostname()).digest('hex').slice(0, 8)}`
+  };
+  if (runtimeLibDir) {
+    env.WHALE_RUNTIME_LIB_DIR = runtimeLibDir;
+    env.LD_LIBRARY_PATH = [runtimeLibDir, env.LD_LIBRARY_PATH].filter(Boolean).join(':');
+  }
+  if (preload.length) {
+    env.LD_PRELOAD = [...preload, env.LD_PRELOAD].filter(Boolean).join(':');
+  }
+  const res = spawnSync(process.execPath, process.argv.slice(1), { stdio: 'inherit', env });
+  process.exit(res.status ?? 0);
+}
+
+function printHelp() {
+  console.log(`Whale OneBot 独立协议端 v${PROTOCOL_VERSION}（OneBot 11 标准入口）
+
+用法：
+  whale-onebot-protocol [serve] [选项]
+  whale-onebot-protocol qq-install [--deb <path> | --exe <path>]
+  whale-onebot-protocol --version
+
+选项：
+  --port <port>            HTTP API 监听端口（默认 3000）
+  --ws-port <port>         正向 WebSocket 端口（默认与 HTTP 同端口）
+  --ws-path <path>         正向 WebSocket 路径（默认 /）
+  --token <token>          访问令牌（>=16 字符；留空自动生成并保存到数据目录）
+  --reverse-ws <ws://...>  反向 WebSocket 地址（支持 NoneBot2 / Koishi，可重复传参）
+  --data-dir <dir>         数据与状态目录
+  --qq-dir <dir>           手动指定已解包 QQ 的 resources/app 目录
+  --offline                离线契约模式（不加载 QQ，直接启动标准 OneBot 11 HTTP/WS 服务）
+  --qr                     加载 QQ 运行时并按需在终端渲染登录二维码
+  --qr-once-exit           拉取到 1 张有效登录二维码后退出（自动化验收）
+  --agent-plus-compat      启用 Agent-Plus 扩展兼容格式
+  -v, --version            显示版本号与运行形态`);
+}
+
+async function runOfflineServer(opts, token) {
+  const core = new OneBotCore();
+  const reverse = [];
+  const reverseDispatch = opts.agentPlusCompat ? formatAgentPlusActions(core.dispatch) : core.dispatch;
+  const startReverse = opts.reverseWs.map((url) =>
+    prepareReverseWebSocket({
+      url,
+      token,
+      role: 'Universal',
+      dispatch: reverseDispatch,
+      events: core,
+      status: core.status,
+      selfId: opts.selfId,
+      closeWsOnUnknownOutcome: opts.agentPlusCompat
+    })
+  );
+  const server = await createTransport({
+    dispatch: core.dispatch,
+    events: core,
+    status: core.status,
+    selfId: opts.selfId,
+    token,
+    port: opts.port,
+    wsPath: opts.wsPath,
+    wsPort: opts.wsPort ?? undefined,
+    agentPlusCompatibility: opts.agentPlusCompat
+  });
+  for (const start of startReverse) reverse.push(start());
+
+  console.log(`[whale-protocol v${PROTOCOL_VERSION}] OneBot 11 离线契约服务已就绪`);
+  console.log(`  HTTP : http://127.0.0.1:${server.address.port}`);
+  console.log(`  WS   : ws://127.0.0.1:${server.wsAddress.port}${opts.wsPath}`);
+  if (opts.reverseWs.length) console.log(`  R-WS : ${opts.reverseWs.join(', ')}`);
+  console.log(`  TOKEN: ${token.slice(0, 6)}...(${token.length} chars, saved in ${path.join(opts.dataDir, 'onebot.token')})`);
+
+  let stopping = false;
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    core.close();
+    await Promise.all([server.close(), ...reverse.map((c) => c.close())]);
+    process.exit(0);
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+}
+
+async function runLiveQqProtocol(opts, token, nativeInfo) {
+  ensureLinuxRuntimeReexec(nativeInfo.nativeDir, nativeInfo.runtimeLibDir);
+
+  if (opts.qqAppDir) process.env.WHALE_QQ_APP_DIR = opts.qqAppDir;
+  if (nativeInfo.runtimeLibDir) process.env.WHALE_RUNTIME_LIB_DIR = nativeInfo.runtimeLibDir;
+
+  const qqInfo = findInstalledQqAppDir(opts.dataDir);
+  if (!qqInfo.installed) {
+    throw new Error(`未找到 QQ 运行时（wrapper.node）。请先执行：whale-onebot-protocol qq-install，或用 --qq-dir 指定目录`);
+  }
+
+  const isWin = process.platform === 'win32';
+  const stateDir = path.join(opts.dataDir, 'qq-state');
+  const globalDir = path.join(stateDir, 'global');
+  const runtimeDir = path.join(stateDir, 'runtime');
+  for (const d of [stateDir, globalDir, runtimeDir, path.join(runtimeDir, 'downloads'), path.join(runtimeDir, 'outcomes')]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+
+  const loaderPath = path.join(nativeInfo.nativeDir, 'loader.node');
+  if (!fs.existsSync(loaderPath)) {
+    throw new Error(`原生加载器缺失：${loaderPath}`);
+  }
+
+  process.env.WHALE_QQ_APP_DIR = qqInfo.appDir;
+  process.env.WHALE_WRAPPER_PATH = qqInfo.wrapperPath;
+  process.env.WHALE_NATIVE_SHIM_DIR = path.join(opts.dataDir, 'native-shim');
+
+  const loader = { exports: {} };
+  if (isWin) process.dlopen(loader, loaderPath);
+  else process.dlopen(loader, loaderPath, os.constants.dlopen.RTLD_NOW | os.constants.dlopen.RTLD_LOCAL);
+
+  const mod = { exports: {} };
+  if (isWin) process.dlopen(mod, qqInfo.wrapperPath);
+  else process.dlopen(mod, qqInfo.wrapperPath, os.constants.dlopen.RTLD_LAZY | os.constants.dlopen.RTLD_LOCAL);
+  const w = mod.exports;
+
+  const clientVer = qqInfo.version || (isWin ? '9.9.37-54395' : '3.2.35-54395');
+  const [appVer, buildVer = '54395'] = clientVer.split('-');
+  const qua = `${isWin ? 'V1_WIN_NQ_' : 'V1_LNX_NQ_'}${appVer}_${buildVer}_GW_B`;
+  const appid = process.env.WHALE_QQ_APPID || (isWin ? '537291048' : '537403759');
+  const platType = isWin ? 3 : 5;
+  const platVer = `${isWin ? 'Windows ' : 'Linux '}${os.release()}`;
+  const hostName = process.env.WHALE_FAKE_HOSTNAME || `${isWin ? 'win' : 'deb'}-${process.arch}-${crypto.createHash('sha256').update(os.hostname()).digest('hex').slice(0, 8)}`;
+  const machineId = readOrCreateMachineId(opts.dataDir);
+
+  w.NodeIO3MiscService.get().addO3MiscListener({ getOnAmgomDataPiece() {} });
+  const engine = w.NodeIQQNTWrapperEngine.get();
+  const cbs = {};
+  for (const n of ['onLog', 'onGetSrvCalTime', 'onShowErrUITips', 'onInstallFinished', 'onUpdateGeneralFlag', 'onGetOfflineMsg', 'fixPicImgType', 'getAppSetting']) {
+    cbs[n] = () => {};
+  }
+  engine.initWithDeskTopConfig({
+    base_path_prefix: '',
+    platform_type: platType,
+    app_type: 4,
+    app_version: clientVer,
+    os_version: os.version(),
+    use_xlog: true,
+    qua,
+    global_path_config: { desktopGlobalPath: globalDir },
+    thumb_config: { maxSide: 324, minSide: 48, longLimit: 6, density: 2 }
+  }, cbs);
+
+  const startup = w.NodeIQQNTStartupSessionWrapper.create();
+  const session = w.NodeIQQNTWrapperSession.getNTWrapperSession('nt_1');
+  const login = w.NodeIKernelLoginService.get();
+  login.initConfig({
+    machineId,
+    appid,
+    platVer,
+    commonPath: globalDir,
+    clientVer,
+    hostName
+  });
+
+  console.log(`[whale-protocol v${PROTOCOL_VERSION}] QQ 原生引擎已就绪 (ver=${clientVer}, exports=${Object.getOwnPropertyNames(w).length}, sea=${nativeInfo.isSea})`);
+
+  let onebotService = null;
+  let bridge = null;
+  let startedSession = false;
+
+  const startOneBotAfterLogin = async (uin, uid) => {
+    if (startedSession) return;
+    startedSession = true;
+    const guid = login.getMachineGuid();
+    const nativeConfig = {
+      selfUin: String(uin),
+      selfUid: String(uid),
+      desktopPathConfig: { account_path: globalDir },
+      clientVer,
+      a2: '',
+      d2: '',
+      d2Key: '',
+      machineId,
+      platform: platType,
+      platVer,
+      appid,
+      defaultFileDownloadPath: path.join(runtimeDir, 'downloads'),
+      deviceInfo: {
+        guid,
+        buildVer: clientVer,
+        localId: 2052,
+        devName: hostName,
+        devType: isWin ? 'Windows' : 'Linux',
+        vendorName: '',
+        osVer: os.version() || os.type(),
+        vendorOsName: isWin ? 'Windows' : 'Linux',
+        setMute: false,
+        vendorType: 0
+      },
+      deviceConfig: '{"appearance":{"isSplitViewMode":true},"msg":{}}',
+      rdeliveryConfig: {
+        appKey: '', systemId: 0, appId: '', logicEnvironment: '', platform: platType,
+        language: '', sdkVersion: '', userId: '', appVersion: '', osVersion: '',
+        bundleId: '', serverUrl: '', fixedAfterHitKeys: ['']
+      }
+    };
+    const depends = { onRegisterProxyOnlineResp() {}, onSendNetRequest() {} };
+    const dispatcher = { onDispatchCall() {}, onDispatchCallWithJson() {} };
+    let readyFired = false;
+    const onReady = async () => {
+      if (readyFired) return;
+      const msgSvc = session.getMsgService?.();
+      if (!msgSvc) { setTimeout(onReady, 200); return; }
+      readyFired = true;
+      const sessionId = session.getSessionId();
+      bridge = createOriginalChatBridge({
+        session,
+        identity: { user_id: String(uin), uid: String(uid), sessionId },
+        isCurrent: () => session.getSessionId() === sessionId
+      });
+      await bridge.attach();
+      onebotService = await createOneBotService({
+        bridge,
+        projectRoot: stateDir,
+        token,
+        port: opts.port,
+        wsPort: opts.wsPort ?? undefined,
+        wsPath: opts.wsPath,
+        authorizationPolicy: 'native-session',
+        conversationPolicy: 'original',
+        minimumWriteIntervalMs: 0,
+        agentPlusCompatibility: opts.agentPlusCompat,
+        reverseWebSocket: opts.reverseWs.length
+          ? opts.reverseWs.map((url) => ({ url, token, role: 'Universal' }))
+          : undefined
+      });
+      console.log(`[whale-protocol v${PROTOCOL_VERSION}] OneBot 11 在线服务已就绪 (uin=${uin})`);
+      console.log(`  HTTP : http://127.0.0.1:${onebotService.address.port}`);
+      console.log(`  WS   : ws://127.0.0.1:${onebotService.wsAddress.port}${opts.wsPath}`);
+    };
+    session.init(nativeConfig, depends, dispatcher, {
+      onOpentelemetryInit(info) { if (info?.is_init) setImmediate(onReady); },
+      onSessionInitComplete(res) { if (res === 0 || res === '0') setImmediate(onReady); }
+    });
+    startup.start();
+    setImmediate(onReady);
+  };
+
+  login.addKernelLoginListener({
+    onLoginConnected() {
+      if (opts.qr) {
+        console.log('[whale-protocol] 已连接腾讯登录服务，按需请求 1 张二维码...');
+        login.getQRCodePicture();
+      } else {
+        console.log('[whale-protocol] 已连接腾讯登录服务；如需扫码登录请加 --qr 启动');
+      }
+    },
+    onQRCodeGetPicture(val) {
+      const qrUrl = String(val?.qrcodeUrl || '');
+      const pngB64 = String(val?.pngBase64QrcodeData || '');
+      if (qrUrl) fs.writeFileSync(path.join(stateDir, 'qr.url'), qrUrl + '\n', 'utf8');
+      if (pngB64) {
+        const raw = pngB64.replace(/^data:image\/png;base64,/, '');
+        fs.writeFileSync(path.join(stateDir, 'qr.png'), Buffer.from(raw, 'base64'));
+      }
+      if (qrUrl) {
+        console.log(renderQrTerminal(qrUrl, { title: `Whale OneBot 独立协议端 v${PROTOCOL_VERSION} 登录二维码` }));
+      }
+      if (opts.qrOnceExit) {
+        setTimeout(() => process.exit(0), 150);
+      }
+    },
+    onQRCodeLoginSucceed(val) {
+      const uin = String(val?.uin || '');
+      const uid = String(val?.uid || '');
+      console.log(`[whale-protocol] 扫码登录成功 uin=${uin}`);
+      void startOneBotAfterLogin(uin, uid);
+    },
+    onQRCodeSessionFailed(t, c) {
+      console.error(`[whale-protocol] 二维码会话失败 type=${t} code=${c}`);
+      if (opts.qrOnceExit) process.exit(2);
+    }
+  });
+  login.connect();
+
+  const stop = async () => {
+    try { await onebotService?.close?.(); } catch {}
+    process.exit(0);
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+}
+
+export async function main(argv = process.argv.slice(2)) {
+  const opts = parseCliArgs(argv);
+  const sea = getSeaModule();
+  if (opts.version || opts.command === 'version') {
+    console.log(`whale-onebot-protocol v${PROTOCOL_VERSION} (OneBot 11, ${process.platform}/${process.arch}, node=${process.version}, sea=${Boolean(sea)})`);
+    return;
+  }
+  if (opts.help || opts.command === 'help') {
+    printHelp();
+    return;
+  }
+
+  fs.mkdirSync(opts.dataDir, { recursive: true });
+  const nativeInfo = materializeNativeAssets(opts.dataDir);
+
+  if (opts.command === 'qq-install') {
+    if (opts.exePath) {
+      const info = await unpackWindowsExeRootless(opts.exePath, path.join(opts.dataDir, 'qq-client'));
+      console.log(JSON.stringify({ ok: true, qq: info }, null, 2));
+      return;
+    }
+    if (opts.debPath) {
+      const info = await unpackDebRootless(opts.debPath, path.join(opts.dataDir, 'qq-client'));
+      console.log(JSON.stringify({ ok: true, qq: info }, null, 2));
+      return;
+    }
+    const info = await installOfficialQq(opts.dataDir);
+    console.log(JSON.stringify({ ok: true, qq: info }, null, 2));
+    return;
+  }
+
+  const token = ensureToken(opts.dataDir, opts.token);
+  if (opts.offline) {
+    await runOfflineServer(opts, token);
+  } else {
+    await runLiveQqProtocol(opts, token, nativeInfo);
+  }
+}
+
+const isEntry = typeof require === 'function'
+  ? (require.main === module || Boolean(getSeaModule()))
+  : (Boolean(process.argv[1]) && path.resolve(process.argv[1]).toLowerCase() === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')).toLowerCase());
+
+if (isEntry) {
+  main().catch((err) => {
+    console.error('[whale-protocol] ERROR:', err?.message || err);
+    process.exit(1);
+  });
+}

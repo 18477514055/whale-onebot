@@ -1,0 +1,599 @@
+/**
+ * [layer: shell-linux] Linux 宿主机多机器人注册表与跨端进程监管器。
+ *
+ * 职责：
+ * - 维护 <WHALE_HOME>/bots.json（结构对齐 Android BotRegistry：多 Bot、多核心槽位、三档保活模式、平台开关）；
+ * - 启动/停止共享运行核：
+ *   1) agent-app（内置机器人核心，262 条 Headless JSON/SSE API，默认按 Bot 独立端口运行）；
+ *   2) QQ 协议端（复跑 android/container-bot.mjs + WHALE_* 环境变量 + LD_PRELOAD=libwhale-device.so，严禁全机 /proc 扫杀）；
+ *   3) B 站协议宿主（复跑 android/bili-protocol-host.mjs）；
+ *   4) 抖音 / 多平台绑定宿主（复跑 android/binding-host.mjs）；
+ * - 所有运行态日志写入有界环形缓冲与 <WHALE_HOME>/logs/，随时可供 Web SPA / CLI / P2P 远程查询。
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { resolveWhalePaths } from '../../runtime-core/paths.mjs';
+import { findInstalledQqAppDir } from './qq-client.mjs';
+
+const DEFAULT_KEEPALIVE = 'standard'; // 'standard' | 'enhanced' | 'extreme'
+
+function stableDeviceHostname(seed, arch = process.arch) {
+  const tag = arch === 'arm64' ? 'arm64' : 'x64';
+  const hash = crypto.createHash('sha256').update(`whale-host:${seed}`).digest('hex').slice(0, 8);
+  return `deb-${tag}-${hash}`;
+}
+
+function readJsonSafe(filePath, fallback = null) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, filePath);
+}
+
+function tailLines(filePath, maxLines = 120) {
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const txt = fs.readFileSync(filePath, 'utf8');
+    const lines = txt.split(/\r?\n/).filter(Boolean);
+    return lines.slice(-maxLines);
+  } catch {
+    return [];
+  }
+}
+
+export class BotSupervisor {
+  constructor(options = {}) {
+    this.repoRoot = path.resolve(options.repoRoot || path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', '..'));
+    this.paths = resolveWhalePaths({
+      home: options.whaleHome || process.env.WHALE_HOME,
+      runtime: 'linux'
+    });
+    this.registryPath = path.join(this.paths.home, 'bots.json');
+    this.nodeBin = this._resolvePinnedNode(options.nodeBin);
+    this.nativeDir = options.nativeDir || (process.platform === 'win32'
+      ? path.join(this.repoRoot, 'windows', 'native', 'x64')
+      : path.join(this.repoRoot, 'linux', 'native', process.arch === 'arm64' ? 'arm64' : 'x64'));
+    this.agentAppDir = options.agentAppDir || path.join(this.repoRoot, 'input', 'agent-app');
+    this.procs = new Map(); // key: `${botId}:${role}` -> { child, startedAt, restarts, logs: [] }
+    this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {};
+    this._ensureInit();
+  }
+
+  _resolvePinnedNode(override) {
+    if (override && fs.existsSync(override)) return override;
+    if (process.platform === 'win32') {
+      const bundledWin = path.join(this.repoRoot, 'runtime', 'node.exe');
+      if (fs.existsSync(bundledWin)) return bundledWin;
+      const toolsWin = path.join(this.repoRoot, '.tools', 'node-v24.20.0-win-x64', 'node.exe');
+      if (fs.existsSync(toolsWin)) return toolsWin;
+    } else if (process.platform === 'linux') {
+      const bundledLinux = path.join(this.repoRoot, 'runtime', 'bin', 'node');
+      if (fs.existsSync(bundledLinux)) return bundledLinux;
+      const archTag = process.arch === 'arm64' ? 'arm64' : 'x64';
+      const pinned = path.join(this.repoRoot, '.tools', `node-v24.20.0-linux-${archTag}`, 'bin', 'node');
+      if (fs.existsSync(pinned)) return pinned;
+    }
+    return process.execPath;
+  }
+
+  _ensureInit() {
+    for (const d of [
+      this.paths.home,
+      this.paths.stateDir,
+      this.paths.logsDir,
+      this.paths.secretsDir,
+      this.paths.coresDir,
+      this.paths.backupsDir,
+      this.paths.qqClientDir
+    ]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    if (!fs.existsSync(this.registryPath)) {
+      const botId = 'bot-local-1';
+      const coreId = 'core-local-1';
+      const initial = {
+        schemaVersion: 1,
+        keepAliveMode: DEFAULT_KEEPALIVE,
+        activeBotId: botId,
+        bots: [
+          {
+            id: botId,
+            name: '本机机器人 1',
+            coreId,
+            platforms: ['qq', 'bili', 'douyin'],
+            botPort: 3001,
+            agentPort: 3210,
+            biliPort: 3002,
+            bindingPort: 3003,
+            autoStart: false,
+            fakeHostname: stableDeviceHostname(`${os.hostname()}:${botId}`),
+            createdAt: Date.now()
+          }
+        ],
+        cores: [
+          {
+            id: coreId,
+            kind: 'builtin',
+            version: this._detectCoreVersion(),
+            ownerId: botId,
+            appDir: this.agentAppDir,
+            createdAt: Date.now()
+          }
+        ]
+      };
+      writeJsonAtomic(this.registryPath, initial);
+    }
+  }
+
+  _detectCoreVersion() {
+    const pkg = readJsonSafe(path.join(this.agentAppDir, 'package.json'), {});
+    return String(pkg?.version || '1.2.30');
+  }
+
+  loadRegistry() {
+    return readJsonSafe(this.registryPath, { schemaVersion: 1, keepAliveMode: DEFAULT_KEEPALIVE, activeBotId: '', bots: [], cores: [] });
+  }
+
+  saveRegistry(reg) {
+    writeJsonAtomic(this.registryPath, reg);
+    return reg;
+  }
+
+  getBot(botId) {
+    const reg = this.loadRegistry();
+    const id = botId || reg.activeBotId || reg.bots[0]?.id;
+    return reg.bots.find((b) => b.id === id) || null;
+  }
+
+  listBots() {
+    const reg = this.loadRegistry();
+    return reg.bots.map((b) => this.getBotStatus(b.id));
+  }
+
+  createBot({ name, platforms = ['qq'], coreId, coreMode = 'builtin', onebotToken = '' } = {}) {
+    const reg = this.loadRegistry();
+    const idx = reg.bots.length + 1;
+    const id = `bot-${crypto.randomBytes(4).toString('hex')}`;
+    const resolvedCoreId = coreId || `core-${crypto.randomBytes(4).toString('hex')}`;
+    const baseOffset = (idx - 1) * 10;
+    const bot = {
+      id,
+      name: String(name || `机器人 ${idx}`).trim(),
+      coreId: resolvedCoreId,
+      coreMode: coreMode === 'external' ? 'external' : 'builtin',
+      platforms: Array.isArray(platforms) && platforms.length ? [...new Set(platforms)] : ['qq'],
+      botPort: 3001 + baseOffset,
+      botWsPort: 3001 + baseOffset + 1,
+      agentPort: 3210 + baseOffset,
+      biliPort: 3002 + baseOffset,
+      bindingPort: 3003 + baseOffset,
+      ...(typeof onebotToken === 'string' && onebotToken.trim().length >= 16 ? { onebotToken: onebotToken.trim() } : {}),
+      autoStart: false,
+      fakeHostname: stableDeviceHostname(`${os.hostname()}:${id}`),
+      createdAt: Date.now()
+    };
+    if (!reg.cores.some((c) => c.id === resolvedCoreId)) {
+      reg.cores.push({
+        id: resolvedCoreId,
+        kind: 'builtin',
+        version: this._detectCoreVersion(),
+        ownerId: id,
+        appDir: this.agentAppDir,
+        createdAt: Date.now()
+      });
+    } else {
+      const c = reg.cores.find((x) => x.id === resolvedCoreId);
+      if (c) c.ownerId = id;
+    }
+    reg.bots.push(bot);
+    if (!reg.activeBotId) reg.activeBotId = id;
+    this.saveRegistry(reg);
+    return bot;
+  }
+
+  updateBot(botId, patch = {}) {
+    const reg = this.loadRegistry();
+    const bot = reg.bots.find((b) => b.id === botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+    if (typeof patch.name === 'string' && patch.name.trim()) bot.name = patch.name.trim();
+    if (Array.isArray(patch.platforms)) bot.platforms = [...new Set(patch.platforms)];
+    if (typeof patch.autoStart === 'boolean') bot.autoStart = patch.autoStart;
+    if (patch.coreMode === 'builtin' || patch.coreMode === 'external') bot.coreMode = patch.coreMode;
+    if (typeof patch.onebotToken === 'string') {
+      const t = patch.onebotToken.trim();
+      if (t.length >= 16) bot.onebotToken = t;
+      else if (t === '') delete bot.onebotToken;
+    }
+    this.saveRegistry(reg);
+    return bot;
+  }
+
+  setActiveBot(botId) {
+    const reg = this.loadRegistry();
+    if (!reg.bots.some((b) => b.id === botId)) throw new Error(`Bot not found: ${botId}`);
+    reg.activeBotId = botId;
+    this.saveRegistry(reg);
+    return botId;
+  }
+
+  async deleteBot(botId) {
+    const reg = this.loadRegistry();
+    const idx = reg.bots.findIndex((b) => b.id === botId);
+    if (idx < 0) throw new Error(`Bot not found: ${botId}`);
+    await this.stopBot(botId);
+    const [removed] = reg.bots.splice(idx, 1);
+    for (const c of reg.cores) {
+      if (c.ownerId === removed.id) c.ownerId = '';
+    }
+    if (reg.activeBotId === removed.id) {
+      reg.activeBotId = reg.bots[0]?.id || '';
+    }
+    this.saveRegistry(reg);
+    return { deletedId: removed.id, activeBotId: reg.activeBotId };
+  }
+
+  /** 向指定机器人的 QQ 协议端发送受控指令（优先走 .ctl.json 本地回环毫秒通道，降级原子写 cmd.json，密码绝不打日志）。 */
+  async sendQqCommand(botId, cmdObj) {
+    const bot = this.getBot(botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+    const bp = this.botPaths(bot);
+    const payload = JSON.stringify({ ...cmdObj, at: Date.now() });
+    const ctl = readJsonSafe(path.join(bp.stateDir, '.ctl.json'), null);
+    if (ctl && Number(ctl.port) > 0 && ctl.token) {
+      const okHttp = await new Promise((resolve) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port: Number(ctl.port),
+          path: '/cmd',
+          method: 'POST',
+          timeout: 3000,
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+            Authorization: `Bearer ${ctl.token}`
+          }
+        }, (res) => {
+          res.resume();
+          resolve(res.statusCode >= 200 && res.statusCode < 300);
+        });
+        req.on('error', () => resolve(false));
+        req.on('timeout', () => { req.destroy(); resolve(false); });
+        req.write(payload);
+        req.end();
+      });
+      if (okHttp) return true;
+    }
+    const cmdFile = path.join(bp.stateDir, 'cmd.json');
+    const tmp = `${cmdFile}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, payload, { mode: 0o600 });
+    fs.renameSync(tmp, cmdFile);
+    return true;
+  }
+
+  setKeepAliveMode(mode) {
+    if (!['standard', 'enhanced', 'extreme'].includes(mode)) {
+      throw new Error(`Invalid keepAliveMode: ${mode}`);
+    }
+    const reg = this.loadRegistry();
+    reg.keepAliveMode = mode;
+    this.saveRegistry(reg);
+    return mode;
+  }
+
+  botPaths(bot) {
+    const stateDir = path.join(this.paths.stateDir, bot.id);
+    const dataDir = path.join(this.paths.home, 'instance-data', bot.coreId || bot.id);
+    const logDir = path.join(this.paths.logsDir, bot.id);
+    for (const d of [stateDir, dataDir, logDir]) fs.mkdirSync(d, { recursive: true });
+    return {
+      stateDir,
+      dataDir,
+      logDir,
+      botJson: path.join(stateDir, 'bot.json'),
+      biliJson: path.join(stateDir, 'bili.json'),
+      bindingJson: path.join(stateDir, 'binding.json'),
+      botLog: path.join(logDir, 'bot.log'),
+      agentLog: path.join(logDir, 'agent.log'),
+      biliLog: path.join(logDir, 'bili.log')
+    };
+  }
+
+  _procKey(botId, role) {
+    return `${botId}:${role}`;
+  }
+
+  _isRunning(botId, role) {
+    const entry = this.procs.get(this._procKey(botId, role));
+    return Boolean(entry && entry.child && !entry.child.killed && entry.child.exitCode === null);
+  }
+
+  _spawnManaged(botId, role, cmd, args, env, logFile) {
+    const key = this._procKey(botId, role);
+    if (this._isRunning(botId, role)) {
+      return { alreadyRunning: true, pid: this.procs.get(key).child.pid };
+    }
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    const logStream = fs.createWriteStream(logFile, { flags: 'a' });
+    const child = spawn(cmd, args, {
+      env,
+      cwd: this.repoRoot,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const entry = {
+      child,
+      pid: child.pid,
+      startedAt: Date.now(),
+      role,
+      botId,
+      logFile,
+      exitCode: null
+    };
+    this.procs.set(key, entry);
+    const onData = (chunk) => {
+      try { logStream.write(chunk); } catch {}
+    };
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+    child.on('exit', (code, signal) => {
+      entry.exitCode = code;
+      entry.stoppedAt = Date.now();
+      try {
+        logStream.write(`\n[${new Date().toISOString()}] process ${role} exited code=${code} signal=${signal}\n`);
+        logStream.end();
+      } catch {}
+      this.onEvent({ type: 'process-exit', botId, role, code, signal });
+    });
+    this.onEvent({ type: 'process-start', botId, role, pid: child.pid });
+    return { alreadyRunning: false, pid: child.pid };
+  }
+
+  /** 启动内置 Agent 核心（独立暴露全部 262 条 Headless JSON/SSE API，不依赖 QQ 是否登录；外部核心模式则跳过）。 */
+  startAgent(botId) {
+    const bot = this.getBot(botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+    if (bot.coreMode === 'external') {
+      return { alreadyRunning: false, skipped: true, reason: 'external-core-mode' };
+    }
+    const bp = this.botPaths(bot);
+    const reg = this.loadRegistry();
+    const core = reg.cores.find((c) => c.id === bot.coreId);
+    const appDir = (core && core.appDir && fs.existsSync(core.appDir)) ? core.appDir : this.agentAppDir;
+    const serverJs = path.join(appDir, 'src', 'server.js');
+    const indexJs = path.join(appDir, 'src', 'index.js');
+    const entryJs = fs.existsSync(serverJs) ? serverJs : indexJs;
+    if (!fs.existsSync(entryJs)) {
+      throw new Error(`Agent entry not found: ${serverJs}`);
+    }
+    const runtimeKind = process.platform === 'win32' ? 'windows' : 'linux';
+    const env = {
+      ...process.env,
+      WHALE_RUNTIME: runtimeKind,
+      WHALE_HOME: this.paths.home,
+      WHALE_BOT_ID: bot.id,
+      WHALE_CORE_ID: bot.coreId,
+      AGENT_DATA_DIR: bp.dataDir,
+      DATA_DIR: bp.dataDir,
+      WEB_PORT: String(bot.agentPort),
+      PORT: String(bot.agentPort),
+      WEB_HOST: '127.0.0.1',
+      ONEBOT_URL: `http://127.0.0.1:${bot.botPort}`,
+      WHALE_ONEBOT_HTTP_URL: `http://127.0.0.1:${bot.botPort}`,
+      WHALE_ONEBOT_WS_URL: `ws://127.0.0.1:${bot.botWsPort || (bot.botPort + 1)}`,
+      WHALE_AGENT_ONLY: '1',
+      WHALE_NATIVE_DIR: this.nativeDir
+    };
+    return this._spawnManaged(bot.id, 'agent', this.nodeBin, [entryJs], env, bp.agentLog);
+  }
+
+  /** 启动 QQ 协议端（复用共享 android/container-bot.mjs；Linux 下附加 LD_PRELOAD=libwhale-device.so，严禁全机 /proc 扫杀）。 */
+  startQq(botId, { autoLogin = false } = {}) {
+    const bot = this.getBot(botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+    const bp = this.botPaths(bot);
+    const qqInfo = findInstalledQqAppDir(this.paths.home);
+    const deviceSo = path.join(this.nativeDir, 'libwhale-device.so');
+    const loaderPath = path.join(this.nativeDir, 'loader.node');
+    const qqRootDir = qqInfo.appDir ? path.resolve(qqInfo.appDir, '..', '..') : '';
+    const runtimeKind = process.platform === 'win32' ? 'windows' : 'linux';
+    const botWsPort = Number(bot.botWsPort) || (Number(bot.botPort) + 1);
+    const env = {
+      ...process.env,
+      WHALE_RUNTIME: runtimeKind,
+      WHALE_HOME: this.paths.home,
+      WHALE_PROJECT_DIR: this.repoRoot,
+      WHALE_STATE_DIR: bp.stateDir,
+      WHALE_BOT_ID: bot.id,
+      WHALE_BOT_PORT: String(bot.botPort),
+      WHALE_ONEBOT_PORT: String(bot.botPort),
+      WHALE_ONEBOT_WS_PORT: String(botWsPort),
+      WHALE_AGENT_PORT: String(bot.agentPort),
+      WHALE_NATIVE_DIR: this.nativeDir,
+      WHALE_NATIVE_SHIM_DIR: path.join(this.paths.home, 'native-shim'),
+      WHALE_LOADER_PATH: loaderPath,
+      WHALE_QQ_DIR: qqRootDir,
+      WHALE_QQ_APP_DIR: qqInfo.appDir,
+      ...(qqInfo.wrapperPath ? { WHALE_WRAPPER_PATH: qqInfo.wrapperPath } : {}),
+      WHALE_HEALTH_WRITER: path.join(this.repoRoot, 'android', 'container-health-writer.mjs'),
+      WHALE_AGENT_APP_DIR: this.agentAppDir,
+      WHALE_AGENT_DATA_DIR: bp.dataDir,
+      WHALE_INSTANCE_LOCK_ONLY: '1',
+      WHALE_FAKE_HOSTNAME: bot.fakeHostname || stableDeviceHostname(bot.id),
+      WHALE_AUTO_LOGIN: autoLogin ? '1' : '0',
+      ...(bot.onebotToken ? { WHALE_ONEBOT_TOKEN: bot.onebotToken } : {})
+    };
+    const preloadList = [];
+    if (process.platform === 'linux' && fs.existsSync(deviceSo)) {
+      preloadList.push(deviceSo);
+    }
+    const bundledLibDir = process.env.WHALE_RUNTIME_LIB_DIR || path.join(this.repoRoot, 'runtime', 'lib');
+    if (process.platform === 'linux' && fs.existsSync(bundledLibDir)) {
+      env.WHALE_RUNTIME_LIB_DIR = bundledLibDir;
+      env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH ? `${bundledLibDir}:${env.LD_LIBRARY_PATH}` : bundledLibDir;
+      // 腾讯 Linux QQ libbugly.so 引用 gnutls_free 却未在自身 DT_NEEDED 声明 libgnutls.so.30，
+      // 独立 Node 进程以 RTLD_LOCAL 加载 wrapper.node 时需预载 libgnutls.so.30 进入全局符号表。
+      const bundledGnutls = path.join(bundledLibDir, 'libgnutls.so.30');
+      if (fs.existsSync(bundledGnutls)) preloadList.push(bundledGnutls);
+    } else if (process.platform === 'linux') {
+      for (const sysGnutls of ['/usr/lib/x86_64-linux-gnu/libgnutls.so.30', '/usr/lib/aarch64-linux-gnu/libgnutls.so.30']) {
+        if (fs.existsSync(sysGnutls)) { preloadList.push(sysGnutls); break; }
+      }
+    }
+    if (preloadList.length) {
+      env.LD_PRELOAD = [ ...preloadList, env.LD_PRELOAD ].filter(Boolean).join(':');
+    }
+    const script = path.join(this.repoRoot, 'android', 'container-bot.mjs');
+    return this._spawnManaged(bot.id, 'qq', this.nodeBin, [script], env, bp.botLog);
+  }
+
+  startBili(botId) {
+    const bot = this.getBot(botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+    const bp = this.botPaths(bot);
+    const env = {
+      ...process.env,
+      WHALE_RUNTIME: 'linux',
+      WHALE_HOME: this.paths.home,
+      WHALE_STATE_DIR: bp.stateDir,
+      WHALE_BILI_PORT: String(bot.biliPort)
+    };
+    const script = path.join(this.repoRoot, 'android', 'bili-protocol-host.mjs');
+    return this._spawnManaged(bot.id, 'bili', this.nodeBin, [script], env, bp.biliLog);
+  }
+
+  async stopRole(botId, role, timeoutMs = 4000) {
+    const bot = this.getBot(botId);
+    if (!bot) return false;
+    const key = this._procKey(bot.id, role);
+    const entry = this.procs.get(key);
+    if (!entry || !entry.child || entry.child.exitCode !== null) return false;
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      entry.child.once('exit', finish);
+      try { entry.child.kill('SIGTERM'); } catch {}
+      setTimeout(() => {
+        if (!done) {
+          try { entry.child.kill('SIGKILL'); } catch {}
+          finish();
+        }
+      }, timeoutMs);
+    });
+    return true;
+  }
+
+  async stopBot(botId) {
+    const bot = this.getBot(botId);
+    if (!bot) return;
+    await Promise.all([
+      this.stopRole(bot.id, 'qq'),
+      this.stopRole(bot.id, 'agent'),
+      this.stopRole(bot.id, 'bili')
+    ]);
+  }
+
+  async stopAll() {
+    const reg = this.loadRegistry();
+    await Promise.all(reg.bots.map((b) => this.stopBot(b.id)));
+  }
+
+  getBotStatus(botId) {
+    const bot = this.getBot(botId);
+    if (!bot) return null;
+    const bp = this.botPaths(bot);
+    const qqState = readJsonSafe(bp.botJson, {});
+    const biliState = readJsonSafe(bp.biliJson, {});
+    const qqRunning = this._isRunning(bot.id, 'qq');
+    const agentRunning = this._isRunning(bot.id, 'agent');
+    const biliRunning = this._isRunning(bot.id, 'bili');
+
+    let qrUrl = qqState.qrUrl || '';
+    let qrBase64 = qqState.qrBase64 || '';
+    let qrLive = false;
+    let qrLeftSeconds = 0;
+    try {
+      const qrUrlFile = path.join(bp.stateDir, 'qr.url');
+      const qrPngFile = path.join(bp.stateDir, 'qr.png');
+      if (fs.existsSync(qrPngFile)) {
+        const st = fs.statSync(qrPngFile);
+        const ageMs = Date.now() - st.mtimeMs;
+        if (ageMs >= 0 && ageMs <= 115_000 && st.size > 0 && st.size < 512 * 1024) {
+          qrLive = true;
+          qrLeftSeconds = Math.max(0, Math.round((115_000 - ageMs) / 1000));
+          if (!qrBase64) qrBase64 = fs.readFileSync(qrPngFile).toString('base64');
+        }
+      }
+      if (fs.existsSync(qrUrlFile) && !qrUrl) {
+        qrUrl = fs.readFileSync(qrUrlFile, 'utf8').trim();
+      }
+    } catch {}
+
+    return {
+      ...bot,
+      runtime: {
+        qq: {
+          running: qqRunning,
+          pid: qqRunning ? this.procs.get(this._procKey(bot.id, 'qq'))?.pid : null,
+          state: qqState.phase || qqState.state || (qqRunning ? 'starting' : 'stopped'),
+          phase: qqState.phase || qqState.state || (qqRunning ? 'starting' : 'stopped'),
+          uin: qqState.uin || '',
+          nick: qqState.nick || '',
+          qrUrl,
+          qrBase64,
+          qrLive,
+          qrLeftSeconds,
+          verifyUrl: qqState.verifyUrl || '',
+          offlineReason: qqState.offlineReason || '',
+          offlineMessage: qqState.offlineMessage || '',
+          msfStatus: String(qqState.msfStatus ?? ''),
+          ssoTicketInvalid: Boolean(Number(qqState.health?.sso?.ticketErrorCount || 0) >= 3 || qqState.ssoTicketInvalid),
+          anomalyDegraded: Boolean(
+            qqState.health?.anomaly?.postWakeSilentSuspected
+            || Number(qqState.health?.anomaly?.outboundFailCount || 0) >= 2
+            || Number(qqState.health?.anomaly?.msfZeroHeldMs || 0) >= 60_000
+          ),
+          pwdLoginStatus: qqState.pwdLoginStatus || null,
+          port: bot.botPort,
+          raw: qqState
+        },
+        agent: {
+          running: agentRunning,
+          pid: agentRunning ? this.procs.get(this._procKey(bot.id, 'agent'))?.pid : null,
+          port: bot.agentPort
+        },
+        bili: {
+          running: biliRunning,
+          pid: biliRunning ? this.procs.get(this._procKey(bot.id, 'bili'))?.pid : null,
+          state: biliState.state || (biliRunning ? 'running' : 'stopped'),
+          port: bot.biliPort,
+          raw: biliState
+        }
+      },
+      paths: {
+        stateDir: bp.stateDir,
+        dataDir: bp.dataDir,
+        logDir: bp.logDir
+      }
+    };
+  }
+
+  getLogs(botId, role = 'agent', maxLines = 120) {
+    const bot = this.getBot(botId);
+    if (!bot) return [];
+    const bp = this.botPaths(bot);
+    const file = role === 'qq' ? bp.botLog : role === 'bili' ? bp.biliLog : bp.agentLog;
+    return tailLines(file, maxLines);
+  }
+}

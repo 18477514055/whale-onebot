@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import {
   createNativeWatchdogState,
   createAgentConsoleWatchdogState,
@@ -40,7 +41,8 @@ import {
 // 未传 WHALE_* 时 100% 兼容 Android proot 默认路径 /opt/whale/qq-state 等。
 const SLOT_ARG = (process.argv.find((a) => a.startsWith('--slot=')) || '').slice('--slot='.length).replace(/[^A-Za-z0-9_-]/g, '');
 const WHALE_HOME = process.env.WHALE_HOME ? path.resolve(process.env.WHALE_HOME) : '';
-const IS_LINUX_NATIVE = String(process.env.WHALE_RUNTIME || '').toLowerCase() === 'linux' || Boolean(WHALE_HOME);
+const RUNTIME_KIND = String(process.env.WHALE_RUNTIME || '').toLowerCase();
+const IS_LINUX_NATIVE = RUNTIME_KIND === 'linux' || RUNTIME_KIND === 'windows' || RUNTIME_KIND === 'win32' || Boolean(WHALE_HOME);
 const STATE = process.env.WHALE_STATE_DIR
   ? path.resolve(process.env.WHALE_STATE_DIR)
   : (WHALE_HOME
@@ -54,9 +56,17 @@ const PROJECT = process.env.WHALE_PROJECT_DIR ? path.resolve(process.env.WHALE_P
 const RUNTIME = process.env.WHALE_RUNTIME_DIR
   ? path.resolve(process.env.WHALE_RUNTIME_DIR)
   : ((SLOT_ARG || IS_LINUX_NATIVE) ? path.join(STATE, 'runtime') : path.join(PROJECT, 'runtime'));
-const QQ_ROOT = process.env.WHALE_QQ_DIR ? path.resolve(process.env.WHALE_QQ_DIR) : '/opt/QQ';
-const LOADER = process.env.WHALE_LOADER_PATH ? path.resolve(process.env.WHALE_LOADER_PATH) : '/opt/whale/native/loader.node';
-const WRAPPER = process.env.WHALE_WRAPPER_PATH ? path.resolve(process.env.WHALE_WRAPPER_PATH) : path.join(QQ_ROOT, 'resources/app/wrapper.node');
+const QQ_APP_DIR_ENV = process.env.WHALE_QQ_APP_DIR ? path.resolve(process.env.WHALE_QQ_APP_DIR) : '';
+const QQ_ROOT = process.env.WHALE_QQ_DIR
+  ? path.resolve(process.env.WHALE_QQ_DIR)
+  : (QQ_APP_DIR_ENV ? path.resolve(QQ_APP_DIR_ENV, '..', '..') : '/opt/QQ');
+const NATIVE_DIR_ENV = process.env.WHALE_NATIVE_DIR ? path.resolve(process.env.WHALE_NATIVE_DIR) : '';
+const LOADER = process.env.WHALE_LOADER_PATH
+  ? path.resolve(process.env.WHALE_LOADER_PATH)
+  : (NATIVE_DIR_ENV ? path.join(NATIVE_DIR_ENV, 'loader.node') : '/opt/whale/native/loader.node');
+const WRAPPER = process.env.WHALE_WRAPPER_PATH
+  ? path.resolve(process.env.WHALE_WRAPPER_PATH)
+  : (QQ_APP_DIR_ENV ? path.join(QQ_APP_DIR_ENV, 'wrapper.node') : path.join(QQ_ROOT, 'resources/app/wrapper.node'));
 const DEVICE_DIR = process.env.WHALE_DEVICE_DIR ? path.resolve(process.env.WHALE_DEVICE_DIR) : (WHALE_HOME ? path.join(WHALE_HOME, 'device') : '/opt/whale/device');
 const AGENT_APP_DIR = process.env.WHALE_AGENT_APP_DIR ? path.resolve(process.env.WHALE_AGENT_APP_DIR) : '/input/agent-app';
 const AGENT_DATA_DIR = process.env.WHALE_AGENT_DATA_DIR ? path.resolve(process.env.WHALE_AGENT_DATA_DIR) : (WHALE_HOME ? path.join(WHALE_HOME, 'agent-data') : '/agent/data');
@@ -65,19 +75,31 @@ const HEALTH_WRITER_SCRIPT = process.env.WHALE_HEALTH_WRITER ? path.resolve(proc
 const CHILD_PATH_ENV = process.env.WHALE_CHILD_PATH || (IS_LINUX_NATIVE ? (process.env.PATH || '/usr/local/bin:/usr/bin:/bin') : '/bin');
 const INSTANCE_LOCK_ONLY = process.env.WHALE_INSTANCE_LOCK_ONLY === '1' || IS_LINUX_NATIVE;
 
+const IS_WIN = process.platform === 'win32';
 function detectClientVersion() {
-  try {
-    const pkgFile = process.env.WHALE_QQ_PACKAGE_JSON ? path.resolve(process.env.WHALE_QQ_PACKAGE_JSON) : path.join(QQ_ROOT, 'resources/app/package.json');
-    const raw = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
-    const v = String(raw?.version || '').trim();
-    if (/^\d+\.\d+\.\d+-\d+$/.test(v)) return v;
-  } catch { /* fallback */ }
-  return '3.2.35-54395';
+  const pkgCands = [
+    process.env.WHALE_QQ_PACKAGE_JSON ? path.resolve(process.env.WHALE_QQ_PACKAGE_JSON) : '',
+    QQ_APP_DIR_ENV ? path.join(QQ_APP_DIR_ENV, 'package.json') : '',
+    path.join(QQ_ROOT, 'resources/app/package.json'),
+    path.join(path.dirname(WRAPPER), 'package.json'),
+  ].filter(Boolean);
+  for (const pkgFile of pkgCands) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+      const v = String(raw?.version || '').trim();
+      if (/^\d+\.\d+\.\d+-\d+$/.test(v)) return v;
+    } catch { /* fallback */ }
+  }
+  return IS_WIN ? '9.9.37-54395' : '3.2.35-54395';
 }
 const CLIENT_VER = detectClientVersion();
 const CLIENT_APP_VER = CLIENT_VER.split('-')[0];
 const CLIENT_BUILD = CLIENT_VER.split('-')[1] || '';
-const CLIENT_QUA = 'V1_LNX_NQ_' + CLIENT_APP_VER + '_' + CLIENT_BUILD + '_GW_B';
+const CLIENT_QUA = (IS_WIN ? 'V1_WIN_NQ_' : 'V1_LNX_NQ_') + CLIENT_APP_VER + '_' + CLIENT_BUILD + '_GW_B';
+const CLIENT_APPID = process.env.WHALE_QQ_APPID || (IS_WIN ? '537291048' : '537403759');
+const CLIENT_PLATFORM_TYPE = IS_WIN ? 3 : 5;
+const CLIENT_PLAT_VER = (IS_WIN ? 'Windows ' : 'Linux ') + os.release();
+const CLIENT_HOST_NAME = (process.env.WHALE_FAKE_HOSTNAME && String(process.env.WHALE_FAKE_HOSTNAME).trim()) || os.hostname();
 const MACHINE_ID = readStableMachineId(DEVICE_DIR);
 
 const resolvedAccount = resolveContainerAccount({
@@ -825,6 +847,14 @@ function pickOneBotPorts() {
     }
   }
   const skipped = [];
+  const requestedHttp = Number(process.env.WHALE_ONEBOT_PORT || process.env.WHALE_BOT_PORT || 0);
+  const requestedWs = Number(process.env.WHALE_ONEBOT_WS_PORT || (requestedHttp > 0 ? requestedHttp + 1 : 0));
+  if (Number.isInteger(requestedHttp) && requestedHttp > 0 && requestedHttp < 65535 &&
+      Number.isInteger(requestedWs) && requestedWs > 0 && requestedWs <= 65535 &&
+      !inUse.has(requestedHttp) && !inUse.has(requestedWs) &&
+      !reserved.has(requestedHttp) && !reserved.has(requestedWs)) {
+    return { port: requestedHttp, wsPort: requestedWs, skipped };
+  }
   for (let i = 0; i < 40; i++) {
     const httpPort = 13800 + i * 2, wsPort = httpPort + 1;
     for (const p of [httpPort, wsPort]) {
@@ -1013,11 +1043,13 @@ process.on('SIGINT', shutdown);
 // ------------------------------------------------------------------ 原生加载
 save('starting', { needsManualLogin: false, offlineReason: '', offlineMessage: '', error: null });
 const loader = { exports: {} };
-process.dlopen(loader, LOADER, os.constants.dlopen.RTLD_NOW | os.constants.dlopen.RTLD_LOCAL);
+if (IS_WIN) process.dlopen(loader, LOADER);
+else process.dlopen(loader, LOADER, os.constants.dlopen.RTLD_NOW | os.constants.dlopen.RTLD_LOCAL);
 log('loader ok ' + JSON.stringify(loader.exports));
 
 const mod = { exports: {} };
-process.dlopen(mod, WRAPPER, os.constants.dlopen.RTLD_LAZY | os.constants.dlopen.RTLD_LOCAL);
+if (IS_WIN) process.dlopen(mod, WRAPPER);
+else process.dlopen(mod, WRAPPER, os.constants.dlopen.RTLD_LAZY | os.constants.dlopen.RTLD_LOCAL);
 const w = mod.exports;
 log('wrapper ok exports=' + Object.getOwnPropertyNames(w).length);
 
@@ -1027,13 +1059,13 @@ const callbacks = {};
 for (const n of ['onLog', 'onGetSrvCalTime', 'onShowErrUITips', 'onInstallFinished',
   'onUpdateGeneralFlag', 'onGetOfflineMsg', 'fixPicImgType', 'getAppSetting']) callbacks[n] = () => {};
 engine.initWithDeskTopConfig({
-  base_path_prefix: '', platform_type: 5, app_type: 4,
+  base_path_prefix: '', platform_type: CLIENT_PLATFORM_TYPE, app_type: 4,
   app_version: CLIENT_VER, os_version: os.version(), use_xlog: true,
   qua: CLIENT_QUA,
   global_path_config: { desktopGlobalPath: GLOBAL },
   thumb_config: { maxSide: 324, minSide: 48, longLimit: 6, density: 2 },
 }, callbacks);
-log('engine init ok ver=' + CLIENT_VER + ' host=' + os.hostname() + ' rel=' + os.release());
+log('engine init ok ver=' + CLIENT_VER + ' host=' + CLIENT_HOST_NAME + ' rel=' + os.release());
 
 const startup = w.NodeIQQNTStartupSessionWrapper.create();
 const session = w.NodeIQQNTWrapperSession.getNTWrapperSession('nt_1');
@@ -1047,8 +1079,10 @@ function currentWrapperNetworkStatus() {
 
 const login = w.NodeIKernelLoginService.get();
 login.initConfig({
-  machineId: MACHINE_ID, appid: '537403759', platVer: 'Linux ' + os.release(),
-  commonPath: GLOBAL, clientVer: CLIENT_VER, hostName: os.hostname(),
+  machineId: MACHINE_ID,
+  appid: CLIENT_APPID,
+  platVer: CLIENT_PLAT_VER,
+  commonPath: GLOBAL, clientVer: CLIENT_VER, hostName: CLIENT_HOST_NAME,
 });
 log('login service init ok mid=' + (MACHINE_ID ? MACHINE_ID.slice(0, 8) + '…' : 'empty'));
 
@@ -2144,14 +2178,14 @@ function initializeSession() {
   const nativeConfig = {
     selfUin: BOT_UIN, selfUid: state.uid,
     desktopPathConfig: { account_path: GLOBAL },
-    clientVer: CLIENT_VER, a2: '', d2: '', d2Key: '', machineId: MACHINE_ID, platform: 5,
-    platVer: 'Linux ' + os.release(), appid: '537403759',
+    clientVer: CLIENT_VER, a2: '', d2: '', d2Key: '', machineId: MACHINE_ID, platform: CLIENT_PLATFORM_TYPE,
+    platVer: CLIENT_PLAT_VER, appid: CLIENT_APPID,
     defaultFileDownloadPath: path.join(RUNTIME, 'downloads'),
-    deviceInfo: { guid, buildVer: CLIENT_VER, localId: 2052, devName: os.hostname(),
-      devType: 'Linux', vendorName: '', osVer: os.version() || os.type(), vendorOsName: 'Linux',
+    deviceInfo: { guid, buildVer: CLIENT_VER, localId: 2052, devName: CLIENT_HOST_NAME,
+      devType: IS_WIN ? 'Windows' : 'Linux', vendorName: '', osVer: os.version() || os.type(), vendorOsName: IS_WIN ? 'Windows' : 'Linux',
       setMute: false, vendorType: 0 },
     deviceConfig: '{"appearance":{"isSplitViewMode":true},"msg":{}}',
-    rdeliveryConfig: { appKey: '', systemId: 0, appId: '', logicEnvironment: '', platform: 5,
+    rdeliveryConfig: { appKey: '', systemId: 0, appId: '', logicEnvironment: '', platform: CLIENT_PLATFORM_TYPE,
       language: '', sdkVersion: '', userId: '', appVersion: '', osVersion: '', bundleId: '',
       serverUrl: '', fixedAfterHitKeys: [''] },
   };
@@ -2289,12 +2323,12 @@ let nativeWatchdogTimer = null;
 let consoleWatchdogTimer = null;
 
 async function startBot() {
-  const { createOriginalChatBridge } = await import(path.join(PROJECT, 'src/host/original-chat-bridge.mjs'));
+  const { createOriginalChatBridge } = await import(pathToFileURL(path.join(PROJECT, 'src/host/original-chat-bridge.mjs')).href);
 
   let imagePlacement;
   try {
-    const { ImageStore } = await import(path.join(PROJECT, 'src/media/image-store.mjs'));
-    const { createNativeImagePlacement } = await import(path.join(PROJECT, 'src/media/native-image-placement.mjs'));
+    const { ImageStore } = await import(pathToFileURL(path.join(PROJECT, 'src/media/image-store.mjs')).href);
+    const { createNativeImagePlacement } = await import(pathToFileURL(path.join(PROJECT, 'src/media/native-image-placement.mjs')).href);
     const binding = w.NodeQQNTWrapperUtil;
     const util = typeof binding?.get === 'function' ? binding.get() : binding;
     if (typeof util?.copyFile === 'function') {
@@ -2332,10 +2366,13 @@ async function startBot() {
   }
   await originalChat.attach();
 
-  onebotToken = randomBytes(24).toString('hex');
+  const envOneBotToken = String(process.env.WHALE_ONEBOT_TOKEN || '').trim();
+  onebotToken = (envOneBotToken.length >= 16 && !/[\r\n]/.test(envOneBotToken))
+    ? envOneBotToken
+    : randomBytes(24).toString('hex');
   const { port: obPort, wsPort: obWsPort, skipped } = pickOneBotPorts();
   if (skipped.length) log('ONEBOT_PORTS skip=' + JSON.stringify(skipped));
-  const { createOneBotService } = await import(path.join(PROJECT, 'src/service.mjs'));
+  const { createOneBotService } = await import(pathToFileURL(path.join(PROJECT, 'src/service.mjs')).href);
   try { fs.rmSync(path.join(PROJECT, 'runtime/outcomes/owner.lock'), { force: true }); } catch {}
   try {
     const outcomes = path.join(PROJECT, 'runtime/outcomes');

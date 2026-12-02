@@ -98,11 +98,29 @@ public final class ComponentIndex {
     return best;
   }
 
+  /**
+   * ★ D297：索引按端隔离。虽然服务端已经切成「手机视图 / 电脑视图」，
+   * 这里再挡一道 —— 万一读到全量索引或旧索引，手机端也不该显示电脑端专属部件。
+   */
+  public static final String PLATFORM_ANDROID = "android";
+  public static final String PLATFORM_DESKTOP = "desktop";
+
+  /** 该平台上「不应出现」的分组。 */
+  private static boolean hiddenOn(String platform, String group) {
+    if (PLATFORM_ANDROID.equals(platform)) return GROUP_DESKTOP.equals(group);
+    if (PLATFORM_DESKTOP.equals(platform)) return GROUP_ENVIRONMENT.equals(group);
+    return false;
+  }
+
   public static ComponentIndex of(byte[] raw) throws IOException {
-    return of(new String(raw, StandardCharsets.UTF_8));
+    return of(new String(raw, StandardCharsets.UTF_8), PLATFORM_ANDROID);
   }
 
   public static ComponentIndex of(String text) throws IOException {
+    return of(text, PLATFORM_ANDROID);
+  }
+
+  public static ComponentIndex of(String text, String platform) throws IOException {
     Object tree = InstallerJson.parse(text);
     Map<String, Object> root = obj(tree);
     int schema = (int) num(root, "schemaVersion", 0);
@@ -111,26 +129,34 @@ public final class ComponentIndex {
     boolean v2 = schema >= 2 && componentsRaw instanceof Map;
     if (v2) {
       Map<String, Object> c = obj(componentsRaw);
-      addAll(out, GROUP_ENVIRONMENT, "", listOf(c, "environment"));
-      addAll(out, GROUP_CORE, "", listOf(c, "core"));
+      if (!hiddenOn(platform, GROUP_ENVIRONMENT)) {
+        addAll(out, GROUP_ENVIRONMENT, "", listOf(c, "environment"));
+      }
+      if (!hiddenOn(platform, GROUP_CORE)) {
+        addAll(out, GROUP_CORE, "", listOf(c, "core"));
+      }
       Object plugins = c.get("plugins");
-      if (plugins instanceof Map) {
+      if (!hiddenOn(platform, GROUP_PLUGIN) && plugins instanceof Map) {
         Map<String, Object> p = obj(plugins);
         for (String id : p.keySet()) addAll(out, GROUP_PLUGIN, id, listOf(p, id));
       }
       Object backends = c.get("backends");
-      if (backends instanceof Map) {
+      if (!hiddenOn(platform, GROUP_BACKEND) && backends instanceof Map) {
         Map<String, Object> b = obj(backends);
         for (String id : b.keySet()) addAll(out, GROUP_BACKEND, id, listOf(b, id));
       }
-      addAll(out, GROUP_DESKTOP, "", listOf(c, "desktopProtocol"));
+      if (!hiddenOn(platform, GROUP_DESKTOP)) {
+        addAll(out, GROUP_DESKTOP, "", listOf(c, "desktopProtocol"));
+      }
     } else {
       // v1 兼容：只有 releases[].environment 能被认出带部件，其余仍在 catalog 里，不在这里编造
-      List<?> releases = listOf(root, "releases");
-      for (Object row : releases) {
-        Map<String, Object> r = obj(row);
-        Object env = r.get("environment");
-        if (env instanceof Map) addAll(out, GROUP_ENVIRONMENT, "", Collections.singletonList(env));
+      if (!hiddenOn(platform, GROUP_ENVIRONMENT)) {
+        List<?> releases = listOf(root, "releases");
+        for (Object row : releases) {
+          Map<String, Object> r = obj(row);
+          Object env = r.get("environment");
+          if (env instanceof Map) addAll(out, GROUP_ENVIRONMENT, "", Collections.singletonList(env));
+        }
       }
     }
     return new ComponentIndex(out, schema);

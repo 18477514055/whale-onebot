@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Whale OneBot 文档站 · 跨平台聊天机器人与 OneBot 11 协议端</title>
+  <style>
+    :root {
+      --bg: #fdfaf5;
+      --surface: #ffffff;
+      --sidebar: #f6f1e8;
+      --border: #e5dccb;
+      --text: #1f2428;
+      --muted: #5c6670;
+      --accent: #0f6cbd;
+      --accent-soft: #e8f3fc;
+      --code-bg: #1c2128;
+      --code-fg: #e6edf3;
+    }
+    [data-theme="dark"] {
+      --bg: #14171c;
+      --surface: #1b2028;
+      --sidebar: #171b22;
+      --border: #2c333f;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --accent-soft: #1d2d44;
+      --code-bg: #0d1117;
+      --code-fg: #e6edf3;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    header {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 24px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; }
+    .badge {
+      font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent);
+    }
+    .header-actions { display: flex; gap: 10px; align-items: center; }
+    .btn {
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 13px; text-decoration: none;
+    }
+    .btn:hover { border-color: var(--accent); color: var(--accent); }
+    .layout { display: grid; grid-template-columns: 260px 1fr; min-height: calc(100vh - 57px); }
+    aside {
+      background: var(--sidebar); border-right: 1px solid var(--border);
+      padding: 20px 14px; position: sticky; top: 57px; height: calc(100vh - 57px); overflow-y: auto;
+    }
+    .nav-group { font-size: 12px; color: var(--muted); font-weight: 700; letter-spacing: .04em; padding: 8px 10px 4px; text-transform: uppercase; }
+    .nav-item {
+      display: block; width: 100%; text-align: left; border: 0; background: transparent;
+      color: var(--text); padding: 9px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; margin-bottom: 2px;
+    }
+    .nav-item:hover { background: var(--accent-soft); }
+    .nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+    main { max-width: 900px; width: 100%; margin: 0 auto; padding: 32px 36px 80px; }
+    article h1 { font-size: 30px; margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+    article h2 { font-size: 22px; margin-top: 32px; }
+    article h3 { font-size: 17px; margin-top: 22px; }
+    article p, article li { font-size: 15px; }
+    article code {
+      background: var(--accent-soft); color: var(--accent); padding: 2px 6px;
+      border-radius: 5px; font-family: Consolas, "Cascadia Code", monospace; font-size: 13.5px;
+    }
+    article pre {
+      position: relative; background: var(--code-bg); color: var(--code-fg);
+      padding: 16px; border-radius: 10px; overflow-x: auto; font-size: 13.5px;
+    }
+    article pre code { background: transparent; color: inherit; padding: 0; }
+    .copy-btn {
+      position: absolute; top: 8px; right: 8px; border: 1px solid #3c4654;
+      background: #28303b; color: #e6edf3; font-size: 12px; border-radius: 6px;
+      padding: 3px 8px; cursor: pointer;
+    }
+    article blockquote {
+      margin: 16px 0; padding: 10px 16px; border-left: 4px solid var(--accent);
+      background: var(--accent-soft); border-radius: 0 8px 8px 0;
+    }
+    article table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px; }
+    article th, article td { border: 1px solid var(--border); padding: 8px 12px; text-align: left; }
+    article th { background: var(--sidebar); }
+    @media (max-width: 820px) {
+      .layout { grid-template-columns: 1fr; }
+      aside { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+      main { padding: 20px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Whale OneBot</span>
+      <span class="badge">Protocol v1.0.0 · Shell v1.3.0</span>
+    </div>
+    <div class="header-actions">
+      <a class="btn" href="https://github.com/18477514055/whale-onebot" target="_blank" rel="noreferrer">GitHub 仓库</a>
+      <a class="btn" href="https://github.com/18477514055/whale-onebot/releases" target="_blank" rel="noreferrer">Releases 下载</a>
+      <button class="btn" id="themeToggle">切换主题</button>
+    </div>
+  </header>
+  <div class="layout">
+    <aside>
+      <div class="nav-group">指南</div>
+      <button class="nav-item active" data-doc="overview">产品总览与架构</button>
+      <button class="nav-item" data-doc="quickstart">四端快速开始</button>
+      <button class="nav-item" data-doc="protocol">独立协议端与框架接入</button>
+      <button class="nav-item" data-doc="desktop-p2p">桌面双角色与双向 P2P</button>
+      <div class="nav-group">开发与合规</div>
+      <button class="nav-item" data-doc="build-from-source">从源码构建与打包</button>
+      <button class="nav-item" data-doc="license">AGPL-3.0 许可与零二进制声明</button>
+    </aside>
+    <main>
+      <article id="content">正在加载文档...</article>
+    </main>
+  </div>
+
+  <script>
+    const DOCS = ['overview', 'quickstart', 'protocol', 'desktop-p2p', 'build-from-source', 'license'];
+
+    function escapeHtml(s) {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function renderInline(s) {
+      return escapeHtml(s)
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+    }
+
+    function renderMarkdown(md) {
+      const lines = md.replace(/\r\n/g, '\n').split('\n');
+      let html = '';
+      let inCode = false, codeBuf = [];
+      let inList = false, inTable = false, tableRows = [];
+
+      const flushList = () => { if (inList) { html += '</ul>'; inList = false; } };
+      const flushTable = () => {
+        if (!inTable) return;
+        const rows = tableRows.filter(r => !/^\|[\s:-]+\|$/.test(r.trim()));
+        if (rows.length) {
+          html += '<table><thead><tr>' + rows[0].split('|').slice(1, -1).map(c => '<th>' + renderInline(c.trim()) + '</th>').join('') + '</tr></thead><tbody>';
+          for (const r of rows.slice(1)) {
+            html += '<tr>' + r.split('|').slice(1, -1).map(c => '<td>' + renderInline(c.trim()) + '</td>').join('') + '</tr>';
+          }
+          html += '</tbody></table>';
+        }
+        tableRows = []; inTable = false;
+      };
+
+      for (const line of lines) {
+        if (line.startsWith('```')) {
+          flushList(); flushTable();
+          if (!inCode) { inCode = true; codeBuf = []; }
+          else {
+            html += '<pre><button class="copy-btn" onclick="copyCode(this)">复制</button><code>' + escapeHtml(codeBuf.join('\n')) + '</code></pre>';
+            inCode = false;
+          }
+          continue;
+        }
+        if (inCode) { codeBuf.push(line); continue; }
+        if (/^\|.+\|$/.test(line.trim())) { flushList(); inTable = true; tableRows.push(line); continue; }
+        flushTable();
+        if (!line.trim()) { flushList(); continue; }
+        if (line.startsWith('# ')) { flushList(); html += '<h1>' + renderInline(line.slice(2)) + '</h1>'; continue; }
+        if (line.startsWith('## ')) { flushList(); html += '<h2>' + renderInline(line.slice(3)) + '</h2>'; continue; }
+        if (line.startsWith('### ')) { flushList(); html += '<h3>' + renderInline(line.slice(4)) + '</h3>'; continue; }
+        if (line.startsWith('> ')) { flushList(); html += '<blockquote>' + renderInline(line.slice(2)) + '</blockquote>'; continue; }
+        if (/^[-*] /.test(line)) {
+          if (!inList) { html += '<ul>'; inList = true; }
+          html += '<li>' + renderInline(line.slice(2)) + '</li>';
+          continue;
+        }
+        flushList();
+        html += '<p>' + renderInline(line) + '</p>';
+      }
+      flushList(); flushTable();
+      return html;
+    }
+
+    window.copyCode = (btn) => {
+      const code = btn.nextElementSibling?.textContent || '';
+      navigator.clipboard?.writeText(code).then(() => {
+        btn.textContent = '已复制';
+        setTimeout(() => (btn.textContent = '复制'), 1500);
+      });
+    };
+
+    async function loadDoc(name) {
+      const key = DOCS.includes(name) ? name : 'overview';
+      document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.doc === key));
+      history.replaceState(null, '', '#' + key);
+      try {
+        const res = await fetch('./docs/' + key + '.md');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        document.getElementById('content').innerHTML = renderMarkdown(await res.text());
+      } catch (e) {
+        document.getElementById('content').innerHTML = '<h1>文档加载失败</h1><p>请通过 HTTP 静态服务器或 GitHub Pages 访问本站（本地可用 <code>npx serve docs-site</code>）。</p>';
+      }
+    }
+
+    document.querySelectorAll('.nav-item').forEach(btn => {
+      btn.addEventListener('click', () => loadDoc(btn.dataset.doc));
+    });
+    document.getElementById('themeToggle').addEventListener('click', () => {
+      const cur = document.documentElement.getAttribute('data-theme');
+      document.documentElement.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
+    });
+    loadDoc(location.hash.replace(/^#/, '') || 'overview');
+  </script>
+</body>
+</html>

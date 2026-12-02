@@ -1,0 +1,14 @@
+{
+  "name": "whale-onebot-protocol",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Standalone Whale OneBot 11 protocol server (independent SemVer & self-contained SEA executable, compatible with NoneBot2 / Koishi / standard OneBot 11 clients)",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "whale-onebot-protocol": "../src/protocol-standalone.mjs"
+  }
+}

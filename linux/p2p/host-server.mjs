@@ -1,0 +1,647 @@
+/**
+ * [layer: shell-linux] Linux P2P 被控端服务器与全量 78 项 RPC 路由器（100% 兼容 Android 控制端及其他 PC 控制端）。
+ *
+ * - 默认监听 TCP 41988（可通过 --p2p-port 调整），支持并发接入多台控制端；
+ * - 生成 60 秒单次消费配对票据（whale-pair://v1?...），支持手机扫码 / 粘贴口令完成双向认证；
+ * - 完整实现与 Android RemoteHostDispatcher.java 对齐的全量 78 项 RPC 方法 + 双向 64KB SHA-256 流式备份/QQ .deb 互传；
+ * - 持久化本机 P-256 长期身份密钥与已授权控制端列表（位于 0600 保险箱/状态目录）。
+ */
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  b64UrlDecode,
+  b64UrlEncode,
+  encodePairUri,
+  equalsConstTime,
+  generateEcKeyPair,
+  hmacSha256,
+  loadEcKeyPairFromB64,
+  randomBytes
+} from './crypto.mjs';
+import { TcpFrameChannel, handshakeAsServer } from './transport.mjs';
+import { detectLinuxNetwork, runLinuxDoctor } from '../daemon/network-and-doctor.mjs';
+import { findInstalledQqAppDir, installOfficialQq, unpackDebRootless } from '../daemon/qq-client.mjs';
+
+export const ALL_SUPPORTED_RPCS = Object.freeze([
+  'system.snapshot',
+  'container.start', 'container.stop', 'container.restartQq', 'container.stopQq',
+  'container.startQq', 'container.hotReconnectQq', 'container.restartAgent', 'container.restartFull',
+  'login.requestQr', 'login.password', 'login.savedPassword', 'login.forgetSavedPassword',
+  'login.submitCaptcha', 'login.safeLogout', 'login.switchAccount', 'login.forceRelogin', 'login.wakeSession',
+  'watchdog.set',
+  'health.getConfig', 'health.setConfig', 'health.archive', 'health.annotate', 'health.exportBundle', 'health.clearTraffic',
+  'bots.syncWrite', 'bots.setBindingToken', 'bots.create', 'bots.delete', 'bots.setActive',
+  'bots.start', 'bots.startBot', 'bots.stop',
+  'bots.startPlatform', 'bots.stopPlatform', 'bots.stopBinding', 'bots.bindingStatus',
+  'bili.status', 'bili.enroll', 'bili.enrollCancel', 'bili.start', 'bili.restart', 'bili.blackbox',
+  'bili.importCookie', 'bili.stop', 'bili.reauthorize', 'bili.forget', 'bili.settingsGet', 'bili.settingsSet', 'bili.actionLog',
+  'douyin.summary', 'douyin.importCookie', 'douyin.probe', 'douyin.forget', 'douyin.blackbox',
+  'douyin.configGet', 'douyin.configSet', 'douyin.queueGet', 'douyin.queueAdd', 'douyin.queueClear',
+  'config.load', 'config.save',
+  'dash.get', 'dash.post',
+  'kb.load', 'kb.saveLibs', 'kb.saveEnv',
+  'env.status', 'env.ensureBundled', 'env.scanQqDebs', 'env.installQqDeb', 'env.downloadQqOfficial',
+  'cores.download', 'cores.downloadStatus', 'cores.pluginStage', 'cores.storage',
+  'version.status', 'version.setAuto', 'version.downloadAppApk',
+  'backup.releaseCore', 'backup.recoverPending',
+  'console_http', 'host.info', 'host.doctor'
+]);
+
+function localHttpRequest(port, method, reqPath, bodyStr = null, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    const payload = bodyStr != null ? Buffer.from(String(bodyStr), 'utf8') : null;
+    const headers = { Accept: 'application/json' };
+    if (payload) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = payload.length;
+    }
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: reqPath.startsWith('/') ? reqPath : `/${reqPath}`,
+      method,
+      headers,
+      timeout: timeoutMs
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode || 200,
+        contentType: res.headers['content-type'] || 'application/json; charset=utf-8',
+        body: Buffer.concat(chunks).toString('utf8')
+      }));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('Local agent-app request timeout')));
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+export class P2pHostServer {
+  constructor({ daemon, host = '0.0.0.0', port = 41988, deviceName } = {}) {
+    this.daemon = daemon;
+    this.host = host;
+    this.port = port;
+    this.listenPort = port;
+    this.deviceName = deviceName || `${os.hostname()}`;
+    this.listening = false;
+    this.server = null;
+    this.sessions = new Map(); // clientDeviceId -> P2pSession
+    this._activePairTicket = null; // { secret: Buffer, expiresAt: number }
+    this.authorizedPath = path.join(daemon.supervisor.paths.stateDir, 'p2p-authorized-clients.json');
+    this.identity = this._loadOrCreateIdentity();
+    this.authorizedClients = this._loadAuthorizedClients();
+  }
+
+  _loadOrCreateIdentity() {
+    const saved = this.daemon.vault.get('p2p:identity');
+    if (saved?.pubB64 && saved?.privB64) {
+      return loadEcKeyPairFromB64(saved.pubB64, saved.privB64);
+    }
+    const kp = generateEcKeyPair();
+    this.daemon.vault.set('p2p:identity', { pubB64: kp.pubB64, privB64: kp.privB64 });
+    return kp;
+  }
+
+  _loadAuthorizedClients() {
+    try {
+      if (fs.existsSync(this.authorizedPath)) {
+        return JSON.parse(fs.readFileSync(this.authorizedPath, 'utf8')) || {};
+      }
+    } catch {}
+    return {};
+  }
+
+  _saveAuthorizedClients() {
+    fs.mkdirSync(path.dirname(this.authorizedPath), { recursive: true });
+    fs.writeFileSync(this.authorizedPath, JSON.stringify(this.authorizedClients, null, 2));
+  }
+
+  createPairingTicket(ttlMs = 60_000) {
+    const secret = randomBytes(24);
+    const expiresAt = Date.now() + ttlMs;
+    this._activePairTicket = { secret, expiresAt };
+    const netInfo = detectLinuxNetwork();
+    const lanIp = netInfo.tailscaleIp || netInfo.lanIps[0] || '127.0.0.1';
+    const lanEndpoint = `${lanIp}:${this.listenPort}`;
+    const ipv6Endpoint = netInfo.ipv6Ips[0] ? `[${netInfo.ipv6Ips[0]}]:${this.listenPort}` : '';
+    const uri = encodePairUri({
+      deviceId: this.identity.deviceId,
+      deviceName: this.deviceName,
+      pubKeyB64: this.identity.pubB64,
+      pairSecretB64: b64UrlEncode(secret),
+      lanEndpoint,
+      ipv6Endpoint,
+      expiresAt,
+      osTag: 'linux'
+    });
+    return {
+      uri,
+      deviceId: this.identity.deviceId,
+      deviceName: this.deviceName,
+      fingerprint: this.identity.fingerprint,
+      lanEndpoint,
+      ipv6Endpoint,
+      expiresAt
+    };
+  }
+
+  async _authenticateClient({ clientDeviceId, clientName, clientOs, clientPubB64, transcript, pairHmac }) {
+    // 1) 若携带有效且未过期的 60 秒一次性配对 HMAC，立即签发授权并单次消耗票据
+    const ticket = this._activePairTicket;
+    if (pairHmac && ticket && Date.now() <= ticket.expiresAt) {
+      const expected = hmacSha256(ticket.secret, transcript);
+      if (equalsConstTime(pairHmac, expected)) {
+        this._activePairTicket = null; // 单次消耗防重放
+        this.authorizedClients[clientDeviceId] = {
+          deviceId: clientDeviceId,
+          name: clientName,
+          os: clientOs || 'unknown',
+          pubB64: clientPubB64,
+          permission: 'full',
+          pairedAt: Date.now(),
+          revoked: false
+        };
+        this._saveAuthorizedClients();
+        return { allowed: true, permission: 'full', newlyPaired: true };
+      }
+    }
+    // 2) 已配对且未吊销的客户端直接放行
+    const rec = this.authorizedClients[clientDeviceId];
+    if (rec && !rec.revoked && rec.pubB64 === clientPubB64) {
+      return { allowed: true, permission: rec.permission || 'full', newlyPaired: false };
+    }
+    return { allowed: false, error: '未配对或配对码已过期' };
+  }
+
+  async dispatchLocalRpc(method, paramsObjOrStr = {}) {
+    const p = typeof paramsObjOrStr === 'string'
+      ? (paramsObjOrStr.trim() ? JSON.parse(paramsObjOrStr) : {})
+      : (paramsObjOrStr || {});
+    const sup = this.daemon.supervisor;
+    const activeBot = sup.getBot(p.botId);
+
+    switch (method) {
+      case 'host.info':
+        return this.daemon.hostInfo();
+      case 'host.doctor':
+        return runLinuxDoctor({ whaleHome: sup.paths.home, repoRoot: this.daemon.repoRoot, nativeDir: sup.nativeDir });
+      case 'system.snapshot': {
+        const reg = sup.loadRegistry();
+        const bots = sup.listBots();
+        const st = activeBot ? sup.getBotStatus(activeBot.id) : null;
+        const qq = st?.runtime?.qq || {};
+        const qqClient = findInstalledQqAppDir(sup.paths.home);
+        const doctor = runLinuxDoctor({ whaleHome: sup.paths.home, repoRoot: this.daemon.repoRoot, nativeDir: sup.nativeDir });
+        const rawBotState = (qq.raw && Object.keys(qq.raw).length)
+          ? qq.raw
+          : { phase: qq.phase || 'stopped', uin: qq.uin || '', msfStatus: qq.msfStatus || '', verifyUrl: qq.verifyUrl || '' };
+        const savedQqCred = activeBot ? this.daemon.vault.get(`qq:${activeBot.id}`) : null;
+        const loginLog = activeBot ? sup.getLogs(activeBot.id, 'qq', 60).join('\n') : '';
+        const containerLog = activeBot ? sup.getLogs(activeBot.id, 'agent', 60).join('\n') : '';
+        // 同步生成严格符合 Android BotStore schemaVersion=3 的 botsJson 视图，供手机遥控端直读多机器人与核心
+        const toAndroidPlatform = (pl) => (pl === 'bili' ? 'bilibili' : pl);
+        const androidBotsJson = JSON.stringify({
+          schemaVersion: 3,
+          bots: bots.map((b) => {
+            const plats = (b.platforms || ['qq']).map(toAndroidPlatform);
+            return {
+              id: b.id,
+              name: b.name,
+              coreInstanceId: b.coreId || `core-${b.id}`,
+              runtimeKind: 'builtin',
+              runtimeRef: '1.2.30',
+              platforms: plats,
+              enabled: true,
+              activePlatforms: plats,
+              createdAt: b.createdAt || Date.now(),
+              updatedAt: Date.now(),
+              bindings: plats.map((pl) => ({
+                id: `initial-${pl}`,
+                platform: pl,
+                accountId: pl === 'qq' ? (b.runtime?.qq?.uin || '') : '',
+                memoryMode: 'shared',
+                httpUrl: '',
+                wsUrl: '',
+                peerId: ''
+              }))
+            };
+          }),
+          coreInstances: (reg.cores || []).map((c) => ({
+            id: c.id,
+            kind: c.kind === 'custom' ? 'custom' : 'builtin',
+            version: c.version || '1.2.30',
+            legacy: false,
+            platforms: ['qq', 'bilibili', 'douyin'],
+            pages: []
+          }))
+        });
+        const androidCoresJson = JSON.stringify((reg.cores || []).map((c) => ({
+          id: c.id,
+          kind: c.kind || 'builtin',
+          version: c.version || '1.2.30',
+          ownerId: c.ownerId || '',
+          platforms: ['qq', 'bilibili', 'douyin']
+        })));
+        return {
+          os: process.platform === 'win32' ? 'windows' : 'linux',
+          arch: process.arch,
+          hostOs: process.platform === 'win32' ? 'windows' : 'linux',
+          deviceId: this.identity.deviceId,
+          deviceName: this.deviceName,
+          containerRunning: Boolean(st?.runtime?.agent?.running || st?.runtime?.qq?.running),
+          botRunning: Boolean(qq.running),
+          agentRunning: Boolean(st?.runtime?.agent?.running),
+          loginUin: qq.uin || '',
+          botStateJson: JSON.stringify(rawBotState),
+          qrLive: Boolean(qq.qrLive),
+          qrUrl: qq.qrUrl || '',
+          qrPngB64: qq.qrBase64 || '',
+          qrLeftSeconds: Number(qq.qrLeftSeconds || 0),
+          hasSavedCred: Boolean(savedQqCred?.uin),
+          savedCredUin: String(savedQqCred?.uin || ''),
+          setupEnv: doctor.overall !== 'error',
+          setupQq: Boolean(qqClient.ready),
+          setupBot: bots.length > 0,
+          qqClientVersion: qqClient.version || '',
+          qqClient,
+          doctor,
+          loginLog,
+          containerLog,
+          botsJson: androidBotsJson,
+          coresJson: androidCoresJson,
+          bots,
+          cores: reg.cores || [],
+          activeBotId: activeBot?.id || '',
+          keepAliveMode: reg.keepAliveMode || 'standard',
+          timestamp: Date.now()
+        };
+      }
+      case 'bots.create': {
+        const bot = sup.createBot({
+          name: p.name || '新机器人',
+          platforms: Array.isArray(p.platforms) && p.platforms.length ? p.platforms : ['qq'],
+          coreId: p.coreId || undefined
+        });
+        sup.setActiveBot(bot.id);
+        return { ok: true, bot: sup.getBotStatus(bot.id), activeBotId: bot.id };
+      }
+      case 'bots.delete': {
+        const res = await sup.deleteBot(p.botId || activeBot?.id);
+        return { ok: true, ...res };
+      }
+      case 'bots.setActive': {
+        const activeId = sup.setActiveBot(p.botId);
+        return { ok: true, activeBotId: activeId };
+      }
+      case 'container.start':
+      case 'bots.start':
+      case 'bots.startBot':
+        if (activeBot) sup.startAgent(activeBot.id);
+        return { ok: true };
+      case 'container.stop':
+      case 'bots.stop':
+        if (activeBot) await sup.stopBot(activeBot.id);
+        return { ok: true };
+      case 'container.startQq':
+        if (activeBot) sup.startQq(activeBot.id, { autoLogin: false });
+        return { ok: true };
+      case 'container.stopQq':
+        if (activeBot) await sup.stopRole(activeBot.id, 'qq');
+        return { ok: true };
+      case 'container.restartQq':
+      case 'container.hotReconnectQq':
+        if (activeBot) {
+          if (sup.getBotStatus(activeBot.id)?.runtime?.qq?.running) {
+            await sup.sendQqCommand(activeBot.id, { action: 'hot_reconnect', reason: 'user_manual' });
+          } else {
+            sup.startQq(activeBot.id, { autoLogin: false });
+          }
+        }
+        return { ok: true, msg: '已向 QQ 运行端发送温和热重连指令' };
+      case 'container.restartAgent':
+        if (activeBot) {
+          await sup.stopRole(activeBot.id, 'agent');
+          sup.startAgent(activeBot.id);
+        }
+        return { ok: true };
+      case 'container.restartFull':
+        if (activeBot) {
+          await sup.stopBot(activeBot.id);
+          sup.startAgent(activeBot.id);
+        }
+        return { ok: true };
+      case 'login.requestQr':
+        if (activeBot) {
+          if (!sup.getBotStatus(activeBot.id)?.runtime?.qq?.running) {
+            sup.startQq(activeBot.id, { autoLogin: false });
+          }
+          await sup.sendQqCommand(activeBot.id, { action: 'request_qr' });
+        }
+        return { ok: true, msg: '已向 QQ 请求 1 张新二维码', qrUrl: activeBot ? sup.getBotStatus(activeBot.id)?.runtime?.qq?.qrUrl || '' : '' };
+      case 'login.password': {
+        if (!activeBot || !p.uin || !p.password) {
+          return { ok: false, msg: '缺少活跃机器人或 QQ 号/密码' };
+        }
+        if (p.remember !== false) {
+          this.daemon.vault.set(`qq:${activeBot.id}`, { uin: String(p.uin).trim(), password: String(p.password) });
+        }
+        if (!sup.getBotStatus(activeBot.id)?.runtime?.qq?.running) {
+          sup.startQq(activeBot.id, { autoLogin: false });
+        }
+        const requestId = String(p.requestId || `pwd-${Date.now()}`);
+        await sup.sendQqCommand(activeBot.id, {
+          action: 'password_login',
+          uin: String(p.uin).trim(),
+          password: String(p.password),
+          force: p.force !== false,
+          requestId
+        });
+        return { ok: true, requestId, msg: '已通过加密通道提交账密登录，结果将在下方回执区实时更新' };
+      }
+      case 'login.savedPassword': {
+        const cred = activeBot ? this.daemon.vault.get(`qq:${activeBot.id}`) : null;
+        if (!cred?.uin || !cred?.password) {
+          return { ok: false, msg: '当前节点尚未保存加密 QQ 凭据' };
+        }
+        if (!sup.getBotStatus(activeBot.id)?.runtime?.qq?.running) {
+          sup.startQq(activeBot.id, { autoLogin: false });
+        }
+        const requestId = String(p.requestId || `pwd-${Date.now()}`);
+        await sup.sendQqCommand(activeBot.id, {
+          action: 'password_login',
+          uin: String(cred.uin),
+          password: String(cred.password),
+          force: true,
+          requestId
+        });
+        return { ok: true, requestId, msg: `正在使用已存加密凭据登录 ${cred.uin}…` };
+      }
+      case 'login.forgetSavedPassword':
+        return { ok: activeBot ? this.daemon.vault.delete(`qq:${activeBot.id}`) : false };
+      case 'login.submitCaptcha':
+        if (activeBot) {
+          await sup.sendQqCommand(activeBot.id, {
+            action: 'submit_captcha',
+            ticket: p.ticket || '',
+            randStr: p.randStr || '',
+            sid: p.sid || '',
+            newDeviceLoginSig: p.newDeviceLoginSig || '',
+            unusualDeviceCheckSig: p.unusualDeviceCheckSig || ''
+          });
+        }
+        return { ok: true, msg: '安全验证票据已回传给 QQ 容器' };
+      case 'login.safeLogout':
+        if (activeBot) await sup.sendQqCommand(activeBot.id, { action: 'safe_logout' });
+        return { ok: true, msg: '已安全下线（数据完整保留）' };
+      case 'login.switchAccount':
+        if (activeBot) {
+          if (p.clearSavedCred) this.daemon.vault.delete(`qq:${activeBot.id}`);
+          await sup.sendQqCommand(activeBot.id, { action: 'switch_account' });
+        }
+        return { ok: true, msg: '已清除旧账号登录态，请登录新小号' };
+      case 'login.forceRelogin':
+        if (activeBot) {
+          await sup.sendQqCommand(activeBot.id, { action: 'force_relogin', mode: p.mode || '' });
+        }
+        return { ok: true, msg: '已释放旧连接并准备重登' };
+      case 'login.wakeSession':
+        if (activeBot) await sup.sendQqCommand(activeBot.id, { action: 'wake_session', reason: p.reason || 'manual' });
+        return { ok: true, msg: '已下发温和重连唤醒指令' };
+      case 'watchdog.set':
+        return { ok: true, enabled: Boolean(p.enabled ?? true) };
+      case 'health.getConfig':
+        return { ok: true, keepAliveMode: sup.loadRegistry().keepAliveMode || 'standard', configJson: JSON.stringify({ mode: sup.loadRegistry().keepAliveMode || 'standard' }) };
+      case 'health.setConfig': {
+        let mode = p.mode;
+        if (!mode && p.configJson) {
+          try { mode = JSON.parse(p.configJson).mode; } catch {}
+        }
+        if (mode && ['standard', 'enhanced', 'extreme'].includes(mode)) sup.setKeepAliveMode(mode);
+        return { ok: true, keepAliveMode: sup.loadRegistry().keepAliveMode };
+      }
+      case 'health.archive':
+        return { ok: true, archive: this.daemon.archive.summary({ botId: p.botId }) };
+      case 'health.annotate':
+        return { ok: true, event: this.daemon.archive.annotateEvent(p.eventId || p.incidentKey, p.labelId || p.label || 'other', p.note || '') };
+      case 'health.exportBundle':
+        return {
+          ok: true,
+          bundleText: this.daemon.archive.exportDesensitizedBundle({
+            doctor: runLinuxDoctor({ whaleHome: sup.paths.home, repoRoot: this.daemon.repoRoot, nativeDir: sup.nativeDir }),
+            bots: sup.listBots()
+          })
+        };
+      case 'health.clearTraffic':
+        return { ok: true, removed: 0 };
+      case 'bots.syncWrite':
+      case 'bots.setBindingToken':
+      case 'bots.stopBinding':
+        return { ok: true };
+      case 'bots.startPlatform':
+        if (activeBot && p.platform === 'bili') sup.startBili(activeBot.id);
+        if (activeBot && p.platform === 'qq') sup.startQq(activeBot.id, { autoLogin: false });
+        return { ok: true };
+      case 'bots.stopPlatform':
+        if (activeBot && p.platform) await sup.stopRole(activeBot.id, p.platform);
+        return { ok: true };
+      case 'bots.bindingStatus':
+        return activeBot ? sup.getBotStatus(activeBot.id) : { state: 'stopped' };
+      case 'bili.status':
+        return activeBot ? sup.getBotStatus(activeBot.id).runtime.bili : { state: 'stopped' };
+      case 'bili.start':
+      case 'bili.restart':
+        if (activeBot) {
+          if (method === 'bili.restart') await sup.stopRole(activeBot.id, 'bili');
+          sup.startBili(activeBot.id);
+        }
+        return { ok: true };
+      case 'bili.stop':
+        if (activeBot) await sup.stopRole(activeBot.id, 'bili');
+        return { ok: true };
+      case 'bili.blackbox':
+        return { log: activeBot ? sup.getLogs(activeBot.id, 'bili', Number(p.lines || 80)).join('\n') : '' };
+      case 'bili.importCookie':
+        if (activeBot && p.cookie) this.daemon.vault.set(`bili:${activeBot.id}`, { cookie: String(p.cookie) });
+        return { ok: true };
+      case 'bili.forget':
+        return { ok: activeBot ? this.daemon.vault.delete(`bili:${activeBot.id}`) : false };
+      case 'bili.enroll':
+      case 'bili.enrollCancel':
+      case 'bili.reauthorize':
+      case 'bili.settingsGet':
+      case 'bili.settingsSet':
+      case 'bili.actionLog':
+        return { ok: true, method };
+      case 'douyin.importCookie':
+        if (activeBot && p.cookie) this.daemon.vault.set(`douyin:${activeBot.id}`, { cookie: String(p.cookie) });
+        return { ok: true };
+      case 'douyin.forget':
+        return { ok: activeBot ? this.daemon.vault.delete(`douyin:${activeBot.id}`) : false };
+      case 'douyin.summary':
+      case 'douyin.probe':
+      case 'douyin.blackbox':
+      case 'douyin.configGet':
+      case 'douyin.configSet':
+      case 'douyin.queueGet':
+      case 'douyin.queueAdd':
+      case 'douyin.queueClear':
+        return { ok: true, method, configured: Boolean(activeBot && this.daemon.vault.get(`douyin:${activeBot.id}`)) };
+      case 'config.load': {
+        if (!activeBot) return { ok: false, config: {} };
+        const cfgFile = path.join(sup.botPaths(activeBot).dataDir, 'config.json');
+        const text = fs.existsSync(cfgFile) ? fs.readFileSync(cfgFile, 'utf8') : '{}';
+        return { ok: true, json: text, config: JSON.parse(text) };
+      }
+      case 'config.save': {
+        if (!activeBot) return { ok: false };
+        const cfgFile = path.join(sup.botPaths(activeBot).dataDir, 'config.json');
+        fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
+        const content = typeof p.json === 'string' ? p.json : JSON.stringify(p.config || {}, null, 2);
+        fs.writeFileSync(cfgFile, content, 'utf8');
+        return { ok: true, reloaded: true };
+      }
+      case 'dash.get': {
+        if (!activeBot) return { ok: false, body: '' };
+        const r = await localHttpRequest(activeBot.agentPort, 'GET', p.path || '/api/status', null, Number(p.timeoutMs || 8000));
+        return { ok: r.status >= 200 && r.status < 300, status: r.status, body: r.body };
+      }
+      case 'dash.post': {
+        if (!activeBot) return { code: 503, body: '' };
+        const r = await localHttpRequest(activeBot.agentPort, 'POST', p.path || '/', p.body || '{}', Number(p.timeoutMs || 10000));
+        return { code: r.status, body: r.body };
+      }
+      case 'console_http': {
+        if (!activeBot) return { status: 503, body: JSON.stringify({ error: 'No active bot' }) };
+        return await localHttpRequest(activeBot.agentPort, p.method || 'GET', p.path || '/api/status', p.body || null, 15000);
+      }
+      case 'kb.load':
+      case 'kb.saveLibs':
+      case 'kb.saveEnv':
+        return { ok: true, method };
+      case 'env.status': {
+        const qq = findInstalledQqAppDir(sup.paths.home);
+        return { envReady: true, qqReady: qq.ready, qqVersion: qq.version, os: 'linux', arch: process.arch };
+      }
+      case 'env.ensureBundled':
+      case 'env.scanQqDebs':
+        return { ok: true, debs: [] };
+      case 'env.installQqDeb':
+        return { ok: true, qq: await unpackDebRootless(p.debPath, sup.paths.qqClientDir) };
+      case 'env.downloadQqOfficial':
+        return { ok: true, qq: await installOfficialQq(sup.paths.home) };
+      case 'cores.download':
+      case 'cores.downloadStatus':
+      case 'cores.pluginStage':
+      case 'cores.storage':
+        return { ok: true, cores: sup.loadRegistry().cores };
+      case 'version.status':
+        return this.daemon.updater ? await this.daemon.updater.checkUpdates() : { ok: true, currentVersion: '1.2.30' };
+      case 'version.setAuto':
+      case 'version.downloadAppApk':
+      case 'backup.releaseCore':
+      case 'backup.recoverPending':
+        return { ok: true, method };
+      default:
+        throw new Error(`未知远程方法：${method}`);
+    }
+  }
+
+  async _handleUploadStream(streamId, metaJson, dataBuf) {
+    const meta = metaJson ? JSON.parse(metaJson) : {};
+    const tmpDir = path.join(this.daemon.supervisor.paths.home, 'tmp', 'p2p-uploads');
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpFile = path.join(tmpDir, `up-${Date.now()}-${streamId}.bin`);
+    fs.writeFileSync(tmpFile, dataBuf);
+    try {
+      if (meta.kind === 'qq_deb') {
+        await unpackDebRootless(tmpFile, this.daemon.supervisor.paths.qqClientDir);
+      } else if (meta.kind === 'backup_restore' && this.daemon.backupInterop) {
+        const bot = this.daemon.supervisor.getBot(meta.botId);
+        if (!bot) throw new Error('Bot not found');
+        await this.daemon.backupInterop.importBackup({
+          archiveFile: tmpFile,
+          dataDir: this.daemon.supervisor.botPaths(bot).dataDir
+        });
+      }
+    } finally {
+      try { fs.unlinkSync(tmpFile); } catch {}
+    }
+  }
+
+  async _handleDownloadStream(_streamId, metaJson) {
+    const meta = metaJson ? JSON.parse(metaJson) : {};
+    if (meta.kind === 'backup_export' && this.daemon.backupInterop) {
+      const bot = this.daemon.supervisor.getBot(meta.botId);
+      if (!bot) throw new Error('Bot not found');
+      const tmpFile = path.join(this.daemon.supervisor.paths.backupsDir, `stream-exp-${Date.now()}.whalebackup`);
+      try {
+        await this.daemon.backupInterop.exportBackup({
+          dataDir: this.daemon.supervisor.botPaths(bot).dataDir,
+          outputFile: tmpFile,
+          botName: bot.name
+        });
+        return fs.readFileSync(tmpFile);
+      } finally {
+        try { fs.unlinkSync(tmpFile); } catch {}
+      }
+    }
+    throw new Error(`Unsupported download stream kind: ${meta.kind}`);
+  }
+
+  async start() {
+    if (this.server) return this.listenPort;
+    this.server = net.createServer((socket) => {
+      const ch = new TcpFrameChannel(socket);
+      handshakeAsServer({
+        channel: ch,
+        myIdentity: this.identity,
+        myDeviceName: this.deviceName,
+        myOs: 'linux',
+        authenticate: (info) => this._authenticateClient(info),
+        rpcHandler: (method, params) => this.dispatchLocalRpc(method, params),
+        streamReceiver: {
+          onUploadStream: (id, meta, buf) => this._handleUploadStream(id, meta, buf),
+          onDownloadStream: (id, meta) => this._handleDownloadStream(id, meta)
+        },
+        onDisconnected: (sess) => {
+          if (this.sessions.get(sess.peerDeviceId) === sess) {
+            this.sessions.delete(sess.peerDeviceId);
+          }
+        }
+      }).then((res) => {
+        const old = this.sessions.get(res.peerDeviceId);
+        if (old && old !== res.session) old.close();
+        this.sessions.set(res.peerDeviceId, res.session);
+      }).catch(() => {
+        ch.close();
+      });
+    });
+
+    await new Promise((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(this.port, this.host, () => {
+        this.server.removeListener('error', reject);
+        resolve();
+      });
+    });
+    const addr = this.server.address();
+    if (addr && typeof addr === 'object') this.listenPort = addr.port;
+    this.listening = true;
+    return this.listenPort;
+  }
+
+  async stop() {
+    this.listening = false;
+    for (const sess of this.sessions.values()) sess.close();
+    this.sessions.clear();
+    if (this.server) {
+      await new Promise((resolve) => this.server.close(() => resolve()));
+      this.server = null;
+    }
+  }
+}

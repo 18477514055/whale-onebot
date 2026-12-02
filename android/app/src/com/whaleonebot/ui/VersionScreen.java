@@ -681,6 +681,32 @@ final class VersionScreen extends Screen {
         }, "app-releases-fetch").start();
     }
 
+    /**
+     * ★ D297：这个 tag 是不是「手机端该看到的」。
+     *
+     * <p>GitHub Releases API 不区分端，会把协议端（{@code protocol-v*}）、各端壳
+     * （{@code shell-linux-v*} / {@code shell-windows-v*} / {@code shell-desktop-v*}）以及
+     * 电脑端渠道（{@code core-channel-desktop-v1}）一并返回。手机端只看自己的：
+     * <ul>
+     *   <li>保留：{@code v<semver>} 形式的手机端 Release（含历史 {@code v1.1.x-beta.1}）</li>
+     *   <li>剔除：{@code protocol-*} / {@code shell-*} / {@code core-channel-desktop-*}</li>
+     * </ul>
+     * 渠道扰动（{@code core-channel-v1}）不是给用户点的，同样不展示。
+     */
+    private static boolean isAndroidReleaseTag(String tag) {
+        if (tag == null) return false;
+        String t = tag.trim();
+        if (t.length() < 2) return false;
+        String low = t.toLowerCase(Locale.ROOT);
+        if (low.startsWith("protocol-")) return false;
+        if (low.startsWith("shell-")) return false;
+        if (low.startsWith("core-channel")) return false;
+        if (low.startsWith("desktop-")) return false;
+        // 剩下的必须是 v + 数字开头，避免把任意 tag 当成 App 版本号
+        if (t.charAt(0) != 'v' && t.charAt(0) != 'V') return false;
+        return Character.isDigit(t.charAt(1));
+    }
+
     private static List<ReleaseItem> parseApiReleases(String body, String sourceLabel) throws Exception {
         JSONArray arr = new JSONArray(body);
         List<ReleaseItem> items = new ArrayList<>();
@@ -688,6 +714,9 @@ final class VersionScreen extends Screen {
             JSONObject o = arr.getJSONObject(i);
             ReleaseItem item = new ReleaseItem();
             item.tag = o.optString("tag_name", "");
+            // ★ D297：GitHub Releases API 会返回全部 tag（含协议端 / 各端壳），
+            //   手机端只该看到自己的 —— 否则更新清单里混进一堆用不上的产物。
+            if (!isAndroidReleaseTag(item.tag)) continue;
             String pub = o.optString("published_at", "");
             item.date = pub.length() >= 10 ? pub.substring(0, 10) : pub;
             item.prerelease = o.optBoolean("prerelease", false);

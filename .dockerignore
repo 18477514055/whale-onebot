@@ -1,0 +1,3 @@
+*
+!dist/whale-onebot-linux-*.tar.gz
+!docker/entrypoint.sh
