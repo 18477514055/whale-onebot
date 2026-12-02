@@ -397,6 +397,107 @@ export function extractLoginChallengeFields(resp) {
 }
 
 /**
+ * 计算本次账密登录（全新提交或滑块/新设备验证续步）应使用的请求参数与下一份内存状态。
+ *
+ * 根治两类真机死锁 Bug（2026-12-02 手机端 38479 现场实锤）：
+ * 1. step 双重 +1 错位：服务端返 140022008 + errStep=1 时，续步必须直接发 step=1，不能再把 1 加成 2 导致腾讯秒拒 result=2；
+ * 2. 重输账密污染旧 sid：全新提交（captchaExtra 为空）必须强制归零 step=0 并彻底丢弃旧验证上下文，否则携带过期 sid 会导致弹不出验证页且循环报 140022012。
+ */
+export function resolvePasswordLoginPlan({ uin, passwordMd5, requestId = '', captchaExtra = null, prevPending = null }) {
+  const isCaptchaContinuation = Boolean(captchaExtra && typeof captchaExtra === 'object');
+  const prev = (isCaptchaContinuation && prevPending && prevPending.uin === uin) ? prevPending : null;
+
+  let step = 0;
+  if (isCaptchaContinuation) {
+    if (Number.isInteger(captchaExtra.step)) {
+      step = captchaExtra.step;
+    } else if (Number.isInteger(prev?.nextStep)) {
+      step = prev.nextStep;
+    } else if (Number.isInteger(prev?.lastSentStep)) {
+      step = prev.lastSentStep + 1;
+    } else if (Number.isInteger(prev?.step)) {
+      step = prev.step + 1;
+    } else {
+      step = 1;
+    }
+  }
+
+  const pick = (extraVal, prevVal) => String((isCaptchaContinuation ? (extraVal || prevVal) : '') || '').trim();
+  const nextRand = pick(captchaExtra?.randStr, prev?.proofWaterRand);
+  const nextSid = pick(captchaExtra?.sid, prev?.proofWaterSid);
+  const nextNewDevSig = pick(captchaExtra?.newDeviceLoginSig, prev?.newDeviceLoginSig);
+  const nextNewDevCheckSig = pick(captchaExtra?.newDeviceCheckSig, prev?.newDeviceCheckSig);
+  const nextUnusualSig = pick(captchaExtra?.unusualDeviceCheckSig, prev?.unusualDeviceCheckSig);
+  const nextDevSucceedSig = pick(captchaExtra?.deviceCheckSucceedSig, prev?.deviceCheckSucceedSig);
+  const nextUnusualSucceedSig = pick(captchaExtra?.unusualDeviceCheckSucceedSig, prev?.unusualDeviceCheckSucceedSig);
+  const nextRegSig = pick(captchaExtra?.registerSucceedSig, prev?.registerSucceedSig);
+  const ticket = isCaptchaContinuation && captchaExtra?.ticket ? String(captchaExtra.ticket).trim() : '';
+
+  const pending = {
+    uin,
+    requestId: String(requestId || ''),
+    passwordMd5,
+    step,
+    lastSentStep: step,
+    nextStep: null,
+    proofWaterRand: nextRand,
+    proofWaterSid: nextSid,
+    newDeviceLoginSig: nextNewDevSig,
+    newDeviceCheckSig: nextNewDevCheckSig,
+    unusualDeviceCheckSig: nextUnusualSig,
+    deviceCheckSucceedSig: nextDevSucceedSig,
+    unusualDeviceCheckSucceedSig: nextUnusualSucceedSig,
+    registerSucceedSig: nextRegSig
+  };
+
+  const req = {
+    uin,
+    passwordMd5,
+    step,
+    proofWaterSig: ticket,
+    proofWaterRand: nextRand,
+    proofWaterSid: nextSid,
+    newDeviceLoginSig: nextNewDevSig,
+    unusualDeviceCheckSig: nextUnusualSig,
+    registerSucceedSig: nextRegSig
+  };
+  if (nextNewDevCheckSig) req.newDeviceCheckSig = nextNewDevCheckSig;
+  if (nextDevSucceedSig) req.deviceCheckSucceedSig = nextDevSucceedSig;
+  if (nextUnusualSucceedSig) req.unusualDeviceCheckSucceedSig = nextUnusualSucceedSig;
+
+  return { step, ticket, pending, req };
+}
+
+/**
+ * 将服务端返回的账密挑战结果合入内存待续上下文：
+ * - 若有 verifyUrl（需人机/新设备验证）：记录服务端期望的 nextStep 与最新 sid/sig，绝不覆盖 lastSentStep；
+ * - 若无 verifyUrl（非验证类失败，如 result=2 / 140022012 / 密码错误）：立刻返回 null 清空上下文，杜绝残留污染后续重登或误记扫码成功。
+ */
+export function applyPasswordChallengeResult(pending, uin, ch) {
+  if (!pending || pending.uin !== uin || !ch || !ch.verifyUrl) return null;
+  const lastSent = Number.isInteger(pending.lastSentStep)
+    ? pending.lastSentStep
+    : (Number.isInteger(pending.step) ? pending.step : 0);
+  const nextStep = (Number.isInteger(ch.nextStep) && ch.nextStep > lastSent)
+    ? ch.nextStep
+    : (lastSent + 1);
+  return {
+    ...pending,
+    step: lastSent,
+    lastSentStep: lastSent,
+    nextStep,
+    proofWaterRand: ch.proofWaterRand || pending.proofWaterRand || '',
+    proofWaterSid: ch.proofWaterSid || pending.proofWaterSid || '',
+    newDeviceLoginSig: ch.newDeviceLoginSig || pending.newDeviceLoginSig || '',
+    newDeviceCheckSig: ch.newDeviceCheckSig || pending.newDeviceCheckSig || '',
+    unusualDeviceCheckSig: ch.unusualDeviceCheckSig || pending.unusualDeviceCheckSig || '',
+    deviceCheckSucceedSig: ch.deviceCheckSucceedSig || pending.deviceCheckSucceedSig || '',
+    unusualDeviceCheckSucceedSig: ch.unusualDeviceCheckSucceedSig || pending.unusualDeviceCheckSucceedSig || '',
+    registerSucceedSig: ch.registerSucceedSig || pending.registerSucceedSig || ''
+  };
+}
+
+/**
  * 分类 QQ 原生登录/断连错误码，映射为统一可读中文原因与状态阶段。
  */
 export function classifyLoginError(result, errMsg = '', verifyUrl = '') {
@@ -416,7 +517,17 @@ export function classifyLoginError(result, errMsg = '', verifyUrl = '') {
       blockAutoRestart: true
     };
   }
-  if (codeStr === '140022015' || /140022015|过期|失效|expired|invalid.*token/i.test(msgStr)) {
+  if (codeStr === '2' || codeStr === '140022012' || /太久没有操作|验证.*(?:过期|失效|超时)|滑块.*(?:过期|失效|超时)/i.test(msgStr)) {
+    return {
+      code: codeStr ? ('pwd_session_expired_' + codeStr) : 'pwd_session_expired',
+      phase: 'waiting-manual-login',
+      message: (msgStr || '本次登录验证已超时失效') + '（已自动清空旧验证上下文，请重新点一次登录）',
+      verifyUrl: '',
+      needsManualLogin: true,
+      blockAutoRestart: true
+    };
+  }
+  if (codeStr === '140022015' || /140022015|(?:快登|令牌|票据|token).*(?:过期|失效|expired)|invalid.*token/i.test(msgStr)) {
     return {
       code: 'token_expired_140022015',
       phase: 'token-expired',

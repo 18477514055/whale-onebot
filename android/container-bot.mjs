@@ -23,6 +23,8 @@ import {
   isMsfDisconnectedStatus,
   isMsfZeroStatus,
   extractLoginChallengeFields,
+  resolvePasswordLoginPlan,
+  applyPasswordChallengeResult,
   classifyLoginError,
   sanitizeVerifyUrl,
   sanitizeQrUrl,
@@ -592,8 +594,10 @@ function healthCountHook(code, extra) {
         trafficBucket.inboundMessages += n;
         if (silence) { silence.noteInboundMessage(n); lastInboundAt = nowIn; }
         state.lastHealthyAt = nowIn;
+        msfDisconnectedSince = 0;
         healthAnomaly.noteInbound(nowIn);
         resetLimitedMsfRecovery();
+        originalChat?.setMsfStatus?.('online');
         originalChat?.setProbeDegraded?.(false);
         if (ssoStorm.noteHealthy(lastInboundAt || nowIn)) {
           state.lastMsfError = '';
@@ -619,8 +623,10 @@ function healthCountHook(code, extra) {
         if (silence) silence.noteOutboundOk(n);
         state.lastOutboundOkAt = nowOk;
         state.lastHealthyAt = nowOk;
+        msfDisconnectedSince = 0;
         healthAnomaly.noteOutboundOk(nowOk);
         resetLimitedMsfRecovery();
+        originalChat?.setMsfStatus?.('online');
         originalChat?.setProbeDegraded?.(false);
         if (ssoStorm.noteHealthy(state.lastOutboundOkAt)) {
           state.lastMsfError = '';
@@ -1091,7 +1097,8 @@ let authenticated = false;
 let loginConnected = false;
 let qrInFlight = false;
 let quickTriedOnBoot = false;
-let pendingPwdLogin = null; // { uin, passwordMd5 } 仅驻留内存供本次滑块后提交，绝不写盘/打日志
+let pendingPwdLogin = null; // { uin, passwordMd5, lastSentStep, nextStep, ... } 仅驻留内存供本次滑块后提交，绝不写盘/打日志
+let pwdLoginInFlight = false;
 
 /** 实时核验本地是否仍有可用的免扫码快登条目（用于看门狗防误杀决策）。 */
 async function probeQuickLoginAvailable() {
@@ -1116,6 +1123,7 @@ function requestQrOnce(source = 'manual') {
     return;
   }
   clearQrArtifacts();
+  pendingPwdLogin = null;
   qrInFlight = true;
   state.verifyUrl = '';
   state.verifyAt = 0;
@@ -1298,6 +1306,10 @@ async function performPasswordLogin(rawUin, rawPassword, captchaExtra = null, op
   if (reqId) activePwdRequestId = reqId;
   const uin = cleanUin(rawUin);
   const forceReplace = options?.force === true;
+  if (pwdLoginInFlight) {
+    log('passwordLogin skipped: previous passwordLogin still in flight uin=' + uin);
+    return;
+  }
   if (authenticated) {
     if (!forceReplace) {
       log('passwordLogin skipped: already authenticated');
@@ -1334,32 +1346,16 @@ async function performPasswordLogin(rawUin, rawPassword, captchaExtra = null, op
     return;
   }
   const prev = (pendingPwdLogin && pendingPwdLogin.uin === uin) ? pendingPwdLogin : null;
-  const step = Number.isInteger(captchaExtra?.step)
-    ? captchaExtra.step
-    : (captchaExtra ? ((prev?.step ?? 0) + 1) : 0);
-  const nextRand = String(captchaExtra?.randStr || prev?.proofWaterRand || '').trim();
-  const nextSid = String(captchaExtra?.sid || prev?.proofWaterSid || '').trim();
-  const nextNewDevSig = String(captchaExtra?.newDeviceLoginSig || prev?.newDeviceLoginSig || '').trim();
-  const nextNewDevCheckSig = String(captchaExtra?.newDeviceCheckSig || prev?.newDeviceCheckSig || '').trim();
-  const nextUnusualSig = String(captchaExtra?.unusualDeviceCheckSig || prev?.unusualDeviceCheckSig || '').trim();
-  const nextDevSucceedSig = String(captchaExtra?.deviceCheckSucceedSig || prev?.deviceCheckSucceedSig || '').trim();
-  const nextUnusualSucceedSig = String(captchaExtra?.unusualDeviceCheckSucceedSig || prev?.unusualDeviceCheckSucceedSig || '').trim();
-  const nextRegSig = String(captchaExtra?.registerSucceedSig || prev?.registerSucceedSig || '').trim();
-
-  pendingPwdLogin = {
+  const plan = resolvePasswordLoginPlan({
     uin,
-    requestId: reqId,
     passwordMd5: md5,
-    step,
-    proofWaterRand: nextRand,
-    proofWaterSid: nextSid,
-    newDeviceLoginSig: nextNewDevSig,
-    newDeviceCheckSig: nextNewDevCheckSig,
-    unusualDeviceCheckSig: nextUnusualSig,
-    deviceCheckSucceedSig: nextDevSucceedSig,
-    unusualDeviceCheckSucceedSig: nextUnusualSucceedSig,
-    registerSucceedSig: nextRegSig
-  };
+    requestId: reqId,
+    captchaExtra,
+    prevPending: prev
+  });
+  const { step, req } = plan;
+  pendingPwdLogin = plan.pending;
+  pwdLoginInFlight = true;
   clearQrArtifacts();
   updatePwdLoginStatus('attempting', {
     requestId: reqId,
@@ -1374,29 +1370,15 @@ async function performPasswordLogin(rawUin, rawPassword, captchaExtra = null, op
     verifyAt: 0
   });
   log('passwordLogin attempting uin=' + uin + ' step=' + step
-    + ' hasTicket=' + Boolean(captchaExtra?.ticket)
-    + ' hasSid=' + Boolean(nextSid)
-    + ' hasNewDev=' + Boolean(nextNewDevSig || nextNewDevCheckSig || nextDevSucceedSig)
-    + ' hasUnusual=' + Boolean(nextUnusualSig || nextUnusualSucceedSig));
+    + ' isCaptcha=' + Boolean(captchaExtra)
+    + ' hasTicket=' + Boolean(req.proofWaterSig)
+    + ' hasSid=' + Boolean(req.proofWaterSid)
+    + ' hasNewDev=' + Boolean(req.newDeviceLoginSig || req.newDeviceCheckSig || req.deviceCheckSucceedSig)
+    + ' hasUnusual=' + Boolean(req.unusualDeviceCheckSig || req.unusualDeviceCheckSucceedSig));
   try {
     if (!loginConnected) {
       await waitForLoginConnected(8000);
     }
-    // ★ 2026-11-27/28 + 12-02 真机 wrapper.node 符号表核对后的精确 LoginInfo 字段
-    const req = {
-      uin,
-      passwordMd5: md5,
-      step,
-      proofWaterSig: captchaExtra?.ticket ? String(captchaExtra.ticket) : '',
-      proofWaterRand: nextRand,
-      proofWaterSid: nextSid,
-      newDeviceLoginSig: nextNewDevSig,
-      unusualDeviceCheckSig: nextUnusualSig,
-      registerSucceedSig: nextRegSig
-    };
-    if (nextNewDevCheckSig) req.newDeviceCheckSig = nextNewDevCheckSig;
-    if (nextDevSucceedSig) req.deviceCheckSucceedSig = nextDevSucceedSig;
-    if (nextUnusualSucceedSig) req.unusualDeviceCheckSucceedSig = nextUnusualSucceedSig;
     const r = await login.passwordLogin(req);
     const ch = extractLoginChallengeFields(r);
     if (ch.result === '0' && !ch.errMsg && !ch.verifyUrl) {
@@ -1404,22 +1386,13 @@ async function performPasswordLogin(rawUin, rawPassword, captchaExtra = null, op
       updatePwdLoginStatus('succeeded', { requestId: reqId, uin, code: '0', message: '账密校验通过，正在建立 QQ 原生会话…' });
       return;
     }
-    // 保留服务端下发的新设备/滑块辅助签名与 step 以供下一轮 step 递进携带
-    if (pendingPwdLogin && pendingPwdLogin.uin === uin) {
-      if (ch.nextStep !== null && ch.nextStep > pendingPwdLogin.step) pendingPwdLogin.step = ch.nextStep;
-      if (ch.proofWaterRand) pendingPwdLogin.proofWaterRand = ch.proofWaterRand;
-      if (ch.proofWaterSid) pendingPwdLogin.proofWaterSid = ch.proofWaterSid;
-      if (ch.newDeviceLoginSig) pendingPwdLogin.newDeviceLoginSig = ch.newDeviceLoginSig;
-      if (ch.newDeviceCheckSig) pendingPwdLogin.newDeviceCheckSig = ch.newDeviceCheckSig;
-      if (ch.unusualDeviceCheckSig) pendingPwdLogin.unusualDeviceCheckSig = ch.unusualDeviceCheckSig;
-      if (ch.deviceCheckSucceedSig) pendingPwdLogin.deviceCheckSucceedSig = ch.deviceCheckSucceedSig;
-      if (ch.unusualDeviceCheckSucceedSig) pendingPwdLogin.unusualDeviceCheckSucceedSig = ch.unusualDeviceCheckSucceedSig;
-      if (ch.registerSucceedSig) pendingPwdLogin.registerSucceedSig = ch.registerSucceedSig;
-    }
+    // 仅在服务端下发了新的 verifyUrl 时保留并推进 nextStep；非验证类失败（如 result=2 / 140022012 / 密码错）必须彻底清空，防止旧 sid 死锁后续重输！
+    pendingPwdLogin = applyPasswordChallengeResult(pendingPwdLogin, uin, ch);
     let verifyHost = '';
     try { if (ch.verifyUrl) { const vu = new URL(ch.verifyUrl); verifyHost = vu.hostname + vu.pathname; } } catch {}
     log('passwordLogin result=' + JSON.stringify(r?.result ?? null)
       + ' errStep=' + String(ch.nextStep ?? '')
+      + ' nextPendingStep=' + String(pendingPwdLogin?.nextStep ?? 'cleared')
       + ' errMsg=' + JSON.stringify(ch.errMsg.slice(0, 120))
       + ' errKeys=' + (ch.errKeys?.join(',') || '')
       + ' verifyHost=' + verifyHost
@@ -1432,10 +1405,13 @@ async function performPasswordLogin(rawUin, rawPassword, captchaExtra = null, op
     });
     enterManualOffline(classified);
   } catch (e) {
+    pendingPwdLogin = null;
     log('passwordLogin threw ' + e.message);
     const classified = classifyLoginError('', e?.message || '账密登录调用异常');
     updatePwdLoginStatus('failed', { requestId: reqId, uin, code: classified.code, message: classified.message });
     enterManualOffline(classified);
+  } finally {
+    pwdLoginInFlight = false;
   }
 }
 
@@ -1503,7 +1479,7 @@ function onAuthenticatedCommon(value, source) {
     });
     return;
   }
-  const wasPwdLogin = Boolean(pendingPwdLogin && pendingPwdLogin.uin === ver.uin) || source === 'password-or-native';
+  const wasPwdLogin = source !== 'qr-or-quick' && (Boolean(pendingPwdLogin && pendingPwdLogin.uin === ver.uin) || source === 'password-or-native');
   const pwdReqId = pendingPwdLogin?.requestId || activePwdRequestId;
   switchAccountPending = false;
   pendingPwdLogin = null;
@@ -1591,20 +1567,13 @@ const listener = {
     log('password-login-failed ' + JSON.stringify(err ?? null));
     if (!authenticated) {
       const ch = extractLoginChallengeFields(err);
-      if (pendingPwdLogin) {
-        if (ch.proofWaterRand) pendingPwdLogin.proofWaterRand = ch.proofWaterRand;
-        if (ch.proofWaterSid) pendingPwdLogin.proofWaterSid = ch.proofWaterSid;
-        if (ch.newDeviceLoginSig) pendingPwdLogin.newDeviceLoginSig = ch.newDeviceLoginSig;
-        if (ch.newDeviceCheckSig) pendingPwdLogin.newDeviceCheckSig = ch.newDeviceCheckSig;
-        if (ch.unusualDeviceCheckSig) pendingPwdLogin.unusualDeviceCheckSig = ch.unusualDeviceCheckSig;
-        if (ch.deviceCheckSucceedSig) pendingPwdLogin.deviceCheckSucceedSig = ch.deviceCheckSucceedSig;
-        if (ch.unusualDeviceCheckSucceedSig) pendingPwdLogin.unusualDeviceCheckSucceedSig = ch.unusualDeviceCheckSucceedSig;
-        if (ch.registerSucceedSig) pendingPwdLogin.registerSucceedSig = ch.registerSucceedSig;
-      }
+      const pendingUin = pendingPwdLogin?.uin || state.uin || '';
+      const pendingReqId = pendingPwdLogin?.requestId || activePwdRequestId;
+      pendingPwdLogin = applyPasswordChallengeResult(pendingPwdLogin, pendingUin, ch);
       const classified = classifyLoginError(ch.result, ch.errMsg || '账密登录失败', ch.verifyUrl);
       updatePwdLoginStatus(classified.verifyUrl ? 'verify-required' : 'failed', {
-        requestId: pendingPwdLogin?.requestId || activePwdRequestId,
-        uin: pendingPwdLogin?.uin || state.uin || '',
+        requestId: pendingReqId,
+        uin: pendingUin,
         code: ch.result || classified.code,
         message: classified.message,
         verifyUrl: classified.verifyUrl
@@ -2054,7 +2023,7 @@ async function evaluateLimitedMsfHardFreeze() {
         + ' durMs=' + stormEval.activeDurationMs + ' inboundSilentMs=' + inboundSilentMs);
     }
 
-    // 阶 1：先做纯安全温和唤醒（绝不掐网，绝不 force），并强制截断静默窗口 & 启动 5m 唤醒后哑火审计
+    // 阶 1：先做纯安全温和唤醒（绝不掐网，绝不伪造网络切换，绝不提前恢复绿灯；须等真实入站/出站验真）
     if (limitedMsfGentleDone < maxGentle) {
       if (limitedMsfGentleAt > 0 && now - limitedMsfGentleAt < 60_000) return;
       limitedMsfGentleDone += 1;
@@ -2062,8 +2031,18 @@ async function evaluateLimitedMsfHardFreeze() {
       const wakeResetEv = silence?.resetForReconnect?.('limited_gentle_wake');
       if (wakeResetEv) healthEmit(wakeResetEv);
       healthAnomaly.noteGentleWake(now);
+      originalChat?.setProbeDegraded?.(true);
+      // 诚实脱离假在线绿灯，明确告知处于温和唤醒待验真期（遵循 P3：不遮盖断链症状）
+      save('degraded', {
+        offlineReason: triggerKind === 'sso_ticket_storm'
+          ? ('msf_ticket_invalid_' + (stormEval.lastCode || '-10003'))
+          : 'msf_disconnected_waking',
+        offlineMessage: triggerKind === 'sso_ticket_storm'
+          ? 'QQ 底层连续票据失效且已静默，已执行 1 次温和唤醒，正等待真实消息验真…'
+          : 'QQ 长连接持续中断 ≥3 分钟，已执行 1 次温和唤醒，正等待真实消息验真（验真前不恢复绿灯）…'
+      });
       const wakeInfo = await originalChat.wakeSession?.({
-        networkStatus: currentWrapperNetworkStatus(),
+        networkStatus: null,
         toggleNetwork: false,
         force: false
       });
@@ -2216,27 +2195,37 @@ function initializeSession() {
         // 持续 0 由 healthAnomaly 追踪；不在 1s 内抢判，仅落盘以便观测
         save(state.phase, { msfStatus: s });
       } else if (s === '1' || s === 'online' || s === 'connected') {
-        msfDisconnectedSince = 0;
         const activeStorm = ssoStorm.snapshot().count >= 3;
         const anomalyEval = healthAnomaly.evaluate(now);
-        // ★ 2026-12-02 Q2：空抖动 0->1 / 2->1 绝不刷新 state.lastHealthyAt，也不清零唤醒恢复与出站连败审计！
-        //   只有真实入站 / 成功出站 / 明确探活成功才会清除异常标记与续命 lastHealthyAt。
+        const awaitingWakeVerify = Boolean(anomalyEval.postWakePending || anomalyEval.postWakeSilentSuspected);
+        // ★ 2026-12-02 Q2 + 手机端假绿灯根治：
+        //   1) 空抖动 0->1 / 2->1 绝不刷新 state.lastHealthyAt，也不清零唤醒恢复与出站连败审计；
+        //   2) 处于温和唤醒待验真期（postWakePending）或已实锤唤醒哑火时，msf.online() 引发的本地状态翻 1 可能是假绿灯：
+        //      此时绝不调用 originalChat.setMsfStatus('online') 伪造在线，也绝不把 degraded 翻回绿灯，必须等真实入站或出站成功验真！
         if (msfDisconnectTimer) { clearTimeout(msfDisconnectTimer); msfDisconnectTimer = null; }
-        originalChat?.setMsfStatus?.('online');
-        if (authenticated && state.phase === 'degraded' && !activeStorm && !anomalyEval.anyDegraded
-            && !String(state.offlineReason || '').startsWith('post_wake_')
-            && !String(state.offlineReason || '').startsWith('outbound_fail_')
-            && !String(state.offlineReason || '').startsWith('msf_zero_')) {
-          save(agentProc && agentProc.exitCode === null ? 'agent-running' : 'onebot-ready', {
-            msfStatus: 'online', offlineReason: '', offlineMessage: '', needsManualLogin: false
-          });
-          healthEmit({
-            kind: 'judge', code: 'MSF_ONLINE_TRUSTED', evidence: 'observed',
-            rule: { id: 'msfOnlineCallback', threshold: null, actual: String(s) },
-            snapshot: { phase: 'restore' },
-            detail: '内核明确报在线→恢复显示阶段（未刷新 lastHealthyAt，等待真实收发证实）'
-          });
-          log('MSF_RECOVERED_ONLINE status=' + s + ' (zero-probe trust kernel)');
+        if (awaitingWakeVerify) {
+          log('MSF_ONLINE_AWAITING_REAL_TRAFFIC postWakePending=' + anomalyEval.postWakePending
+            + ' postWakeSilent=' + anomalyEval.postWakeSilentSuspected);
+          save(state.phase, { msfStatus: s });
+        } else {
+          msfDisconnectedSince = 0;
+          originalChat?.setMsfStatus?.('online');
+          if (authenticated && state.phase === 'degraded' && !activeStorm && !anomalyEval.anyDegraded
+              && !String(state.offlineReason || '').startsWith('post_wake_')
+              && !String(state.offlineReason || '').startsWith('msf_disconnected_waking')
+              && !String(state.offlineReason || '').startsWith('outbound_fail_')
+              && !String(state.offlineReason || '').startsWith('msf_zero_')) {
+            save(agentProc && agentProc.exitCode === null ? 'agent-running' : 'onebot-ready', {
+              msfStatus: 'online', offlineReason: '', offlineMessage: '', needsManualLogin: false
+            });
+            healthEmit({
+              kind: 'judge', code: 'MSF_ONLINE_TRUSTED', evidence: 'observed',
+              rule: { id: 'msfOnlineCallback', threshold: null, actual: String(s) },
+              snapshot: { phase: 'restore' },
+              detail: '内核明确报在线→恢复显示阶段（未刷新 lastHealthyAt，等待真实收发证实）'
+            });
+            log('MSF_RECOVERED_ONLINE status=' + s + ' (zero-probe trust kernel)');
+          }
         }
       }
     },

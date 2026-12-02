@@ -164,7 +164,7 @@ public final class QqVerifyWebView {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 String u = request == null || request.getUrl() == null ? "" : request.getUrl().toString();
-                if (checkUrlForTicket(u, finishExtended)) return true;
+                if (!verifyUrl.equals(u) && checkUrlForTicket(u, finishExtended)) return true;
                 if (request != null && request.isForMainFrame()) {
                     return !QqAuthState.isSafeHttpsTencentUrl(u);
                 }
@@ -178,7 +178,7 @@ public final class QqVerifyWebView {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (checkUrlForTicket(url, finishExtended)) return;
+                if (url != null && !verifyUrl.equals(url) && checkUrlForTicket(url, finishExtended)) return;
                 injectVerifyHook(view);
             }
 

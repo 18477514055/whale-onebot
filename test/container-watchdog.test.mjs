@@ -13,6 +13,8 @@ import {
   isMsfDisconnectedStatus,
   isMsfZeroStatus,
   extractLoginChallengeFields,
+  resolvePasswordLoginPlan,
+  applyPasswordChallengeResult,
   classifyLoginError,
   sanitizeVerifyUrl,
   sanitizeQrUrl,
@@ -504,6 +506,78 @@ try {
     // 真实出站成功清零
     anom.noteOutboundOk(t0 + 390_000);
     assert.equal(anom.evaluate(t0 + 391_000).anyDegraded, false);
+  });
+
+  check('账密登录多步验证状态机：杜绝 step 双重 +1（err=2）与重输账密继承旧 sid 死锁（140022012）', () => {
+    const uin = '100000001';
+    const md5 = '0123456789abcdef0123456789abcdef';
+
+    // 1) 首次全新提交：step 必为 0，所有滑块/设备签名字段必为空
+    const p0 = resolvePasswordLoginPlan({ uin, passwordMd5: md5, requestId: 'req-1', captchaExtra: null, prevPending: null });
+    assert.equal(p0.step, 0);
+    assert.equal(p0.req.step, 0);
+    assert.equal(p0.req.proofWaterSid, '');
+    assert.equal(p0.req.proofWaterSig, '');
+
+    // 2) 腾讯返 140022008 + errStep=1 + verifyUrl（携带 sid=s_fresh）
+    const ch1 = extractLoginChallengeFields({
+      result: 140022008,
+      loginErrorInfo: {
+        step: 1,
+        errMsg: '请完成滑块验证',
+        proofWaterUrl: 'https://ti.qq.com/safe/tools/?sid=s_fresh'
+      }
+    });
+    const pendingAfterChallenge = applyPasswordChallengeResult(p0.pending, uin, ch1);
+    assert.ok(pendingAfterChallenge);
+    assert.equal(pendingAfterChallenge.lastSentStep, 0);
+    assert.equal(pendingAfterChallenge.nextStep, 1);
+    assert.equal(pendingAfterChallenge.proofWaterSid, 's_fresh');
+
+    // 3) 用户提交滑块 ticket+randStr：step 必须严格等于 1（绝不可错加成 2！）
+    const p1 = resolvePasswordLoginPlan({
+      uin,
+      passwordMd5: md5,
+      requestId: 'req-1',
+      captchaExtra: { ticket: 'tkt_ok', randStr: '@abc', sid: 's_fresh' },
+      prevPending: pendingAfterChallenge
+    });
+    assert.equal(p1.step, 1);
+    assert.equal(p1.req.step, 1);
+    assert.equal(p1.req.proofWaterSig, 'tkt_ok');
+    assert.equal(p1.req.proofWaterRand, '@abc');
+    assert.equal(p1.req.proofWaterSid, 's_fresh');
+
+    // 4) 若服务端返回非验证类失败（如 result=2 或 140022012 且无 verifyUrl），必须立即清空 pendingPwdLogin
+    const chFail = extractLoginChallengeFields({
+      result: 2,
+      loginErrorInfo: { step: 0, errMsg: '你太久没有操作，请重新登录。' }
+    });
+    const cleared = applyPasswordChallengeResult(p1.pending, uin, chFail);
+    assert.equal(cleared, null);
+
+    // 5) 即使内存里仍有旧 pending（含过期 sid/rand/newDeviceSig），用户重输账密（captchaExtra=null）必须强制清空并回到 step=0
+    const pFresh = resolvePasswordLoginPlan({
+      uin,
+      passwordMd5: md5,
+      requestId: 'req-2',
+      captchaExtra: null,
+      prevPending: pendingAfterChallenge
+    });
+    assert.equal(pFresh.step, 0);
+    assert.equal(pFresh.req.step, 0);
+    assert.equal(pFresh.req.proofWaterSid, '');
+    assert.equal(pFresh.req.proofWaterRand, '');
+    assert.equal(pFresh.req.newDeviceLoginSig, '');
+    assert.equal(pFresh.pending.nextStep, null);
+
+    // 6) result=2 / 140022012 绝不误分类为 token_expired_140022015（快登过期）
+    const c2 = classifyLoginError('2', '你太久没有操作，请重新登录。');
+    assert.equal(c2.phase, 'waiting-manual-login');
+    assert.notEqual(c2.code, 'token_expired_140022015');
+    const c12 = classifyLoginError('140022012', '验证已过期，请重新操作');
+    assert.equal(c12.phase, 'waiting-manual-login');
+    assert.notEqual(c12.code, 'token_expired_140022015');
   });
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

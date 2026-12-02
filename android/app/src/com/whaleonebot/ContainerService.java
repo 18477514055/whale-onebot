@@ -762,6 +762,8 @@ public class ContainerService extends Service {
 
     private static boolean isTcpPortListening(int port) {
         if (port <= 0 || port > 65535) return false;
+        // Android 10+ (API 29+) SELinux 硬禁止普通 App 访问 /proc/net/tcp*，连 canRead() 都会每秒刷两条 avc denied 且恒返 false
+        if (Build.VERSION.SDK_INT >= 29) return false;
         String hex = String.format(Locale.US, "%04X", port);
         for (String path : new String[]{"/proc/net/tcp", "/proc/net/tcp6"}) {
             File f = new File(path);
@@ -2296,6 +2298,18 @@ public class ContainerService extends Service {
                         logLine("QR_RETRY: 已出码（第 " + i + " 次检查），停手");
                         return;
                     }
+                    // 若用户已通过扫码/快登/账密上线或正在账密验证，立即停止补发 request_qr，避免登录后仍连发多余请求
+                    try {
+                        com.whaleonebot.ui.QqAuthState auth = com.whaleonebot.ui.QqAuthState.parseBotJson(
+                                readBotStateJson(svc.getFilesDir()));
+                        if (auth.isOnline()
+                                || "pwd-logging-in".equals(auth.phase)
+                                || "verify-required".equals(auth.phase)
+                                || "quick-login".equals(auth.phase)) {
+                            logLine("QR_RETRY: 当前阶段为 " + auth.phase + "（已在线或已切账密/验证），停止补发 request_qr");
+                            return;
+                        }
+                    } catch (Throwable ignored) {}
                     if (!botRunning()) {
                         logLine("QR_RETRY: 机器人进程不在跑，停止补发（等「打开 QQ」）");
                         return;

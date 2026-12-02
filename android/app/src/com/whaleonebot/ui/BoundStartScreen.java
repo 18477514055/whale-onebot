@@ -645,8 +645,9 @@ final class BoundStartScreen extends Screen {
                 lastVerifyVis = wantVerify;
                 verifyBanner.setVisibility(wantVerify);
             }
-            if (hasVerify && !auth.verifyUrl.equals(lastVerifyUrlPrompted)) {
-                lastVerifyUrlPrompted = auth.verifyUrl;
+            String verifyPromptKey = auth.verifyUrl + "|" + auth.verifyAt;
+            if (hasVerify && !verifyPromptKey.equals(lastVerifyUrlPrompted)) {
+                lastVerifyUrlPrompted = verifyPromptKey;
                 host().toast("QQ 登录需要安全滑块验证，请点击顶部高亮按钮完成");
             }
         }
