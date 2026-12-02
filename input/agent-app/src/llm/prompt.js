@@ -478,7 +478,7 @@ function qqSceneRules(grounded = false, platform = null, chatKey = '', cardFirst
       // web_fetch 受"联网搜索"开关（orchestrator 会在关掉时摘掉它）：关上时别再提，
       // 否则又是指向不存在工具的一行（2026-10-07 审计 P3）
       const canFetch = getConfig().webSearch?.enabled !== false;
-      bits.push(`list_group_files 看目录、group_file_url 拿某个文件的下载直链${canFetch ? '（文本可以再用 web_fetch 读）' : ''}`);
+      bits.push(`list_group_files 看目录（支持进子文件夹）、read_group_file 直接下载并打开阅读群文件或聊天中的 [文件…]（支持文本/代码/docx/基础 pdf）、group_file_url 拿下载直链`);
     }
     if (gate('groupFileSend')) bits.push('send_group_file 把一段文字或直链文件发进群（发文件很显眼，别当消息用）');
     if (bits.length) lines.push(`- 群文件：${bits.join('；')}。`);

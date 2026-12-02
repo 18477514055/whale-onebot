@@ -12,45 +12,54 @@ import { safeFetchBinary } from '../llm/safe-fetch.js';
 // 用报错形态识别"是不是拉超了"，其他错误（HTTP 4xx/5xx、SSRF 拦截）原样上抛。
 export const OVERSIZE_LIMIT_RE = /响应体超过\s*\d+\s*字节限制/;
 
-const PROBE_TTL_MS = 10 * 60 * 1000;
+const PROBE_OK_TTL_MS = 10 * 60 * 1000;
+const PROBE_FAIL_TTL_MS = 60 * 1000;
 let probeCache = { at: 0, path: null };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** 单次探测：启动 ffmpeg -version，按退出结果返回 {code} 或 {error}。 */
-async function probeFfmpegOnce() {
+async function probeFfmpegOnce(bin = 'ffmpeg') {
   let child;
   try {
-    child = spawn('ffmpeg', ['-version'], { stdio: 'ignore', windowsHide: true });
+    child = spawn(bin, ['-version'], { stdio: 'ignore', windowsHide: true });
   } catch {
     return { error: true };
   }
   return new Promise((resolve) => {
+    // Android proot 下冷启动加载 libavcodec.so 等动态库可能需要 6~12s，放宽到 15s 防止误杀
     const timer = setTimeout(() => {
-      // 超时主动兜底 resolve：kill 后若进程成僵尸不触发 exit，不能永久挂住调用方
       try { child.kill(); } catch { /* 已退出 */ }
       resolve({ error: true });
-    }, 5000);
+    }, 15000);
     timer.unref?.();
     child.on('error', (error) => { clearTimeout(timer); resolve({ error }); });
     child.on('exit', (code) => { clearTimeout(timer); resolve({ code }); });
   });
 }
 
-/** 探测系统 ffmpeg（进程内缓存，含失败结果；失败 10 分钟后允许重探一次）。
- * Windows 上 spawn 偶发 EBUSY（AV 扫描/资源占用）：瞬态，重试一次再下结论。 */
+/** 探测系统 ffmpeg（进程内缓存：成功缓 10 分钟，失败仅缓 60 秒防止短暂高负载锁死 10 分钟）。 */
 export async function resolveFfmpeg() {
   const cached = probeCache.path;
-  if (cached && Date.now() - probeCache.at < PROBE_TTL_MS) return cached;
-  if (!cached && Date.now() - probeCache.at < PROBE_TTL_MS) return null;
+  const age = Date.now() - probeCache.at;
+  if (cached && age < PROBE_OK_TTL_MS) return cached;
+  if (!cached && probeCache.at > 0 && age < PROBE_FAIL_TTL_MS) return null;
   probeCache.at = Date.now();
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const outcome = await probeFfmpegOnce();
-    if (!outcome.error) {
-      probeCache.path = outcome.code === 0 ? 'ffmpeg' : null;
-      return probeCache.path;
+  const candidates = process.platform === 'win32'
+    ? ['ffmpeg']
+    : ['ffmpeg', '/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'];
+  for (const bin of candidates) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const outcome = await probeFfmpegOnce(bin);
+      if (!outcome.error) {
+        if (outcome.code === 0) {
+          probeCache.path = bin;
+          return bin;
+        }
+        break;
+      }
+      if (attempt === 0) await sleep(250);
     }
-    if (attempt === 0) await sleep(250);
   }
   probeCache.path = null;
   return probeCache.path;
@@ -99,7 +108,7 @@ async function runFfmpegOnce(ffmpegPath, buffer, vf, signal) {
       cleanup();
       fn(value);
     };
-    timer = setTimeout(() => settle(reject, new Error('ffmpeg 降采样超时（30 秒）')), 30000);
+    timer = setTimeout(() => settle(reject, new Error('ffmpeg 降采样超时（45 秒）')), 45000);
     timer.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.on('data', (chunk) => chunks.push(chunk));
@@ -274,7 +283,7 @@ async function probeVideoSeconds(ffmpegPath, buffer, signal) {
         resolve(value);
       };
       const onAbort = () => { try { child.kill(); } catch { /* 已退出 */ } settle(''); };
-      const timer = setTimeout(() => { try { child.kill(); } catch { /* 已退出 */ } settle(''); }, 8000);
+      const timer = setTimeout(() => { try { child.kill(); } catch { /* 已退出 */ } settle(''); }, 15000);
       signal?.addEventListener('abort', onAbort, { once: true });
       child.stdout.on('data', (c) => { text = (text + c).slice(-200); });
       child.on('error', () => settle(''));
@@ -290,10 +299,70 @@ async function probeVideoSeconds(ffmpegPath, buffer, signal) {
 }
 
 /**
+ * 极速 4 点关键帧抽帧拼 2×2：用 input-side `-ss` 直接跳到 4 个时间点各解 1 帧并 xstack，
+ * 彻底避免在手机 ARM64/proot 下把整条 1080p 视频逐帧软解一遍导致 30s 超时失败。
+ */
+async function runFastVideoFrameStrip(ffmpegPath, buffer, seconds, signal) {
+  signal?.throwIfAborted();
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-vfast-'));
+  const inputPath = path.join(workDir, 'input');
+  const cleanup = () => { try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* 尽力清理 */ } };
+  try {
+    fs.writeFileSync(inputPath, buffer);
+    const dur = Math.max(2, Math.min(600, seconds));
+    const pts = [0.10, 0.35, 0.65, 0.88].map((r) => Math.max(0, (dur * r)).toFixed(2));
+    const args = ['-hide_banner', '-loglevel', 'error'];
+    for (const t of pts) args.push('-ss', t, '-i', inputPath);
+    args.push(
+      '-filter_complex',
+      '[0:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v0];'
+        + '[1:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v1];'
+        + '[2:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v2];'
+        + '[3:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v3];'
+        + '[v0][v1][v2][v3]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[out]',
+      '-map', '[out]',
+      '-frames:v', '1',
+      '-q:v', '5',
+      '-f', 'image2pipe',
+      '-vcodec', 'mjpeg',
+      'pipe:1'
+    );
+    const child = spawn(ffmpegPath, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    return await new Promise((resolve, reject) => {
+      const chunks = [];
+      let stderr = '';
+      let settled = false;
+      const settle = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        try { child.kill(); } catch { /* 已退出 */ }
+        cleanup();
+        fn(value);
+      };
+      const onAbort = () => settle(reject, new Error('已中止'));
+      const timer = setTimeout(() => settle(reject, new Error('ffmpeg 快速抽帧超时（25 秒）')), 25000);
+      timer.unref?.();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      child.stdout.on('data', (c) => chunks.push(c));
+      child.stderr.on('data', (c) => { stderr = (stderr + c).slice(-2000); });
+      child.on('error', (err) => settle(reject, err));
+      child.on('close', (code) => {
+        const out = Buffer.concat(chunks);
+        if (code === 0 && out.length) settle(resolve, out);
+        else settle(reject, new Error(`fast-strip exit=${code} ${stderr.trim().split('\n').pop() || ''}`));
+      });
+    });
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+/**
  * 视频 → JPEG 帧条（2×2 四宫格，与 GIF 同一口径）。
- * 为什么要有它：视频给模型的默认只有音轨（get_message_audio 转写），画面本身它看不到 ——
- * 用户 2026-09-26 反馈"发视频它只回一句视频只能听声"。做法：按总时长均匀抽 4 帧拼一张 JPEG
- * （fps=4/时长 + tile=2x2），时长未知时按 10 秒估。返回 JPEG Buffer；ffmpeg 缺失/转换失败返回 null。
+ * 优先走 4 点 input-side `-ss` 极速定位抽帧（手机 proot 提速 ~30 倍）；极短视频或定位失败时回退常规 fps 滤镜。
  */
 export async function convertVideoToFrameStrip(buffer, signal) {
   const ffmpegPath = await resolveFfmpeg();
@@ -301,14 +370,21 @@ export async function convertVideoToFrameStrip(buffer, signal) {
   try {
     const probed = await probeVideoSeconds(ffmpegPath, buffer, signal);
     const seconds = probed > 0 ? probed : 10;
+    if (seconds >= 2) {
+      try {
+        const fastJpeg = await runFastVideoFrameStrip(ffmpegPath, buffer, seconds, signal);
+        if (fastJpeg?.length) return fastJpeg;
+      } catch (fastErr) {
+        if (signal?.aborted) throw fastErr;
+      }
+    }
     const rate = 4 / Math.max(1, Math.min(600, seconds));   // 整段均匀 4 帧；超长视频也只看开头这段里的 4 帧
     const vf = `fps=${rate.toFixed(6)},scale=320:-2,tile=2x2`;
     const jpeg = await runFfmpeg(ffmpegPath, buffer, vf, signal);
     return jpeg?.length ? jpeg : null;
   } catch (error) {
-    // 中止（用户取消/运行超时）要原样抛出去：吞成 null 会让上层报"需要可用的 ffmpeg/ffprobe"，
-    // 把排查方向指错（服务器上明明装了）（2026-09-26 审查 P2）
     if (signal?.aborted) throw error;
+    try { console.warn('[video-strip] 抽帧失败:', String(error?.message ?? error)); } catch {}
     return null;
   }
 }

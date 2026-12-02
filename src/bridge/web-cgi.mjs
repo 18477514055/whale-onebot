@@ -354,25 +354,82 @@ export class WebCgiClient {
     }));
   }
 
+  async getGroupFileList(groupId, folderId = '/', { startIndex = 0, fileCount = 50 } = {}) {
+    const gid = String(groupId);
+    const folder = String(folderId || '/');
+    const start = Math.max(0, Number(startIndex) || 0);
+    const cnt = Math.max(1, Math.min(100, Number(fileCount) || 50));
+    const endpoints = [
+      `https://qun.qq.com/cgi-bin/group_share_list/get_file_list?gc=${encodeURIComponent(gid)}&bkn=__BKN__&folder_id=${encodeURIComponent(folder)}&start_index=${start}&cnt=${cnt}&filter_code=0`,
+      `https://qun.qq.com/cgi-bin/group_file/get_file_list?gc=${encodeURIComponent(gid)}&bkn=__BKN__&folder_id=${encodeURIComponent(folder)}&start_index=${start}&cnt=${cnt}`,
+    ];
+    let lastErr = null;
+    for (const url of endpoints) {
+      try {
+        const { json } = await this.#cgiRequest('qun.qq.com', url, {
+          headers: { referer: 'https://qun.qq.com/' },
+        });
+        if (!json) continue;
+        const ec = json.ec ?? json.retcode ?? json.code;
+        if (ec !== undefined && ec !== 0) {
+          lastErr = new BridgeError('CGI_FAILED', `group file list failed ec=${ec}`, { retcode: 1500 });
+          continue;
+        }
+        const data = json.data && typeof json.data === 'object' ? json.data : json;
+        const rawFiles = Array.isArray(data.file_list) ? data.file_list : (Array.isArray(data.files) ? data.files : []);
+        const rawFolders = Array.isArray(data.folder_list) ? data.folder_list : (Array.isArray(data.folders) ? data.folders : []);
+        const files = rawFiles.map((f) => ({
+          group_id: Number(gid),
+          file_id: String(f?.file_id ?? f?.id ?? ''),
+          file_name: String(f?.file_name ?? f?.name ?? ''),
+          file_size: Number(f?.file_size ?? f?.size ?? 0),
+          size: Number(f?.file_size ?? f?.size ?? 0),
+          busid: Number(f?.bus_id ?? f?.busid ?? 102),
+          uploader_name: String(f?.uploader_name ?? f?.upload_name ?? ''),
+        })).filter((f) => f.file_id || f.file_name);
+        const folders = rawFolders.map((d) => ({
+          group_id: Number(gid),
+          folder_id: String(d?.folder_id ?? d?.id ?? ''),
+          folder: String(d?.folder_id ?? d?.id ?? ''),
+          folder_name: String(d?.folder_name ?? d?.name ?? ''),
+          total_file_count: Number(d?.total_file_count ?? d?.file_count ?? 0),
+        })).filter((d) => d.folder_id || d.folder_name);
+        return {
+          files,
+          folders,
+          is_end: Boolean(data.is_end ?? (files.length < cnt)),
+        };
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new BridgeError('CGI_FAILED', 'Failed to fetch group file list via Web CGI', { retcode: 1500 });
+  }
+
   async getGroupFileUrl(groupId, fileId, busId = 102) {
     const gid = String(groupId);
-    const { json } = await this.#cgiRequest(
-      'qun.qq.com',
-      'https://qun.qq.com/cgi-bin/group_share_get_downurl',
-      {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded',
-          referer: 'https://qun.qq.com/',
+    const busIds = [busId, 102, 104].filter((v, i, a) => v != null && a.indexOf(v) === i);
+    let lastEc = 'null';
+    for (const bid of busIds) {
+      const { json } = await this.#cgiRequest(
+        'qun.qq.com',
+        'https://qun.qq.com/cgi-bin/group_share_get_downurl',
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/x-www-form-urlencoded',
+            referer: 'https://qun.qq.com/',
+          },
+          body: `gc=${encodeURIComponent(gid)}&file_id=${encodeURIComponent(fileId)}&bus_id=${encodeURIComponent(String(bid))}&bkn=__BKN__`,
         },
-        body: `gc=${encodeURIComponent(gid)}&file_id=${encodeURIComponent(fileId)}&bus_id=${encodeURIComponent(String(busId))}&bkn=__BKN__`,
-      },
-    );
-    const url = json?.url || json?.data?.url || json?.download_url;
-    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
-      throw new BridgeError('FILE_URL_UNAVAILABLE', `Failed to resolve group file URL (ec=${json?.ec ?? json?.retcode ?? 'null'})`, { retcode: 1500 });
+      );
+      const url = json?.url || json?.data?.url || json?.download_url || json?.data?.download_url;
+      if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+        return { url };
+      }
+      lastEc = String(json?.ec ?? json?.retcode ?? 'null');
     }
-    return { url };
+    throw new BridgeError('FILE_URL_UNAVAILABLE', `Failed to resolve group file URL (ec=${lastEc})`, { retcode: 1500 });
   }
 
   // ---------------- Qzone Web CGI ----------------

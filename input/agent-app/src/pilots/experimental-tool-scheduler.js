@@ -18,6 +18,7 @@ export const EXPERIMENTAL_READ_ONLY_TOOLS = new Set([
   'get_message_reactions',  // 协议端只读查询（贴了哪些表情、谁贴的）
   'get_group_profile',      // 协议端只读查询（群详情/公告/荣誉），无本地副作用
   'list_group_files',       // 协议端只读查询（群文件目录）
+  'read_group_file',        // 下载并读取群文件正文（只读）
   'group_file_url',         // 取下载直链（只读）
   'list_group_album',       // 协议端只读查询（相册/照片列表）
   'get_user_info',          // 陌生人资料（只读）

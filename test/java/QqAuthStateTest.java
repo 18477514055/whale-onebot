@@ -29,6 +29,16 @@ public final class QqAuthStateTest {
         check(st.healthLevel(true) == QqAuthState.LEVEL_ONLINE, "health level online");
         check(st.shortBadge(true).contains("100000001"), "short badge shows uin");
         check("6.1.0-28-arm64".equals(st.kernelRelease), "kernel release parsed");
+
+        // 2026-12-02 回归：扫码后处于 waiting-session-ready / authenticated（sessionId=null）绝不得提前亮绿灯报在线
+        for (String initPhase : new String[]{"authenticated", "initializing-session", "starting-session", "waiting-session-ready", "session-ready"}) {
+            QqAuthState initSt = QqAuthState.parseBotJson(
+                    "{\"phase\":\"" + initPhase + "\",\"uin\":\"100000001\",\"msfStatus\":\"1\"}");
+            check(!initSt.isOnline(), initPhase + " must NOT report online before onebot-ready");
+            check(initSt.isSessionInitializing(), initPhase + " recognized as session initializing");
+            check(initSt.healthLevel(true) == QqAuthState.LEVEL_CONNECTING, initPhase + " health level is connecting");
+            check(initSt.shortBadge(true).contains("初始化"), initPhase + " badge explains initializing");
+        }
     }
 
     private static void testOfflineAlertStates() {

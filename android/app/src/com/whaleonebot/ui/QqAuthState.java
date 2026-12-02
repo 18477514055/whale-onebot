@@ -351,7 +351,13 @@ public final class QqAuthState {
         return "";
     }
 
-    /** 当前是否真正处于已登录在线态（不再轻信磁盘陈旧 identity.json，且 MSF 断开、票据失效或唤醒后哑火/持续异常时不报假在线）。 */
+    /**
+     * 当前是否真正处于已登录在线态（不再轻信磁盘陈旧 identity.json，且 MSF 断开、票据失效、唤醒后哑火或仍处于会话初始化中时不报假在线）。
+     *
+     * <p>★ 2026-12-02 真机实测修复：扫码完成后容器可能停留在 waiting-session-ready 长达数分钟（sessionId=null、onebot=null、
+     * 尚未向腾讯完成 Linux 在线注册），此前把 authenticated/initializing-session/waiting-session-ready 算进 isOnline()
+     * 导致 App 提前亮绿灯。现严格仅在 OneBot 桥已真正就绪后才视为在线。
+     */
     public boolean isOnline() {
         // ★ 快照过期 ⇒ 一律不算在线。进程死后 bot.json 会冻结在"最后一刻的在线态"，
         //   照着它说"已登录"就是拿尸体当活人（2026-11-30 11:49 现场：进程 00:32 就没了）。
@@ -359,14 +365,19 @@ public final class QqAuthState {
         if (isMsfDisconnected()) return false;
         if (isSsoTicketInvalid()) return false;
         if (isAnomalyDegraded()) return false;
-        return !uin.isEmpty() && ("authenticated".equals(phase)
+        return !uin.isEmpty() && ("onebot-ready".equals(phase)
+                || "agent-started".equals(phase)
+                || "agent-running".equals(phase));
+    }
+
+    /** 是否处于已通过登录校验、正在初始化 QQ 原生会话的过渡阶段（尚未真正上线）。 */
+    public boolean isSessionInitializing() {
+        if (snapshotStale) return false;
+        return "authenticated".equals(phase)
                 || "initializing-session".equals(phase)
                 || "starting-session".equals(phase)
                 || "waiting-session-ready".equals(phase)
-                || "session-ready".equals(phase)
-                || "onebot-ready".equals(phase)
-                || "agent-started".equals(phase)
-                || "agent-running".equals(phase));
+                || "session-ready".equals(phase);
     }
 
     /** 当前是否明确掉线且需要人工重新上线（应弹高优先级通知 + 首页红标）。 */
@@ -405,6 +416,7 @@ public final class QqAuthState {
         if ("scanned".equals(phase)) return "已扫码 · 待确认";
         if ("pwd-logging-in".equals(phase)) return "账密登录中…";
         if ("quick-login".equals(phase)) return "免扫码快登中…";
+        if (isSessionInitializing()) return "初始化 QQ 会话中…";
         if ("waiting-manual-login".equals(phase)) return "已掉线 · 待重新上线";
         if (isMsfDisconnected()) return "长连接断开 · 重连中";
         if (isSsoTicketInvalid()) return "票据异常 · " + (lastMsfError.isEmpty() ? "-10003" : lastMsfError);
@@ -423,6 +435,9 @@ public final class QqAuthState {
         if (!offlineMessage.isEmpty()) return offlineMessage;
         if (isOnline()) {
             return "QQ 原生会话在线（" + uin + "），支持免扫码快登：" + (canQuickLogin ? "是" : "待刷新");
+        }
+        if (isSessionInitializing()) {
+            return "登录凭据已确认（" + (uin.isEmpty() ? "加载中" : uin) + "），正在等待 QQ 原生会话与 OneBot 通道就绪（就绪后再显示在线）…";
         }
         if (isFatalError()) {
             return "QQ 启动异常（" + phase + (error.isEmpty() ? "" : "：" + error) + "），请点击下方「复制诊断日志」查看末尾报错。";

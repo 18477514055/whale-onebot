@@ -1595,7 +1595,6 @@ public class ContainerService extends Service {
                         lastAlertSignature = "";
                     } else if ("kicked-offline".equals(st.phase)
                             || "token-expired".equals(st.phase)
-                            || "verify-required".equals(st.phase)
                             || st.isSsoTicketInvalid()
                             || st.isAnomalyDegraded()
                             || ("degraded".equals(st.phase) && (st.needsManualLogin || (st.offlineReason != null && !st.offlineReason.isEmpty())))) {

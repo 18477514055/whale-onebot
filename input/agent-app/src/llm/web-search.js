@@ -647,7 +647,7 @@ async function deepSeekResponsesSearch({ query, cfg, apiKey, signal }) {
 export async function webFetch(url, { signal, maxBytes, headers } = {}) {
   // safeFetch 的 `timeout` 只是空闲超时；慢速响应（每隔十几秒吐一个字节）能把请求吊很久。
   // 这里再叠一个整次抓取的总截止时间，并保留调用方（本轮运行）的中止信号。
-  const total = AbortSignal.timeout(20_000);
+  const total = AbortSignal.timeout(30_000);
   const combined = signal ? AbortSignal.any([signal, total]) : total;
   return safeFetch(url, { signal: combined, maxBytes, headers });
 }

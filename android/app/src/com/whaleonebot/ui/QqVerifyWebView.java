@@ -51,6 +51,11 @@ public final class QqVerifyWebView {
             Toast.makeText(activity, "安全拦截：验证地址不在腾讯官方 HTTPS 白名单内", Toast.LENGTH_LONG).show();
             return false;
         }
+        // accounts.qq.com/safe/verify 强依赖手机 QQ 原生 ECDH 加密通道，在普通 WebView 中必报「请使用最新版手机 QQ」，直接拦截并引导扫码
+        if (verifyUrl != null && verifyUrl.toLowerCase(java.util.Locale.US).contains("accounts.qq.com/safe/verify")) {
+            Toast.makeText(activity, "此页面需要手机 QQ 私有设备锁通道，内置网页无法承接，请直接改用「扫码登录」", Toast.LENGTH_LONG).show();
+            return false;
+        }
         if (busy) {
             Toast.makeText(activity, "安全验证窗口已打开", Toast.LENGTH_SHORT).show();
             return false;

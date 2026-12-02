@@ -404,12 +404,12 @@ class LocalUpstreamOneBotClient {
     }
     let body;
     try {
-      // 有界读（8MB）：成员/文件列表这类响应可以很大，但绝不无上限（2026-10-09 审查）
-      body = await readJsonBounded(res, 8 * 1024 * 1024);
+      // 有界读（24MB）：多图内联 base64 / 大群成员列表可超 8MB，放宽上限防止误杀正常响应
+      body = await readJsonBounded(res, 24 * 1024 * 1024);
     } catch (cause) {
       throw new OneBotActionError(
         cause?.code === 'BODY_TOO_LARGE'
-          ? `OneBot ${action} 响应过大（超过 8MB 上限）`
+          ? `OneBot ${action} 响应过大（超过 24MB 上限）`
           : `OneBot ${action} 返回了无法解析的响应`,
         {
           action,
@@ -874,6 +874,26 @@ export function cardToText(seg, selfId = '') {
     return '';
   };
 
+  const isIconOrImageUrl = (u) => {
+    const host = u.hostname.toLowerCase();
+    if (/\.(?:png|jpe?g|gif|webp|bmp|ico|svg|avif)$/i.test(u.pathname)) return true;
+    if (/(?:^|\.)(?:qpic\.cn|qlogo\.cn|gtimg\.cn|hdslb\.com|byteimg\.com|xhscdn\.com)$/i.test(host)) return true;
+    if (/\/(?:gdynamic|face|avatar|icon|logo|preview|thumb|cover)\b/i.test(u.pathname)) return true;
+    return false;
+  };
+  const pickDirectLink = (candidate) => {
+    if (typeof candidate !== 'string') return '';
+    const cleaned = candidate.replace(/\\\//g, '/').replace(/&amp;/gi, '&').trim();
+    if (!/^https?:\/\//i.test(cleaned)) return '';
+    try {
+      const u = new URL(cleaned);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      if (u.username || u.password) return '';
+      if (isIconOrImageUrl(u)) return '';
+      return cleaned;
+    } catch { return ''; }
+  };
+
   let title = '';
   let desc = '';
   let prompt = '';
@@ -891,6 +911,18 @@ export function cardToText(seg, selfId = '') {
       prompt = squash(obj.prompt);
       nick = squash(detail.host?.nick);
       uin = squash(detail.host?.uin);
+      // 优先按语义字段提取群分享卡片的真实跳转链接（防止前面的无后缀图标/封面 URL 抢先截胡）
+      if (!videoUrl) {
+        const semanticCandidates = [
+          detail.qqdocurl, detail.jumpUrl, detail.pcJumpUrl, detail.url, detail.targetUrl, detail.musicUrl,
+          meta.news?.jumpUrl, meta.news?.pcJumpUrl, meta.detail_1?.qqdocurl, meta.detail_1?.url,
+          obj.url, obj.jumpUrl,
+        ];
+        for (const c of semanticCandidates) {
+          const hit = pickDirectLink(c);
+          if (hit) { videoUrl = hit; break; }
+        }
+      }
     } catch { /* 不是合法 JSON：交给下面的 XML 分支兜底 */ }
   }
   if (!title && !desc) {
@@ -899,23 +931,22 @@ export function cardToText(seg, selfId = '') {
     desc = pickXml(/<summary[^>]*>([\s\S]*?)<\/summary>/i) || pickXml(/<des[^>]*>([\s\S]*?)<\/des>/i);
     const src = pickXml(/<source[^>]*name="([^"]*)"/i);
     if (src && !prompt) prompt = src;
+    if (!videoUrl) {
+      const xmlUrl = pickXml(/\burl="([^"]*)"/i) || pickXml(/\bactionData="([^"]*)"/i);
+      const hit = pickDirectLink(xmlUrl);
+      if (hit) videoUrl = hit;
+    }
   }
 
   if (!videoUrl) videoUrl = videoUrlInText(source);
-  // 非视频卡片（公众号/音乐/商品/小红书等）也要让模型拿到可引用的链接：
-  // 只做文本抽取，不额外发网络请求；图片/头像类 URL 跳过，避免把缩略图当正文链接。
+  // 非视频卡片（公众号/音乐/商品/小红书/群分享链接等）也要让模型拿到可引用的真实链接：
+  // 跳过图片/头像/CDN 图标域名，避免把无后缀缩略图 URL 当成正文链接。
   if (!videoUrl) {
     const scan = source.replace(/\\\//g, '/').replace(/&amp;/gi, '&');
     for (const match of scan.matchAll(/https?:\/\/[^\s<>"'\\]+/gi)) {
       const candidate = match[0].replace(/[)\]}.,!，。！？、）】”’]+$/u, '');
-      try {
-        const url = new URL(candidate);
-        if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
-        if (url.username || url.password) continue;
-        if (/\.(?:png|jpe?g|gif|webp|bmp|ico|svg|avif)$/i.test(url.pathname)) continue;
-        videoUrl = candidate;
-        break;
-      } catch { /* 非法 URL：继续找下一个 */ }
+      const hit = pickDirectLink(candidate);
+      if (hit) { videoUrl = hit; break; }
     }
   }
   const body = [title, desc, videoUrl].filter(Boolean).join(' — ');
@@ -1006,11 +1037,17 @@ export function extractMediaFromSegments(segments) {
       // "发视频它只会说听声音"——因为之前只采了音轨，模型根本没有画面可看）。
       media.push({ kind: 'audio', file: String(d.file ?? ''), url: String(d.url ?? '') });
       media.push({ kind: 'video', file: String(d.file ?? ''), url: String(d.url ?? '') });
-    } else if (seg.type === 'file' && /\.(m4a|mp3|wav|amr|aac|ogg|flac|wma|mp4|mov|avi|mkv|webm)$/i.test(String(d.name ?? d.file ?? ''))) {
-      media.push({ kind: 'audio', file: String(d.name ?? d.file ?? ''), url: String(d.url ?? '') });
-      // 视频类文件同样留一条"画面"（群文件发的视频也能看帧条）
-      if (/\.(mp4|mov|avi|mkv|webm)$/i.test(String(d.name ?? d.file ?? ''))) {
-        media.push({ kind: 'video', file: String(d.name ?? d.file ?? ''), url: String(d.url ?? '') });
+    } else if (seg.type === 'file') {
+      const fileName = String(d.name ?? d.file ?? '');
+      const fileId = String(d.file_id ?? d.id ?? '');
+      const fileUrl = String(d.url ?? '');
+      media.push({ kind: 'file', file: fileName, fileId, url: fileUrl, size: String(d.file_size ?? d.size ?? '') });
+      if (/\.(m4a|mp3|wav|amr|aac|ogg|flac|wma|mp4|mov|avi|mkv|webm)$/i.test(fileName)) {
+        media.push({ kind: 'audio', file: fileName, url: fileUrl });
+        // 视频类文件同样留一条"画面"（群文件发的视频也能看帧条）
+        if (/\.(mp4|mov|avi|mkv|webm)$/i.test(fileName)) {
+          media.push({ kind: 'video', file: fileName, fileId, url: fileUrl });
+        }
       }
     }
   }

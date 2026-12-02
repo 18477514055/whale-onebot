@@ -17,7 +17,7 @@ export const PLATFORM_TOOL_GATES = {
   // ── 读 / 收 ──
   reactions: ['get_message_reactions'],
   albumRead: ['list_group_album'],
-  groupFiles: ['list_group_files', 'group_file_url'],
+  groupFiles: ['list_group_files', 'read_group_file', 'group_file_url'],
   groupTools: ['get_group_profile'],
   ocr: ['read_image_text'],
   // ── 写 / 发 ──

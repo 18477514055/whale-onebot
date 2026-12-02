@@ -5,6 +5,7 @@
 // 工具命名去掉了 qq_ 前缀（更短，省 token）。
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
+import zlib from 'node:zlib';
 
 import { buildLocalToolDefs } from './local-tools.js';
 import { getConfig, DATA_DIR, imageGenAvailable, imageGenMaxPerHour } from '../core/config.js';
@@ -242,6 +243,107 @@ export async function downloadImageAsDataUrl(url, signal) {
   if (!buffer || !buffer.length) throw new Error('图片内容为空');
   const mime = detectMime(buffer) || String(contentType || 'image/jpeg').split(';')[0];
   return toVisionDataUrl(buffer, mime, signal);
+}
+
+/**
+ * 读取协议端原生落盘到本地磁盘的图片并转为视觉 data URL。
+ * 彻底绕开 QQ rkey/404 与 8MB base64 RPC 上限；超过 8MB 的高清大图自动用 ffmpeg 降采样。
+ */
+export async function readLocalImageAsDataUrl(localPath, signal) {
+  signal?.throwIfAborted();
+  const file = String(localPath || '').trim();
+  if (!file || !(file.startsWith('/') || /^[A-Za-z]:[\\/]/.test(file))) {
+    throw new Error('本地图片路径不合法');
+  }
+  const st = await fsp.stat(file).catch(() => null);
+  if (!st?.isFile() || st.size <= 0) throw new Error('本地图片文件不存在或为空');
+  if (st.size > 64 * 1024 * 1024) throw new Error('本地图片超过 64MB 上限');
+  const buffer = await fsp.readFile(file);
+  if (!buffer?.length) throw new Error('本地图片读取失败');
+  const mime = detectMime(buffer) || 'image/jpeg';
+  if (buffer.length > 8 * 1024 * 1024 && mime !== 'image/gif') {
+    const jpeg = await convertStillImageToJpeg(buffer, signal, { maxDimension: 2048 });
+    if (jpeg?.length) return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+  }
+  return toVisionDataUrl(buffer, mime, signal);
+}
+
+/**
+ * 从 ZIP/DOCX 缓冲区轻量提取指定成员（如 word/document.xml）的纯文本，零外部依赖。
+ */
+function extractZipEntryText(buf, targetName) {
+  if (!Buffer.isBuffer(buf) || buf.length < 30 || buf[0] !== 0x50 || buf[1] !== 0x4b) return '';
+  let off = 0;
+  while (off + 30 <= buf.length) {
+    if (buf.readUInt32LE(off) !== 0x04034b50) break;
+    const method = buf.readUInt16LE(off + 8);
+    const compSize = buf.readUInt32LE(off + 18);
+    const nameLen = buf.readUInt16LE(off + 26);
+    const extraLen = buf.readUInt16LE(off + 28);
+    const nameStart = off + 30;
+    const dataStart = nameStart + nameLen + extraLen;
+    if (dataStart > buf.length) break;
+    const name = buf.subarray(nameStart, nameStart + nameLen).toString('utf8');
+    // 若开启 data descriptor（compSize=0），定位下一个 local header 或 central directory
+    let dataEnd = compSize > 0 ? (dataStart + compSize) : buf.indexOf(Buffer.from([0x50, 0x4b]), dataStart);
+    if (dataEnd < dataStart || dataEnd > buf.length) dataEnd = buf.length;
+    if (name === targetName) {
+      const slice = buf.subarray(dataStart, dataEnd);
+      try {
+        const raw = method === 0 ? slice : (method === 8 ? zlib.inflateRawSync(slice) : null);
+        return raw ? raw.toString('utf8') : '';
+      } catch { return ''; }
+    }
+    off = dataEnd;
+  }
+  return '';
+}
+
+/** 从文本或常见文档缓冲（txt/md/json/csv/docx 等）解码出可读正文。 */
+function decodeGroupFileContent(buffer, fileName = '') {
+  const lower = String(fileName || '').toLowerCase();
+  if (lower.endsWith('.docx')) {
+    const xml = extractZipEntryText(buffer, 'word/document.xml');
+    if (xml) {
+      const plain = xml
+        .replace(/<\/w:p>/g, '\n')
+        .replace(/<w:tab\b[^>]*\/>/g, '\t')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+      if (plain) return { ok: true, format: 'docx', text: plain };
+    }
+    return { ok: false, reason: 'docx 正文解析为空（可能加密或格式特殊）' };
+  }
+  const binaryExts = /\.(?:zip|rar|7z|tar|gz|bz2|xz|exe|dll|apk|ipa|dmg|iso|bin|png|jpe?g|gif|webp|bmp|mp3|wav|m4a|amr|ogg|flac|mp4|mov|mkv|avi|webm|xlsx|xls|pptx|ppt|doc|psd)$/i;
+  if (binaryExts.test(lower)) {
+    return { ok: false, reason: '二进制或非纯文本格式，无法直接按文本展开' };
+  }
+  if (lower.endsWith('.pdf')) {
+    const ascii = buffer.toString('latin1');
+    const chunks = [];
+    for (const m of ascii.matchAll(/\(([^()\\]{2,300})\)\s*Tj/g)) {
+      chunks.push(m[1]);
+      if (chunks.length >= 400) break;
+    }
+    const text = chunks.join(' ').replace(/\s+/g, ' ').trim();
+    if (text.length >= 20) return { ok: true, format: 'pdf-basic', text };
+    return { ok: false, reason: '该 PDF 为压缩流或扫描件，内置纯文本提取未读到正文' };
+  }
+  // 检测是否包含过多 NUL 字节（非文本二进制）
+  let nulCount = 0;
+  const sampleLen = Math.min(buffer.length, 4096);
+  for (let i = 0; i < sampleLen; i++) if (buffer[i] === 0) nulCount += 1;
+  if (nulCount > 4) return { ok: false, reason: '检测到二进制内容，无法按纯文本展开' };
+  let text = '';
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    try { text = new TextDecoder('gb18030').decode(buffer); }
+    catch { text = buffer.toString('utf8'); }
+  }
+  return { ok: true, format: 'text', text: text.replace(/^\uFEFF/, '') };
 }
 
 /**
@@ -626,18 +728,31 @@ export async function retryMediaViaProtocol(ctx, entry, videoFrames) {
     const data = seg?.data ?? seg;
     const type = String(seg?.type || 'image');
     const kind = type === 'video' ? 'video' : 'image';
+    const localPath = String(data?.path || '').trim();
     const url = String(data?.url || '').trim();
     const file = String(data?.file || '').trim();
-    // ★ 2026-11-26 修复 base64:// 内联图被丢弃 Bug：协议端原生下载后给的是 base64://...，必须优先识别
+    // 优先使用同容器落盘的绝对路径 data.path（零网络、零 base64 8MB 限制），再退 base64:// 与 https://
+    const isAbsLocal = (p) => Boolean(p && (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)));
     const target = /^(https?:\/\/|base64:\/\/)/i.test(url) ? url
       : (/^(https?:\/\/|base64:\/\/)/i.test(file) ? file : (url || file));
-    if (!target) continue;
+    if (!isAbsLocal(localPath) && !target) continue;
     if (kind === 'video' && videoFrames === false) { out.skippedVideo += 1; continue; }
     try {
       ctx.signal?.throwIfAborted();
       if (kind === 'video') {
-        out.dataUrls.push(await downloadVideoAsFrameStrip(target, ctx.signal));
+        if (isAbsLocal(localPath)) {
+          out.dataUrls.push(await framesFromLocalVideo(localPath, ctx.signal));
+        } else {
+          out.dataUrls.push(await downloadVideoAsFrameStrip(target, ctx.signal));
+        }
         out.videoCount += 1;
+      } else if (isAbsLocal(localPath)) {
+        try {
+          out.dataUrls.push(await readLocalImageAsDataUrl(localPath, ctx.signal));
+        } catch (localErr) {
+          if (target) out.dataUrls.push(await downloadImageAsDataUrl(target, ctx.signal));
+          else throw localErr;
+        }
       } else {
         out.dataUrls.push(await downloadImageAsDataUrl(target, ctx.signal));
       }
@@ -653,20 +768,36 @@ export async function retryMediaViaProtocol(ctx, entry, videoFrames) {
       const reply = await ctx.onebot.call('get_message_videos', { message_id: Number(mid) }, 60000, ctx.signal);
       const videos = Array.isArray(reply?.videos) ? reply.videos : [];
       for (const video of videos) {
-        const path = String(video?.path || '').trim();
-        if (!path) continue;
+        const videoPath = String(video?.path || '').trim();
+        if (!videoPath) continue;
         try {
           ctx.signal?.throwIfAborted();
-          out.dataUrls.push(await framesFromLocalVideo(path, ctx.signal));
+          out.dataUrls.push(await framesFromLocalVideo(videoPath, ctx.signal));
           out.videoCount += 1;
         } catch (error) {
           out.failed.push(String(error?.message ?? error));
         }
       }
     } catch (error) {
-      // 动作不存在（旧协议端）或无视频元素：只记录非 1404 错误，不影响已经拿到的图片。
+      // 动作不存在 / 无视频元素（retcode 1404 或 HTTP 404）：静默跳过，不污染图片错误提示
       const message = String(error?.message ?? error);
-      if (!/1404|动作不存在|not supported|no video/i.test(message)) out.failed.push(`视频落地失败：${message}`);
+      if (!/1404|HTTP 404|动作不存在|not supported|no video/i.test(message)) out.failed.push(`视频落地失败：${message}`);
+    }
+    // 兜底：若群里以「群文件」发来的视频（带 fileId）未通过原生落盘拿到，再走 get_group_file_url 取直链抽帧
+    if (out.videoCount === 0 && ctx.kind === 'group') {
+      const videoFile = (entry?.media || []).find((m) => m?.kind === 'video' && m?.fileId);
+      if (videoFile?.fileId) {
+        try {
+          const res = await ctx.onebot.call('get_group_file_url', { group_id: Number(ctx.chatId), file_id: videoFile.fileId }, 20000, ctx.signal);
+          const dlUrl = String(res?.url || '').trim();
+          if (dlUrl) {
+            out.dataUrls.push(await downloadVideoAsFrameStrip(dlUrl, ctx.signal));
+            out.videoCount += 1;
+          }
+        } catch (fileErr) {
+          out.failed.push(`群视频直链抽帧失败：${String(fileErr?.message ?? fileErr)}`);
+        }
+      }
     }
   }
   return out;
@@ -1825,29 +1956,129 @@ export function buildToolDefs() {
     },
     {
       name: 'list_group_files',
-      description: '看本群群文件的根目录（文件与文件夹）。群聊限定。要下载/读里面某个文件时，用它的 fileId 调 group_file_url 拿直链（文本类可以再用 web_fetch 读内容）。',
-      parameters: { type: 'object', properties: {} },
-      async execute(ctx) {
+      description: '看本群群文件列表（默认根目录，传 folderId 可进子文件夹）。群聊限定。要下载并直接打开读里面某个文件时，用 read_group_file（或用 group_file_url 拿直链）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          folderId: { type: 'string', description: '可选：子文件夹 folderId（留空看根目录）' }
+        }
+      },
+      async execute(ctx, args) {
         try {
           if (ctx.kind !== 'group') return err('群文件只能在群聊里看');
-          const res = await ctx.onebot.call('get_group_root_files', { group_id: Number(ctx.chatId) }, 20000, ctx.signal) || {};
-          const files = (Array.isArray(res.files) ? res.files : []).slice(0, 30).map((f) => ({
+          const folderId = String(args?.folderId ?? '').trim();
+          const action = folderId && folderId !== '/' ? 'get_group_files_by_folder' : 'get_group_root_files';
+          const params = folderId && folderId !== '/'
+            ? { group_id: Number(ctx.chatId), folder_id: folderId }
+            : { group_id: Number(ctx.chatId) };
+          const res = await ctx.onebot.call(action, params, 20000, ctx.signal) || {};
+          const files = (Array.isArray(res.files) ? res.files : []).slice(0, 40).map((f) => ({
             name: sanitizeUserText(String(f.file_name ?? f.name ?? '')),
             sizeKB: Math.round(Number(f.file_size ?? f.size ?? 0) / 1024),
             fileId: f.file_id ?? f.id ?? '',
             uploader: sanitizeUserText(String(f.uploader_name ?? f.uploader ?? ''))
           })).filter((f) => f.name || f.fileId);
-          const folders = (Array.isArray(res.folders) ? res.folders : [])
-            .map((f) => sanitizeUserText(String(f.folder_name ?? f.name ?? ''))).filter(Boolean);
-          return ok({ files, folders, note: files.length ? '取某个文件的下载直链用 group_file_url（fileId 填上面的）。' : '群文件根目录是空的。' });
+          const folders = (Array.isArray(res.folders) ? res.folders : []).map((f) => ({
+            name: sanitizeUserText(String(f.folder_name ?? f.name ?? '')),
+            folderId: String(f.folder_id ?? f.folder ?? f.id ?? ''),
+            fileCount: Number(f.total_file_count ?? 0)
+          })).filter((f) => f.name || f.folderId);
+          return ok({
+            folderId: folderId || '/',
+            files,
+            folders,
+            note: files.length
+              ? '要直接下载并读取某个文件内容，用 read_group_file(fileId=...)；只需要下载直链用 group_file_url。'
+              : (folders.length ? '当前目录没有直接文件，可传 folders 里的 folderId 查看子文件夹。' : '群文件目录是空的。')
+          });
         } catch (error) {
           return err(`看群文件失败：${error?.message ?? error}`);
         }
       }
     },
     {
+      name: 'read_group_file',
+      description: '下载并打开阅读群文件或聊天中发来的文件（支持 txt/md/json/csv/日志/代码/docx/基础 pdf）。可传 fileId（来自 list_group_files）或 messageId（聊天记录里带 [文件…] 的 #数字）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          fileId: { type: 'string', description: '群文件 fileId（来自 list_group_files）' },
+          messageId: { type: ['integer', 'string'], description: '可选：发文件那条聊天消息的 #数字 id' },
+          fileName: { type: 'string', description: '可选：文件名提示（用于判断扩展名）' }
+        }
+      },
+      async execute(ctx, args) {
+        try {
+          let fileId = String(args?.fileId ?? '').trim();
+          let fileName = String(args?.fileName ?? '').trim();
+          const mid = args?.messageId != null && String(args.messageId).trim() !== '' ? String(args.messageId).trim() : '';
+          let directUrl = '';
+          if (mid) {
+            const entry = ctx.store?.findByMid?.(ctx.chatKey, mid);
+            const fileMedia = (entry?.media || []).find((m) => m?.kind === 'file');
+            if (fileMedia) {
+              if (!fileId && fileMedia.fileId) fileId = String(fileMedia.fileId);
+              if (!fileName && fileMedia.file) fileName = String(fileMedia.file);
+              if (fileMedia.url) directUrl = String(fileMedia.url);
+            }
+          }
+          if (!fileId && !directUrl) return err('请提供 fileId（来自 list_group_files）或带文件的 messageId');
+
+          let buffer = null;
+          let resolvedUrl = directUrl;
+          // 路径 1：若有 messageId + fileId，先尝试协议端 get_file 原生落盘本地直读（免走外网/Cookie）
+          if (mid && fileId) {
+            try {
+              const info = await ctx.onebot.call('get_file', { message_id: Number(mid), file_id: fileId }, 30000, ctx.signal);
+              if (info?.file_name && !fileName) fileName = String(info.file_name);
+              const localPath = String(info?.path || '').trim();
+              if (localPath && (localPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(localPath))) {
+                const st = await fsp.stat(localPath).catch(() => null);
+                if (st?.isFile() && st.size > 0 && st.size <= 16 * 1024 * 1024) {
+                  buffer = await fsp.readFile(localPath);
+                }
+              }
+            } catch { /* 继续走路径 2：群文件直链 */ }
+          }
+          // 路径 2：群聊里用 get_group_file_url 拿下载直链后有界下载（≤16MB）
+          if (!buffer && !resolvedUrl && ctx.kind === 'group' && fileId) {
+            const res = await ctx.onebot.call('get_group_file_url', { group_id: Number(ctx.chatId), file_id: fileId }, 20000, ctx.signal);
+            resolvedUrl = String(res?.url ?? '').trim();
+          }
+          if (!buffer && resolvedUrl) {
+            const fetched = await safeFetchBinary(resolvedUrl, 16 * 1024 * 1024, ctx.signal);
+            buffer = fetched?.buffer || null;
+          }
+          if (!buffer?.length) {
+            return err(resolvedUrl ? '文件下载结果为空' : '未能获取该文件的本地路径或下载直链（文件可能已过期或无权限）');
+          }
+          const decoded = decodeGroupFileContent(buffer, fileName);
+          if (!decoded.ok) {
+            return ok({
+              fileName: sanitizeUserText(fileName || fileId),
+              sizeBytes: buffer.length,
+              readable: false,
+              reason: decoded.reason,
+              ...(resolvedUrl ? { url: resolvedUrl } : {})
+            });
+          }
+          const MAX_CHARS = 20000;
+          const truncated = decoded.text.length > MAX_CHARS;
+          return ok({
+            fileName: sanitizeUserText(fileName || fileId),
+            sizeBytes: buffer.length,
+            format: decoded.format,
+            truncated,
+            content: sanitizeUserText(decoded.text.slice(0, MAX_CHARS))
+          });
+        } catch (error) {
+          return err(`读取群文件失败：${error?.message ?? error}`);
+        }
+      }
+    },
+    {
       name: 'group_file_url',
-      description: '拿群里某个文件的下载直链（fileId 来自 list_group_files，或消息里的 [文件…] 段）。文本类文件拿到直链后可以用 web_fetch 读内容；其它类型只给链接。',
+      description: '拿群里某个文件的下载直链（fileId 来自 list_group_files，或消息里的 [文件…] 段）。如需直接读取文件内容请优先用 read_group_file。',
       parameters: {
         type: 'object',
         properties: { fileId: { type: 'string', description: '群文件 id（来自 list_group_files）' } },
@@ -1861,7 +2092,7 @@ export function buildToolDefs() {
           const res = await ctx.onebot.call('get_group_file_url', { group_id: Number(ctx.chatId), file_id: fileId }, 20000, ctx.signal);
           const url = String(res?.url ?? '').trim();
           if (!url) return err('协议端没有返回下载链接（文件可能已过期或被清理）');
-          return ok({ url, note: '文本类文件可以直接用 web_fetch 读这个链接。' });
+          return ok({ url, note: '文本/docx 类文件可直接调用 read_group_file(fileId) 读取正文。' });
         } catch (error) {
           return err(`取群文件直链失败：${error?.message ?? error}`);
         }

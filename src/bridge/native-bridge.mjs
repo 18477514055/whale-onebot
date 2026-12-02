@@ -342,11 +342,11 @@ const PICTURE_DOWNLOAD_INTERVAL_MS = 300;
 // The App's own downloadImageAsDataUrl caps an image at 12 MiB; matching that here
 // avoids rejecting ordinary photos/stickers (measured 2026-11-16: a 512 KiB cap made
 // every real photo `inlineTooLarge` and fell back to a 404 md5 address).
-const PICTURE_INLINE_MAX_BYTES = 12 * 1024 * 1024;
+// 单图内联 base64 上限 2MB、单条消息内联总计 4MB（Base64 JSON < 6MB 绝不撑爆 8MB 上限）；
+// 超出此体积的高清大图仍完整落盘，并通过 segment.data.path 返回本地绝对路径供同容器运行端零膨胀直读。
+const PICTURE_INLINE_MAX_BYTES = 2 * 1024 * 1024;
 const PICTURE_INLINE_SUPPORTED = true;
-// A multi-picture message stays under the 8 MiB OneBot message budget where possible;
-// a single image may still reach 12 MiB, so allow one full image plus headroom.
-const PICTURE_INLINE_TOTAL_BYTES = 16 * 1024 * 1024;
+const PICTURE_INLINE_TOTAL_BYTES = 4 * 1024 * 1024;
 // get_record：语音落地。
 // 回溯窗口按索引条数算（索引默认上限 10000 条，扫全表会拖住事件循环）。
 const RECORD_FILE_SCAN_LIMIT = 400;
@@ -454,6 +454,7 @@ function mediaSegment(element) {
     url = qqMediaUrl(source.videoUrl);
   }
   if (url !== undefined) data.url = url;
+  if (typeof element.__localPath === 'string' && element.__localPath) data.path = element.__localPath;
   if (type === 2 && typeof source.summary === 'string' && source.summary.length <= 256)
     data.summary = source.summary;
   return { type: type === 2 ? 'image' : type === 4 ? 'record' : 'video', data };
@@ -874,8 +875,14 @@ export class NativeBridge extends EventEmitter {
         onGroupFileInfoUpdate: safe((page) => {
           const request = this.groupFileRead;
           const items = page?.item;
-          if (!request || !Array.isArray(items) || items.length < 1 || items.length > 200 ||
-              items.includes(undefined) || !items.every(item => item?.peerId === request.code))
+          if (!request || !Array.isArray(items) || items.length > 200 || items.includes(undefined))
+            return;
+          // 允许空群文件目录在明确 isEnd/retCode=0 时直接结束，避免永远等待超时 1502
+          if (items.length === 0) {
+            if (page?.isEnd === true || page?.retCode === 0) this.receipts.emit('group-files', page);
+            return;
+          }
+          if (!items.every(item => item?.peerId === request.code))
             return;
           // The callback lacks a proven request correlation. A folder page
           // must identify its parent on every entry before it can be used.
@@ -999,7 +1006,7 @@ export class NativeBridge extends EventEmitter {
     }
     if (has(this.msg, 'getMsgsByMsgId')) available.push('get_msg');
     if (has(this.msg, 'getMsgsByMsgId', 'translatePtt2Text')) available.push('fetch_ptt_text');
-    if (has(this.richMedia, 'getGroupFileList')) available.push('get_group_root_files', 'get_group_files_by_folder');
+    if (has(this.richMedia, 'getGroupFileList') || this.webCgi.hasAuthProvider()) available.push('get_group_root_files', 'get_group_files_by_folder');
     if (has(this.richMedia, 'createGroupFolder')) available.push('create_group_file_folder');
     if (has(this.richMedia, 'deleteGroupFolder')) available.push('delete_group_folder');
     if (has(this.richMedia, 'getGroupFileInfo', 'deleteGroupFile')) available.push('delete_group_file');
@@ -2277,11 +2284,14 @@ export class NativeBridge extends EventEmitter {
         // path, so paying a bounded native download here is affordable; the inbound
         // event path stays untouched and fast.
         const inline = await this.inlinePictureData(message, peer, options);
-        if (inline.size) message.elements.forEach((element, index) => {
+        if (inline.size || inline.paths?.size) message.elements.forEach((element, index) => {
+          if (!element) return;
           const data = inline.get(index);
-          if (data !== undefined && element) element.inlineUrl = data;
+          if (data !== undefined) element.inlineUrl = data;
+          const localPath = inline.paths?.get(index);
+          if (localPath !== undefined) element.__localPath = localPath;
         });
-        if (!inline.size) await this.resolveRkeyUrls(message.elements, options);
+        if (!inline.size && !inline.paths?.size) await this.resolveRkeyUrls(message.elements, options);
         const translated = this.translate(message);
         if (typeof message.msgSeq === 'string' && /^[1-9]\d{0,18}$/.test(message.msgSeq) && BigInt(message.msgSeq) <= 9223372036854775807n) translated.message_seq = message.msgSeq;
         return translated;
@@ -3052,8 +3062,54 @@ export class NativeBridge extends EventEmitter {
     const current = find(elements);
     if (current.length !== 1 || (originals[0].elementId !== undefined && current[0].elementId !== originals[0].elementId))
       throw unavailable();
-    const { name: file_name, file_size } = fileSegment(current[0].fileElement).data;
-    return { file_name, file_size };
+    const targetEl = current[0];
+    const { name: file_name, file_size } = fileSegment(targetEl.fileElement).data;
+    // 尝试复用或原生落盘群/私聊文件到本地路径，供同容器运行端直接读取内容
+    const isAbsPath = (p) => typeof p === 'string' && p.length > 0 && p.length <= 4096 && /^([/\\]|[A-Za-z]:[\\/])/.test(p);
+    let resolvedPath = null;
+    const existingPath = targetEl.fileElement?.filePath;
+    if (isAbsPath(existingPath)) {
+      const st = await stat(existingPath).catch(() => null);
+      if (st?.isFile() && st.size > 0) resolvedPath = existingPath;
+    }
+    if (!resolvedPath && typeof this.msg?.downloadRichMedia === 'function') {
+      const known = indexed.raw;
+      const peer = rawPeer(known);
+      const elementId = targetEl.elementId ?? originals[0]?.elementId ?? '';
+      const key = `${known.msgId}:${String(elementId)}`;
+      const completions = this.richMediaCompletions;
+      for (const dlType of [1, 2]) {
+        if (resolvedPath || options?.signal?.aborted) break;
+        completions.delete(key);
+        try {
+          await this.msg.downloadRichMedia({
+            fileModelId: '0', downSourceType: 0, downloadSourceType: 0, triggerType: 1,
+            msgId: known.msgId, chatType: peer.chatType, peerUid: peer.peerUid,
+            elementId, thumbSize: 0, downloadType: dlType, filePath: '',
+          });
+        } catch { continue; }
+        const stepDeadline = Date.now() + Math.min(20_000, Math.max(this.timeoutMs, 10_000));
+        while (Date.now() < stepDeadline) {
+          if (options?.signal?.aborted) break;
+          let matchKey = key;
+          let done = completions.get(key);
+          if (!done) {
+            const prefix = `${known.msgId}:`;
+            for (const [k, v] of completions.entries()) {
+              if (k.startsWith(prefix)) { matchKey = k; done = v; break; }
+            }
+          }
+          if (!done) { await delay(RECORD_DOWNLOAD_POLL_MS, undefined, { signal: options?.signal }).catch(() => {}); continue; }
+          completions.delete(matchKey);
+          if (isAbsPath(done.filePath)) {
+            const st = await stat(done.filePath).catch(() => null);
+            if (st?.isFile() && st.size > 0) { resolvedPath = done.filePath; break; }
+          }
+          break;
+        }
+      }
+    }
+    return { file_name, file_size, file_id: fileId, ...(resolvedPath ? { path: resolvedPath } : {}) };
   }
 
   // A received picture carries originImageUrl = "/download?appid=1406&fileid=…"
@@ -3084,12 +3140,14 @@ export class NativeBridge extends EventEmitter {
   // md5 address", never a fabricated success.
   async inlinePictureData(message, peer, options) {
     const result = new Map();
+    const paths = new Map();
+    result.paths = paths;
     const elements = Array.isArray(message?.elements) ? message.elements : [];
     const targets = [];
     let total = 0;
     const isAbsPath = (p) => typeof p === 'string' && p.length > 0 && p.length <= 4096 && /^([/\\]|[A-Za-z]:[\\/])/.test(p);
 
-    for (let index = 0; index < elements.length && targets.length + result.size < 4; index++) {
+    for (let index = 0; index < elements.length && targets.length + paths.size < 4; index++) {
       const element = elements[index];
       if (!element || element.elementType !== 2 || !element.picElement) continue;
       const { picUrl, originImageUrl, sourcePath, thumbPath } = element.picElement;
@@ -3105,9 +3163,14 @@ export class NativeBridge extends EventEmitter {
       let hitLocal = false;
       for (const p of localCandidates) {
         const bytes = await readFile(p).catch(() => null);
-        if (bytes?.length && bytes.length <= PICTURE_INLINE_MAX_BYTES && total + bytes.length <= PICTURE_INLINE_TOTAL_BYTES) {
-          total += bytes.length;
-          result.set(index, 'base64://' + bytes.toString('base64'));
+        if (bytes?.length) {
+          paths.set(index, p);
+          if (bytes.length <= PICTURE_INLINE_MAX_BYTES && total + bytes.length <= PICTURE_INLINE_TOTAL_BYTES) {
+            total += bytes.length;
+            result.set(index, 'base64://' + bytes.toString('base64'));
+          } else {
+            mediaDiagnostics.inlineTooLarge++;
+          }
           hitLocal = true;
           break;
         }
@@ -3115,7 +3178,7 @@ export class NativeBridge extends EventEmitter {
       if (!hitLocal) targets.push({ index, element });
     }
     if (!targets.length) {
-      if (result.size) { mediaDiagnostics.inlineAttempts++; mediaDiagnostics.inlineSucceeded++; }
+      if (result.size || paths.size) { mediaDiagnostics.inlineAttempts++; mediaDiagnostics.inlineSucceeded++; }
       return result;
     }
     if (!PICTURE_INLINE_SUPPORTED) return result;
@@ -3126,64 +3189,72 @@ export class NativeBridge extends EventEmitter {
     mediaDiagnostics.inlineAttempts++;
     const interval = Math.max(5, Math.min(PICTURE_DOWNLOAD_INTERVAL_MS,
       Math.floor(this.timeoutMs / (PICTURE_DOWNLOAD_POLLS + 2))));
-    // ★ 2026-11-26 真机实测根治（31/32 失败真因）：
-    //   旧版把 completions.delete(key) 写在 await downloadRichMedia(...) 之后！
-    //   当缓存命中或快速下完时，onRichMediaDownloadComplete 会在 await 期间写入 completions，
-    //   随后立刻被 delete 抹掉 ⇒ 轮询白等 10s 超时！必须先清旧键再调用 downloadRichMedia。
     const completions = this.richMediaCompletions;
-    for (const { element } of targets) {
-      const elementId = element.elementId ?? '';
-      const key = `${message.msgId}:${String(elementId)}`;
-      completions.delete(key);
-      try {
-        await this.msg.downloadRichMedia({
-          fileModelId: '0',
-          downSourceType: 0,
-          downloadSourceType: 0,
-          triggerType: 1,
-          msgId: message.msgId,
-          chatType: peer.chatType,
-          peerUid: peer.peerUid,
-          elementId,
-          thumbSize: 0,
-          downloadType: PICTURE_DOWNLOAD_TYPE,
-          filePath: '',
-        });
-      } catch { mediaDiagnostics.inlineTransferError++; }
-    }
-    const deadline = Date.now() + Math.max(this.timeoutMs, 15000);
-    while (targets.some(t => !result.has(t.index)) && Date.now() < deadline) {
-      if (options?.signal?.aborted) break;
+    const triggerDownload = async (dlType, thumbSize) => {
       for (const { index, element } of targets) {
-        if (result.has(index)) continue;
+        if (paths.has(index)) continue;
         const elementId = element.elementId ?? '';
         const key = `${message.msgId}:${String(elementId)}`;
-        let matchKey = key;
-        let done = completions.get(key);
-        // 兜底匹配：部分内核版本回调里的 msgElementId 与读取时不一致（如空串 vs 数字串）
-        if (!done && targets.length === 1) {
-          const prefix = `${message.msgId}:`;
-          for (const [k, v] of completions.entries()) {
-            if (k.startsWith(prefix)) { matchKey = k; done = v; break; }
-          }
-        }
-        if (!done || typeof done.filePath !== 'string') continue;
-        const path = done.filePath;
-        if (!isAbsPath(path)) continue;
-        const bytes = await readFile(path).catch(() => { mediaDiagnostics.inlineReadError++; return null; });
-        if (!bytes?.length) continue;
-        if (bytes.length > PICTURE_INLINE_MAX_BYTES || total + bytes.length > PICTURE_INLINE_TOTAL_BYTES) {
-          mediaDiagnostics.inlineTooLarge++;
-          completions.delete(matchKey);
-          continue; // do not retry this element; other targets keep polling
-        }
-        total += bytes.length;
-        result.set(index, 'base64://' + bytes.toString('base64'));
-        completions.delete(matchKey);
+        completions.delete(key);
+        try {
+          await this.msg.downloadRichMedia({
+            fileModelId: '0',
+            downSourceType: 0,
+            downloadSourceType: 0,
+            triggerType: 1,
+            msgId: message.msgId,
+            chatType: peer.chatType,
+            peerUid: peer.peerUid,
+            elementId,
+            thumbSize,
+            downloadType: dlType,
+            filePath: '',
+          });
+        } catch { mediaDiagnostics.inlineTransferError++; }
       }
-      if (targets.some(t => !result.has(t.index))) await delay(interval, undefined, { signal: options?.signal }).catch(() => {});
+    };
+    const pollUntil = async (deadline) => {
+      while (targets.some(t => !paths.has(t.index)) && Date.now() < deadline) {
+        if (options?.signal?.aborted) break;
+        for (const { index, element } of targets) {
+          if (paths.has(index)) continue;
+          const elementId = element.elementId ?? '';
+          const key = `${message.msgId}:${String(elementId)}`;
+          let matchKey = key;
+          let done = completions.get(key);
+          // 兜底匹配：部分内核版本回调里的 msgElementId 与读取时不一致（如空串 vs 数字串）
+          if (!done && targets.length === 1) {
+            const prefix = `${message.msgId}:`;
+            for (const [k, v] of completions.entries()) {
+              if (k.startsWith(prefix)) { matchKey = k; done = v; break; }
+            }
+          }
+          if (!done || typeof done.filePath !== 'string') continue;
+          const filePath = done.filePath;
+          if (!isAbsPath(filePath)) continue;
+          const bytes = await readFile(filePath).catch(() => { mediaDiagnostics.inlineReadError++; return null; });
+          if (!bytes?.length) continue;
+          paths.set(index, filePath);
+          if (bytes.length > PICTURE_INLINE_MAX_BYTES || total + bytes.length > PICTURE_INLINE_TOTAL_BYTES) {
+            mediaDiagnostics.inlineTooLarge++;
+          } else {
+            total += bytes.length;
+            result.set(index, 'base64://' + bytes.toString('base64'));
+          }
+          completions.delete(matchKey);
+        }
+        if (targets.some(t => !paths.has(t.index))) await delay(interval, undefined, { signal: options?.signal }).catch(() => {});
+      }
+    };
+    // 阶 1：优先下载原图（downloadType=1）；若前 65% 时间未完成，补发 720p 缩略图兜底（downloadType=2）
+    const totalWaitMs = Math.max(this.timeoutMs, 15000);
+    await triggerDownload(PICTURE_DOWNLOAD_TYPE, 0);
+    await pollUntil(Date.now() + Math.floor(totalWaitMs * 0.65));
+    if (targets.some(t => !paths.has(t.index)) && !options?.signal?.aborted) {
+      await triggerDownload(2, 720);
+      await pollUntil(Date.now() + Math.floor(totalWaitMs * 0.35));
     }
-    let succeeded = result.size;
+    const succeeded = result.size || paths.size;
     if (succeeded) mediaDiagnostics.inlineSucceeded++; else mediaDiagnostics.inlineFailed++;
     return result;
   }
@@ -3287,7 +3358,12 @@ export class NativeBridge extends EventEmitter {
     if (!isOneBotMessageId(messageId)) throw invalid('Expected a current-session OneBot message ID');
     const indexed = this.messages.byId.get(Number(messageId));
     if (!indexed) throw new BridgeError('MESSAGE_NOT_FOUND', 'Message ID expired or belongs to another session', { retcode: 1404 });
-    const elements = await this.readIndexedMediaElements(indexed, 5, options);
+    let elements = await this.readIndexedMediaElements(indexed, 5, options);
+    // 兼容以群/私聊文件形式发送的视频（elementType=3 且扩展名为常见视频格式）
+    if (!elements.length) {
+      const fileEls = await this.readIndexedMediaElements(indexed, 3, options);
+      elements = fileEls.filter((el) => /\.(?:mp4|mov|mkv|webm|avi|m4v)$/i.test(String(el?.fileElement?.fileName || '')));
+    }
     if (!elements.length) throw new BridgeError('MEDIA_MESSAGE_NOT_FOUND', 'Message carries no video', { retcode: 1404 });
     if (typeof this.msg?.downloadRichMedia !== 'function')
       throw new BridgeError('UNSUPPORTED', 'This native profile cannot transfer videos', { retcode: 1404 });
@@ -3300,8 +3376,9 @@ export class NativeBridge extends EventEmitter {
     // 视频体积远大于图片，放宽下载等待窗口到 40s（与运行端 60s RPC 超时匹配）
     const videoTimeoutMs = Math.max(this.timeoutMs, 40_000);
     for (const element of elements.slice(0, VIDEO_PAGE_LIMIT)) {
-      const name = element.videoElement?.fileName;
-      const existingPath = element.videoElement?.filePath;
+      const mediaObj = element.videoElement || element.fileElement;
+      const name = mediaObj?.fileName;
+      const existingPath = mediaObj?.filePath;
       if (isAbsPath(existingPath)) {
         const st = await stat(existingPath).catch(() => null);
         if (st?.isFile() && st.size > 0) {
@@ -3395,33 +3472,48 @@ export class NativeBridge extends EventEmitter {
     }
   }
 
-  async readIndexedMediaElements(indexed, elementType, options) {    const generation = this.generation;
+  async readIndexedMediaElements(indexed, elementType, options) {
+    const generation = this.generation;
     const notFound = () => new BridgeError('MEDIA_MESSAGE_NOT_FOUND', 'Indexed media message could not be verified', { retcode: 1404 });
     const known = indexed.raw;
     const sender = this.#conversationUser(known.senderUin);
     if (known.chatType === 1 && (!known.peerUin ||
         (String(known.peerUin) === MAIN && this.#conversationPolicy !== 'original'))) throw notFound();
     const peer = rawPeer(known);
-    const raw = await this.wait(null, () => this.msg.getMsgsByMsgId({ ...peer }, [known.msgId]), options);
-    const message = findMessageReadback(raw, peer, known.msgId);
+    let message = null;
+    try {
+      const raw = await this.wait(null, () => this.msg.getMsgsByMsgId({ ...peer }, [known.msgId]), options);
+      message = findMessageReadback(raw, peer, known.msgId);
+    } catch (err) {
+      // Android proot 下 getMsgsByMsgId 偶发 1502/TIMEOUT：若内存中已保存当次会话收到的完整元素，安全回退继续原生落盘下载
+      const isTimeout = err?.code === 'TIMEOUT' || err?.retcode === 1502;
+      if (isTimeout && Array.isArray(known?.elements) && known.elements.length > 0
+          && this.attached && this.generation === generation && !options?.signal?.aborted) {
+        message = known;
+      } else {
+        throw err;
+      }
+    }
     if (!message || String(readOwnMessageField(message, 'senderUin')) !== sender ||
         (known.senderUid && known.senderUid !== readOwnMessageField(message, 'senderUid'))) throw notFound();
     const inline = elementType === 2 ? await this.inlinePictureData(message, peer, options) : null;
     const elements = projectMediaReadback(message, elementType);
-    // Resolve rkey download URLs on the projected elements when the inline path
-    // delivered nothing (the normal case on this wrapper — see inlinePictureData).
-    if (elementType === 2 && !inline?.size) {
+    // 仅当既未拿到 base64 内联也未拿到本地落盘路径时才补查 rkey URL
+    if (elementType === 2 && !inline?.size && !inline?.paths?.size) {
       await this.resolveRkeyUrls(elements, options);
     }
-    if (inline?.size) {
+    if (inline?.size || inline?.paths?.size) {
       const positions = [];
       for (let index = 0; index < message.elements.length; index++) {
         const candidate = message.elements[index];
         if (candidate?.elementType === 2 && candidate.picElement) positions.push(index);
       }
       elements.forEach((element, position) => {
-        const data = inline.get(positions[position]);
+        const idx = positions[position];
+        const data = inline.get(idx);
         if (data !== undefined) element.inlineUrl = data;
+        const localPath = inline.paths?.get(idx);
+        if (localPath !== undefined) element.__localPath = localPath;
       });
     }
     await this.probe();
@@ -3835,7 +3927,22 @@ export class NativeBridge extends EventEmitter {
     const normalized = typeof count === 'string' && /^[1-9]\d{0,2}$/.test(count) ? Number(count) : count;
     const fileCount = integer(normalized, 1, 200, 50);
     const generation = this.generation;
-    const { page } = await this.readGroupFilePage(code, { fileCount, startIndex, folderId }, options);
+    let page;
+    try {
+      if (typeof this.richMedia?.getGroupFileList !== 'function') throw unsupported();
+      ({ page } = await this.readGroupFilePage(code, { fileCount, startIndex, folderId }, options));
+    } catch (nativeErr) {
+      // 原生 getGroupFileList 在 Android/Linux NTQQ 上经常无回调超时 1502；平滑回退到 Web CGI 群文件列表
+      if (this.webCgi?.hasAuthProvider?.() && nativeErr?.code !== 'CANCELLED' && nativeErr?.code !== 'STALE_SESSION') {
+        try {
+          const cgiRes = await this.webCgi.getGroupFileList(code, folderId ?? '/', { startIndex, fileCount });
+          if (!this.attached || this.generation !== generation || options?.signal?.aborted)
+            throw new BridgeError('STALE_SESSION', 'Group file query crossed a session change', { retcode: 1503 });
+          return cgiRes;
+        } catch { /* 若 Web CGI 也失败则保留原始原生错误 */ }
+      }
+      throw nativeErr;
+    }
     checkResult(page, false, 'retCode');
     if (page.item.length > fileCount || typeof page.isEnd !== 'boolean')
       throw invalid('Malformed native group file page');

@@ -578,6 +578,20 @@ try {
     const c12 = classifyLoginError('140022012', '验证已过期，请重新操作');
     assert.equal(c12.phase, 'waiting-manual-login');
     assert.notEqual(c12.code, 'token_expired_140022015');
+
+    // 7) 140022010 / accounts.qq.com/safe/verify（手机 QQ 私有 ECDH 设备锁页）：清空上下文且不下发死链，明确引导扫码
+    const chEcdh = extractLoginChallengeFields({
+      result: 140022010,
+      loginErrorInfo: {
+        step: 2,
+        proofWaterUrl: 'https://accounts.qq.com/safe/verify?_wv=2&_wwv=128&from=nt&sig=abc'
+      }
+    });
+    assert.equal(applyPasswordChallengeResult(p1.pending, uin, chEcdh), null);
+    const c10 = classifyLoginError(chEcdh.result, chEcdh.errMsg, chEcdh.verifyUrl);
+    assert.equal(c10.phase, 'waiting-manual-login');
+    assert.equal(c10.code, 'qq_device_ecdh_verify_140022010');
+    assert.equal(c10.verifyUrl, '');
   });
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

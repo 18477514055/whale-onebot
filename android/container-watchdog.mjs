@@ -468,13 +468,22 @@ export function resolvePasswordLoginPlan({ uin, passwordMd5, requestId = '', cap
   return { step, ticket, pending, req };
 }
 
+export function isUnsupportedEcdhVerifyChallenge(result, verifyUrl = '') {
+  const codeStr = String(result ?? '').trim();
+  const urlStr = String(verifyUrl ?? '').trim().toLowerCase();
+  if (urlStr.includes('accounts.qq.com/safe/verify')) return true;
+  if (codeStr === '140022010' && (!urlStr || urlStr.includes('accounts.qq.com/'))) return true;
+  return false;
+}
+
 /**
  * 将服务端返回的账密挑战结果合入内存待续上下文：
- * - 若有 verifyUrl（需人机/新设备验证）：记录服务端期望的 nextStep 与最新 sid/sig，绝不覆盖 lastSentStep；
- * - 若无 verifyUrl（非验证类失败，如 result=2 / 140022012 / 密码错误）：立刻返回 null 清空上下文，杜绝残留污染后续重登或误记扫码成功。
+ * - 若有可承接的 verifyUrl（如 ti.qq.com 滑块）：记录服务端期望的 nextStep 与最新 sid/sig，绝不覆盖 lastSentStep；
+ * - 若命中 accounts.qq.com/safe/verify（140022010 手 Q 私有 ECDH 设备锁页）或无 verifyUrl（非验证类失败）：立刻返回 null 清空上下文，杜绝死循环。
  */
 export function applyPasswordChallengeResult(pending, uin, ch) {
   if (!pending || pending.uin !== uin || !ch || !ch.verifyUrl) return null;
+  if (isUnsupportedEcdhVerifyChallenge(ch.result, ch.verifyUrl)) return null;
   const lastSent = Number.isInteger(pending.lastSentStep)
     ? pending.lastSentStep
     : (Number.isInteger(pending.step) ? pending.step : 0);
@@ -504,6 +513,16 @@ export function classifyLoginError(result, errMsg = '', verifyUrl = '') {
   const codeStr = String(result ?? '').trim();
   const msgStr = String(errMsg ?? '').trim();
   const safeVerify = sanitizeVerifyUrl(verifyUrl);
+  if (isUnsupportedEcdhVerifyChallenge(codeStr, safeVerify)) {
+    return {
+      code: 'qq_device_ecdh_verify_140022010',
+      phase: 'waiting-manual-login',
+      message: '滑块校验已通过，但腾讯触发了手机 QQ 专属 ECDH 设备锁核验（140022010），普通网页无法承接此页（继续打开只会提示升级手机 QQ）。请直接点击上方「扫码登录」完成一次登录即可建立设备信任',
+      verifyUrl: '',
+      needsManualLogin: true,
+      blockAutoRestart: true
+    };
+  }
   if (safeVerify) {
     const isNewDevice = /新设备|非常用|短信|device|unusual/i.test(msgStr) || /device|sms|unusual/i.test(safeVerify);
     return {
