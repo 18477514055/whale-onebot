@@ -28,6 +28,35 @@ function parseHostPort(endpoint) {
   return host && port > 0 ? { host, port } : null;
 }
 
+/**
+ * 一条 endpoint 字段里可能塞了多个候选地址（逗号分隔，例如
+ * `192.168.1.7:41988,100.64.0.103:41988` —— 手机端配对码会把 LAN + Tailscale 一起上报）。
+ * 逐个解析，保持原顺序；非法片段直接丢弃，绝不把整串当成一个 host（那会拼出
+ * `192.168.1.7:41988,100.64.0.103` 这种不存在的地址，重连必然失败）。
+ */
+function parseEndpoints(endpoint) {
+  return String(endpoint || '')
+    .split(',')
+    .map((piece) => parseHostPort(piece))
+    .filter(Boolean);
+}
+
+function dedupeEndpoints(list) {
+  const seen = new Set();
+  const out = [];
+  for (const ep of list) {
+    if (!ep) continue;
+    const key = `${ep.host}:${ep.port}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(ep);
+  }
+  return out;
+}
+
+/** 认证类失败（公钥/签名/未配对/被拒）不是"换个地址再试"能解决的，必须立刻终止。 */
+const FATAL_HANDSHAKE_ERR = /拒绝|公钥|签名|未配对/;
+
 export class ControllerPool {
   constructor({ stateDir, identity, deviceName = 'Whale Controller', myOs = 'linux' }) {
     this.stateDir = path.resolve(stateDir);
@@ -83,9 +112,12 @@ export class ControllerPool {
     if (parsed.isExpired()) {
       throw new Error('配对码已过期（超过 60 秒），请在被控端重新生成');
     }
-    const candidates = [endpointOverride, parsed.lanEndpoint, parsed.ipv6Endpoint, parsed.stunEndpoint]
-      .map(parseHostPort)
-      .filter(Boolean);
+    const candidates = dedupeEndpoints([
+      ...parseEndpoints(endpointOverride),
+      ...parseEndpoints(parsed.lanEndpoint),
+      ...parseEndpoints(parsed.ipv6Endpoint),
+      ...parseEndpoints(parsed.stunEndpoint)
+    ]);
     if (!candidates.length) {
       throw new Error('配对码中未找到可直连的 LAN/IPv6/公网端点');
     }
@@ -108,12 +140,17 @@ export class ControllerPool {
           }
         });
         const rttMs = await hs.session.ping(3000);
+        // 记录全部候选地址（本次成功的排最前），下次重连按序尝试，不会因为首选地址失效而失联。
+        const orderedEndpoints = dedupeEndpoints([ep, ...candidates]);
         const rec = {
           deviceId: parsed.deviceId,
           name: hs.peerName || parsed.deviceName,
           os: osOverride || hs.peerOs || parsed.os || 'android',
           pubKeyB64: parsed.pubKeyB64,
-          lanEndpoint: endpointOverride || parsed.lanEndpoint || `${ep.host}:${ep.port}`,
+          lanEndpoint: orderedEndpoints
+            .filter((e) => !e.host.includes(':'))
+            .map((e) => `${e.host}:${e.port}`)
+            .join(','),
           ipv6Endpoint: parsed.ipv6Endpoint || '',
           relays: parsed.relays,
           sharedSecretB64: b64UrlEncode(hs.sharedSecret),
@@ -133,7 +170,7 @@ export class ControllerPool {
         });
         return this.listPeers().find((p) => p.peerId === parsed.deviceId);
       } catch (err) {
-        if (/拒绝|公钥|签名|未配对/.test(err?.message || '')) throw err;
+        if (FATAL_HANDSHAKE_ERR.test(err?.message || '')) throw err;
         lastErr = err;
       }
     }
@@ -148,7 +185,12 @@ export class ControllerPool {
     if (existing?.session?.isOpen()) {
       return this.listPeers().find((p) => p.peerId === peerId);
     }
-    const candidates = [rec.lanEndpoint, rec.ipv6Endpoint].map(parseHostPort).filter(Boolean);
+    const candidates = dedupeEndpoints([
+      ...parseEndpoints(rec.lanEndpoint),
+      ...parseEndpoints(rec.ipv6Endpoint),
+      ...parseEndpoints(rec.stunEndpoint),
+      ...parseEndpoints(rec.endpoint)
+    ]);
     let lastErr = null;
     for (const ep of candidates) {
       try {
@@ -180,7 +222,7 @@ export class ControllerPool {
         });
         return this.listPeers().find((p) => p.peerId === peerId);
       } catch (err) {
-        if (/拒绝|公钥|签名|未配对/.test(err?.message || '')) throw err;
+        if (FATAL_HANDSHAKE_ERR.test(err?.message || '')) throw err;
         lastErr = err;
       }
     }

@@ -160,23 +160,43 @@ async function startEmbeddedHub() {
   const imp = (rel) => import(pathToFileURL(path.join(codeRoot, rel)).href);
   const deployImp = (rel) => import(pathToFileURL(path.join(__dirname, rel)).href);
 
+  // ★ 核心模块必须齐全，缺一个就不该带着半残的功能起来（会在界面上显示成"什么都没有"）。
   const [
     { WhaleLinuxDaemon },
     { P2pHostServer },
     { ControllerPool },
     backupInterop,
-    { LinuxCoreUpdater },
-    { findInstalledQqAppDir },
-    { DeployTargetManager }
+    { LinuxCoreUpdater }
   ] = await Promise.all([
     imp('linux/daemon/host-daemon.mjs'),
     imp('linux/p2p/host-server.mjs'),
     imp('linux/p2p/controller-pool.mjs'),
     imp('linux/daemon/backup-interop.mjs'),
-    imp('linux/daemon/updater.mjs'),
-    imp('linux/daemon/qq-client.mjs'),
-    deployImp('deploy/target-manager.mjs')
+    imp('linux/daemon/updater.mjs')
   ]);
+
+  // ★ 可选模块：任何一个加载失败只降级对应功能，绝不连累主窗口 ——
+  //   历史事故：target-manager 里一个越界的相对 import 让整个 startEmbeddedHub 抛错，
+  //   结果是"进程活着、窗口永远不出现"，用户只能看到双击没反应。
+  const optional = async (label, loader, fallback) => {
+    try {
+      return await loader();
+    } catch (err) {
+      appendStartupLog('WARN', `optional module "${label}" unavailable: ${err?.message || err}`);
+      return fallback;
+    }
+  };
+
+  const { findInstalledQqAppDir } = await optional(
+    'linux/daemon/qq-client.mjs',
+    () => imp('linux/daemon/qq-client.mjs'),
+    { findInstalledQqAppDir: () => null }
+  );
+  const { DeployTargetManager } = await optional(
+    'deploy/target-manager.mjs',
+    () => deployImp('deploy/target-manager.mjs'),
+    { DeployTargetManager: null }
+  );
 
   whaleHomeDir = process.env.WHALE_HOME || path.join(app.getPath('userData'), 'whale-home');
   const p2pPort = Number(desktopSettings.p2pPort || (process.platform === 'win32' ? 41989 : 41988));
@@ -192,10 +212,12 @@ async function startEmbeddedHub() {
   });
 
   // 挂载双向对等 P2P 引擎（若端口占用则退回随机端口保证桌面端永不启动失败）
-  let p2pHost = new P2pHostServer({ daemon, port: p2pPort, deviceName: `${os.hostname()} (${process.platform === 'win32' ? 'Windows' : 'Linux'})` });
+  let p2pHost = null;
   try {
+    p2pHost = new P2pHostServer({ daemon, port: p2pPort, deviceName: `${os.hostname()} (${process.platform === 'win32' ? 'Windows' : 'Linux'})` });
     await p2pHost.start();
-  } catch {
+  } catch (err) {
+    appendStartupLog('WARN', `p2p host on port ${p2pPort} failed (${err?.message || err}), falling back to random port`);
     p2pHost = new P2pHostServer({ daemon, port: 0, deviceName: `${os.hostname()}` });
     await p2pHost.start();
   }
@@ -214,12 +236,20 @@ async function startEmbeddedHub() {
   });
 
   // 挂载多目标部署管理器（注入 findInstalledQqAppDir，杜绝 app.asar 相对路径越界）
-  const deployManager = new DeployTargetManager({
-    stateDir: daemon.supervisor.paths.stateDir,
-    repoRoot,
-    findInstalledQqAppDir
-  });
-  daemon.attachDeployManager(deployManager);
+  if (DeployTargetManager) {
+    try {
+      const deployManager = new DeployTargetManager({
+        stateDir: daemon.supervisor.paths.stateDir,
+        repoRoot,
+        findInstalledQqAppDir
+      });
+      daemon.attachDeployManager(deployManager);
+    } catch (err) {
+      appendStartupLog('WARN', `deploy manager init failed: ${err?.message || err}`);
+    }
+  } else {
+    appendStartupLog('WARN', 'deploy manager skipped: module unavailable (部署功能将不可用)');
+  }
 
   // 若固定端口 41909 已被占用，自动回落到系统分配端口
   try {
@@ -469,6 +499,9 @@ process.on('unhandledRejection', (reason) => {
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
+  // 已有实例持锁：第二实例只负责把主窗口顶到前面（见 second-instance），自己静默退出。
+  // 这里必须留日志 —— 否则用户看到的就是"双击没反应"，排查时毫无线索。
+  appendStartupLog('INFO', 'another instance holds the single-instance lock; handing off and exiting');
   app.quit();
 } else {
   app.on('second-instance', () => {

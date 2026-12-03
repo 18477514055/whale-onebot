@@ -8,6 +8,7 @@ android/out-ui/
 android/out-config/
 android/.build-*/
 desktop/dist-electron/
+desktop/dist-electron-*/
 *.exe
 *.AppImage
 android/app/assets/*.so
@@ -73,3 +74,6 @@ android/app/assets/
 android/app/assets/bundled/environment.bin
 android/app/assets/bundled/core.zip
 android/app/assets/native/
+
+# Google 云端盘同步残留（不属于源码）
+.tmp.driveupload/

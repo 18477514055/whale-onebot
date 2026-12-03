@@ -65,6 +65,9 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
+      "runAfterFinish": true,
+      "allowElevation": true,
+      "deleteAppDataOnUninstall": false,
       "shortcutName": "Whale OneBot",
       "artifactName": "Whale-OneBot-${version}-win-x64-setup.${ext}"
     },

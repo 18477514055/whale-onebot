@@ -146,7 +146,69 @@ export class WhaleLinuxDaemon {
 
   attachP2P({ p2pHost, controllerPool } = {}) {
     if (p2pHost) this.p2pHost = p2pHost;
-    if (controllerPool) this.controllerPool = controllerPool;
+    if (controllerPool) {
+      this.controllerPool = controllerPool;
+      this._startPeerAutoReconnect();
+    }
+  }
+
+  /**
+   * 已配对远端设备在守护进程重启后自动重连。
+   *
+   * 之前 p2p-peers.json 里的设备只是"台账记录"：进程一重启，连接池里的 active 表就是空的，
+   * 界面上只剩本机（用户看到的就是"之前配对了，现在又只剩本机了"）。
+   * 这里在挂载连接池后做一次静默重连，之后每 60s 补一次掉线节点，指数退避避免反复打点。
+   */
+  _startPeerAutoReconnect() {
+    const pool = this.controllerPool;
+    if (!pool || this._peerReconnectTimer) return;
+    const RETRY_BASE_MS = 60_000;
+    const RETRY_MAX_MS = 15 * 60_000;
+    const state = new Map(); // peerId -> { attempts, nextAt, lastError }
+
+    const tick = async () => {
+      let peers = [];
+      try { peers = pool.listPeers(); } catch { return; }
+      const now = Date.now();
+      for (const p of peers) {
+        if (p.connected) {
+          state.delete(p.peerId);
+          continue;
+        }
+        const st = state.get(p.peerId) || { attempts: 0, nextAt: 0, lastError: '' };
+        if (now < st.nextAt) continue;
+        try {
+          await pool.connectPeer(p.peerId);
+          state.delete(p.peerId);
+          this.archive.recordEvent({
+            code: 'P2P_PEER_RECONNECTED',
+            platform: 'p2p',
+            botId: 'local',
+            message: `${p.name || p.peerId} 自动重连成功`
+          });
+        } catch (err) {
+          const attempts = st.attempts + 1;
+          const delay = Math.min(RETRY_BASE_MS * 2 ** (attempts - 1), RETRY_MAX_MS);
+          state.set(p.peerId, { attempts, nextAt: Date.now() + delay, lastError: err?.message || String(err) });
+        }
+      }
+    };
+
+    this._peerReconnectState = state;
+    this._peerReconnectTick = tick;
+    // 启动 8s 后先试一次（等 P2P host 与网络就绪），之后每 60s 巡检。
+    const kick = setTimeout(() => { tick().catch(() => {}); }, 8000);
+    if (kick.unref) kick.unref();
+    this._peerReconnectTimer = setInterval(() => { tick().catch(() => {}); }, RETRY_BASE_MS);
+    if (this._peerReconnectTimer.unref) this._peerReconnectTimer.unref();
+  }
+
+  _stopPeerAutoReconnect() {
+    if (this._peerReconnectTimer) {
+      clearInterval(this._peerReconnectTimer);
+      this._peerReconnectTimer = null;
+    }
+    this._peerReconnectTick = null;
   }
 
   attachM3({ backupInterop, updater } = {}) {
@@ -1171,6 +1233,7 @@ export class WhaleLinuxDaemon {
   }
 
   async stop() {
+    this._stopPeerAutoReconnect();
     if (this.deployManager?.stopManaged) await this.deployManager.stopManaged();
     await this.supervisor.stopAll();
     if (this.controllerPool?.closeAll) this.controllerPool.closeAll();
