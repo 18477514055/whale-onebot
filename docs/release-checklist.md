@@ -1,8 +1,8 @@
 # Whale OneBot 发布清点清单（Release Checklist）
 
 > **本文件是发版的唯一权威清单。** 每次发版前逐项勾选，缺项不发（P8）。
-> **建立** 2026-12-02 ｜ **修订** 2026-12-02（按「桌面控制台是电脑端唯一入口」重排）
-> **依据**：`D292`（三件独立产物）/ `D293`（AGPL-3.0）/ `D294`（里程碑）/ `D295`（起始版本号）/ `PRINCIPLES.md` P7–P14
+> **建立** 2026-12-02 ｜ **修订** 2026-12-04（版本表对齐 11 单元；索引视图独立 tag 规则）
+> **依据**：`PRINCIPLES.md` P7–P14（P14 已于 2026-12-04 重写为 11 个可发布单元）
 
 ---
 
@@ -28,22 +28,41 @@
 
 ---
 
-## 一、版本号体系（三套独立 SemVer，互不牵连）
+## 一、版本号体系（每单元各自 SemVer，互不牵连）
+
+> **2026-12-04 更新**：P14 已重写为 **11 个可发布单元**，本表随之扩充。
+> 判断「要不要发新版本」不要看这张表凭记忆，**跑 `node scripts/audit-release-units.mjs`**。
 
 | 产物 | 当前版本 | tag 形式 | 版本号写在哪 |
 |---|---|---|---|
-| **桌面控制台** | `1.3.0` | `shell-desktop-v1.3.0` | `desktop/package.json` |
-| **Android 壳** | `1.2.31`（12032） | `v1.2.32`（下个） | `android/app/AndroidManifest.xml` |
-| **核心** | `1.2.31` | 随容器载体 | `input/agent-app/package.json` |
-| **协议端** | `1.0.0` | `protocol-v1.0.0` | `protocol/package.json` |
-| **Linux 裸包** | `1.3.0` | `shell-linux-v1.3.0` | 根 `package.json` |
-| **Windows 裸包** | `1.3.0` | `shell-windows-v1.3.0` | 根 `package.json` |
+| **桌面控制台** | `1.3.1` | `shell-desktop-v1.3.1` | `desktop/package.json` |
+| **Android 壳** | `1.2.35`（12036） | `v1.2.35` | `android/app/AndroidManifest.xml` |
+| **内置核心** | `1.2.35` | **`core-v1.2.35`**（独立 tag，R3） | 打包时 `--ver` |
+| **平台插件 ×3** | qq `1.1.8` / bili `1.1.8` / douyin `1.2.7` | 随核心 tag | `<core>/src/platform-modules/<p>/` |
+| **平台后端 ×3** | 全部 `1.2.35` | **`backend-v1.2.35`** | `src/platforms/<p>/`、`src/bridge/` |
+| **桌面协议端** | `1.0.1` | 随 `shell-desktop-v1.3.1` | `src/` 整棵树 |
+| **协议端 SEA ×3** | `1.0.1` | `protocol-v1.0.1` | `protocol/package.json` |
+| **Linux 裸包** | `1.3.1` | `shell-linux-v1.3.1` | 根 `package.json` |
+| **Windows 裸包** | `1.3.1` | `shell-windows-v1.3.1` | 根 `package.json` |
+| **手机环境包** | `1.1.8` | 随 `v1.1.8` | 环境构建输入 |
+| **Docker 镜像** | `1.3.1` | 派生自 `shell-linux-v1.3.1` | 同上 |
 
 **规则**：某个产物改了才升它的版本号；**不要求各单元同版本号**；`versionCode` 只对 Android 有意义，必须单调递增（P7）。
 
+### ★ 索引视图自己也要占一个 tag
+
+索引是**可变元数据**（P14 §三.6 允许滚动），但**已发布 tag 里的索引文件不能覆盖**（P7）。
+所以滚索引的正确做法是**新开一个 tag**：
+
+- 手机视图：`core-index-android-v<ver>`（已有 `core-index-android-v1.2.35`）
+- 电脑视图：随 `shell-desktop-v<ver>`（因为它本来就每次重发）
+
+> **2026-12-04 踩过的坑**：为了让手机端看到新核心，曾用 `--clobber` 覆盖 `v1.2.34/release-index.json`，
+> 导致已装 APK 的 pin 与渠道记录的 sha 同时失效。已用原字节恢复。**以后一律新开 tag。**
+
 ---
 
-## 二、索引与渠道（按端隔离，`D297`）
+## 二、索引与渠道（按端隔离）
 
 **为什么分开**：手机端更新检查不该看到 APK 之外的电脑产物，电脑端也不该被手机环境包之类干扰。但**内置核心、平台插件、后端是两端通用的**，两边都要列。
 
@@ -304,7 +323,7 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 | 4 | **Android APK 未重打** | `container-bot.mjs`(+93) 与 pin(v1.2.27→v1.2.31) 已改，但 APK 内资产是旧的 | 发 App 前重打 |
 | 5 | **`bot-core` 没有独立 Release** | 与「三件独立产物」定位不符 | 单独建 Release 或明确只能跟 App 发 |
 | 6 | **`.build-*` 残留 9 个**（共 7 MB） | 工作区脏 | 清掉 |
-| 7 | **索引未分端**（`D297`） | 电脑端读手机端 pin，更新清单会混入 APK/环境包 | ✅ **已修**：`scripts/build-release-views.mjs` + 客户端双防线 |
+| 7 | **索引未分端** | 电脑端读手机端 pin，更新清单会混入 APK/环境包 | ✅ **已修**：`scripts/build-release-views.mjs` + 客户端双防线 |
 | 8 | **电脑端没有自己的 pin** | `LinuxCoreUpdater` 读 `android/app/assets/core-release-pin.json` | ✅ **已修**：新增 `desktop/release-pin.json` |
 | 9 | **电脑端更新检查是半成品** | `checkUpdates()` 只返回 pin 元数据，不抓 channel 也不抓索引 | ✅ **已修**：真抓 + 验签 + 抓索引，失败返结构化错误 |
 | 10 | **★ 渠道验签有真 bug（已修）** | `verifySignedChannelPointer` 重建规范串的键序与签名端不一致 ⇒ **在真实渠道上永远验签失败**（只跟自家测试函数自洽过） | ✅ 已改为按原始 payload 字节验；用 v1.2.31 真实渠道实测通过 |

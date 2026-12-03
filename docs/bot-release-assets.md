@@ -47,7 +47,7 @@ python -B scripts/verify-bot-release-arm64.py --assets $out --pin $indexPin
 
 ## 发行物终审（`scripts/audit-release-assets.mjs`）
 
-以前每次「这批资产对不对」都是临场敲命令，还因为 Windows 的 `\r` 误判过一次（见台账第 153 轮的订正）。
+以前每次「这批资产对不对」都是临场敲命令，还因为 Windows 的 `\r` 误判过一次。
 现在固化成一个脚本，一条命令复核全部可查项：
 
 ```bash

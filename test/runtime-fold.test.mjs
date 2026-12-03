@@ -1,6 +1,6 @@
 // 深度改造折叠验收（2026-11-20，P6）：运行端 23 个 overlay 补丁 + preload 三职责
 // 已全部直改进 input/agent-app 源码，钩子层（--import preload / local-overlay boot.mjs）退役。
-// 这里锁死折叠产物里最容易「悄悄丢掉」的硬标记；真机行为验收另见台账。
+// 这里锁死折叠产物里最容易「悄悄丢掉」的硬标记；真机行为验收另行进行。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

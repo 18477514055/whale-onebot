@@ -25,7 +25,7 @@ const HEARTBEAT_MODES = new Set(['auto', 'on', 'off']);
 // 超时线上，于是模型发了语音却被记成 unknown（超时≠没发出去，但也确实可能没发出去）。
 // 给媒体段留足余量，宁可等久一点也不要"发没发出去说不清"。
 // [LOCAL-ONLY] 深度改造折叠（2026-11-20，原 container-bot preload 注入）：
-// 上游写死 15 秒会把我们的慢响应判成未知 → held（实测见台账 2026-11-19）。
+// 上游写死 15 秒会把我们的慢响应判成未知 → held（2026-11-19 实测）。
 // 由环境变量 WHALE_ONEBOT_TEXT_TIMEOUT_MS 控制（container-bot 从面板项 onebot.textTimeoutMs 传入），
 // 默认 120000；非法值宁可报错不静默。协议端链条严格递增：桥接回执窗口(5s) < 核心 timeoutMs(10s) < 本值。
 const TEXT_TIMEOUT_MS = (() => {

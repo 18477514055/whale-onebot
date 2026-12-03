@@ -1,8 +1,8 @@
 /**
  * [layer: shell-desktop] 新用户 4 目标部署管理器（常驻「设置 → 添加/部署机器」与首次引导中心）。
  *
- * 严格落实已记入台账的新用户部署流程铁律：
- * 1. 本机 Windows（预留 WindowsRuntimeAdapter 接口，暂未开放原生 QQ 注入） / 本机 Linux：
+ * 新用户部署流程的既定规则：
+ * 1. 本机 Windows / 本机 Linux：
  *    -> 免配对，直接记录为本机操控，走本机流程；
  * 2. 本机 WSL 2（Windows 推荐，自动探测 Debian/Ubuntu 并在 ext4 拉起）：
  *    -> 免配对，直接记录为本机操控，走本机回环/WSL 桥流程；
