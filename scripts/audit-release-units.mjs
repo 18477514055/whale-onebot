@@ -78,7 +78,7 @@ const VERIFIED_NO_RELEASE = {
  *   当前基准对应 2026-12-04 那批发布。
  */
 const UNITS = [
-  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.34',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
+  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.35',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
   { id: 3,  key: 'core',               name: '内置核心 bot-core',        base: 'core-v1.2.35',               paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
   { id: 4,  key: 'plugin',             name: '平台插件 ×3',              base: 'v1.2.7',                     paths: ['input/agent-app/src/platform-modules'] },
