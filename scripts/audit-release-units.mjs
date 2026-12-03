@@ -34,7 +34,12 @@ function git(argv, { allowFail = false } = {}) {
 
 function tagExists(tag) {
   if (!tag) return false;
-  return git(['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`], { allowFail: true }) !== '';
+  // 本地先找
+  if (git(['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`], { allowFail: true }) !== '') return true;
+  // ★ 发布 tag 打在**公开仓**上，私有仓本地常常没有 ⇒ 再问一次 origin。
+  //   否则每次发版后本地遍历都会把所有单元判成「从未独立发布过」。
+  const remote = git(['ls-remote', '--tags', 'origin', `refs/tags/${tag}`], { allowFail: true });
+  return remote.trim() !== '';
 }
 
 function isAncestor(rev) {
@@ -67,19 +72,23 @@ const VERIFIED_NO_RELEASE = {
 /**
  * 11 个单元（P14 §一）。`base` 是它最近一次独立发布的 tag；
  * 空字符串表示「从未独立发布过」—— 这种一律判为需发（R3 的缺口）。
+ *
+ * ★ 发版后必须回来更新这里的 base，否则下次遍历会把「刚发过的那批提交」
+ *   又算成需发（假阳性），脚本就失去闸门意义。
+ *   当前基准对应 2026-12-04 那批发布。
  */
 const UNITS = [
   { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.34',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
-  { id: 3,  key: 'core',               name: '内置核心 bot-core',        base: '',                           paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
+  { id: 3,  key: 'core',               name: '内置核心 bot-core',        base: 'core-v1.2.35',               paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
   { id: 4,  key: 'plugin',             name: '平台插件 ×3',              base: 'v1.2.7',                     paths: ['input/agent-app/src/platform-modules'] },
-  { id: 5,  key: 'backend',            name: '平台后端 ×3',              base: 'v1.2.7',                     paths: ['src/platforms', 'src/bridge'] },
-  { id: 6,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'v1.2.0',                     paths: ['src'] },
-  { id: 7,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.0',            paths: ['src', 'protocol'] },
-  { id: 8,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.0',         paths: ['linux', 'package.json'] },
-  { id: 9,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.0',       paths: ['windows', 'package.json'] },
-  { id: 10, key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.0',       paths: ['desktop'] },
-  { id: 11, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.0',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
+  { id: 5,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.35',            paths: ['src/platforms', 'src/bridge'] },
+  { id: 6,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'shell-desktop-v1.3.1',       paths: ['src'] },
+  { id: 7,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.1',            paths: ['src', 'protocol'] },
+  { id: 8,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.1',         paths: ['linux', 'package.json'] },
+  { id: 9,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.1',       paths: ['windows', 'package.json'] },
+  { id: 10, key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.1',       paths: ['desktop'] },
+  { id: 11, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.1',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
 ];
 
 function commitsSince(rev, paths) {
