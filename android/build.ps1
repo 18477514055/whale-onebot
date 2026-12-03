@@ -96,6 +96,49 @@ Copy-Item (Join-Path $PSScriptRoot '../src/platforms/bilibili/client.mjs') (Join
 Copy-Item (Join-Path $PSScriptRoot '../src/platforms/bilibili/authorized-client.mjs') (Join-Path $assetsDir 'authorized-client.mjs') -Force
 Copy-Item (Join-Path $PSScriptRoot '../src/platforms/bilibili/passport.mjs') (Join-Path $assetsDir 'bili-passport.mjs') -Force
 
+# [layer: shell-android] 内置核心 core.zip 陈旧检测。
+#   ★ 2026-12-04 补：assets/bundled/ 被 .gitignore（二进制不进仓库，这是对的），
+#     但**构建脚本从来不更新它** —— 实测 APK 里那份还是 2026-11-25 的 1.1.8，
+#     落后十几个版本，连 reranker.js / video-gen.js 都没有。
+#     首装用户拿到的是旧核心，而「更新核心」又要联网走渠道，等于首装即落后。
+#   这里做两件事：
+#     ① 若 dist 下有比 bundled 更新的 bot-core-*.zip，自动换进去；
+#     ② 若找不到任何可用的核心包，直接报错而不是静默用旧的（P3：不许用旧数据遮症状）。
+$bundledCore = Join-Path $assetsDir 'bundled/core.zip'
+$coreCandidates = @()
+$distDir = Join-Path $PSScriptRoot '../dist'
+if (Test-Path $distDir) {
+  $coreCandidates = Get-ChildItem -Path $distDir -Recurse -File -Filter 'bot-core-*.zip' -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending
+}
+if ($coreCandidates.Count -gt 0) {
+  $newest = $coreCandidates[0]
+  $needSwap = $true
+  if (Test-Path $bundledCore) {
+    $cur = Get-Item $bundledCore
+    # 只有更新的包才覆盖，避免把已经更好的那份换回去
+    if ($cur.LastWriteTime -ge $newest.LastWriteTime) { $needSwap = $false }
+  }
+  if ($needSwap) {
+    Copy-Item $newest.FullName $bundledCore -Force
+    Write-Host ("[0/6] bundled core.zip <- {0} ({1:N0} B)" -f $newest.Name, (Get-Item $bundledCore).Length)
+  } else {
+    Write-Host ("[0/6] bundled core.zip kept ({0:N0} B, newer than dist copies)" -f (Get-Item $bundledCore).Length)
+  }
+} elseif (Test-Path $bundledCore) {
+  Write-Warning ("[0/6] no bot-core-*.zip found under dist/; reusing existing bundled core ({0:N0} B). It may be stale." -f (Get-Item $bundledCore).Length)
+} else {
+  throw "[0/6] bundled core.zip missing and no bot-core-*.zip under dist/. Build a core first (node scripts/pack-core.mjs --ver <ver>)."
+}
+
+# 环境包同理：只检查存在性（它由 build-bot-release.py 产出，体量大，不在这里重打）
+$bundledEnv = Join-Path $assetsDir 'bundled/environment.bin'
+if (-not (Test-Path $bundledEnv)) {
+  throw "[0/6] bundled environment.bin missing. Build the environment package first."
+}
+Write-Host ("[0/6] bundled environment.bin ({0:N0} B, built {1:yyyy-MM-dd})" -f (Get-Item $bundledEnv).Length, (Get-Item $bundledEnv).LastWriteTime)
+
+
 $work = Join-Path $PSScriptRoot ('.build-' + [guid]::NewGuid().ToString('N'))
 $classes = Join-Path $work 'classes'
 New-Item -ItemType Directory -Path $classes -Force | Out-Null
