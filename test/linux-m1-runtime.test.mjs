@@ -160,7 +160,9 @@ test('Linux 5-item doctor, systemd unit template & Host Daemon live HTTP + Token
     const headers = { Authorization: `Bearer ${d.daemonToken}` };
     const info = await (await fetch(`${addr.url}/api/host/info`, { headers })).json();
     assert.equal(info.ok, true);
-    assert.equal(info.os, 'linux');
+    // ★ 宿主 Daemon 现在如实上报真实 platform（Windows 上就是 'windows'），
+    //   所以这里不能硬编码 'linux'，否则本机（Windows）跑测试必红。
+    assert.equal(info.os, process.platform === 'win32' ? 'windows' : 'linux');
 
     const bots = await (await fetch(`${addr.url}/api/host/bots`, { headers })).json();
     assert.equal(bots.ok, true);
