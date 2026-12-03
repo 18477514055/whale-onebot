@@ -41,6 +41,14 @@ jobs:
           fi
           echo "version ok: $PKG_VER"
 
+      # linux/web-ui/dist 是构建产物、不在源码树里 ⇒ 必须先在 CI 里构建出来，
+      # 否则 extraResources 会缺一个目录（第一次跑就是被这条断言拦住的）。
+      - name: Build web-ui dist (extraResource input)
+        working-directory: linux/web-ui
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
       # extraResources 依赖这些目录存在（Windows 上由本机构建脚本准备）
       - name: Assert extraResources inputs exist
         run: |
@@ -53,6 +61,10 @@ jobs:
 
       - name: Install desktop deps
         working-directory: desktop
+        run: npm install --no-audit --no-fund
+
+      # extraResources 还要从仓库根的 node_modules 取 ws / sharp 等运行时依赖
+      - name: Install root runtime deps (extraResource inputs)
         run: npm install --no-audit --no-fund
 
       # AppImage 打包需要 libfuse2（electron-builder 会调 appimagetool）
