@@ -49,12 +49,21 @@ jobs:
           npm install --no-audit --no-fund
           npm run build
 
+      # electron-builder 对 extraResources 的 `from` 缺失会直接抛错（不是跳过）。
+      # 其中 windows/native/x64 与 .tmp/desktop-win-runtime 是 Windows 专用载荷，
+      # Linux 包里本就不该有 ⇒ 建空目录让 glob 匹配到零个文件，打出来的包正好不含它们。
+      - name: Stub Windows-only extraResources for Linux build
+        run: |
+          set -e
+          mkdir -p windows/native/x64 .tmp/desktop-win-runtime
+          echo "stubbed windows-only extraResource sources (empty on purpose)"
+
       # extraResources 依赖这些目录存在（Windows 上由本机构建脚本准备）
       - name: Assert extraResources inputs exist
         run: |
           set -e
           for p in linux/daemon linux/p2p linux/cli linux/web-ui/dist runtime-core src \
-                   android windows/native/x64 input/agent-app node_modules/ws; do
+                   android input/agent-app node_modules/ws; do
             if [ ! -e "$p" ]; then echo "::error::missing extraResource input: $p"; exit 1; fi
           done
           echo "all extraResource inputs present"
