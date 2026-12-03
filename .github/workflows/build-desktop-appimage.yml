@@ -49,6 +49,14 @@ jobs:
           npm install --no-audit --no-fund
           npm run build
 
+      - name: Install desktop deps
+        working-directory: desktop
+        run: npm install --no-audit --no-fund
+
+      # extraResources 还要从仓库根的 node_modules 取 ws / sharp 等运行时依赖
+      - name: Install root runtime deps (extraResource inputs)
+        run: npm install --no-audit --no-fund
+
       # electron-builder 对 extraResources 的 `from` 缺失会直接抛错（不是跳过）。
       # 其中 windows/native/x64 与 .tmp/desktop-win-runtime 是 Windows 专用载荷，
       # Linux 包里本就不该有 ⇒ 建空目录让 glob 匹配到零个文件，打出来的包正好不含它们。
@@ -58,7 +66,7 @@ jobs:
           mkdir -p windows/native/x64 .tmp/desktop-win-runtime
           echo "stubbed windows-only extraResource sources (empty on purpose)"
 
-      # extraResources 依赖这些目录存在（Windows 上由本机构建脚本准备）
+      # ★ 断言必须放在所有「产出输入」的步骤之后 —— 放在前面必然误报（第二次跑就是这样）。
       - name: Assert extraResources inputs exist
         run: |
           set -e
@@ -67,14 +75,6 @@ jobs:
             if [ ! -e "$p" ]; then echo "::error::missing extraResource input: $p"; exit 1; fi
           done
           echo "all extraResource inputs present"
-
-      - name: Install desktop deps
-        working-directory: desktop
-        run: npm install --no-audit --no-fund
-
-      # extraResources 还要从仓库根的 node_modules 取 ws / sharp 等运行时依赖
-      - name: Install root runtime deps (extraResource inputs)
-        run: npm install --no-audit --no-fund
 
       # AppImage 打包需要 libfuse2（electron-builder 会调 appimagetool）
       - name: Install AppImage toolchain
