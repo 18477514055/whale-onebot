@@ -260,9 +260,12 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
    ├─ 手机: core-channel-v1/channel.json（路径不可改）
    └─ 电脑: core-channel-desktop-v1/channel.json
    只有在对应视图的 core/environment/desktopProtocol 变了才滚
-8. 公开树导出 → 同步进真仓库 → commit → push
-9. Docker 推（docker tag + push，或触发 docker-ghcr.yml）
-10. 事后核对（gh release view <tag> 逐个比对远端 digest）
+8. ★ 触发 Sigstore keyless 签名（每个 Release 一次）
+   └─ gh workflow run sign-release.yml -f tag=<tag>
+      产出 <asset>.cosign.bundle + receipt.md 并回传 Release
+9. 公开树导出 → 同步进真仓库 → commit → push
+10. Docker 推（gh workflow run docker-ghcr.yml -f version=<ver>）
+11. 事后核对（gh release view <tag> 逐个比对远端 digest）
 ```
 
 ---
@@ -332,6 +335,7 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 
 □ 公开树已导出 + 脱敏 0 命中 + 零腾讯二进制
 □ Docker 镜像已推且同一源码 tag
+□ 每个 Release 的资产都有 .cosign.bundle，且 receipt.md 已上传
 □ 已发布资产一个都没被替换（P7）
 ```
 
