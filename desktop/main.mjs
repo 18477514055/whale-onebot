@@ -2,21 +2,34 @@
  * [layer: shell-desktop] Whale OneBot Electron 跨端桌面主进程（Windows / Linux）。
  *
  * 核心能力：
- * - 单实例锁 + 内嵌本地多端主控 Hub（WhaleLinuxDaemon + P2P ControllerPool + 4 目标部署管理器）；
- * - 本机 Windows 留原生 QQ 接口并全自动托管本机 WSL 2（免配对回环直连）；本机 Linux 直接免配对本机托管；
- * - 三合一多设备操控：主窗口顶栏切换 + 双栏分屏 + 每台设备独立原生 BrowserWindow 窗口；
- * - 系统托盘常驻（点击关闭最小化到托盘，右键菜单直达主控台/部署机器/新建机器人/完全退出）。
+ * - 单实例锁 + 异常安全兜底（启动失败必落日志、弹原生错误框并干净退出，绝不滞留僵尸进程）；
+ * - 内嵌本地多端主控 Hub（WhaleLinuxDaemon + P2P ControllerPool + 跨端更新器 + 多目标部署管理器）；
+ * - 单窗口浏览器式多标签页控制台（不再拆出多窗口），系统托盘菜单通过 IPC 无刷新导航；
+ * - 持久化桌面端专属设置（托盘关闭行为、开机自启、告警通知、缩放、标签页恢复、镜像与代理）。
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell } from 'electron';
+import { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, shell } from 'electron';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// 兼容开发模式（仓库根目录）与 electron-builder 打包模式（resources/app-runtime），彻底移除硬编码开发路径
+const DEFAULT_DESKTOP_SETTINGS = Object.freeze({
+  closeToTray: true,
+  autoLaunch: false,
+  desktopNotifications: true,
+  restoreTabsOnStartup: true,
+  uiScale: 100,
+  mirrorPreset: 'auto', // 'auto' | 'direct' | 'hk-gh-proxy' | 'cdn-gh-proxy' | 'custom'
+  customMirror: '',
+  hfMirror: 'https://hf-mirror.com',
+  modelScopeEnabled: true,
+  proxyUrl: '',
+  p2pPort: process.platform === 'win32' ? 41989 : 41988
+});
+
 function resolveRuntimeRoots() {
   const packagedRuntime = path.join(process.resourcesPath || '', 'app-runtime');
   const devRepoRoot = path.resolve(__dirname, '..');
@@ -30,6 +43,7 @@ function resolveRuntimeRoots() {
     ? (fs.existsSync(bundledNodeWin) ? bundledNodeWin : undefined)
     : (fs.existsSync(bundledNodeLinux) ? bundledNodeLinux : undefined);
   return {
+    isPackaged,
     codeRoot: isPackaged ? packagedRuntime : devRepoRoot,
     repoRoot,
     nodeBin,
@@ -41,10 +55,92 @@ function resolveRuntimeRoots() {
 
 let daemon = null;
 let daemonUrl = '';
+let whaleHomeDir = '';
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
-const deviceWindows = new Map(); // peerId -> BrowserWindow
+let desktopSettings = { ...DEFAULT_DESKTOP_SETTINGS };
+
+function startupLogPath() {
+  try {
+    return path.join(app.getPath('userData'), 'startup-error.log');
+  } catch {
+    return path.join(os.tmpdir(), 'whale-onebot-startup-error.log');
+  }
+}
+
+function appendStartupLog(level, msg) {
+  try {
+    const file = startupLogPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `[${new Date().toISOString()}] [${level}] ${msg}\n`, 'utf8');
+  } catch {}
+}
+
+function settingsFilePath() {
+  return path.join(app.getPath('userData'), 'desktop-settings.json');
+}
+
+function loadDesktopSettings() {
+  try {
+    const file = settingsFilePath();
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        desktopSettings = { ...DEFAULT_DESKTOP_SETTINGS, ...parsed };
+      }
+    }
+  } catch (err) {
+    appendStartupLog('WARN', `loadDesktopSettings failed: ${err?.message || err}`);
+  }
+  return { ...desktopSettings };
+}
+
+function saveDesktopSettings(patch = {}) {
+  const next = { ...desktopSettings };
+  if (typeof patch.closeToTray === 'boolean') next.closeToTray = patch.closeToTray;
+  if (typeof patch.autoLaunch === 'boolean') next.autoLaunch = patch.autoLaunch;
+  if (typeof patch.desktopNotifications === 'boolean') next.desktopNotifications = patch.desktopNotifications;
+  if (typeof patch.restoreTabsOnStartup === 'boolean') next.restoreTabsOnStartup = patch.restoreTabsOnStartup;
+  if (Number.isFinite(Number(patch.uiScale))) {
+    next.uiScale = Math.max(80, Math.min(130, Math.round(Number(patch.uiScale))));
+  }
+  if (typeof patch.mirrorPreset === 'string') next.mirrorPreset = patch.mirrorPreset;
+  if (typeof patch.customMirror === 'string') next.customMirror = patch.customMirror.trim();
+  if (typeof patch.hfMirror === 'string') next.hfMirror = patch.hfMirror.trim();
+  if (typeof patch.modelScopeEnabled === 'boolean') next.modelScopeEnabled = patch.modelScopeEnabled;
+  if (typeof patch.proxyUrl === 'string') next.proxyUrl = patch.proxyUrl.trim();
+  if (Number.isInteger(Number(patch.p2pPort)) && Number(patch.p2pPort) >= 1024 && Number(patch.p2pPort) <= 65535) {
+    next.p2pPort = Number(patch.p2pPort);
+  }
+  desktopSettings = next;
+
+  try {
+    const file = settingsFilePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(desktopSettings, null, 2), 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    appendStartupLog('WARN', `saveDesktopSettings failed: ${err?.message || err}`);
+  }
+
+  // 应用开机自启（仅打包态修改系统登录项，避免开发模式写入 electron.exe）
+  if (app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin')) {
+    try {
+      app.setLoginItemSettings({ openAtLogin: Boolean(desktopSettings.autoLaunch) });
+    } catch {}
+  }
+
+  // 即时应用缩放比例
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.setZoomFactor((desktopSettings.uiScale || 100) / 100);
+    } catch {}
+  }
+
+  return { ...desktopSettings };
+}
 
 function loadIcon() {
   for (const name of ['app-icon.png', 'whale-onebot-app.ico', 'app-icon.ico']) {
@@ -59,6 +155,8 @@ function loadIcon() {
 
 async function startEmbeddedHub() {
   const { codeRoot, repoRoot, nodeBin, webDistDir } = resolveRuntimeRoots();
+  appendStartupLog('INFO', `startEmbeddedHub isPackaged=${app.isPackaged} codeRoot=${codeRoot} repoRoot=${repoRoot}`);
+
   const imp = (rel) => import(pathToFileURL(path.join(codeRoot, rel)).href);
   const deployImp = (rel) => import(pathToFileURL(path.join(__dirname, rel)).href);
 
@@ -68,6 +166,7 @@ async function startEmbeddedHub() {
     { ControllerPool },
     backupInterop,
     { LinuxCoreUpdater },
+    { findInstalledQqAppDir },
     { DeployTargetManager }
   ] = await Promise.all([
     imp('linux/daemon/host-daemon.mjs'),
@@ -75,23 +174,24 @@ async function startEmbeddedHub() {
     imp('linux/p2p/controller-pool.mjs'),
     imp('linux/daemon/backup-interop.mjs'),
     imp('linux/daemon/updater.mjs'),
+    imp('linux/daemon/qq-client.mjs'),
     deployImp('deploy/target-manager.mjs')
   ]);
 
-  const whaleHome = process.env.WHALE_HOME || path.join(app.getPath('userData'), 'whale-home');
-  const p2pPort = process.platform === 'win32' ? 41989 : 41988;
+  whaleHomeDir = process.env.WHALE_HOME || path.join(app.getPath('userData'), 'whale-home');
+  const p2pPort = Number(desktopSettings.p2pPort || (process.platform === 'win32' ? 41989 : 41988));
 
   daemon = new WhaleLinuxDaemon({
     repoRoot,
     nodeBin,
     webDistDir,
-    whaleHome,
+    whaleHome: whaleHomeDir,
     host: '127.0.0.1',
     port: Number(process.env.WHALE_PORT || 41909),
     p2pPort
   });
 
-  // 挂载 M2 双向 P2P 引擎（若端口占用则退回随机端口保证桌面端永不启动失败）
+  // 挂载双向对等 P2P 引擎（若端口占用则退回随机端口保证桌面端永不启动失败）
   let p2pHost = new P2pHostServer({ daemon, port: p2pPort, deviceName: `${os.hostname()} (${process.platform === 'win32' ? 'Windows' : 'Linux'})` });
   try {
     await p2pHost.start();
@@ -107,16 +207,17 @@ async function startEmbeddedHub() {
   });
   daemon.attachP2P({ p2pHost, controllerPool });
 
-  // 挂载 M3 备份与更新互通
+  // 挂载备份与 D297 电脑端隔离更新器
   daemon.attachM3({
     backupInterop,
-    updater: new LinuxCoreUpdater({ whaleHome, repoRoot: codeRoot })
+    updater: new LinuxCoreUpdater({ whaleHome: whaleHomeDir, repoRoot: codeRoot })
   });
 
-  // 挂载 M4 四目标部署管理器（含本机 WSL 2 免配对托管桥）
+  // 挂载多目标部署管理器（注入 findInstalledQqAppDir，杜绝 app.asar 相对路径越界）
   const deployManager = new DeployTargetManager({
     stateDir: daemon.supervisor.paths.stateDir,
-    repoRoot
+    repoRoot,
+    findInstalledQqAppDir
   });
   daemon.attachDeployManager(deployManager);
 
@@ -129,6 +230,7 @@ async function startEmbeddedHub() {
     const addr = await daemon.start();
     daemonUrl = addr.url;
   }
+  appendStartupLog('INFO', `daemon ready at ${daemonUrl}`);
   return daemonUrl;
 }
 
@@ -277,13 +379,13 @@ function openVerifyModalWindow(verifyUrl) {
   });
 }
 
-function createWindow(urlPath = '/', { title = 'Whale OneBot · 跨端多设备控制台', width = 1320, height = 840, isMain = false } = {}) {
+function createMainWindow(urlPath = '/') {
   const win = new BrowserWindow({
-    width,
-    height,
-    minWidth: 960,
-    minHeight: 640,
-    title,
+    width: 1360,
+    height: 860,
+    minWidth: 1024,
+    minHeight: 680,
+    title: 'Whale OneBot · 跨端多设备控制台',
     icon: loadIcon(),
     autoHideMenuBar: true,
     backgroundColor: '#fdf7ee',
@@ -294,125 +396,161 @@ function createWindow(urlPath = '/', { title = 'Whale OneBot · 跨端多设备�
     }
   });
 
+  win.webContents.on('did-finish-load', () => {
+    try {
+      win.webContents.setZoomFactor((desktopSettings.uiScale || 100) / 100);
+    } catch {}
+  });
   win.loadURL(`${daemonUrl}${urlPath}`);
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
 
-  if (isMain) {
-    win.on('close', (e) => {
-      if (!isQuitting && tray) {
-        e.preventDefault();
-        win.hide();
-      }
-    });
-  }
+  win.on('close', (e) => {
+    if (!isQuitting && tray && desktopSettings.closeToTray !== false) {
+      e.preventDefault();
+      win.hide();
+    }
+  });
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
+  });
   return win;
 }
 
-function openOrFocusDeviceWindow(peerId, name) {
-  const existing = deviceWindows.get(peerId);
-  if (existing && !existing.isDestroyed()) {
-    if (existing.isMinimized()) existing.restore();
-    existing.show();
-    existing.focus();
-    return { ok: true, reused: true };
+function showAndNavigate(payload = null) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!daemonUrl) return;
+    mainWindow = createMainWindow('/');
   }
-  const win = createWindow(`/?peer=${encodeURIComponent(peerId)}`, {
-    title: `Whale OneBot · ${name || peerId}`,
-    width: 1180,
-    height: 780,
-    isMain: false
-  });
-  deviceWindows.set(peerId, win);
-  win.on('closed', () => deviceWindows.delete(peerId));
-  return { ok: true, reused: false };
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  if (payload) {
+    try { mainWindow.webContents.send('whale:navigate', payload); } catch {}
+  }
 }
 
 function createTray() {
-  const icon = loadIcon();
-  tray = new Tray(icon.isEmpty() ? nativeImage.createEmpty() : icon.resize({ width: 16, height: 16 }));
-  tray.setToolTip('Whale OneBot 桌面控制台（运行中）');
-  const menu = Menu.buildFromTemplate([
-    {
-      label: '打开主控制台',
-      click: () => {
-        if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createWindow('/', { isMain: true });
-        mainWindow.show();
-        mainWindow.focus();
-      }
-    },
-    {
-      label: '部署新机器 / 本机 WSL 2',
-      click: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.loadURL(`${daemonUrl}/?view=deploy`);
-          mainWindow.show();
-          mainWindow.focus();
+  try {
+    const icon = loadIcon();
+    tray = new Tray(icon.isEmpty() ? nativeImage.createEmpty() : icon.resize({ width: 16, height: 16 }));
+    tray.setToolTip('Whale OneBot 桌面控制台（运行中）');
+    const menu = Menu.buildFromTemplate([
+      { label: '打开主控制台', click: () => showAndNavigate() },
+      { label: '部署新设备 / 本机环境', click: () => showAndNavigate({ page: 'deploy', newTab: false }) },
+      { label: '一键部署机器人', click: () => showAndNavigate({ page: 'new-bot', newTab: false }) },
+      { label: '模型库', click: () => showAndNavigate({ page: 'models', newTab: false }) },
+      { label: '桌面设置', click: () => showAndNavigate({ page: 'desktop-settings', newTab: false }) },
+      { type: 'separator' },
+      {
+        label: '完全退出 Whale OneBot',
+        click: () => {
+          isQuitting = true;
+          app.quit();
         }
       }
-    },
-    {
-      label: '一键新建机器人',
-      click: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.loadURL(`${daemonUrl}/?view=new-bot`);
-          mainWindow.show();
-          mainWindow.focus();
-        }
-      }
-    },
-    { type: 'separator' },
-    {
-      label: '完全退出 Whale OneBot',
-      click: () => {
-        isQuitting = true;
-        app.quit();
-      }
-    }
-  ]);
-  tray.setContextMenu(menu);
-  tray.on('double-click', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
-  });
+    ]);
+    tray.setContextMenu(menu);
+    tray.on('double-click', () => showAndNavigate());
+  } catch (err) {
+    appendStartupLog('WARN', `createTray failed: ${err?.message || err}`);
+    tray = null;
+  }
 }
+
+process.on('uncaughtException', (err) => {
+  appendStartupLog('FATAL', `uncaughtException: ${err?.stack || err}`);
+});
+process.on('unhandledRejection', (reason) => {
+  appendStartupLog('FATAL', `unhandledRejection: ${reason?.stack || reason}`);
+});
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showAndNavigate();
   });
 
   app.whenReady().then(async () => {
-    if (process.platform === 'win32') app.setAppUserModelId('com.whaleonebot.desktop');
-    Menu.setApplicationMenu(null);
-    await startEmbeddedHub();
+    try {
+      if (process.platform === 'win32') app.setAppUserModelId('com.whaleonebot.desktop');
+      Menu.setApplicationMenu(null);
+      loadDesktopSettings();
+      await startEmbeddedHub();
 
-    ipcMain.handle('whale:open-device-window', (_ev, { peerId, title }) => openOrFocusDeviceWindow(peerId, title));
-    ipcMain.handle('whale:open-verify-window', (_ev, verifyUrl) => openVerifyModalWindow(verifyUrl));
-    ipcMain.handle('whale:focus-main-window', () => {
-      if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus(); }
-      return { ok: true };
-    });
-    ipcMain.handle('whale:get-desktop-info', () => ({
-      version: app.getVersion(),
-      platform: process.platform,
-      daemonUrl,
-      openWindows: 1 + deviceWindows.size
-    }));
+      ipcMain.handle('whale:open-verify-window', (_ev, verifyUrl) => openVerifyModalWindow(verifyUrl));
+      ipcMain.handle('whale:focus-main-window', () => {
+        showAndNavigate();
+        return { ok: true };
+      });
+      ipcMain.handle('whale:get-desktop-info', () => ({
+        version: app.getVersion(),
+        platform: process.platform,
+        arch: process.arch,
+        isPackaged: app.isPackaged,
+        daemonUrl,
+        whaleHome: whaleHomeDir,
+        userDataDir: app.getPath('userData'),
+        startupLogPath: startupLogPath()
+      }));
+      ipcMain.handle('whale:get-desktop-settings', () => ({ ...desktopSettings }));
+      ipcMain.handle('whale:set-desktop-settings', (_ev, patch) => saveDesktopSettings(patch || {}));
+      ipcMain.handle('whale:open-data-dir', async () => {
+        if (!whaleHomeDir) return { ok: false, error: '数据目录尚未初始化' };
+        fs.mkdirSync(whaleHomeDir, { recursive: true });
+        const errMsg = await shell.openPath(whaleHomeDir);
+        return errMsg ? { ok: false, error: errMsg } : { ok: true, path: whaleHomeDir };
+      });
+      ipcMain.handle('whale:open-external', async (_ev, url) => {
+        const s = String(url || '').trim();
+        if (!/^https?:\/\//i.test(s)) return { ok: false, error: '仅允许打开 http/https 外部链接' };
+        await shell.openExternal(s);
+        return { ok: true };
+      });
+      ipcMain.handle('whale:export-desktop-logs', () => {
+        const logFile = startupLogPath();
+        const text = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').slice(-65536) : '';
+        return {
+          ok: true,
+          logFile,
+          version: app.getVersion(),
+          platform: process.platform,
+          arch: process.arch,
+          daemonUrl,
+          whaleHome: whaleHomeDir,
+          content: text
+        };
+      });
+      ipcMain.handle('whale:quit-app', () => {
+        isQuitting = true;
+        app.quit();
+        return { ok: true };
+      });
 
-    createTray();
-    mainWindow = createWindow('/', { isMain: true });
+      createTray();
+      mainWindow = createMainWindow('/');
+    } catch (err) {
+      const msg = err?.stack || err?.message || String(err);
+      appendStartupLog('FATAL', `startup failed: ${msg}`);
+      try {
+        dialog.showErrorBox(
+          'Whale OneBot 桌面控制台启动失败',
+          `启动内置服务时发生异常，控制台无法继续运行：\n\n${err?.message || err}\n\n详细日志已写入：\n${startupLogPath()}`
+        );
+      } catch {}
+      isQuitting = true;
+      app.exit(1);
+    }
+  });
+
+  app.on('window-all-closed', () => {
+    if (isQuitting || !tray || desktopSettings.closeToTray === false) {
+      app.quit();
+    }
   });
 
   app.on('before-quit', async () => {

@@ -1,0 +1,140 @@
+name: Sign Release Assets (Sigstore keyless)
+
+# ★ 用 Sigstore keyless 给 Release 资产签名。
+#
+# 为什么不直接用 cosign 的密钥模式：keyless 不需要保管任何私钥 —— 签名身份来自
+# GitHub Actions 的 OIDC token，签名记录写进公开的 Rekor 透明日志。
+# 任何人（不需要信任我们）都能验证「这个文件确实由这个仓库的这次构建产出」。
+#
+# 验证方法见 docs/verify-release-signature.md
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要签的 Release tag（留空则签最新一条）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write   # 需要上传 .bundle 回 Release
+  id-token: write   # ★ keyless 签名必需
+
+concurrency:
+  group: sign-release-${{ github.event.release.tag_name || inputs.tag || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve target tag
+        id: t
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-${INPUT_TAG:-}}"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release list --limit 1 --json tagName --jq '.[0].tagName')"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "目标 Release：$TAG"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: 'v2.4.1'
+
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.t.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          gh release download "$TAG" -D assets --clobber
+          # 不回捞上一次生成的签名与回执（否则会自己签自己、无限增长）
+          find assets -name '*.cosign.bundle' -delete
+          rm -f assets/receipt.md
+          echo "--- 待签资产 ---"
+          ls -la assets
+
+      - name: Sign every asset (keyless, bundle format)
+        env:
+          TAG: ${{ steps.t.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(assets/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::该 Release 没有资产可签"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            echo "==> 签 $(basename "$f")"
+            cosign sign-blob \
+              --yes \
+              --bundle "${f}.cosign.bundle" \
+              "$f"
+          done
+
+      - name: Verify our own signatures before uploading
+        run: |
+          set -euo pipefail
+          for b in assets/*.cosign.bundle; do
+            blob="${b%.cosign.bundle}"
+            cosign verify-blob \
+              --bundle "$b" \
+              --certificate-identity-regexp '^https://github\.com/18477514055/whale-onebot/' \
+              --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+              "$blob"
+          done
+          echo "本批签名自验通过"
+
+      - name: Upload bundles back to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.t.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundles=(assets/*.cosign.bundle)
+          gh release upload "$TAG" "${bundles[@]}" --clobber
+          echo "已上传 ${#bundles[@]} 个 .cosign.bundle 到 $TAG"
+
+      - name: Write a human-readable receipt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.t.outputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Sigstore 签名回执"
+            echo
+            echo "Release：\`$TAG\`"
+            echo "签名时间：$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "工作流运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "签名身份（OIDC）：\`${{ github.workflow_ref }}\`"
+            echo
+            echo "### 已签资产"
+            for b in assets/*.cosign.bundle; do
+              blob="${b%.cosign.bundle}"
+              echo "- \`$(basename "$blob")\` → \`$(basename "$b")\`"
+            done
+            echo
+            echo "### 如何验证"
+            echo
+            echo "\`\`\`bash"
+            echo "cosign verify-blob \\"
+            echo "  --bundle <asset>.cosign.bundle \\"
+            echo "  --certificate-identity-regexp '^https://github\\\\.com/18477514055/whale-onebot/' \\"
+            echo "  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \\"
+            echo "  <asset>"
+            echo "\`\`\`"
+          } > /tmp/receipt.md
+          gh release upload "$TAG" /tmp/receipt.md --clobber

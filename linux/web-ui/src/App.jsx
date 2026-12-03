@@ -1,11 +1,35 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiJson, callPeerRpc, osBadge } from './api.js';
-import DeviceWorkspace, { WORKSPACE_TABS } from './components/DeviceWorkspace.jsx';
+import HomeDevicesPage from './components/HomeDevicesPage.jsx';
+import DeviceDetailPage from './components/DeviceDetailPage.jsx';
+import MonitorCenterPage from './components/MonitorCenterPage.jsx';
+import AllBotsPage from './components/AllBotsPage.jsx';
+import BotDetailPage from './components/BotDetailPage.jsx';
+import PlatformDetailPage from './components/PlatformDetailPage.jsx';
+import ModelLibraryPage from './components/ModelLibraryPage.jsx';
+import VersionCenterPage from './components/VersionCenterPage.jsx';
+import DesktopSettingsPage from './components/DesktopSettingsPage.jsx';
 import DeployCenter from './components/DeployCenter.jsx';
 import NewBotWizard from './components/NewBotWizard.jsx';
 import CommandPalette from './components/CommandPalette.jsx';
 import QrCodeBlock from './components/QrCodeBlock.jsx';
 import { parseQqHealth } from './utils/qqHealth.js';
+import {
+  describeRoute,
+  loadSavedTabs,
+  makeTab,
+  persistTabs,
+  subscribeSettingSaved
+} from './utils/tabSync.js';
+
+// 5 大主栏目（严格对齐 2026-12-03 24 题拍板：首页设备管理 / 监测中心 / 全部机器人 / 模型库 / 版本更新中心 + 左下角齿轮桌面设置）
+const SIDEBAR_ITEMS = [
+  { id: 'home', label: '首页 · 设备管理', icon: '🏠' },
+  { id: 'monitor', label: '监测中心', icon: '🩺' },
+  { id: 'bots', label: '全部机器人', icon: '🤖' },
+  { id: 'models', label: '模型库', icon: '🧩' },
+  { id: 'updates', label: '版本更新中心', icon: '⬆️' }
+];
 
 function syncHtmlTheme(themeId, themes) {
   const th = themes.find((t) => t.id === themeId);
@@ -14,50 +38,127 @@ function syncHtmlTheme(themeId, themes) {
   document.documentElement.setAttribute('data-accent', th?.id || themeId || 'dawn');
 }
 
-export default function App() {
-  const urlParams = new URLSearchParams(window.location.search);
-  const explicitPeer = urlParams.get('peer');
-  const explicitView = urlParams.get('view');
-  const initialView = explicitView || 'console';
+function sidebarKeyOfRoute(route) {
+  const p = route?.page || 'home';
+  if (p === 'home' || p === 'device-detail' || p === 'deploy') return 'home';
+  if (p === 'monitor') return 'monitor';
+  if (p === 'bots' || p === 'new-bot') return 'bots';
+  if (p === 'bot-detail' || p === 'platform-detail') return route?.origin === 'device' ? 'home' : 'bots';
+  if (p === 'models') return 'models';
+  if (p === 'updates') return 'updates';
+  if (p === 'desktop-settings') return 'desktop-settings';
+  return 'home';
+}
 
-  const [peers, setPeers] = useState([{ peerId: 'local', name: '本机', os: 'windows', connected: true, rttMs: 0, transport: 'local', isLocal: true, controlMode: 'local' }]);
-  const [view, setView] = useState(initialView); // 'console' | 'deploy' | 'new-bot'
-  const [workspaceTab, setWorkspaceTab] = useState('home');
-  const [leftPeerId, setLeftPeerId] = useState(explicitPeer || 'local');
-  const [rightPeerId, setRightPeerId] = useState('local');
-  const [splitMode, setSplitMode] = useState(urlParams.get('split') === '1');
+export default function App() {
+  const isElectron = Boolean(window.whaleDesktop?.isElectron);
+
+  // 初始化单窗口多标签页状态（默认首页设备管理，可恢复上次标签页）
+  const initialTabState = useMemo(() => {
+    const saved = loadSavedTabs();
+    if (saved?.tabs?.length) return saved;
+    const first = makeTab({ page: 'home' });
+    return { tabs: [first], activeTabId: first.id };
+  }, []);
+
+  const [tabs, setTabs] = useState(initialTabState.tabs);
+  const [activeTabId, setActiveTabId] = useState(initialTabState.activeTabId);
+  const [dragTabId, setDragTabId] = useState('');
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
 
+  const [peers, setPeers] = useState([
+    { peerId: 'local', name: '本机', os: 'windows', connected: true, rttMs: 0, transport: 'local', isLocal: true, controlMode: 'local' }
+  ]);
+  const [allBots, setAllBots] = useState([]);
   const [schema, setSchema] = useState({ groups: [], groupCount: 0, totalItems: 0 });
   const [themes, setThemes] = useState([]);
   const [themeId, setThemeId] = useState(() => window.localStorage.getItem('whale_theme') || 'dawn');
+  const [desktopSettings, setDesktopSettings] = useState({
+    closeToTray: true,
+    autoLaunch: false,
+    desktopNotifications: true,
+    restoreTabsOnStartup: true,
+    uiScale: 100
+  });
+
+  // 全局 P2P 加密配对弹窗
   const [showPairModal, setShowPairModal] = useState(false);
   const [pairUriInput, setPairUriInput] = useState('');
   const [hostPairTicket, setHostPairTicket] = useState(null);
   const [pairMsg, setPairMsg] = useState('');
-  const [checkedOnboarding, setCheckedOnboarding] = useState(Boolean(explicitPeer || explicitView));
   const [globalAlertBanner, setGlobalAlertBanner] = useState('');
   const notifiedSigsRef = useRef(new Map());
 
-  const isElectron = Boolean(window.whaleDesktop?.isElectron);
+  const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
 
-  const loadPeers = useCallback(async () => {
+  // 持久化标签页（遵循桌面设置 restoreTabsOnStartup）
+  useEffect(() => {
+    if (desktopSettings.restoreTabsOnStartup !== false) {
+      persistTabs(tabs, activeTabId);
+    }
+  }, [tabs, activeTabId, desktopSettings.restoreTabsOnStartup]);
+
+  const navigateActiveTab = useCallback((nextRoute, customTitle = '') => {
+    const meta = describeRoute(nextRoute);
+    setTabs((cur) => cur.map((t) => (
+      t.id === activeTabId
+        ? { ...t, route: nextRoute, title: customTitle || meta.title, icon: meta.icon }
+        : t
+    )));
+  }, [activeTabId]);
+
+  const openNewTab = useCallback((route = { page: 'home' }, customTitle = '') => {
+    const nt = makeTab(route, customTitle);
+    setTabs((cur) => [...cur, nt]);
+    setActiveTabId(nt.id);
+    return nt.id;
+  }, []);
+
+  const closeTab = useCallback((id) => {
+    setTabs((cur) => {
+      if (cur.length <= 1) {
+        const fresh = makeTab({ page: 'home' });
+        setActiveTabId(fresh.id);
+        return [fresh];
+      }
+      const idx = cur.findIndex((t) => t.id === id);
+      const next = cur.filter((t) => t.id !== id);
+      if (id === activeTabId) {
+        const fallback = next[Math.max(0, idx - 1)] || next[0];
+        setActiveTabId(fallback.id);
+      }
+      return next;
+    });
+  }, [activeTabId]);
+
+  const reorderTabs = useCallback((sourceId, targetId) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    setTabs((cur) => {
+      const fromIdx = cur.findIndex((t) => t.id === sourceId);
+      const toIdx = cur.findIndex((t) => t.id === targetId);
+      if (fromIdx < 0 || toIdx < 0) return cur;
+      const copy = [...cur];
+      const [moved] = copy.splice(fromIdx, 1);
+      copy.splice(toIdx, 0, moved);
+      return copy;
+    });
+  }, []);
+
+  const loadPeersAndBots = useCallback(async () => {
     try {
-      const res = await apiJson('/api/peers');
-      if (Array.isArray(res.peers) && res.peers.length) {
-        setPeers(res.peers);
-        if (!explicitPeer && leftPeerId === 'local') {
-          const wsl = res.peers.find((p) => p.peerId === 'local-wsl2' && p.connected);
-          if (wsl) setLeftPeerId('local-wsl2');
-        }
-        if (res.peers.length > 1 && rightPeerId === 'local') {
-          const alt = res.peers.find((p) => p.peerId !== leftPeerId);
-          if (alt) setRightPeerId(alt.peerId);
-        }
+      const [pRes, bRes] = await Promise.allSettled([
+        apiJson('/api/peers'),
+        apiJson('/api/bots/all')
+      ]);
+      if (pRes.status === 'fulfilled' && Array.isArray(pRes.value?.peers) && pRes.value.peers.length) {
+        setPeers(pRes.value.peers);
+      }
+      if (bRes.status === 'fulfilled' && Array.isArray(bRes.value?.bots)) {
+        setAllBots(bRes.value.bots);
       }
     } catch {}
-  }, [explicitPeer, leftPeerId, rightPeerId]);
+  }, []);
 
   useEffect(() => {
     apiJson('/api/host/schema').then((res) => {
@@ -68,22 +169,45 @@ export default function App() {
       }
     }).catch(() => syncHtmlTheme(themeId, []));
 
-    if (!checkedOnboarding) {
-      apiJson('/api/deploy/catalog').then((cat) => {
-        setCheckedOnboarding(true);
-        if (cat?.ok && cat.onboarded === false && (cat.targets || []).length > 0) {
-          setView('deploy');
-        }
-      }).catch(() => setCheckedOnboarding(true));
+    if (window.whaleDesktop?.getDesktopSettings) {
+      window.whaleDesktop.getDesktopSettings().then((s) => {
+        if (s && typeof s === 'object') setDesktopSettings((cur) => ({ ...cur, ...s }));
+      }).catch(() => {});
     }
 
-    loadPeers();
-    const timer = setInterval(loadPeers, 6000);
+    loadPeersAndBots();
+    const timer = setInterval(loadPeersAndBots, 6000);
     return () => clearInterval(timer);
-  }, [loadPeers, themeId, checkedOnboarding]);
+  }, [loadPeersAndBots, themeId]);
 
-  // 后台掉线 / 哑火 / 安全滑块桌面系统通知监听（覆盖本机与所有已配对远端设备）
+  // 监听 Electron 托盘菜单无刷新导航事件
   useEffect(() => {
+    if (!window.whaleDesktop?.onNavigate) return undefined;
+    return window.whaleDesktop.onNavigate((payload) => {
+      if (!payload?.page) return;
+      if (payload.newTab) openNewTab({ page: payload.page });
+      else navigateActiveTab({ page: payload.page });
+    });
+  }, [navigateActiveTab, openNewTab]);
+
+  // 监听跨标签页保存事件（机器人增删、主题切换、桌面设置同步）
+  useEffect(() => {
+    return subscribeSettingSaved((ev) => {
+      if (ev.scope === 'bots' || ev.scope === 'device') {
+        loadPeersAndBots();
+      } else if (ev.scope === 'theme' && ev.summary) {
+        setThemeId(ev.summary);
+        syncHtmlTheme(ev.summary, themes);
+      }
+    });
+  }, [loadPeersAndBots, themes]);
+
+  // 后台掉线 / 哑火 / 安全滑块桌面系统告警通知
+  useEffect(() => {
+    if (desktopSettings.desktopNotifications === false) {
+      setGlobalAlertBanner('');
+      return undefined;
+    }
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
       Notification.requestPermission().catch(() => {});
     }
@@ -97,10 +221,8 @@ export default function App() {
           const needsAlert = !qh.online && (qh.offlineAlert || qh.ssoInvalid || qh.anomalyDegraded || qh.msfDisconnected);
           const sig = `${qh.phase}|${qh.offlineReason}|${qh.silenceAlertBadge}`;
           if (needsAlert || qh.silenceAlertBadge) {
-            const label = `「${p.name}」${qh.silenceAlertBadge || qh.badge}`;
-            banners.push({ peerId: p.peerId, text: label });
-            const prev = notifiedSigsRef.current.get(p.peerId);
-            if (prev !== sig) {
+            banners.push(`「${p.name}」${qh.silenceAlertBadge || qh.badge}`);
+            if (notifiedSigsRef.current.get(p.peerId) !== sig) {
               notifiedSigsRef.current.set(p.peerId, sig);
               if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
                 new Notification(`Whale OneBot 告警 · ${p.name}`, {
@@ -114,12 +236,12 @@ export default function App() {
           }
         } catch {}
       }
-      setGlobalAlertBanner(banners.map((b) => b.text).join('  |  '));
+      setGlobalAlertBanner(banners.join('  |  '));
     };
     probeAlerts();
     const t = setInterval(probeAlerts, 15000);
     return () => clearInterval(t);
-  }, [peers]);
+  }, [peers, desktopSettings.desktopNotifications]);
 
   const changeTheme = useCallback((id) => {
     setThemeId(id);
@@ -127,44 +249,44 @@ export default function App() {
     syncHtmlTheme(id, themes);
   }, [themes]);
 
-  const openInSeparateWindow = (peer) => {
-    if (window.whaleDesktop?.openDeviceWindow) {
-      window.whaleDesktop.openDeviceWindow(peer.peerId, peer.name);
-      return;
+  const updateDesktopSettings = useCallback(async (patch) => {
+    setDesktopSettings((cur) => ({ ...cur, ...patch }));
+    if (window.whaleDesktop?.setDesktopSettings) {
+      const updated = await window.whaleDesktop.setDesktopSettings(patch);
+      if (updated) setDesktopSettings(updated);
+    } else if (patch.uiScale) {
+      document.documentElement.style.zoom = `${patch.uiScale}%`;
     }
-    const u = new URL(window.location.href);
-    u.searchParams.set('peer', peer.peerId);
-    u.searchParams.delete('split');
-    window.open(u.toString(), '_blank');
-  };
+  }, []);
 
-  // 全局桌面快捷键（Ctrl+K / Ctrl+B / Ctrl+N / Ctrl+D / Ctrl+1..5 / Esc）
+  // 全局键盘快捷键（Ctrl+T / Ctrl+W / Ctrl+K / Ctrl+B / Ctrl+1..5 / Esc）
   useEffect(() => {
     const onKeyDown = (e) => {
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key.toLowerCase() === 'k') {
+      const k = e.key.toLowerCase();
+      if (mod && k === 'k') {
         e.preventDefault();
         setCmdOpen((v) => !v);
-      } else if (mod && e.key.toLowerCase() === 'b') {
+      } else if (mod && k === 't') {
+        e.preventDefault();
+        openNewTab({ page: 'home' });
+      } else if (mod && k === 'w') {
+        e.preventDefault();
+        if (activeTab?.id) closeTab(activeTab.id);
+      } else if (mod && k === 'b') {
         e.preventDefault();
         setRailCollapsed((v) => !v);
-      } else if (mod && e.key.toLowerCase() === 'n') {
+      } else if (mod && ['1', '2', '3', '4', '5'].includes(e.key)) {
         e.preventDefault();
-        setView('new-bot');
-      } else if (mod && e.key.toLowerCase() === 'd') {
-        e.preventDefault();
-        setView('deploy');
-      } else if (mod && ['1', '2', '3', '4', '5', '6'].includes(e.key)) {
-        e.preventDefault();
-        const tab = WORKSPACE_TABS[Number(e.key) - 1];
-        if (tab) { setView('console'); setWorkspaceTab(tab.id); }
+        const item = SIDEBAR_ITEMS[Number(e.key) - 1];
+        if (item) navigateActiveTab({ page: item.id });
       } else if (e.key === 'Escape' && showPairModal) {
         setShowPairModal(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showPairModal]);
+  }, [openNewTab, closeTab, activeTab, navigateActiveTab, showPairModal]);
 
   const handleCreateTicket = async () => {
     setPairMsg('');
@@ -176,6 +298,11 @@ export default function App() {
     }
   };
 
+  const openPairModal = () => {
+    setShowPairModal(true);
+    handleCreateTicket();
+  };
+
   const handlePairOutbound = async () => {
     setPairMsg('正在执行 EC P-256 双向加密握手…');
     try {
@@ -185,158 +312,329 @@ export default function App() {
       });
       setPairMsg(`已成功配对并直连：${res.peer?.name}`);
       setPairUriInput('');
-      await loadPeers();
+      await loadPeersAndBots();
       if (res.peer?.peerId) {
-        setLeftPeerId(res.peer.peerId);
-        setView('console');
+        setShowPairModal(false);
+        navigateActiveTab({ page: 'device-detail', peerId: res.peer.peerId, peerName: res.peer.name });
       }
     } catch (err) {
       setPairMsg(`配对失败：${err.message}`);
     }
   };
 
-  const leftPeer = peers.find((p) => p.peerId === leftPeerId) || peers[0];
-  const rightPeer = peers.find((p) => p.peerId === rightPeerId) || peers[0];
-
   const cmdActions = useMemo(() => [
-    { id: 'deploy', icon: '🚀', label: '打开：一键部署机器 / 运行节点', category: '部署', shortcut: 'Ctrl+D', run: () => setView('deploy') },
-    { id: 'newbot', icon: '✨', label: '打开：一键新建机器人', category: '向导', shortcut: 'Ctrl+N', run: () => setView('new-bot') },
-    { id: 'split', icon: '⊞', label: splitMode ? '关闭双栏分屏并控' : '开启双栏分屏并控', category: '窗口', run: () => { setView('console'); setSplitMode((v) => !v); } },
-    { id: 'rail', icon: '◧', label: railCollapsed ? '展开左侧导航栏' : '折叠左侧导航栏', category: '视图', shortcut: 'Ctrl+B', run: () => setRailCollapsed((v) => !v) },
-    { id: 'pair', icon: '🔗', label: '远端 P2P 加密配对 / 显示本机配对码', category: '连接', run: () => { setShowPairModal(true); handleCreateTicket(); } },
-    ...WORKSPACE_TABS.map((t, i) => ({
-      id: `tab-${t.id}`,
-      icon: t.icon,
-      label: `切换到：${t.label}`,
-      category: '控制台',
+    { id: 'new-tab', icon: '➕', label: '新建控制台标签页（首页）', category: '标签页', shortcut: 'Ctrl+T', run: () => openNewTab({ page: 'home' }) },
+    { id: 'deploy', icon: '🚀', label: '打开：一键部署设备', category: '部署', run: () => navigateActiveTab({ page: 'deploy' }) },
+    { id: 'newbot', icon: '✨', label: '打开：一键部署机器人', category: '部署', run: () => navigateActiveTab({ page: 'new-bot', defaultPeerId: 'local' }) },
+    { id: 'pair', icon: '🔗', label: 'P2P 加密配对 / 显示本机配对码', category: '连接', run: openPairModal },
+    { id: 'desktop-settings', icon: '⚙️', label: '打开：桌面设置', category: '设置', run: () => navigateActiveTab({ page: 'desktop-settings' }) },
+    ...SIDEBAR_ITEMS.map((item, i) => ({
+      id: `nav-${item.id}`,
+      icon: item.icon,
+      label: `切换到：${item.label}`,
+      category: '主导航',
       shortcut: `Ctrl+${i + 1}`,
-      run: () => { setView('console'); setWorkspaceTab(t.id); }
+      run: () => navigateActiveTab({ page: item.id })
     })),
     ...peers.map((p) => ({
       id: `peer-${p.peerId}`,
       icon: osBadge(p.os).icon,
-      label: `操控节点：${p.name}`,
-      category: p.controlMode === 'local' ? '本机' : 'P2P 远程',
-      run: () => { setLeftPeerId(p.peerId); setView('console'); }
+      label: `机器详情：${p.name}`,
+      category: p.controlMode === 'local' ? '本机' : '远程 P2P',
+      run: () => navigateActiveTab({ page: 'device-detail', peerId: p.peerId, peerName: p.name })
     })),
-    ...(themes || []).map((th) => ({
-      id: `theme-${th.id}`,
-      icon: th.dark ? '🌙' : '☀️',
-      label: `切换主题：${th.name}`,
-      category: '外观',
-      run: () => changeTheme(th.id)
+    ...allBots.map((b) => ({
+      id: `bot-${b.peerId}-${b.id}`,
+      icon: '🤖',
+      label: `机器人详情：${b.name || b.id} (${b.peerName})`,
+      category: '机器人',
+      run: () => navigateActiveTab({ page: 'bot-detail', peerId: b.peerId, peerName: b.peerName, botId: b.id, botName: b.name || b.id, origin: 'bots' })
     }))
-  ], [peers, themes, splitMode, railCollapsed, changeTheme]);
+  ], [peers, allBots, navigateActiveTab, openNewTab]);
+
+  const activeNavKey = sidebarKeyOfRoute(activeTab?.route);
+
+  const renderTabContent = (tab) => {
+    const r = tab.route || { page: 'home' };
+    const findPeer = (pid) => peers.find((p) => p.peerId === pid) || peers[0];
+
+    switch (r.page) {
+      case 'home':
+        return (
+          <HomeDevicesPage
+            peers={peers}
+            allBots={allBots}
+            onRefresh={loadPeersAndBots}
+            onOpenPairModal={openPairModal}
+            onOpenDeploy={(focusPeerId) => navigateActiveTab({ page: 'deploy', focusPeerId })}
+            onOpenDevice={(peer) => navigateActiveTab({ page: 'device-detail', peerId: peer.peerId, peerName: peer.name })}
+          />
+        );
+      case 'device-detail': {
+        const peer = findPeer(r.peerId);
+        return (
+          <DeviceDetailPage
+            peer={peer}
+            tabId={tab.id}
+            onBackHome={() => navigateActiveTab({ page: 'home' })}
+            onOpenDeploy={(pid) => navigateActiveTab({ page: 'deploy', focusPeerId: pid })}
+            onOpenNewBot={(pid) => navigateActiveTab({ page: 'new-bot', defaultPeerId: pid })}
+            onOpenUpdates={() => navigateActiveTab({ page: 'updates' })}
+            onOpenBotDetail={(info) => navigateActiveTab({ page: 'bot-detail', ...info })}
+          />
+        );
+      }
+      case 'deploy':
+        return (
+          <DeployCenter
+            peers={peers}
+            focusPeerId={r.focusPeerId || ''}
+            onDeployed={async (targetPeerId) => {
+              await loadPeersAndBots();
+              if (targetPeerId) {
+                const p = peers.find((x) => x.peerId === targetPeerId);
+                navigateActiveTab({ page: 'device-detail', peerId: targetPeerId, peerName: p?.name || targetPeerId });
+              }
+            }}
+            onOpenNewBot={(targetId) => navigateActiveTab({ page: 'new-bot', defaultPeerId: typeof targetId === 'string' ? targetId : 'local' })}
+            onOpenPairModal={openPairModal}
+            onClose={() => navigateActiveTab({ page: 'home' })}
+          />
+        );
+      case 'monitor':
+        return (
+          <MonitorCenterPage
+            peers={peers}
+            onOpenDevice={(peer) => navigateActiveTab({ page: 'device-detail', peerId: peer.peerId, peerName: peer.name })}
+            onOpenPlatform={(info) => navigateActiveTab({ page: 'platform-detail', ...info, subTab: 'start' })}
+          />
+        );
+      case 'bots':
+        return (
+          <AllBotsPage
+            peers={peers}
+            allBots={allBots}
+            onRefresh={loadPeersAndBots}
+            onOpenNewBot={(defaultPeerId) => navigateActiveTab({ page: 'new-bot', defaultPeerId })}
+            onOpenBotDetail={(info) => navigateActiveTab({ page: 'bot-detail', ...info })}
+          />
+        );
+      case 'new-bot':
+        return (
+          <NewBotWizard
+            peers={peers}
+            defaultTargetPeerId={r.defaultPeerId || 'local'}
+            tabId={tab.id}
+            onOpenDeploy={() => navigateActiveTab({ page: 'deploy' })}
+            onOpenModels={() => navigateActiveTab({ page: 'models', libraryPeerId: 'local' })}
+            onClose={() => navigateActiveTab({ page: 'bots' })}
+            onCreated={async (targetPeerId, createdBot) => {
+              await loadPeersAndBots();
+              const p = peers.find((x) => x.peerId === targetPeerId);
+              if (createdBot?.id) {
+                navigateActiveTab({
+                  page: 'bot-detail',
+                  peerId: targetPeerId,
+                  peerName: p?.name || targetPeerId,
+                  botId: createdBot.id,
+                  botName: createdBot.name || createdBot.id,
+                  origin: 'bots'
+                });
+              } else {
+                navigateActiveTab({ page: 'bots' });
+              }
+            }}
+          />
+        );
+      case 'bot-detail': {
+        const peer = findPeer(r.peerId);
+        return (
+          <BotDetailPage
+            peer={peer}
+            botId={r.botId}
+            botName={r.botName}
+            origin={r.origin || 'bots'}
+            schema={schema}
+            tabId={tab.id}
+            onBack={() => {
+              if (r.origin === 'device') {
+                navigateActiveTab({ page: 'device-detail', peerId: r.originPeerId || r.peerId, peerName: peer?.name || r.peerId });
+              } else {
+                navigateActiveTab({ page: 'bots' });
+              }
+            }}
+            onOpenPlatform={(info) => navigateActiveTab({ page: 'platform-detail', ...info })}
+            onOpenModels={(libPeerId) => navigateActiveTab({ page: 'models', libraryPeerId: libPeerId || 'local' })}
+            onDeleted={() => {
+              loadPeersAndBots();
+              navigateActiveTab(r.origin === 'device'
+                ? { page: 'device-detail', peerId: r.originPeerId || r.peerId, peerName: peer?.name || r.peerId }
+                : { page: 'bots' });
+            }}
+          />
+        );
+      }
+      case 'platform-detail': {
+        const peer = findPeer(r.peerId);
+        return (
+          <PlatformDetailPage
+            peer={peer}
+            botId={r.botId}
+            botName={r.botName}
+            platform={r.platform || 'qq'}
+            initialSubTab={r.subTab || 'start'}
+            origin={r.origin || 'bots'}
+            schema={schema}
+            tabId={tab.id}
+            onBackToBot={() => navigateActiveTab({
+              page: 'bot-detail',
+              peerId: r.peerId,
+              peerName: peer?.name || r.peerId,
+              botId: r.botId,
+              botName: r.botName,
+              origin: r.origin || 'bots',
+              originPeerId: r.originPeerId || r.peerId
+            })}
+            onBackToOrigin={() => {
+              if (r.origin === 'device') {
+                navigateActiveTab({ page: 'device-detail', peerId: r.originPeerId || r.peerId, peerName: peer?.name || r.peerId });
+              } else if (r.origin === 'monitor') {
+                navigateActiveTab({ page: 'monitor' });
+              } else {
+                navigateActiveTab({ page: 'bots' });
+              }
+            }}
+          />
+        );
+      }
+      case 'models':
+        return (
+          <ModelLibraryPage
+            peers={peers}
+            initialPeerId={r.libraryPeerId || 'local'}
+            tabId={tab.id}
+          />
+        );
+      case 'updates':
+        return (
+          <VersionCenterPage
+            onOpenDesktopSettings={() => navigateActiveTab({ page: 'desktop-settings' })}
+          />
+        );
+      case 'desktop-settings':
+        return (
+          <DesktopSettingsPage
+            peers={peers}
+            allBots={allBots}
+            themes={themes}
+            themeId={themeId}
+            onChangeTheme={changeTheme}
+            desktopSettings={desktopSettings}
+            onUpdateDesktopSettings={updateDesktopSettings}
+            tabId={tab.id}
+          />
+        );
+      default:
+        return (
+          <HomeDevicesPage
+            peers={peers}
+            allBots={allBots}
+            onRefresh={loadPeersAndBots}
+            onOpenPairModal={openPairModal}
+            onOpenDeploy={() => navigateActiveTab({ page: 'deploy' })}
+            onOpenDevice={(peer) => navigateActiveTab({ page: 'device-detail', peerId: peer.peerId, peerName: peer.name })}
+          />
+        );
+    }
+  };
 
   return (
     <div className="desktop-shell">
-      {/* 1. 顶部多设备并发 TitleBar（图标直接复用手机 APP 真源 app-icon.png） */}
+      {/* 1. 顶栏：单窗口浏览器式多标签页（每个标签页独立控制台，支持新建/关闭/拖拽排序） */}
       <header className="desktop-titlebar">
-        <button className="brand-lockup" onClick={() => setView('console')} title="返回主控制台">
+        <button className="brand-lockup" onClick={() => navigateActiveTab({ page: 'home' })} title="回到首页设备管理">
           <img className="brand-app-icon" src="/app-icon.png" alt="Whale OneBot 图标" />
           <span className="brand-name">Whale OneBot</span>
           {isElectron && <span className="f-pill">桌面端</span>}
         </button>
 
-        <div className="device-strip" role="tablist" aria-label="多设备并发标签栏">
-          {peers.map((p) => {
-            const b = osBadge(p.os);
-            const active = view === 'console' && leftPeer?.peerId === p.peerId;
+        <div className="browser-tabbar" role="tablist" aria-label="控制台多标签页">
+          {tabs.map((tab) => {
+            const active = tab.id === activeTab?.id;
             return (
               <div
-                key={p.peerId}
+                key={tab.id}
                 role="tab"
                 tabIndex={0}
+                draggable
                 aria-selected={active}
-                className={`device-tab ${active ? 'active' : ''}`}
-                onClick={() => { setLeftPeerId(p.peerId); setView('console'); }}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLeftPeerId(p.peerId); setView('console'); } }}
-                title={`${b.label} · ${p.controlMode === 'local' ? '本机免配对' : '远程 P2P'} · ${p.transport}`}
+                className={`browser-tab ${active ? 'active' : ''} ${dragTabId === tab.id ? 'dragging' : ''}`}
+                onClick={() => setActiveTabId(tab.id)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTabId(tab.id); } }}
+                onDragStart={() => setDragTabId(tab.id)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => { reorderTabs(dragTabId, tab.id); setDragTabId(''); }}
+                onDragEnd={() => setDragTabId('')}
+                title={tab.title}
               >
-                <span className={`status-led ${p.connected ? 'ok' : 'off'}`} />
-                <span>{b.icon} {p.name}</span>
-                {p.connected && <span className="caption">{p.rttMs ?? 0}ms</span>}
+                <span className="browser-tab-icon">{tab.icon}</span>
+                <span className="browser-tab-title">{tab.title}</span>
                 <button
-                  className="device-tab-popout"
-                  aria-label={`在独立窗口打开 ${p.name}`}
-                  title={isElectron ? '弹出独立原生桌面窗口操控' : '在独立浏览器标签页打开'}
-                  onClick={(e) => { e.stopPropagation(); openInSeparateWindow(p); }}
+                  className="browser-tab-close"
+                  aria-label={`关闭标签页 ${tab.title}`}
+                  title="关闭标签页 (Ctrl+W)"
+                  onClick={(e) => { e.stopPropagation(); closeTab(tab.id); }}
                 >
-                  ↗
+                  ×
                 </button>
               </div>
             );
           })}
+          <button
+            className="browser-tab-add"
+            onClick={() => openNewTab({ page: 'home' })}
+            title="新建独立控制台标签页 (Ctrl+T)"
+            aria-label="新建标签页"
+          >
+            +
+          </button>
         </div>
 
         <div className="titlebar-tools">
           <button className="kbd-trigger" onClick={() => setCmdOpen(true)} title="快捷命令面板 (Ctrl+K)">
-            <span>搜索或跳转…</span>
+            <span>跳转或搜索…</span>
             <span className="kbd-chip">Ctrl+K</span>
           </button>
-          <button className={`f-btn sm ${splitMode && view === 'console' ? 'primary' : ''}`} onClick={() => { setView('console'); setSplitMode((v) => !v); }}>
-            {splitMode ? '退出分屏' : '⊞ 分屏并控'}
-          </button>
-          <button className="f-btn sm" onClick={() => { setShowPairModal(true); handleCreateTicket(); }}>
-            + 配对
-          </button>
-          <select className="f-select" style={{ width: 'auto', minHeight: 28, padding: '2px 8px' }} aria-label="选择外观主题" value={themeId} onChange={(e) => changeTheme(e.target.value)}>
-            {(themes.length ? themes : [{ id: 'dawn', name: '晨纸（浅色）' }]).map((t) => (
-              <option key={t.id} value={t.id}>{t.name}</option>
-            ))}
-          </select>
         </div>
       </header>
 
-      {/* 2. 主体：Fluent Left Rail + Workspace */}
+      {/* 2. 主体：5 大主栏目 Left Rail + 左下角齿轮桌面设置 + 独立标签页画布 */}
       <div className="desktop-body">
         <aside className={`left-rail ${railCollapsed ? 'collapsed' : ''}`} aria-label="主导航">
           <div className="rail-group">
-            <div className="rail-section-label">当前节点：{leftPeer?.name}</div>
-            {WORKSPACE_TABS.map((t, idx) => (
+            <div className="rail-section-label">主控台</div>
+            {SIDEBAR_ITEMS.map((item, idx) => (
               <button
-                key={t.id}
-                className={`rail-item ${view === 'console' && workspaceTab === t.id ? 'active' : ''}`}
-                onClick={() => { setView('console'); setWorkspaceTab(t.id); }}
-                title={`${t.label} (Ctrl+${idx + 1})`}
+                key={item.id}
+                className={`rail-item ${activeNavKey === item.id ? 'active' : ''}`}
+                onClick={() => navigateActiveTab({ page: item.id })}
+                title={`${item.label} (Ctrl+${idx + 1})`}
               >
-                <span className="rail-icon">{t.icon}</span>
-                <span className="rail-text">{t.label}</span>
-                {t.id === 'config' && schema?.totalItems > 0 && (
-                  <span className="rail-badge">{schema.totalItems}</span>
-                )}
+                <span className="rail-icon">{item.icon}</span>
+                <span className="rail-text">{item.label}</span>
+                {item.id === 'home' && <span className="rail-badge">{peers.length}</span>}
+                {item.id === 'bots' && <span className="rail-badge">{allBots.length}</span>}
               </button>
             ))}
-          </div>
-
-          <div className="rail-group">
-            <div className="rail-section-label">扩机与开箱（常驻）</div>
-            <button
-              className={`rail-item ${view === 'deploy' ? 'active' : ''}`}
-              onClick={() => setView('deploy')}
-              title="一键部署机器 / 运行节点 (Ctrl+D)"
-            >
-              <span className="rail-icon">🚀</span>
-              <span className="rail-text">部署机器</span>
-            </button>
-            <button
-              className={`rail-item ${view === 'new-bot' ? 'active' : ''}`}
-              onClick={() => setView('new-bot')}
-              title="一键新建机器人 (Ctrl+N)"
-            >
-              <span className="rail-icon">✨</span>
-              <span className="rail-text">新建机器人</span>
-            </button>
           </div>
 
           <div className="rail-footer">
             <div className="rail-footer-card">
               <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}>
-                {osBadge(leftPeer?.os).icon} {leftPeer?.name}
+                在线设备 {peers.filter((p) => p.connected).length} / {peers.length}
               </div>
               <div className="caption">
-                通道：{leftPeer?.controlMode === 'local' ? '本机免配对' : '远程加密 P2P'}<br />
-                共接入 {peers.length} 台设备
+                共纳管 {allBots.length} 台机器人 · {tabs.length} 个标签页
               </div>
             </div>
             <button
@@ -345,7 +643,16 @@ export default function App() {
               title="折叠 / 展开侧栏 (Ctrl+B)"
             >
               <span className="rail-icon">{railCollapsed ? '⇥' : '⇤'}</span>
-              <span className="rail-text">折叠导航 (Ctrl+B)</span>
+              <span className="rail-text">折叠侧栏 (Ctrl+B)</span>
+            </button>
+            {/* 桌面端左下角齿轮图标：点击进入桌面设置 */}
+            <button
+              className={`rail-item rail-gear-btn ${activeNavKey === 'desktop-settings' ? 'active' : ''}`}
+              onClick={() => navigateActiveTab({ page: 'desktop-settings' })}
+              title="桌面设置（外观/托盘/镜像/备份迁移/诊断）"
+            >
+              <span className="rail-icon">⚙️</span>
+              <span className="rail-text">桌面设置</span>
             </button>
           </div>
         </aside>
@@ -356,84 +663,25 @@ export default function App() {
               <div className="f-card" style={{ borderColor: 'var(--statusErrFg)', padding: '10px 16px', marginBottom: 8 }}>
                 <div className="row-between">
                   <span style={{ fontWeight: 600, color: 'var(--statusErrFg)' }}>⚠ 运行告警：{globalAlertBanner}</span>
-                  <button className="f-btn sm" onClick={() => setGlobalAlertBanner('')}>暂时隐藏</button>
+                  <div className="row" style={{ gap: 6 }}>
+                    <button className="f-btn sm primary" onClick={() => navigateActiveTab({ page: 'monitor' })}>前往监测中心</button>
+                    <button className="f-btn sm" onClick={() => setGlobalAlertBanner('')}>暂时隐藏</button>
+                  </div>
                 </div>
               </div>
             </div>
           )}
-          {view === 'deploy' && (
-            <div className="workspace-inner">
-              <DeployCenter
-                peers={peers}
-                onDeployed={async (targetPeerId) => {
-                  await loadPeers();
-                  if (targetPeerId) setLeftPeerId(targetPeerId);
-                }}
-                onOpenNewBot={(targetId) => {
-                  if (typeof targetId === 'string' && targetId) setLeftPeerId(targetId);
-                  setView('new-bot');
-                }}
-                onOpenPairModal={() => { setShowPairModal(true); handleCreateTicket(); }}
-                onClose={async () => {
-                  try { await apiJson('/api/deploy/onboarded', { method: 'POST', body: '{}' }); } catch {}
-                  setView('console');
-                }}
-              />
-            </div>
-          )}
 
-          {view === 'new-bot' && (
-            <div className="workspace-inner">
-              <NewBotWizard
-                peers={peers}
-                defaultTargetPeerId={leftPeerId}
-                onCreated={async (targetPeerId) => {
-                  await loadPeers();
-                  if (targetPeerId) setLeftPeerId(targetPeerId);
-                  setView('console');
-                }}
-                onOpenDeploy={() => setView('deploy')}
-                onClose={() => setView('console')}
-              />
+          {/* 挂载每个打开的标签页（切换标签页保留各自状态，真正单窗口多独立控制台） */}
+          {tabs.map((tab) => (
+            <div
+              key={tab.id}
+              className="workspace-inner"
+              style={{ display: tab.id === activeTab?.id ? 'flex' : 'none', flexDirection: 'column' }}
+            >
+              {renderTabContent(tab)}
             </div>
-          )}
-
-          {view === 'console' && (
-            <div className={`workspace-inner ${splitMode ? 'split' : ''}`}>
-              <DeviceWorkspace
-                peer={leftPeer}
-                peers={peers}
-                schema={schema}
-                themes={themes}
-                themeId={themeId}
-                onChangeTheme={changeTheme}
-                activeTab={workspaceTab}
-                onTabChange={setWorkspaceTab}
-                isSplit={splitMode}
-                onSelectPeer={setLeftPeerId}
-                onOpenPairModal={() => { setShowPairModal(true); handleCreateTicket(); }}
-                onOpenNewBot={() => setView('new-bot')}
-                onOpenDeploy={() => setView('deploy')}
-              />
-              {splitMode && (
-                <DeviceWorkspace
-                  peer={rightPeer}
-                  peers={peers}
-                  schema={schema}
-                  themes={themes}
-                  themeId={themeId}
-                  onChangeTheme={changeTheme}
-                  activeTab={workspaceTab}
-                  onTabChange={setWorkspaceTab}
-                  isSplit={true}
-                  onSelectPeer={setRightPeerId}
-                  onOpenPairModal={() => { setShowPairModal(true); handleCreateTicket(); }}
-                  onOpenNewBot={() => setView('new-bot')}
-                  onOpenDeploy={() => setView('deploy')}
-                />
-              )}
-            </div>
-          )}
+          ))}
         </main>
       </div>
 
@@ -445,11 +693,11 @@ export default function App() {
         <div className="f-backdrop" onClick={() => setShowPairModal(false)} role="dialog" aria-modal="true" aria-label="P2P 设备配对">
           <div className="f-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="f-card-header">
-              <h2 className="f-card-title">多端 P2P 双向加密配对（Android / Linux / Windows）</h2>
+              <h2 className="f-card-title">🔗 多端 P2P 双向加密配对（Android / Linux / Windows）</h2>
               <button className="f-btn sm" onClick={() => setShowPairModal(false)}>关闭 (Esc)</button>
             </div>
             <div className="caption" style={{ marginBottom: 8 }}>
-              ① 粘贴手机或其他电脑生成的 <span className="mono">whale-pair://v1?...</span> 配对码，即可加入顶部标签并行操控：
+              ① 粘贴手机或其他电脑生成的 <span className="mono">whale-pair://v1?...</span> 配对码，即可加入「首页 · 设备管理」：
             </div>
             <div className="row" style={{ marginBottom: 12 }}>
               <input

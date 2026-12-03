@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
-import { apiJson, osBadge } from '../api.js';
+import React, { useEffect, useMemo, useState } from 'react';
+import { apiJson, callPeerRpc, osBadge } from '../api.js';
+import { emitSettingSaved } from '../utils/tabSync.js';
 
 const PERSONA_PRESETS = [
   { id: 'warm', label: '元气日常伙伴', roleText: '你是一个自然、真诚、有点小幽默的日常聊天伙伴，说话简短口语化，不端着也不说教。' },
@@ -8,54 +9,133 @@ const PERSONA_PRESETS = [
   { id: 'custom', label: '自定义空白人设', roleText: '' }
 ];
 
-export default function NewBotWizard({ peers, defaultTargetPeerId, onCreated, onOpenDeploy, onClose }) {
+/**
+ * 自适应不同设备的「一键部署机器人」向导（对齐 Q2-4 / Q3-2 / Q3-6）：
+ * - 按所选目标设备（本机 Windows / 本机 Linux / 本机 WSL2 / 远端 Linux / 远端 Android）自动切换环境检测与前置步骤；
+ * - 统一从「本控制台模型库」挑选主对话 LLM 模型（支持一键跳转模型库先配渠道）。
+ */
+export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, onCreated, onOpenDeploy, onOpenModels, onClose }) {
   const selectablePeers = (peers || []).filter((p) => p.connected);
   const initialTarget = selectablePeers.find((p) => p.peerId === defaultTargetPeerId)?.peerId
-    || selectablePeers.find((p) => p.peerId === 'local-wsl2')?.peerId
+    || selectablePeers.find((p) => p.peerId === 'local')?.peerId
     || selectablePeers[0]?.peerId
     || 'local';
 
   const [targetPeerId, setTargetPeerId] = useState(initialTarget);
-  useEffect(() => {
-    if (defaultTargetPeerId && selectablePeers.some((p) => p.peerId === defaultTargetPeerId)) {
-      setTargetPeerId(defaultTargetPeerId);
-    } else if (!selectablePeers.some((p) => p.peerId === targetPeerId) && selectablePeers.length > 0) {
-      setTargetPeerId(initialTarget);
-    }
-  }, [defaultTargetPeerId, peers]);
-  const [name, setName] = useState('小鲸测试号');
+  const [peerEnv, setPeerEnv] = useState(null);
+  const [envLoading, setEnvLoading] = useState(false);
+  const [envActionMsg, setEnvActionMsg] = useState('');
+
+  const [library, setLibrary] = useState(null);
+  const [selectedModelKey, setSelectedModelKey] = useState(''); // `${channelId}::${modelId}`
+
+  const [name, setName] = useState('小鲸新伙伴');
   const [presetId, setPresetId] = useState('warm');
   const [roleText, setRoleText] = useState(PERSONA_PRESETS[0].roleText);
-  const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
-  const [apiKey, setApiKey] = useState('');
-  const [model, setModel] = useState('gpt-4o-mini');
   const [platforms, setPlatforms] = useState(['qq']);
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState('');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
+
+  const selectedPeer = peers.find((p) => p.peerId === targetPeerId) || selectablePeers[0];
+  const targetKind = (() => {
+    if (!selectedPeer) return 'local-windows';
+    if (selectedPeer.peerId === 'local-wsl2') return 'local-wsl2';
+    if (selectedPeer.peerId === 'local') return (selectedPeer.os || '').toLowerCase() === 'windows' ? 'local-windows' : 'local-linux';
+    if ((selectedPeer.os || '').toLowerCase() === 'android') return 'remote-android';
+    return 'remote-linux';
+  })();
+
+  // 读取本控制台模型库（Q3-2：从本控制台建的机器人默认采用本控制台储存的模型库）
+  useEffect(() => {
+    apiJson('/api/model-library?peerId=local').then((res) => {
+      setLibrary(res.library || null);
+      const llmOpts = [];
+      for (const ch of res.library?.channels || []) {
+        if (ch.enabled === false) continue;
+        for (const m of ch.models || []) {
+          if (m.category === 'llm' && m.enabled !== false) {
+            llmOpts.push(`${ch.id}::${m.id}`);
+          }
+        }
+      }
+      if (llmOpts.length && !selectedModelKey) setSelectedModelKey(llmOpts[0]);
+    }).catch(() => {});
+  }, []);
+
+  // 按所选目标设备自动做环境体检
+  const probeTargetEnv = async (pid) => {
+    setEnvLoading(true);
+    setEnvActionMsg('');
+    try {
+      const snap = await callPeerRpc(pid, 'system.snapshot', {});
+      const cores = snap?.cores || (() => { try { return JSON.parse(snap?.botsJson || '{}')?.coreInstances || []; } catch { return []; } })();
+      const freeCores = cores.filter((c) => !c.ownerId).length;
+      setPeerEnv({
+        ok: true,
+        envReady: Boolean(snap?.setupEnv !== false),
+        qqReady: Boolean(snap?.setupQq || snap?.qqClient?.ready),
+        qqVersion: snap?.qqClientVersion || snap?.qqClient?.version || '',
+        freeCores,
+        totalCores: cores.length
+      });
+    } catch (err) {
+      setPeerEnv({ ok: false, error: err.message });
+    } finally {
+      setEnvLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (targetPeerId) probeTargetEnv(targetPeerId);
+  }, [targetPeerId]);
+
+  const llmChoices = useMemo(() => {
+    const out = [];
+    for (const ch of library?.channels || []) {
+      if (ch.enabled === false) continue;
+      for (const m of ch.models || []) {
+        if (m.category === 'llm' && m.enabled !== false) {
+          out.push({
+            key: `${ch.id}::${m.id}`,
+            channelId: ch.id,
+            channelName: ch.name,
+            kind: ch.kind,
+            isLoopback: ch.isLoopback,
+            modelId: m.id,
+            tags: m.tags || []
+          });
+        }
+      }
+    }
+    return out;
+  }, [library]);
+
+  const activeChoice = llmChoices.find((x) => x.key === selectedModelKey) || null;
+  const loopbackWarn = activeChoice?.isLoopback && targetPeerId !== 'local';
 
   const togglePlatform = (p) => {
     setPlatforms((cur) => (cur.includes(p) ? (cur.length > 1 ? cur.filter((x) => x !== p) : cur) : [...cur, p]));
   };
 
-  const handleTestLlm = async () => {
-    setTesting(true);
-    setTestResult('正在探测模型接口连通性…');
+  const runEnvPrep = async (label, fn) => {
+    setEnvLoading(true);
+    setEnvActionMsg(`正在${label}…`);
     try {
-      const res = await apiJson('/api/wizard/test-llm', {
-        method: 'POST',
-        body: JSON.stringify({ baseUrl, apiKey, model })
-      });
-      setTestResult(res.ok ? `✅ ${res.message}` : `❌ ${res.error}`);
+      await fn();
+      setEnvActionMsg(`✅ ${label}已完成`);
+      await probeTargetEnv(targetPeerId);
     } catch (err) {
-      setTestResult(`❌ ${err.message}`);
+      setEnvActionMsg(`❌ ${label}失败：${err.message}`);
     } finally {
-      setTesting(false);
+      setEnvLoading(false);
     }
   };
 
   const handleCreate = async () => {
+    if (!name.trim()) {
+      setError('请填写机器人名称');
+      return;
+    }
     setCreating(true);
     setError('');
     try {
@@ -63,15 +143,15 @@ export default function NewBotWizard({ peers, defaultTargetPeerId, onCreated, on
         method: 'POST',
         body: JSON.stringify({
           targetPeerId,
-          name: name.trim() || '我的新机器人',
+          name: name.trim(),
           roleText,
-          baseUrl: baseUrl.trim(),
-          apiKey: apiKey.trim(),
-          model: model.trim(),
+          modelChannelId: activeChoice?.channelId || '',
+          modelId: activeChoice?.modelId || '',
           platforms,
           autoStartAgent: true
         })
       });
+      emitSettingSaved({ scope: 'bots', peerId: targetPeerId, botId: res.bot?.id || '', tabId, summary: `新建机器人「${name.trim()}」` });
       if (onCreated) await onCreated(targetPeerId, res.bot);
     } catch (err) {
       setError(err.message);
@@ -80,39 +160,105 @@ export default function NewBotWizard({ peers, defaultTargetPeerId, onCreated, on
     }
   };
 
+  const deviceGuideText = {
+    'local-windows': '本机 Windows 原生流程：检测 M2 原生扩展与本机 QQNT → 分配本机独立端口与数据目录 → 直接拉起 Agent 运行核心。',
+    'local-linux': '本机 Linux 流程：检测本机自包含核心与官方 QQ (.deb) → 分配独立槽位 → 拉起 Agent 运行核心。',
+    'local-wsl2': '本机 WSL 2 流程：通过免配对回环桥接写入 WSL ext4 实例目录并拉起 Linux 运行核心。',
+    'remote-linux': '远端 Linux P2P 流程：通过端到端加密通道在远端主机建机、下发所选模型库渠道配置并启动远端核心。',
+    'remote-android': '远端 Android 手机流程：检查手机端内置环境与空闲核心槽位（缺失时可一键铺开环境 / 下载核心）→ 建机并下发配置。'
+  }[targetKind];
+
   return (
     <div className="col" style={{ gap: 'var(--spacingVerticalL)' }}>
       <header className="command-bar">
         <div>
-          <div className="command-breadcrumb">机器人向导 · 从零开箱（不迁移手机旧数据）</div>
-          <h1 className="command-title">✨ 一键新建机器人</h1>
+          <div className="command-breadcrumb">全部机器人 / 一键部署机器人（设备自适应）</div>
+          <h1 className="command-title">✨ 一键部署机器人</h1>
         </div>
         <div className="row">
-          {onOpenDeploy && <button className="f-btn" onClick={onOpenDeploy}>🚀 部署更多机器</button>}
-          {onClose && <button className="f-btn" onClick={onClose}>返回控制台</button>}
+          {onOpenDeploy && <button className="f-btn" onClick={onOpenDeploy}>🚀 部署更多设备</button>}
+          {onClose && <button className="f-btn" onClick={onClose}>← 返回</button>}
         </div>
       </header>
 
-      <div className="grid-2">
-        <section className="f-card col">
-          <div className="f-card-header"><h2 className="f-card-title">1. 目标运行节点与人设</h2></div>
+      {/* 步骤 1：选择目标设备 + 设备自适应环境准备 */}
+      <section className="f-card col">
+        <div className="f-card-header">
+          <h2 className="f-card-title">1. 选择部署目标设备（自动适配该端部署流程）</h2>
+          <span className="f-pill">{targetKind}</span>
+        </div>
+        <div className="grid-2" style={{ alignItems: 'center' }}>
           <div>
-            <label className="caption">运行节点</label>
+            <label className="caption">目标运行设备</label>
             <select className="f-select" value={targetPeerId} onChange={(e) => setTargetPeerId(e.target.value)}>
               {selectablePeers.map((p) => (
                 <option key={p.peerId} value={p.peerId}>
-                  {osBadge(p.os).icon} {p.name} · {p.controlMode === 'local' ? '本机免配对' : '远程 P2P'}
+                  {osBadge(p.os).icon} {p.name} · {p.controlMode === 'local' ? '本机直控' : '远程 P2P'}
                 </option>
               ))}
             </select>
+            <div className="caption" style={{ marginTop: 6 }}>{deviceGuideText}</div>
           </div>
+
+          <div className="col" style={{ gap: 8, padding: 12, borderRadius: 12, background: 'var(--colorNeutralBackground2)' }}>
+            <div className="row-between">
+              <strong style={{ fontSize: 13 }}>目标设备前置状态</strong>
+              <button className="f-btn sm" disabled={envLoading} onClick={() => probeTargetEnv(targetPeerId)}>↻ 复检</button>
+            </div>
+            {envLoading && !peerEnv ? (
+              <span className="caption">正在检测目标设备运行环境…</span>
+            ) : peerEnv?.ok ? (
+              <div className="col" style={{ gap: 6 }}>
+                <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  <span className={`f-pill ${peerEnv.envReady ? 'ok' : 'warn'}`}>运行环境：{peerEnv.envReady ? '就绪' : '待铺开'}</span>
+                  <span className={`f-pill ${peerEnv.qqReady ? 'ok' : 'warn'}`}>QQ 客户端：{peerEnv.qqReady ? `就绪 ${peerEnv.qqVersion}` : '未安装'}</span>
+                  {targetKind === 'remote-android' && (
+                    <span className={`f-pill ${peerEnv.freeCores > 0 ? 'ok' : 'warn'}`}>空闲核心：{peerEnv.freeCores} / {peerEnv.totalCores}</span>
+                  )}
+                </div>
+                <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  {targetKind === 'remote-android' && !peerEnv.envReady && (
+                    <button className="f-btn sm primary" disabled={envLoading} onClick={() => runEnvPrep('铺开手机内置环境', () => callPeerRpc(targetPeerId, 'env.ensureBundled', {}))}>
+                      一键铺开手机环境
+                    </button>
+                  )}
+                  {targetKind === 'remote-android' && peerEnv.freeCores === 0 && (
+                    <button className="f-btn sm primary" disabled={envLoading} onClick={() => runEnvPrep('为手机下载 1 份核心', () => callPeerRpc(targetPeerId, 'cores.download', { version: '', count: 1 }))}>
+                      下载 1 份空闲核心
+                    </button>
+                  )}
+                  {!peerEnv.qqReady && platforms.includes('qq') && (
+                    <button
+                      className="f-btn sm"
+                      disabled={envLoading}
+                      onClick={() => runEnvPrep('安装官方 QQ 客户端', () => targetPeerId === 'local'
+                        ? apiJson('/api/host/qq-client/install', { method: 'POST', body: '{}' })
+                        : callPeerRpc(targetPeerId, 'env.downloadQqOfficial', {}))}
+                    >
+                      一键安装官方 QQ
+                    </button>
+                  )}
+                </div>
+                {envActionMsg && <span className="caption">{envActionMsg}</span>}
+              </div>
+            ) : (
+              <span className="caption">检测未完成（{peerEnv?.error || '节点忙'}），可直接尝试创建或检查设备连接。</span>
+            )}
+          </div>
+        </div>
+      </section>
+
+      <div className="grid-2">
+        {/* 步骤 2：基础信息与人设 */}
+        <section className="f-card col">
+          <div className="f-card-header"><h2 className="f-card-title">2. 机器人名称与人设</h2></div>
           <div>
             <label className="caption">机器人名称 *</label>
-            <input className="f-input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="如：小鲸测试号" />
+            <input className="f-input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="如：小鲸助手" />
           </div>
           <div>
             <label className="caption">快捷人设模板</label>
-            <div className="row" style={{ marginTop: 4 }}>
+            <div className="row" style={{ marginTop: 4, flexWrap: 'wrap', gap: 6 }}>
               {PERSONA_PRESETS.map((pr) => (
                 <button
                   key={pr.id}
@@ -125,39 +271,55 @@ export default function NewBotWizard({ peers, defaultTargetPeerId, onCreated, on
             </div>
           </div>
           <div>
-            <label className="caption">人格描述</label>
+            <label className="caption">跨平台人格描述（后续可在机器人详情页随时微调）</label>
             <textarea className="f-textarea" rows={4} value={roleText} onChange={(e) => setRoleText(e.target.value)} />
           </div>
         </section>
 
+        {/* 步骤 3：从模型库挑选主对话模型 + 勾选平台 */}
         <section className="f-card col">
-          <div className="f-card-header"><h2 className="f-card-title">2. 模型接入与平台勾选</h2></div>
-          <div>
-            <label className="caption">OpenAI 兼容 Base URL</label>
-            <input className="f-input" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
+          <div className="f-card-header">
+            <h2 className="f-card-title">3. 从模型库挑选主模型 & 启用平台</h2>
+            {onOpenModels && (
+              <button className="f-btn sm" onClick={onOpenModels}>🧩 管理模型库 →</button>
+            )}
           </div>
-          <div>
-            <label className="caption">API Key（密写目标节点，绝不落日志）</label>
-            <input className="f-input" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="sk-..." />
-          </div>
-          <div>
-            <label className="caption">主对话模型 ID</label>
-            <input className="f-input" value={model} onChange={(e) => setModel(e.target.value)} />
-          </div>
-          <div className="row">
-            <button className="f-btn" disabled={testing || !baseUrl} onClick={handleTestLlm}>
-              {testing ? '探测中…' : '一键测连通性'}
-            </button>
-            {testResult && <span className="caption">{testResult}</span>}
-          </div>
+
+          {llmChoices.length > 0 ? (
+            <div className="col" style={{ gap: 8 }}>
+              <label className="caption">主对话 LLM（统一从本控制台模型库点选）</label>
+              <select className="f-select" value={selectedModelKey} onChange={(e) => setSelectedModelKey(e.target.value)}>
+                {llmChoices.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    [{c.channelName}] {c.modelId}{c.tags.length ? ` (${c.tags.join('/')})` : ''}
+                  </option>
+                ))}
+              </select>
+              {loopbackWarn && (
+                <div className="f-pill warn" style={{ whiteSpace: 'normal' }}>
+                  ⚠ 所选渠道使用 127.0.0.1 本地地址，部署到远端设备时请先在「模型库」为该渠道填写局域网/Tailscale 可达地址。
+                </div>
+              )}
+              <span className="caption">语音、生图、生视频、向量与重排模型可在建好后进入「机器人详情页 → 模型分配」统一从模型库挑选。</span>
+            </div>
+          ) : (
+            <div className="col" style={{ gap: 8, padding: 12, borderRadius: 12, border: '1px dashed var(--colorNeutralStroke1)' }}>
+              <div style={{ fontWeight: 600 }}>模型库还没有配置 LLM 模型</div>
+              <div className="caption">按统一模型库规范，请先在「模型库」添加云端供应商、本机模型或本地云端账号池并拉取模型列表；也可以先创建空模型机器人再回来分配。</div>
+              {onOpenModels && (
+                <div><button className="f-btn primary sm" onClick={onOpenModels}>🧩 前往模型库配置模型</button></div>
+              )}
+            </div>
+          )}
+
           <div className="f-divider" />
           <div>
-            <label className="caption">启用平台（建完后在控制台按需扫码/填 Cookie）</label>
-            <div className="row" style={{ marginTop: 6 }}>
+            <label className="caption">初始连接平台（建完后在机器人详情页随时增删平台并进入专属启动页登录）</label>
+            <div className="row" style={{ marginTop: 8, flexWrap: 'wrap', gap: 8 }}>
               {[
-                { id: 'qq', label: 'QQ 协议端' },
-                { id: 'bili', label: 'B 站宿主' },
-                { id: 'douyin', label: '抖音互动' }
+                { id: 'qq', label: '💬 QQ 协议端' },
+                { id: 'bili', label: '📺 bilibili' },
+                { id: 'douyin', label: '🎵 抖音（测试版）' }
               ].map((pl) => (
                 <button
                   key={pl.id}
@@ -179,9 +341,9 @@ export default function NewBotWizard({ peers, defaultTargetPeerId, onCreated, on
       )}
 
       <footer className="f-card row-between">
-        <span className="caption">将在独立实例槽位创建新机器人并启动 Agent 262 API 运行核心，绝不触碰手机现役账号。</span>
+        <span className="caption">将在「{selectedPeer?.name || targetPeerId}」的独立实例槽位创建机器人，创建后直接进入机器人详情页。</span>
         <button className="f-btn primary" disabled={creating} onClick={handleCreate}>
-          {creating ? '正在创建并启动…' : '🚀 一键创建并进入控制台'}
+          {creating ? '正在部署并启动…' : '✨ 一键部署并进入机器人详情'}
         </button>
       </footer>
     </div>

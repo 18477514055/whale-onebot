@@ -33,9 +33,13 @@ export const ALL_SUPPORTED_RPCS = Object.freeze([
   'login.submitCaptcha', 'login.safeLogout', 'login.switchAccount', 'login.forceRelogin', 'login.wakeSession',
   'watchdog.set',
   'health.getConfig', 'health.setConfig', 'health.archive', 'health.annotate', 'health.exportBundle', 'health.clearTraffic',
-  'bots.syncWrite', 'bots.setBindingToken', 'bots.create', 'bots.delete', 'bots.setActive',
+  'bots.syncWrite', 'bots.setBindingToken', 'bots.create', 'bots.update', 'bots.delete', 'bots.setActive',
   'bots.start', 'bots.startBot', 'bots.stop',
   'bots.startPlatform', 'bots.stopPlatform', 'bots.stopBinding', 'bots.bindingStatus',
+  'modelLibrary.get', 'modelLibrary.preferences', 'modelLibrary.upsertChannel', 'modelLibrary.deleteChannel',
+  'modelLibrary.probeLocal', 'modelLibrary.fetchModels', 'modelLibrary.testModel', 'modelLibrary.localCatalog',
+  'modelLibrary.downloadLocal', 'modelLibrary.downloads', 'modelLibrary.deleteLocal', 'modelLibrary.resolvePatch',
+  'modelLibrary.migrateFromBot', 'modelLibrary.exportSync', 'modelLibrary.applySync',
   'bili.status', 'bili.enroll', 'bili.enrollCancel', 'bili.start', 'bili.restart', 'bili.blackbox',
   'bili.importCookie', 'bili.stop', 'bili.reauthorize', 'bili.forget', 'bili.settingsGet', 'bili.settingsSet', 'bili.actionLog',
   'douyin.summary', 'douyin.importCookie', 'douyin.probe', 'douyin.forget', 'douyin.blackbox',
@@ -503,8 +507,30 @@ export class P2pHostServer {
         fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
         const content = typeof p.json === 'string' ? p.json : JSON.stringify(p.config || {}, null, 2);
         fs.writeFileSync(cfgFile, content, 'utf8');
-        return { ok: true, reloaded: true };
+        return { ok: true, reloaded: true, updatedAt: Date.now() };
       }
+      case 'bots.update': {
+        const botId = p.botId || activeBot?.id;
+        if (!botId) throw new Error('Bot not found');
+        const updated = sup.updateBot(botId, p);
+        return { ok: true, bot: updated };
+      }
+      case 'modelLibrary.get':
+      case 'modelLibrary.preferences':
+      case 'modelLibrary.upsertChannel':
+      case 'modelLibrary.deleteChannel':
+      case 'modelLibrary.probeLocal':
+      case 'modelLibrary.fetchModels':
+      case 'modelLibrary.testModel':
+      case 'modelLibrary.localCatalog':
+      case 'modelLibrary.downloadLocal':
+      case 'modelLibrary.downloads':
+      case 'modelLibrary.deleteLocal':
+      case 'modelLibrary.resolvePatch':
+      case 'modelLibrary.migrateFromBot':
+      case 'modelLibrary.exportSync':
+      case 'modelLibrary.applySync':
+        return await this.daemon._dispatchLocalModelLibrary(method, p);
       case 'dash.get': {
         if (!activeBot) return { ok: false, body: '' };
         const r = await localHttpRequest(activeBot.agentPort, 'GET', p.path || '/api/status', null, Number(p.timeoutMs || 8000));

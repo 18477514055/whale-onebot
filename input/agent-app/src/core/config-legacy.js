@@ -323,6 +323,47 @@ export const DEFAULT_CONFIG = {
     timeoutMs: 120000,        // 生图比对话慢
     extraBody: {}             // 额外请求参数（个别网关要 quality/style 之类）
   },
+  // 视频生成（兼容 OpenAI 异步视频接口 + 主流厂商异步轮询：Wanx / Seedance / Kling / Veo / 自定义）：默认关
+  videoGen: {
+    enabled: false,
+    adapter: 'auto',          // 'auto' | 'openai' | 'dashscope' | 'volcengine' | 'kling' | 'veo' | 'custom'
+    baseUrl: '',
+    apiKey: '',
+    apiKeyHost: '',
+    keys: {},
+    model: '',
+    maxPerHour: 3,            // 全局每小时最多生成几条视频（硬闸门防刷爆）
+    maxDurationSec: 10,       // 单条视频最长秒数
+    defaultAspectRatio: '16:9',
+    autoSend: true,           // 生成后自动发送（不支持直发的平台自动降级为链接）
+    timeoutMs: 240000,
+    pollIntervalMs: 5000,
+    submitUrl: '',
+    pollUrlTemplate: ''
+  },
+  // 统一向量检索配置（可由桌面端模型库选择在线 API 或本机轻量 ONNX 模型）
+  embedding: {
+    enabled: false,
+    mode: 'api',              // 'api' | 'local-onnx'
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+    localPath: '',
+    dimensions: 0,
+    timeoutMs: 12000
+  },
+  // 统一检索重排配置（可由桌面端模型库选择在线 Rerank API 或本机轻量 ONNX 重排模型）
+  rerank: {
+    enabled: false,
+    mode: 'api',              // 'api' | 'local-onnx'
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+    localPath: '',
+    timeoutMs: 4000
+  },
+  // 桌面端模型库分配映射（记录各能力槽位引用的 channelId + modelId，旧字段同步保持 100% 兼容）
+  modelAssignments: {},
   // 安全例外（默认只放行 fake-ip 的 DNS 结果，其余全部关闭）
   security: {
     allowPrivateImageHosts: false,          // true 时图片下载允许内网地址（仅本地测试/自建图床）
@@ -1771,7 +1812,7 @@ function migrateConfig(parsed) {
   // （`{ ...'sk-x' }` 会把字符串展开成字符索引的垃圾映射；与 persona/identityPilot 同款兜底。
   //   2026-10-02 全量审查：非对象形态的 keys 还会绕过控制台下发的"整包清空"——那条单独在
   //   secret-keys.js 修，这里保证落盘/合并路径拿到的一定是对象。）
-  for (const sec of ['asr', 'tts', 'imageGen']) {
+  for (const sec of ['asr', 'tts', 'imageGen', 'videoGen', 'embedding', 'rerank']) {
     if (out[sec] !== undefined && !isPlainObject(out[sec])) out[sec] = {};
     if (isPlainObject(out[sec]) && out[sec].keys !== undefined && !isPlainObject(out[sec].keys)) out[sec].keys = {};
   }

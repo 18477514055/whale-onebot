@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { CredentialVault } from './vault.mjs';
 import { BotSupervisor } from './bot-registry.mjs';
 import { HealthArchiveEngine } from './health-archive.mjs';
+import { ModelLibraryStore } from './model-library.mjs';
 import {
   detectLinuxNetwork,
   runLinuxDoctor,
@@ -130,6 +131,8 @@ export class WhaleLinuxDaemon {
     });
     this.vault = new CredentialVault(this.supervisor.paths.secretsDir, { seed: options.vaultSeed });
     this.archive = new HealthArchiveEngine(path.join(this.supervisor.paths.stateDir, 'health-archive.json'));
+    this.modelLibrary = new ModelLibraryStore({ whaleHome: this.supervisor.paths.home, vault: this.vault });
+    this.peerBotCache = new Map(); // peerId -> { updatedAt, bots }（离线设备保留上次缓存摘要）
     this.daemonToken = this.vault.getOrCreateToken('daemon:token');
     this.webDistDir = options.webDistDir || path.join(this.repoRoot, 'linux', 'web-ui', 'dist');
     this.p2pHost = options.p2pHost || null;
@@ -176,11 +179,12 @@ export class WhaleLinuxDaemon {
 
   hostInfo() {
     const reg = this.supervisor.loadRegistry();
+    const hostOs = process.platform === 'win32' ? 'windows' : (process.platform === 'linux' ? 'linux' : process.platform);
     return {
       ok: true,
       id: this.p2pHost?.identity?.deviceId || 'local',
-      name: this.p2pHost?.deviceName || `${os.hostname()} (Linux)`,
-      os: 'linux',
+      name: this.p2pHost?.deviceName || `${os.hostname()} (${hostOs === 'windows' ? 'Windows' : 'Linux'})`,
+      os: hostOs,
       platform: process.platform,
       arch: process.arch,
       nodeVersion: process.version,
@@ -481,10 +485,34 @@ export class WhaleLinuxDaemon {
       if (p === '/api/wizard/create-bot' && method === 'POST') {
         const body = await readJsonBody(req);
         const targetPeerId = String(body.targetPeerId || 'local');
+        // 若从本控制台模型库挑选了主模型，自动解析出 baseUrl / apiKey / model（Q3-2：本控制台建的机器人用本控制台模型库）
+        let resolvedBaseUrl = String(body.baseUrl || '').trim();
+        let resolvedApiKey = String(body.apiKey || '').trim();
+        let resolvedModel = String(body.model || '').trim();
+        let modelAssignments = {};
+        if (body.modelChannelId && body.modelId) {
+          const patch = this.modelLibrary.resolveSelectionPatch('chat', {
+            channelId: body.modelChannelId,
+            modelId: body.modelId
+          });
+          if (patch?.api) {
+            resolvedBaseUrl = patch.api.baseUrl || resolvedBaseUrl;
+            resolvedApiKey = patch.api.apiKey || resolvedApiKey;
+            resolvedModel = patch.api.model || resolvedModel;
+            modelAssignments = { ...modelAssignments, ...(patch.modelAssignments || {}) };
+          }
+        }
+        const effectiveBody = {
+          ...body,
+          baseUrl: resolvedBaseUrl,
+          apiKey: resolvedApiKey,
+          model: resolvedModel,
+          modelAssignments
+        };
         // 若目标为免配对本机 WSL 2，直接走本机回环转发至 WSL 2 Daemon 执行创建
         if (targetPeerId === 'local-wsl2' && this.deployManager) {
           const wslPort = this.deployManager.wslBridge.port;
-          const forwardPayload = JSON.stringify({ ...body, targetPeerId: 'local' });
+          const forwardPayload = JSON.stringify({ ...effectiveBody, targetPeerId: 'local' });
           const r = await fetch(`http://127.0.0.1:${wslPort}/api/wizard/create-bot`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -496,11 +524,11 @@ export class WhaleLinuxDaemon {
         // 若目标为已配对远程设备（Android 手机 / 远程 Linux / Windows），走加密 P2P 建机并写入人设与模型配置
         if (targetPeerId !== 'local') {
           if (!this.controllerPool) return sendJson(res, 501, { ok: false, error: 'P2P controller pool not attached' });
-          const botName = String(body.name || '我的新机器人').trim();
-          const platforms = Array.isArray(body.platforms) && body.platforms.length ? body.platforms : ['qq'];
+          const botName = String(effectiveBody.name || '我的新机器人').trim();
+          const platforms = Array.isArray(effectiveBody.platforms) && effectiveBody.platforms.length ? effectiveBody.platforms : ['qq'];
           const createRes = await this.controllerPool.callRpc(targetPeerId, 'bots.create', {
             name: botName,
-            persona: String(body.roleText || ''),
+            persona: String(effectiveBody.roleText || ''),
             platforms
           }, 15000);
           if (createRes?.ok === false) {
@@ -510,21 +538,24 @@ export class WhaleLinuxDaemon {
           try {
             const loaded = await this.controllerPool.callRpc(targetPeerId, 'config.load', { botId: createdId }, 10000);
             const curCfg = loaded?.config || (loaded?.json ? JSON.parse(loaded.json) : {});
-            curCfg.persona = { ...(curCfg.persona || {}), botName, roleText: String(body.roleText || curCfg.persona?.roleText || '') };
-            if (body.baseUrl || body.apiKey || body.model) {
+            curCfg.persona = { ...(curCfg.persona || {}), botName, roleText: String(effectiveBody.roleText || curCfg.persona?.roleText || '') };
+            if (effectiveBody.baseUrl || effectiveBody.apiKey || effectiveBody.model) {
               curCfg.llm = {
                 ...(curCfg.llm || {}),
-                provider: String(body.provider || 'openai-compatible'),
-                baseUrl: String(body.baseUrl || curCfg.llm?.baseUrl || ''),
-                apiKey: String(body.apiKey || curCfg.llm?.apiKey || ''),
-                model: String(body.model || curCfg.llm?.model || '')
+                provider: String(effectiveBody.provider || 'openai-compatible'),
+                baseUrl: String(effectiveBody.baseUrl || curCfg.llm?.baseUrl || ''),
+                apiKey: String(effectiveBody.apiKey || curCfg.llm?.apiKey || ''),
+                model: String(effectiveBody.model || curCfg.llm?.model || '')
               };
               curCfg.api = {
                 ...(curCfg.api || {}),
-                baseUrl: String(body.baseUrl || curCfg.api?.baseUrl || ''),
-                apiKey: String(body.apiKey || curCfg.api?.apiKey || ''),
-                model: String(body.model || curCfg.api?.model || '')
+                baseUrl: String(effectiveBody.baseUrl || curCfg.api?.baseUrl || ''),
+                apiKey: String(effectiveBody.apiKey || curCfg.api?.apiKey || ''),
+                model: String(effectiveBody.model || curCfg.api?.model || '')
               };
+            }
+            if (Object.keys(modelAssignments).length) {
+              curCfg.modelAssignments = { ...(curCfg.modelAssignments || {}), ...modelAssignments };
             }
             await this.controllerPool.callRpc(targetPeerId, 'config.save', {
               botId: createdId,
@@ -532,14 +563,14 @@ export class WhaleLinuxDaemon {
               json: JSON.stringify(curCfg, null, 2)
             }, 10000);
           } catch {}
-          if (body.autoStartAgent !== false) {
+          if (effectiveBody.autoStartAgent !== false) {
             try { await this.controllerPool.callRpc(targetPeerId, 'bots.start', { botId: createdId }, 10000); } catch {}
           }
           if (this.deployManager) this.deployManager.markOnboarded();
           return sendJson(res, 200, { ok: true, bot: createRes.bot || { id: createdId, name: botName } });
         }
-        const botName = String(body.name || '我的新机器人').trim();
-        const platforms = Array.isArray(body.platforms) && body.platforms.length ? body.platforms : ['qq'];
+        const botName = String(effectiveBody.name || '我的新机器人').trim();
+        const platforms = Array.isArray(effectiveBody.platforms) && effectiveBody.platforms.length ? effectiveBody.platforms : ['qq'];
         const bot = this.supervisor.createBot({ name: botName, platforms });
         this.supervisor.setActiveBot(bot.id);
         const bp = this.supervisor.botPaths(bot);
@@ -547,21 +578,27 @@ export class WhaleLinuxDaemon {
         const cfg = {
           persona: {
             botName,
-            roleText: String(body.roleText || '你是一个自然、真诚、友善的聊天伙伴。')
+            roleText: String(effectiveBody.roleText || '你是一个自然、真诚、友善的聊天伙伴。')
+          },
+          api: {
+            baseUrl: String(effectiveBody.baseUrl || ''),
+            apiKey: String(effectiveBody.apiKey || ''),
+            model: String(effectiveBody.model || '')
           },
           llm: {
-            provider: String(body.provider || 'openai-compatible'),
-            baseUrl: String(body.baseUrl || ''),
-            apiKey: String(body.apiKey || ''),
-            model: String(body.model || '')
+            provider: String(effectiveBody.provider || 'openai-compatible'),
+            baseUrl: String(effectiveBody.baseUrl || ''),
+            apiKey: String(effectiveBody.apiKey || ''),
+            model: String(effectiveBody.model || '')
           },
+          modelAssignments,
           humanize: { enabled: true },
           livingMemory: { enabled: true }
         };
         fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
         fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2), 'utf8');
         let started = null;
-        if (body.autoStartAgent !== false) {
+        if (effectiveBody.autoStartAgent !== false) {
           try { started = this.supervisor.startAgent(bot.id); } catch {}
         }
         if (this.deployManager) this.deployManager.markOnboarded();
@@ -769,7 +806,242 @@ export class WhaleLinuxDaemon {
         }
       }
 
-      // 8. 直连代理本机 agent-app 262 条 Headless JSON/SSE API
+      // 8. 多设备分类模型库、跨设备全部机器人聚合与全景版本更新中心 API
+      if (p.startsWith('/api/model-library')) {
+        const targetPeerId = String(urlObj.searchParams.get('peerId') || 'local');
+        const callLibRpc = async (rpcMethod, params = {}) => {
+          if (targetPeerId === 'local') {
+            return await this._dispatchLocalModelLibrary(rpcMethod, params);
+          }
+          if (targetPeerId === 'local-wsl2' && this.deployManager) {
+            const wslPort = this.deployManager.wslBridge.port;
+            const r = await fetch(`http://127.0.0.1:${wslPort}/api/peers/local/rpc`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ method: rpcMethod, params })
+            });
+            const data = await r.json();
+            if (!r.ok || data.ok === false) throw new Error(data.error || `HTTP ${r.status}`);
+            return data.result;
+          }
+          if (!this.controllerPool) throw new Error('P2P controller pool not attached');
+          return await this.controllerPool.callRpc(targetPeerId, rpcMethod, params, 20000);
+        };
+
+        if (p === '/api/model-library' && method === 'GET') {
+          const lib = await callLibRpc('modelLibrary.get', {});
+          return sendJson(res, 200, { ok: true, peerId: targetPeerId, library: lib });
+        }
+        if (p === '/api/model-library/preferences' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await callLibRpc('modelLibrary.preferences', body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+        if (p === '/api/model-library/channel' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const channel = await callLibRpc('modelLibrary.upsertChannel', body);
+          return sendJson(res, 200, { ok: true, channel });
+        }
+        const chDel = p.match(/^\/api\/model-library\/channel\/([^/]+)$/);
+        if (chDel && method === 'DELETE') {
+          const out = await callLibRpc('modelLibrary.deleteChannel', { id: decodeURIComponent(chDel[1]) });
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+        if (p === '/api/model-library/probe-local' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await callLibRpc('modelLibrary.probeLocal', body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+        if (p === '/api/model-library/fetch-models' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await callLibRpc('modelLibrary.fetchModels', body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+        if (p === '/api/model-library/test' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await callLibRpc('modelLibrary.testModel', body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+        if (p === '/api/model-library/local-catalog' && method === 'GET') {
+          const catalog = await callLibRpc('modelLibrary.localCatalog', {});
+          return sendJson(res, 200, { ok: true, catalog });
+        }
+        if (p === '/api/model-library/local-download' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await callLibRpc('modelLibrary.downloadLocal', body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+        if (p === '/api/model-library/downloads' && method === 'GET') {
+          const downloads = await callLibRpc('modelLibrary.downloads', {});
+          return sendJson(res, 200, { ok: true, downloads });
+        }
+        const localDel = p.match(/^\/api\/model-library\/local-model\/([^/]+)$/);
+        if (localDel && method === 'DELETE') {
+          const out = await callLibRpc('modelLibrary.deleteLocal', { modelId: decodeURIComponent(localDel[1]) });
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+        if (p === '/api/model-library/resolve-patch' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const patch = await callLibRpc('modelLibrary.resolvePatch', body);
+          return sendJson(res, 200, { ok: true, patch });
+        }
+        if (p === '/api/model-library/migrate-from-bot' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await callLibRpc('modelLibrary.migrateFromBot', body);
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+        if (p === '/api/model-library/export' && method === 'GET') {
+          const includeKeys = urlObj.searchParams.get('includeKeys') === '1';
+          const payload = await callLibRpc('modelLibrary.exportSync', { includeKeys });
+          return sendJson(res, 200, { ok: true, payload });
+        }
+        if (p === '/api/model-library/import' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await callLibRpc('modelLibrary.applySync', {
+            payload: body.payload || body,
+            mode: body.mode || 'merge',
+            includeKeys: body.includeKeys !== false
+          });
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+        if (p === '/api/model-library/sync' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const fromPeer = String(body.fromPeerId || 'local');
+          const toPeer = String(body.toPeerId || 'local');
+          if (fromPeer === toPeer) return sendJson(res, 400, { ok: false, error: '来源设备与目标设备不能相同' });
+          const invokeOn = async (pid, rpcMethod, params) => {
+            if (pid === 'local') return await this._dispatchLocalModelLibrary(rpcMethod, params);
+            if (pid === 'local-wsl2' && this.deployManager) {
+              const wslPort = this.deployManager.wslBridge.port;
+              const r = await fetch(`http://127.0.0.1:${wslPort}/api/peers/local/rpc`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ method: rpcMethod, params })
+              });
+              const d = await r.json();
+              if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+              return d.result;
+            }
+            if (!this.controllerPool) throw new Error('P2P controller pool not attached');
+            return await this.controllerPool.callRpc(pid, rpcMethod, params, 20000);
+          };
+          const payload = await invokeOn(fromPeer, 'modelLibrary.exportSync', {
+            channelIds: Array.isArray(body.channelIds) ? body.channelIds : null,
+            includeKeys: body.includeKeys !== false,
+            loopbackReplacementHost: String(body.loopbackReplacementHost || ''),
+            skipLoopback: Boolean(body.skipLoopback)
+          });
+          const applied = await invokeOn(toPeer, 'modelLibrary.applySync', {
+            payload,
+            mode: body.mode === 'replace' ? 'replace' : 'merge',
+            includeKeys: body.includeKeys !== false
+          });
+          return sendJson(res, 200, { ok: true, fromPeer, toPeer, skippedLoopback: payload.skippedLoopback || [], ...applied });
+        }
+      }
+
+      if (p === '/api/bots/all' && method === 'GET') {
+        const hostOs = process.platform === 'win32' ? 'windows' : (process.platform === 'linux' ? 'linux' : process.platform);
+        const peersList = [
+          { peerId: 'local', name: `${os.hostname()}（本机${hostOs === 'windows' ? ' Windows' : ' Linux'}）`, os: hostOs, connected: true, isLocal: true, controlMode: 'local' }
+        ];
+        if (this.deployManager) {
+          const wslPeer = await this.deployManager.getLocalWsl2Peer();
+          if (wslPeer) peersList.push(wslPeer);
+        }
+        if (this.controllerPool) {
+          for (const rp of this.controllerPool.listPeers()) {
+            peersList.push({ ...rp, controlMode: 'remote-p2p', isLocal: false });
+          }
+        }
+        const aggregated = [];
+        await Promise.all(peersList.map(async (peer) => {
+          if (!peer.connected) {
+            const cached = this.peerBotCache.get(peer.peerId);
+            if (cached?.bots?.length) {
+              for (const b of cached.bots) {
+                aggregated.push({ ...b, peerId: peer.peerId, peerName: peer.name, peerOs: peer.os, peerConnected: false, cachedAt: cached.updatedAt });
+              }
+            }
+            return;
+          }
+          try {
+            let snap;
+            if (peer.peerId === 'local') {
+              snap = this.p2pHost ? await this.p2pHost.dispatchLocalRpc('system.snapshot', {}) : { bots: this.supervisor.listBots() };
+            } else if (peer.peerId === 'local-wsl2' && this.deployManager) {
+              const r = await fetch(`http://127.0.0.1:${this.deployManager.wslBridge.port}/api/peers/local/rpc`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'system.snapshot', params: {} })
+              });
+              const d = await r.json();
+              snap = d?.result || {};
+            } else if (this.controllerPool) {
+              snap = await this.controllerPool.callRpc(peer.peerId, 'system.snapshot', {}, 8000);
+            }
+            const botsList = Array.isArray(snap?.bots) && snap.bots.length
+              ? snap.bots
+              : (() => { try { return JSON.parse(snap?.botsJson || '{}')?.bots || []; } catch { return []; } })();
+            this.peerBotCache.set(peer.peerId, { updatedAt: Date.now(), bots: botsList });
+            for (const b of botsList) {
+              aggregated.push({
+                ...b,
+                peerId: peer.peerId,
+                peerName: peer.name,
+                peerOs: peer.os,
+                peerConnected: true,
+                peerControlMode: peer.controlMode,
+                qqPhase: snap?.phase || b?.runtime?.qq?.phase || '',
+                qqOnline: Boolean(snap?.loggedIn || b?.runtime?.qq?.loggedIn),
+                qqUin: snap?.uin || b?.runtime?.qq?.uin || '',
+                keepAliveScore: snap?.keepAliveScore ?? 100
+              });
+            }
+          } catch {
+            const cached = this.peerBotCache.get(peer.peerId);
+            if (cached?.bots?.length) {
+              for (const b of cached.bots) {
+                aggregated.push({ ...b, peerId: peer.peerId, peerName: peer.name, peerOs: peer.os, peerConnected: false, cachedAt: cached.updatedAt });
+              }
+            }
+          }
+        }));
+        return sendJson(res, 200, { ok: true, bots: aggregated, peerCount: peersList.length });
+      }
+
+      if (p === '/api/updates/overview' && method === 'GET') {
+        const items = [];
+        // 1) 本机桌面端自身 + 本机核心（走 D297 desktop 隔离渠道）
+        try {
+          const localUpd = this.updater ? await this.updater.checkUpdates() : { ok: false, error: 'Updater not mounted' };
+          items.push({
+            peerId: 'local',
+            name: `${os.hostname()}（本机）`,
+            os: process.platform === 'win32' ? 'windows' : 'linux',
+            isLocal: true,
+            connected: true,
+            ...localUpd
+          });
+        } catch (err) {
+          items.push({ peerId: 'local', name: `${os.hostname()}（本机）`, os: process.platform === 'win32' ? 'windows' : 'linux', isLocal: true, connected: true, ok: false, error: err?.message || String(err) });
+        }
+        // 2) 全部已连接远端设备（各走自身端隔离索引）
+        const remotes = this.controllerPool ? this.controllerPool.listPeers() : [];
+        await Promise.all(remotes.map(async (rp) => {
+          if (!rp.connected) {
+            items.push({ peerId: rp.peerId, name: rp.name, os: rp.os, isLocal: false, connected: false, ok: false, error: '设备当前离线' });
+            return;
+          }
+          try {
+            const upd = await this.controllerPool.callRpc(rp.peerId, 'version.status', {}, 12000);
+            items.push({ peerId: rp.peerId, name: rp.name, os: rp.os, isLocal: false, connected: true, ...upd });
+          } catch (err) {
+            items.push({ peerId: rp.peerId, name: rp.name, os: rp.os, isLocal: false, connected: true, ok: false, error: err?.message || String(err) });
+          }
+        }));
+        return sendJson(res, 200, { ok: true, checkedAt: Date.now(), items });
+      }
+
+      // 9. 直连代理本机 agent-app 262 条 Headless JSON/SSE API
       if (p.startsWith('/api/console/')) {
         const botId = urlObj.searchParams.get('botId') || undefined;
         const bot = this.supervisor.getBot(botId);
@@ -781,6 +1053,51 @@ export class WhaleLinuxDaemon {
       return sendJson(res, 404, { ok: false, error: `Unknown endpoint: ${method} ${p}` });
     } catch (err) {
       return sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+    }
+  }
+
+  async _dispatchLocalModelLibrary(method, params = {}) {
+    switch (method) {
+      case 'modelLibrary.get':
+        return this.modelLibrary.getLibrary();
+      case 'modelLibrary.preferences':
+        return this.modelLibrary.updatePreferences(params);
+      case 'modelLibrary.upsertChannel':
+        return this.modelLibrary.upsertChannel(params);
+      case 'modelLibrary.deleteChannel':
+        return this.modelLibrary.deleteChannel(params.id || params.channelId);
+      case 'modelLibrary.probeLocal':
+        return await this.modelLibrary.probeLocalServices(params);
+      case 'modelLibrary.fetchModels':
+        return await this.modelLibrary.fetchModels(params);
+      case 'modelLibrary.testModel':
+        return await this.modelLibrary.testModel(params);
+      case 'modelLibrary.localCatalog':
+        return this.modelLibrary.getLocalCatalog();
+      case 'modelLibrary.downloadLocal':
+        return await this.modelLibrary.downloadLocalModel(params);
+      case 'modelLibrary.downloads':
+        return [...this.modelLibrary.downloads.values()];
+      case 'modelLibrary.deleteLocal':
+        return this.modelLibrary.deleteLocalModel(params.modelId || params.id);
+      case 'modelLibrary.resolvePatch':
+        return this.modelLibrary.resolveSelectionPatch(params.slot, params);
+      case 'modelLibrary.migrateFromBot': {
+        const bot = this.supervisor.getBot(params.botId || undefined);
+        if (!bot) throw new Error('Bot not found');
+        const cfgFile = path.join(this.supervisor.botPaths(bot).dataDir, 'config.json');
+        const botCfg = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {};
+        return this.modelLibrary.migrateFromBotConfig(botCfg);
+      }
+      case 'modelLibrary.exportSync':
+        return this.modelLibrary.exportSyncPayload(params);
+      case 'modelLibrary.applySync':
+        return this.modelLibrary.applySyncPayload(params.payload || params, {
+          mode: params.mode || 'merge',
+          includeKeys: params.includeKeys !== false
+        });
+      default:
+        throw new Error(`Unknown modelLibrary method: ${method}`);
     }
   }
 

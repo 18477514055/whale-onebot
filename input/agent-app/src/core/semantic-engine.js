@@ -121,9 +121,17 @@ export function resolveOnlineEmbeddingConfig(dataDir = DATA_DIR) {
   let apiKey = pick('LIVING_MEMORY_EMBEDDING_API_KEY', 'HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY', 'ECNU_API_KEY', 'HINDSIGHT_API_LLM_API_KEY');
   let model = pick('LIVING_MEMORY_EMBEDDING_MODEL', 'HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL', 'ECNU_EMBEDDING_MODEL');
 
+  // 最优先：模型库写入的 cfg.embedding 在线 API 配置
+  const cfgObj = getConfig() || {};
+  if (cfgObj.embedding?.enabled && cfgObj.embedding?.mode !== 'local-onnx' && cfgObj.embedding?.baseUrl && cfgObj.embedding?.model) {
+    baseUrl = baseUrl || String(cfgObj.embedding.baseUrl).trim();
+    apiKey = apiKey || String(cfgObj.embedding.apiKey || '').trim();
+    model = model || String(cfgObj.embedding.model).trim();
+  }
+
   // 回落读取主配置 config.json 中已配好的模型渠道（例如 custom_siliconflow / openai）
   if (!apiKey || !baseUrl) {
-    const cfg = getConfig() || {};
+    const cfg = cfgObj;
     const pid = String(cfg.memory?.embeddingProvider || process.env.QQ_MEMORY_EMBED_PROVIDER || 'custom_siliconflow').trim();
     const p = providerFromConfig(pid) || providerFromConfig('siliconflow');
     if (p) {
@@ -134,7 +142,9 @@ export function resolveOnlineEmbeddingConfig(dataDir = DATA_DIR) {
   }
 
   baseUrl = baseUrl.replace(/\/+$/, '');
-  const enabled = Boolean(baseUrl && model && apiKey);
+  // 本地服务（如 Ollama 127.0.0.1:11434）允许免 API Key
+  const isLocalEndpoint = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(baseUrl);
+  const enabled = Boolean(baseUrl && model && (apiKey || isLocalEndpoint));
   return {
     enabled,
     baseUrl,
@@ -157,6 +167,25 @@ export function resolveOnlineEmbeddingConfig(dataDir = DATA_DIR) {
 
 const MAGIC = Buffer.from('WZVEC001', 'ascii');
 let _offlineCache = { file: '', mtimeMs: 0, dim: 0, vocab: null };
+const _localOnnxEmbedCache = new Map();
+
+/** 尝试通过本地轻量 ONNX 模型计算文本向量（依赖可选 @huggingface/transformers，无则平滑降级）。 */
+async function embedViaLocalOnnx(localPath, texts) {
+  if (!localPath || !fs.existsSync(localPath)) return null;
+  let extractor = _localOnnxEmbedCache.get(localPath);
+  if (!extractor) {
+    const mod = await import('@huggingface/transformers').catch(() => null);
+    if (!mod?.pipeline) return null;
+    extractor = await mod.pipeline('feature-extraction', localPath, { local_files_only: true, quantized: true });
+    _localOnnxEmbedCache.set(localPath, extractor);
+  }
+  const vectors = [];
+  for (const t of texts) {
+    const out = await extractor(t, { pooling: 'mean', normalize: true });
+    vectors.push(Array.from(out?.data || []));
+  }
+  return vectors.length === texts.length && vectors.every((v) => v.length > 0) ? vectors : null;
+}
 
 export function writeOfflineVectorPack(filePath, { dim, entries }) {
   const d = Math.max(8, Math.min(1024, Math.round(Number(dim) || 64)));
@@ -333,6 +362,15 @@ export async function embedTexts(texts, { dataDir = DATA_DIR, timeoutMs = 0, pre
     }
   }
 
+  // 若显式在模型库选择了本机轻量 ONNX 向量模型，优先尝试 ONNX 推理
+  const cfgEmb = (getConfig() || {}).embedding || {};
+  if (cfgEmb.enabled && cfgEmb.mode === 'local-onnx' && cfgEmb.localPath) {
+    try {
+      const vectors = await embedViaLocalOnnx(cfgEmb.localPath, list);
+      if (vectors) return { tier: 'local-onnx', model: cfgEmb.model || 'local-onnx', vectors };
+    } catch { /* 平滑降级到在线 API 或离线词向量包 */ }
+  }
+
   // 第 1 层：在线向量 API
   const online = resolveOnlineEmbeddingConfig(dataDir);
   if (online.enabled) {
@@ -344,7 +382,7 @@ export async function embedTexts(texts, { dataDir = DATA_DIR, timeoutMs = 0, pre
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          authorization: `Bearer ${online.apiKey}`
+          ...(online.apiKey ? { authorization: `Bearer ${online.apiKey}` } : {})
         },
         body: JSON.stringify({ model: online.model, input: list }),
         signal: ctrl.signal

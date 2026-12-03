@@ -903,3 +903,144 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     animation: none !important;
   }
 }
+
+
+/* ----------------- 2026-12-03 单窗口浏览器式多标签页与新布局增强 ----------------- */
+.browser-tabbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding-top: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.browser-tabbar::-webkit-scrollbar {
+  display: none;
+}
+
+.browser-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  min-width: 112px;
+  max-width: 220px;
+  padding: 0 8px 0 12px;
+  border-radius: 10px 10px 0 0;
+  border: var(--strokeWidthThin) solid transparent;
+  border-bottom: none;
+  background: transparent;
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+  font-weight: var(--fontWeightMedium);
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+  transition: background var(--durationFaster) ease, color var(--durationFaster) ease, border-color var(--durationFaster) ease;
+}
+
+.browser-tab:hover {
+  background: var(--colorSubtleBackgroundHover);
+  color: var(--colorNeutralForeground1);
+}
+
+.browser-tab.active {
+  background: var(--shellCanvasBg);
+  color: var(--colorNeutralForeground1);
+  border-color: var(--colorNeutralStroke2);
+  font-weight: var(--fontWeightSemibold);
+  position: relative;
+}
+
+.browser-tab.dragging {
+  opacity: 0.55;
+}
+
+.browser-tab-icon {
+  flex-shrink: 0;
+  font-size: 13px;
+}
+
+.browser-tab-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-tab-close {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--colorNeutralForeground3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.browser-tab-close:hover {
+  background: var(--colorNeutralBackground3Hover);
+  color: var(--statusErrFg);
+}
+
+.browser-tab-add {
+  width: 30px;
+  height: 30px;
+  margin-bottom: 4px;
+  border: var(--strokeWidthThin) solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--colorNeutralForeground2);
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.browser-tab-add:hover {
+  background: var(--colorSubtleBackgroundHover);
+  border-color: var(--colorNeutralStroke2);
+  color: var(--colorBrandForeground1);
+}
+
+.grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--spacingHorizontalM);
+}
+
+@media (max-width: 1120px) {
+  .grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.crumb-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--colorBrandForeground1);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: none;
+}
+.crumb-link:hover {
+  text-decoration: underline;
+}
+
+.rail-gear-btn {
+  border-top: var(--strokeWidthThin) solid var(--colorNeutralStroke2);
+  padding-top: 10px;
+  margin-top: 4px;
+}

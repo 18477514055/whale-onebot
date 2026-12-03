@@ -16,6 +16,7 @@ import { imageType } from '../core/image-type.js';
 import { MAX_REMINDER_TEXT, nextAtFromHHMM, normalizeRepeat, nextOccurrenceAt } from '../core/reminders.js';
 import { synthesizeSpeech, ttsConfigured } from '../llm/tts.js';
 import { generateImage, MAX_PROMPT_CHARS } from '../llm/image-gen.js';
+import { generateVideo, videoGenConfigured, videoGenMaxPerHour, videoGenMaxDurationSec, MAX_VIDEO_PROMPT_CHARS } from '../llm/video-gen.js';
 import { resolveApiKey } from '../llm/llm.js';
 import { safeFetchBinary } from '../llm/safe-fetch.js';
 import { stickerVisionEnabled } from '../llm/vision-scan.js';
@@ -28,9 +29,19 @@ import { preparePrivateTextFile, privateTextFileError } from '../onebot/private-
 // 生图闸门（按张计费，全局；#9 那套双闸在这里只用全局侧 —— 一张图的钱与"哪个群要的"无关，
 // 但额度按会话记账便于排查，且 perChat 不设限）
 const imageQuota = createQuota({ windowMs: 3600_000 });
+const videoQuota = createQuota({ windowMs: 3600_000 });
+
+function parseChatKeyForMedia(chatKey) {
+  const parts = String(chatKey || '').split(':');
+  if (parts.length >= 2 && (parts[0] === 'group' || parts[0] === 'private') && /^\d+$/.test(parts[1])) {
+    return { type: parts[0], id: parts[1] };
+  }
+  return null;
+}
 /** 仅供测试：清空生图闸门的记录（与 audio-transcribe 导出 consumeAsrQuota 同一用意）。 */
 export function resetImageQuotaForTest() {
   imageQuota.reset();
+  videoQuota.reset();
 }
 
 // 平台互动类动作的闸门：贴表情 / 改签名·在线状态 / 改备注都是"账号侧可见"的写入，
@@ -1372,6 +1383,94 @@ export function buildToolDefs() {
               warning: `发送失败：${error?.message ?? error}。不要重复生成；结果不确定时不要自动重发。`
             });
           }
+        } catch (error) {
+          return err(error?.message ?? error);
+        }
+      }
+    },
+    {
+      name: 'generate_video',
+      description: '用文生视频模型创作一条短视频并发送给当前会话（按条计费且有每小时次数与时长上限）。仅在对方明确要生成视频/动画短片且已启用视频生成模型时调用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string', description: '视频画面与镜头运动描述（主体 + 动作 + 场景 + 风格，≤800字）' },
+          durationSec: { type: 'integer', description: '期望视频秒数（通常 5 或 10 秒，受最大时长配置封顶）' },
+          aspectRatio: { type: 'string', description: '画幅比例，如 16:9 / 9:16 / 1:1' },
+          send: { type: 'boolean', description: '传 false 时仅返回生成后的视频链接不直接发送' }
+        },
+        required: ['prompt']
+      },
+      async execute(ctx, args) {
+        try {
+          const cfg = getConfig();
+          if (!videoGenConfigured(cfg)) return err('视频生成未启用或未配置（请在模型库配置视频生成模型并在机器人详情页分配）');
+          const prompt = String(args.prompt ?? '').trim();
+          if (!prompt) return err('prompt 不能为空');
+          if (prompt.length > MAX_VIDEO_PROMPT_CHARS) return err(`视频描述太长（≤${MAX_VIDEO_PROMPT_CHARS} 字）`);
+
+          videoQuota.configure({ globalMax: videoGenMaxPerHour(cfg), perChatMax: Infinity });
+          const reservedAt = Date.now();
+          const gate = videoQuota.tryConsume(ctx.chatKey, reservedAt);
+          if (!gate.ok) {
+            return err('视频生成每小时额度已用完（按条计费硬闸门），稍后再试');
+          }
+
+          const durationSec = Math.min(videoGenMaxDurationSec(cfg), Math.max(2, Number(args.durationSec) || 5));
+          const aspectRatio = String(args.aspectRatio || cfg.videoGen?.defaultAspectRatio || '16:9').trim();
+          let result;
+          try {
+            result = await generateVideo({
+              cfg,
+              apiCfg: cfg.api,
+              apiKey: resolveApiKey(cfg),
+              prompt,
+              durationSec,
+              aspectRatio,
+              signal: ctx.signal
+            });
+          } catch (error) {
+            const maybeBilled = ctx.signal?.aborted === true || /超时|timeout|abort|ECONN|轮询|进度/i.test(String(error?.message ?? error));
+            if (!maybeBilled) videoQuota.refund(ctx.chatKey, reservedAt);
+            throw error;
+          }
+
+          const autoSend = args.send !== false && cfg.videoGen?.autoSend !== false;
+          if (!autoSend) {
+            return ok({ ...result, sent: false, note: '已生成视频（按要求未直接发送）' });
+          }
+
+          // 优先通过 OneBot 发送 video 消息段；平台不支持或超限时优雅降级为直链说明
+          let sent = false;
+          let fallbackReason = '';
+          try {
+            const target = parseChatKeyForMedia(ctx.chatKey);
+            if (target && ctx.onebot?.sendVideo) {
+              await ctx.onebot.sendVideo(target, result.videoUrl);
+              sent = true;
+            } else if (target && typeof ctx.onebot?.callApi === 'function') {
+              const action = target.type === 'group' ? 'send_group_msg' : 'send_private_msg';
+              const idField = target.type === 'group' ? { group_id: Number(target.id) } : { user_id: Number(target.id) };
+              await ctx.onebot.callApi(action, { ...idField, message: [{ type: 'video', data: { file: result.videoUrl } }] });
+              sent = true;
+            } else {
+              fallbackReason = '当前通道不支持直发视频段，已返回视频链接';
+            }
+          } catch (sendErr) {
+            fallbackReason = `视频直发降级（${sendErr?.message || sendErr}），可把链接发给对方`;
+          }
+
+          if (sent) {
+            afterSent(() => {
+              ctx.session.sent.push({ type: 'video', text: `[生成的视频:${sanitizeUserText(prompt.slice(0, 36))}]`, at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
+              ctx.emit('session-update', ctx.session.id);
+            });
+          }
+          return ok({
+            ...result,
+            sent,
+            ...(fallbackReason ? { fallbackNote: fallbackReason } : {})
+          });
         } catch (error) {
           return err(error?.message ?? error);
         }

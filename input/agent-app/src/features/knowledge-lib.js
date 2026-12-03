@@ -45,6 +45,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { primaryLibraryHits } from '../memory/legacy-companion-read.js';
 import { robotDurable, safeDurableFile } from '../memory/robot-durable.js';
 import { expandSemanticTerms, semanticEngineStatus } from '../core/semantic-engine.js';
+import { rerankDocuments } from '../core/reranker.js';
 
 const catalogRevision = Symbol('catalogRevision');
 function managedCorpus(store, source) {
@@ -1378,8 +1379,21 @@ async function searchIndex(db,dataDir,q,allLibs,want,vec,limit) {
   }
   for (const m of merged) if (balanced.length < max && !balanced.includes(m)) balanced.push(m);
 
+  // 可选：启用统一重排模型（在线 Rerank API 或本地 ONNX 重排）对召回候选精排，失败零阻塞回落
+  let finalRanked = balanced.slice(0, max);
+  let rerankEngine = 'passthrough';
+  if (finalRanked.length > 1) {
+    try {
+      const rr = await rerankDocuments(query, finalRanked, { getText: (m) => m.text, topN: max });
+      if (rr?.items?.length) {
+        finalRanked = rr.items;
+        rerankEngine = rr.engine || 'passthrough';
+      }
+    } catch { /* 永不阻塞检索 */ }
+  }
+
   // 归一化顶条置信度（0..1），支撑 Self-RAG 低置信度 HyDE 复查与诚实拒答
-  const top = balanced[0] || null;
+  const top = finalRanked[0] || null;
   let topConfidence = 0;
   if (top) {
     const vecConf = Math.min(1, (Number(top.rawVec) || 0) / 14);
@@ -1388,16 +1402,17 @@ async function searchIndex(db,dataDir,q,allLibs,want,vec,limit) {
   }
 
   return {
-    results: balanced.slice(0, max).map((m) => ({
+    results: finalRanked.slice(0, max).map((m) => ({
       chunkId: String(m.id || ''),
       lib: m.lib, libName: allLibs[m.lib]?.name || m.lib,
       source: m.source, text: String(m.text).replace(/\s+/g, ' ').trim(),
-      score: Math.round(m.score * 10) / 10, how: m.how
+      score: Math.round(m.score * 10) / 10, how: m.how,
+      ...(typeof m.rerankScore === 'number' ? { rerankScore: Math.round(m.rerankScore * 1000) / 1000 } : {})
     })),
     stats: {
-      libs: want, queryIntent: intent.kind, fts: ftsUsed, vector: hasVec,
-      vecHits: vecCount, keywordHits: rows.length, returned: balanced.length,
-      topConfidence, lowConfidence: !balanced.length || topConfidence < 0.25
+      libs: want, queryIntent: intent.kind, fts: ftsUsed, vector: hasVec, rerank: rerankEngine,
+      vecHits: vecCount, keywordHits: rows.length, returned: finalRanked.length,
+      topConfidence, lowConfidence: !finalRanked.length || topConfidence < 0.25
     }
   };
 }

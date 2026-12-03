@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { apiJson, callPeerRpc, osBadge } from '../api.js';
 
-export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onOpenPairModal, onClose }) {
+export default function DeployCenter({ peers = [], focusPeerId = '', onDeployed, onOpenNewBot, onOpenPairModal, onClose }) {
   const [catalog, setCatalog] = useState(null);
   const [selectedDistro, setSelectedDistro] = useState('');
   const [busy, setBusy] = useState(false);
@@ -41,6 +41,21 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
     } catch {}
   };
 
+  const handleInstallLocalQq = async () => {
+    setBusy(true);
+    setStatusMsg('正在为本机拉取并免安装解包官方 QQ 运行时…');
+    try {
+      await apiJson('/api/host/qq-client/install', { method: 'POST', body: '{}' });
+      setStatusMsg('本机官方 QQ 运行时已准备就绪！现在可直接点击「一键部署机器人」。');
+      await loadCatalog();
+      if (onDeployed) await onDeployed('local');
+    } catch (err) {
+      setStatusMsg(`本机 QQ 环境部署失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDeployWsl2 = async () => {
     setBusy(true);
     setStatusMsg('正在免配对部署并启动本机 WSL 2 宿主管家（ext4 ~/.local/share/whale-onebot）…');
@@ -49,7 +64,7 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
         method: 'POST',
         body: JSON.stringify({ distro: selectedDistro || undefined })
       });
-      setStatusMsg(`本机 WSL 2 (${res.peer?.distro}) 已就绪，免配对直连成功！现在可点击「一键新建机器人」。`);
+      setStatusMsg(`本机 WSL 2 (${res.peer?.distro}) 已就绪，免配对直连成功！`);
       await loadCatalog();
       if (onDeployed) await onDeployed('local-wsl2');
     } catch (err) {
@@ -95,7 +110,6 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
   const wslTarget = targets.find((t) => t.id === 'local-wsl2');
   const winTarget = targets.find((t) => t.id === 'local-windows');
   const linuxTarget = targets.find((t) => t.id === 'local-linux');
-
   const remotePeers = (peers || []).filter((p) => !p.isLocal && p.peerId !== 'local-wsl2');
 
   const handleRemoteDeployAction = async (peer, method, params, label) => {
@@ -116,20 +130,20 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
     <div className="col" style={{ gap: 'var(--spacingVerticalL)' }}>
       <header className="command-bar">
         <div>
-          <div className="command-breadcrumb">系统部署中心 · 基础设施层</div>
-          <h1 className="command-title">一键部署机器 / 运行节点</h1>
+          <div className="command-breadcrumb">首页 · 设备管理 / 一键部署设备</div>
+          <h1 className="command-title">🚀 一键部署设备 / 运行节点</h1>
         </div>
         <div className="row">
           {onOpenNewBot && (
-            <button className="f-btn primary" onClick={onOpenNewBot}>✨ 并列入口：一键新建机器人</button>
+            <button className="f-btn primary" onClick={() => onOpenNewBot(focusPeerId || 'local')}>✨ 去一键部署机器人</button>
           )}
-          {onClose && <button className="f-btn" onClick={onClose}>返回控制台</button>}
+          {onClose && <button className="f-btn" onClick={onClose}>← 返回设备首页</button>}
         </div>
       </header>
 
       <section className="f-card">
         <div className="muted">
-          <strong>部署通道原则</strong>：本机 Windows/Linux 与本机 WSL 2 <strong>免配对直接记录为本机操控</strong>，走本机流程；云服务器、本地服务器、其他电脑与手机统一走 M2 加密远程 P2P 流程。
+          <strong>部署通道原则</strong>：本机 Windows（M2 原生运行时已落地）、本机 Linux 与本机 WSL 2 <strong>免配对直控</strong>；云服务器、局域网电脑、NAS 与 Android 手机统一走 <strong>端到端加密 P2P 远程协议</strong>。
         </div>
         {statusMsg && (
           <div style={{ marginTop: 10 }} className="f-pill ok" role="status" aria-live="polite">{statusMsg}</div>
@@ -137,12 +151,34 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
       </section>
 
       <div className="grid-2">
-        {wslTarget && (
+        {winTarget && (
           <section className="f-card accent-border">
             <div className="f-card-header">
-              <h2 className="f-card-title">🐧 本机 WSL 2</h2>
+              <h2 className="f-card-title">🪟 本机 Windows（默认推荐 · 原生直跑）</h2>
+              <span className={`f-pill ${winTarget.available ? 'ok' : 'warn'}`}>
+                {winTarget.available
+                  ? (winTarget.meta?.qqReady ? `QQ ${winTarget.meta.qqVersion || 'NT'} 就绪` : '原生扩展就绪')
+                  : '原生扩展待构建'}
+              </span>
+            </div>
+            <div className="muted" style={{ marginBottom: 12 }}>{winTarget.subtitle}</div>
+            <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <button className="f-btn primary" disabled={busy} onClick={handleInstallLocalQq}>
+                {winTarget.meta?.qqReady ? '重新检测 / 更新本机官方 QQ' : '一键免安装解包本机官方 QQ'}
+              </button>
+              <button className="f-btn" onClick={() => onOpenNewBot && onOpenNewBot('local')}>
+                ✨ 在本机 Windows 建机器人
+              </button>
+            </div>
+          </section>
+        )}
+
+        {wslTarget && (
+          <section className="f-card">
+            <div className="f-card-header">
+              <h2 className="f-card-title">🐧 本机 WSL 2（可选 Linux 容器 · 免配对）</h2>
               <span className={`f-pill ${wslTarget.online ? 'ok' : 'warn'}`}>
-                {wslTarget.online ? '免配对已在线' : '推荐 · 免配对本机直控'}
+                {wslTarget.online ? '免配对已在线' : '可选 Linux 节点'}
               </span>
             </div>
             <div className="muted" style={{ marginBottom: 12 }}>{wslTarget.subtitle}</div>
@@ -156,13 +192,13 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
                 </select>
                 <div className="row" style={{ marginTop: 4 }}>
                   <button className="f-btn primary" disabled={busy} onClick={handleDeployWsl2}>
-                    {wslTarget.online ? '重新校验并切入本机 WSL 2' : '一键部署并启动本机 WSL 2'}
+                    {wslTarget.online ? '重新校验并启用 WSL 2' : '一键部署并启动本机 WSL 2'}
                   </button>
                 </div>
               </div>
             ) : (
               <div className="col">
-                <div className="caption">未检测到已安装的 WSL 2 发行版，请以管理员身份执行：</div>
+                <div className="caption">未检测到已安装的 WSL 2 发行版，需要 Linux 容器时可运行：</div>
                 <div className="f-log-box" style={{ maxHeight: 60 }}>wsl --install -d Debian</div>
                 <div><button className="f-btn sm" onClick={() => copyText('wsl --install -d Debian')}>复制安装命令</button></div>
               </div>
@@ -170,34 +206,24 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
           </section>
         )}
 
-        {winTarget && (
-          <section className="f-card">
-            <div className="f-card-header">
-              <h2 className="f-card-title">🪟 本机 Windows</h2>
-              <span className="f-pill">接口已预留 · 后续开放</span>
-            </div>
-            <div className="muted" style={{ marginBottom: 10 }}>{winTarget.subtitle}</div>
-            <div className="caption">
-              Windows 原生 QQ 协议适配器接口（<span className="mono">WindowsRuntimeAdapter</span>）已预留，当前可作为多端主控中心或一键托管至本机 WSL 2。
-            </div>
-          </section>
-        )}
-
         {linuxTarget && (
           <section className="f-card accent-border">
             <div className="f-card-header">
-              <h2 className="f-card-title">🐧 本机 Linux</h2>
+              <h2 className="f-card-title">🐧 本机 Linux（默认推荐 · 免配对直控）</h2>
               <span className="f-pill ok">免配对已就绪</span>
             </div>
             <div className="muted" style={{ marginBottom: 12 }}>{linuxTarget.subtitle}</div>
-            <button className="f-btn primary" onClick={() => onDeployed && onDeployed('local')}>直接进入本机 Linux 控制台</button>
+            <div className="row" style={{ gap: 8 }}>
+              <button className="f-btn primary" disabled={busy} onClick={handleInstallLocalQq}>一键安装 / 校验官方 QQ</button>
+              <button className="f-btn" onClick={() => onDeployed && onDeployed('local')}>进入本机详情</button>
+            </div>
           </section>
         )}
       </div>
 
       <section className="f-card">
         <div className="f-card-header">
-          <h2 className="f-card-title">☁️ 云服务器 / 本地服务器 / 其他电脑与手机（远程 P2P）</h2>
+          <h2 className="f-card-title">☁️ 云服务器 / 本地服务器 / 局域网电脑与手机（远程 P2P）</h2>
           <div className="row">
             <div className="segmented" role="tablist">
               <button role="tab" aria-selected={remoteMode === 'script'} className={`segmented-btn ${remoteMode === 'script' ? 'active' : ''}`} onClick={() => setRemoteMode('script')}>
@@ -207,7 +233,7 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
                 SSH 一键推送部署
               </button>
             </div>
-            <button className="f-btn" onClick={onOpenPairModal}>粘贴配对码 / 扫码</button>
+            <button className="f-btn" onClick={onOpenPairModal}>🔗 粘贴配对码 / 扫码</button>
           </div>
         </div>
 
@@ -245,12 +271,12 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
 
       <section className="f-card">
         <div className="f-card-header">
-          <h2 className="f-card-title">📱 台账已配对设备（手机 App / 远端节点）组件部署与建机</h2>
-          <button className="f-btn sm primary" onClick={onOpenPairModal}>+ 扫码 / 贴口令配对新手机</button>
+          <h2 className="f-card-title">📱 已配对远端设备（手机 App / 远端主机）环境补齐</h2>
+          <button className="f-btn sm primary" onClick={onOpenPairModal}>+ 扫码 / 贴口令配对新设备</button>
         </div>
         {!remotePeers.length ? (
           <div className="muted">
-            尚未配对远端手机或节点。点击右上角「+ 扫码 / 贴口令配对新手机」，接入后可在此直接为已装 App 的手机部署环境、QQ、核心并一键建机。
+            尚未配对远端设备。点击右上角配对后，可在此一键为远端手机铺开内置环境、下载核心与安装 QQ。
           </div>
         ) : (
           <div>
@@ -262,7 +288,7 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
                   <div>
                     <div style={{ fontWeight: 600 }}>{b.icon} {rp.name}</div>
                     <div className="caption">
-                      {rp.connected ? `已加密直连 · ${rp.rttMs ?? 0}ms` : '当前离线 · 请确保手机端常驻服务已打开'}
+                      {rp.connected ? `已加密直连 · ${rp.rttMs ?? 0}ms` : '当前离线 · 请确保目标端常驻服务已打开'}
                     </div>
                   </div>
                   <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
@@ -280,7 +306,7 @@ export default function DeployCenter({ peers = [], onDeployed, onOpenNewBot, onO
                       安装 QQ
                     </button>
                     <button className="f-btn sm primary" disabled={busy || !rp.connected} onClick={() => onOpenNewBot && onOpenNewBot(rp.peerId)}>
-                      ✨ 在此新建机器人
+                      ✨ 在此建机器人
                     </button>
                   </div>
                 </div>

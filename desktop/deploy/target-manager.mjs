@@ -14,20 +14,52 @@ import os from 'node:os';
 import path from 'node:path';
 import { Wsl2Bridge, detectWslEnvironment, DEFAULT_WSL_DAEMON_PORT } from './wsl2-bridge.mjs';
 import { buildOneLineInstallCommand, deployOverSsh } from './ssh-deployer.mjs';
-import { findInstalledQqAppDir } from '../../linux/daemon/qq-client.mjs';
+
+/**
+ * 打包态安全的本地 QQNT 探测回退（避免 app.asar 内静态 ../../linux/... 导入在打包后抛 ERR_MODULE_NOT_FOUND）。
+ * 主进程启动时会通过 codeRoot 动态导入 linux/daemon/qq-client.mjs 并注入 findInstalledQqAppDir。
+ */
+function fallbackFindInstalledQqAppDir(whaleHome = '') {
+  if (process.platform !== 'win32') return { installed: false, ready: false, version: '' };
+  const candidates = [];
+  if (whaleHome) {
+    candidates.push(path.join(whaleHome, 'qq-client', 'app'));
+    candidates.push(path.join(whaleHome, 'qq-client'));
+  }
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  candidates.push(path.join(pf, 'Tencent', 'QQNT'), path.join(pf86, 'Tencent', 'QQNT'));
+  for (const dir of candidates) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      const directWrapper = path.join(dir, 'resources', 'app', 'wrapper.node');
+      if (fs.existsSync(directWrapper)) return { installed: true, ready: true, version: 'NT', appDir: dir };
+      const versionsDir = path.join(dir, 'versions');
+      if (fs.existsSync(versionsDir)) {
+        const vers = fs.readdirSync(versionsDir).filter((v) => fs.existsSync(path.join(versionsDir, v, 'resources', 'app', 'wrapper.node'))).sort().reverse();
+        if (vers.length) return { installed: true, ready: true, version: vers[0], appDir: path.join(versionsDir, vers[0]) };
+      }
+    } catch {}
+  }
+  return { installed: false, ready: false, version: '' };
+}
 
 /**
  * 本机 Windows 原生运行端适配器（M2 已落地：自研 onebot-node-host.dll + Win32 loader.node + 免安装官方 exe 解包 / 复用本机 QQNT）。
  * 支持 M4 桌面双角色：本机直跑 QQ/B站/抖音机器人 + 兼任多端 P2P 主控与被控。
  */
 export class WindowsRuntimeAdapter {
-  static capability({ repoRoot = '', whaleHome = '' } = {}) {
+  static capability({ repoRoot = '', whaleHome = '', findInstalledQqAppDir = null } = {}) {
     const baseRoot = repoRoot ? path.resolve(repoRoot) : path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', '..');
     const winNativeDir = path.join(baseRoot, 'windows', 'native', 'x64');
     const hasLoader = fs.existsSync(path.join(winNativeDir, 'loader.node'));
     const hasHostDll = fs.existsSync(path.join(winNativeDir, 'onebot-node-host.dll'));
     const nativeReady = hasLoader && hasHostDll;
-    const qqInfo = process.platform === 'win32' ? findInstalledQqAppDir(whaleHome) : { installed: false, ready: false, version: '' };
+    const probeQq = typeof findInstalledQqAppDir === 'function' ? findInstalledQqAppDir : fallbackFindInstalledQqAppDir;
+    let qqInfo = { installed: false, ready: false, version: '' };
+    try {
+      if (process.platform === 'win32') qqInfo = probeQq(whaleHome) || qqInfo;
+    } catch {}
     return {
       supported: nativeReady,
       qqProtocolReady: nativeReady,
@@ -47,9 +79,10 @@ export class WindowsRuntimeAdapter {
 }
 
 export class DeployTargetManager {
-  constructor({ stateDir, repoRoot, wslPort = DEFAULT_WSL_DAEMON_PORT }) {
+  constructor({ stateDir, repoRoot, wslPort = DEFAULT_WSL_DAEMON_PORT, findInstalledQqAppDir = null }) {
     this.stateDir = path.resolve(stateDir);
     this.repoRoot = path.resolve(repoRoot);
+    this.findInstalledQqAppDir = typeof findInstalledQqAppDir === 'function' ? findInstalledQqAppDir : null;
     this.storePath = path.join(this.stateDir, 'deployed-targets.json');
     this.wslBridge = new Wsl2Bridge({ repoRoot: this.repoRoot, port: wslPort });
     this._state = this._load();
@@ -79,7 +112,8 @@ export class DeployTargetManager {
     const wslHealth = isWin ? await this.wslBridge.probeHealth() : { online: false, info: null };
     const winCap = WindowsRuntimeAdapter.capability({
       repoRoot: this.repoRoot,
-      whaleHome: path.dirname(this.stateDir)
+      whaleHome: path.dirname(this.stateDir),
+      findInstalledQqAppDir: this.findInstalledQqAppDir
     });
 
     const targets = [];

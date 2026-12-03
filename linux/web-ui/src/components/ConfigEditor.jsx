@@ -22,11 +22,24 @@ function setByPath(obj, dotted, value) {
   return clone;
 }
 
-export default function ConfigEditor({ schema, config, onChange, onSave, saving }) {
-  const groups = schema?.groups || [];
+export default function ConfigEditor({ schema, config, onChange, onSave, saving, groupFilter = null, title = '', subtitle = '' }) {
+  const groups = useMemo(() => {
+    const raw = schema?.groups || [];
+    const nonEmpty = raw.filter((g) => (g.sections || []).some((s) => (s.fields || []).length > 0));
+    if (Array.isArray(groupFilter) && groupFilter.length > 0) {
+      return nonEmpty.filter((g) => groupFilter.includes(g.id));
+    }
+    return nonEmpty;
+  }, [schema, groupFilter]);
   const [activeGroupId, setActiveGroupId] = useState(groups[0]?.id || 'group-0');
   const [query, setQuery] = useState('');
   const searchRef = useRef(null);
+
+  useEffect(() => {
+    if (groups.length && !groups.some((g) => g.id === activeGroupId)) {
+      setActiveGroupId(groups[0].id);
+    }
+  }, [groups, activeGroupId]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -161,9 +174,9 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving 
         <div className="row-between">
           <div>
             <div style={{ fontWeight: 600, fontSize: 15 }}>
-              运行端共享配置面板（{schema?.groupCount || 0} 组 · {schema?.totalItems || 0} 项）
+              {title || `运行端共享配置面板（${groups.length} 组）`}
             </div>
-            <div className="caption">与 Android 端 BotConfigSchema 100% 同源，按 Ctrl+F 快速搜索 · Ctrl+S 保存热重载</div>
+            <div className="caption">{subtitle || '与 Android 端 BotConfigSchema 100% 同源，按 Ctrl+F 快速搜索 · Ctrl+S 保存热重载'}</div>
           </div>
           <div className="row">
             <input

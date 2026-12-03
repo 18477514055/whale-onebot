@@ -1,14 +1,16 @@
 {
   "name": "whale-onebot-desktop",
   "version": "1.3.0",
-  "description": "Whale OneBot 跨端桌面控制台（支持 Windows / Linux / WSL2 免配对本机直控与多端 P2P 并控）",
+  "description": "Whale OneBot 跨端桌面控制台（支持 Windows / Linux / WSL2 免配对本机直控、单窗口多标签页、多设备模型库与全端 P2P 操控）",
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
   "main": "main.mjs",
   "scripts": {
     "start": "electron .",
-    "pack:win": "electron-builder --win portable --x64",
+    "pack:win": "electron-builder --win nsis zip --x64",
+    "pack:win-nsis": "electron-builder --win nsis --x64",
+    "pack:win-zip": "electron-builder --win zip --x64",
     "pack:win-dir": "electron-builder --win dir --x64",
     "pack:linux": "electron-builder --linux AppImage --x64"
   },
@@ -29,6 +31,7 @@
       "icons/**/*"
     ],
     "extraResources": [
+      { "from": "release-pin.json", "to": "app-runtime/desktop/release-pin.json" },
       { "from": "../linux/daemon", "to": "app-runtime/linux/daemon" },
       { "from": "../linux/p2p", "to": "app-runtime/linux/p2p" },
       { "from": "../linux/cli", "to": "app-runtime/linux/cli" },
@@ -50,12 +53,20 @@
     ],
     "win": {
       "icon": "icons/whale-onebot-app.ico",
+      "artifactName": "Whale-OneBot-${version}-win-x64-green.${ext}",
       "target": [
-        { "target": "portable", "arch": ["x64"] }
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "zip", "arch": ["x64"] }
       ]
     },
-    "portable": {
-      "artifactName": "Whale-OneBot-${version}-win-x64-portable.exe"
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Whale OneBot",
+      "artifactName": "Whale-OneBot-${version}-win-x64-setup.${ext}"
     },
     "linux": {
       "icon": "icons/app-icon.png",
