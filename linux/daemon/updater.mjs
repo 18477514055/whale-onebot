@@ -136,14 +136,31 @@ export function channelUrlOf(pin) {
   return 'https://github.com/18477514055/whale-onebot/releases/download/core-channel-v1/channel.json';
 }
 
-/** 抓取渠道指针的原始字节（失败即抛，不做静默降级）。 */
+/**
+ * 抓取渠道指针的原始字节（失败即抛，不做静默降级）。
+ *
+ * ★ 2026-12-04 修：必须显式 `cache: 'no-store'` + 一个 cache-buster 查询参数。
+ *   GitHub Releases 的下载地址走 CDN，渠道文件是**可变元数据**（P14 §三.6 允许滚动前进），
+ *   但 CDN 不会因为 asset 被 --clobber 覆盖就立刻刷新 —— 实测：滚到 sequence=2 之后，
+ *   不带参数仍然拿到 sequence=1 的旧 payload，导致验签读到旧的 ISO 字符串 expires 而报
+ *   「Signed release pointer expired」，看起来像签名坏了，其实是拿了个旧文件。
+ *   客户端如果长期读旧指针，就等于渠道永远滚不动。
+ */
 export async function fetchChannelPointer(channelUrl, { fetchImpl = globalThis.fetch, timeoutMs = 15000 } = {}) {
   if (typeof fetchImpl !== 'function') throw new Error('No fetch implementation available');
   if (!isTrustedReleaseUrl(channelUrl)) throw new Error(`Untrusted channel URL: ${channelUrl}`);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(channelUrl, { signal: ctl.signal, redirect: 'follow' });
+    // cache-buster 用 URL 对象追加，避免破坏 isTrustedReleaseUrl 的前缀校验语义
+    const bust = new URL(channelUrl);
+    bust.searchParams.set('_ts', String(Date.now()));
+    const res = await fetchImpl(bust.toString(), {
+      signal: ctl.signal,
+      redirect: 'follow',
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
+    });
     if (!res.ok) throw new Error(`Channel unavailable: HTTP ${res.status}`);
     const text = await res.text();
     if (!text || text.length > 64 * 1024) throw new Error('Channel payload size out of bounds');
@@ -153,13 +170,22 @@ export async function fetchChannelPointer(channelUrl, { fetchImpl = globalThis.f
   }
 }
 
-/** 抓索引原始字节并核 SHA-256。 */
+/** 抓索引原始字节并核 SHA-256。
+ *  ★ 同样要绕 CDN 缓存：索引随每次发版重新上传，不带 cache-buster 会拿到旧字节，
+ *    然后报 "Index SHA-256 mismatch" —— 看着像被篡改，其实只是读了个旧文件。 */
 export async function fetchIndexVerified(indexUrl, expectedSha256, { fetchImpl = globalThis.fetch, timeoutMs = 20000 } = {}) {
   if (!isTrustedReleaseUrl(indexUrl)) throw new Error(`Untrusted release URL: ${indexUrl}`);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(indexUrl, { signal: ctl.signal, redirect: 'follow' });
+    const bust = new URL(indexUrl);
+    bust.searchParams.set('_ts', String(Date.now()));
+    const res = await fetchImpl(bust.toString(), {
+      signal: ctl.signal,
+      redirect: 'follow',
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
+    });
     if (!res.ok) throw new Error(`Index unavailable: HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length > 8 * 1024 * 1024) throw new Error('Index payload too large');

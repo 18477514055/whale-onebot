@@ -232,9 +232,14 @@ test('LinuxCoreUpdater.checkUpdates：端到端走通（自签渠道 + mock fetc
     }),
   );
 
-  const fetchImpl = async (u) => {
+  // ★ 2026-12-04：updater 现在会给渠道/索引 URL 追加 cache-buster（`?_ts=...`）并带
+  //   `cache: 'no-store'`，否则 GitHub CDN 会一直返回旧文件（滚渠道等于滚不动）。
+  //   所以 mock 不能用 endsWith 精确匹配，必须用 includes。
+  const seen = [];
+  const fetchImpl = async (u, opts) => {
+    seen.push({ url: u, cache: opts && opts.cache });
     if (u.includes('channel.json')) return new Response(JSON.stringify(envelope), { status: 200 });
-    if (u.endsWith('release-index.json')) return new Response(indexBody, { status: 200 });
+    if (u.includes('release-index.json')) return new Response(indexBody, { status: 200 });
     return new Response('not found', { status: 404 });
   };
 
@@ -247,6 +252,13 @@ test('LinuxCoreUpdater.checkUpdates：端到端走通（自签渠道 + mock fetc
   assert.equal(r.coreUpdateAvailable, true);
   assert.equal(r.desktopProtocol.version, '1.3.0');
   assert.equal(r.sequence, 1);
+
+  // 锁住反缓存行为：两次抓取都必须带 cache-buster 且显式 no-store
+  assert.ok(seen.length >= 2, '应至少抓渠道与索引各一次');
+  for (const s of seen) {
+    assert.ok(s.cache === 'no-store', `抓 ${s.url} 时缺 cache: no-store`);
+    assert.ok(/[?&]_ts=\d+/.test(s.url), `抓 ${s.url} 时缺 _ts cache-buster`);
+  }
 });
 
 test('LinuxCoreUpdater.checkUpdates：没有 desktop pin 时返回结构化错误而不抛', async () => {
