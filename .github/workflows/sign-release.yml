@@ -40,7 +40,7 @@ jobs:
           set -euo pipefail
           TAG="${EVENT_TAG:-${INPUT_TAG:-}}"
           if [ -z "$TAG" ]; then
-            TAG="$(gh release list --limit 1 --json tagName --jq '.[0].tagName')"
+            TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName')"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "目标 Release：$TAG"
@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p assets
-          gh release download "$TAG" -D assets --clobber
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D assets --clobber
           # 不回捞上一次生成的签名与回执（否则会自己签自己、无限增长）
           find assets -name '*.cosign.bundle' -delete
           rm -f assets/receipt.md
@@ -104,7 +104,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           bundles=(assets/*.cosign.bundle)
-          gh release upload "$TAG" "${bundles[@]}" --clobber
+          gh release upload "$TAG" "${bundles[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           echo "已上传 ${#bundles[@]} 个 .cosign.bundle 到 $TAG"
 
       - name: Write a human-readable receipt
@@ -137,4 +137,4 @@ jobs:
             echo "  <asset>"
             echo "\`\`\`"
           } > /tmp/receipt.md
-          gh release upload "$TAG" /tmp/receipt.md --clobber
+          gh release upload "$TAG" /tmp/receipt.md --repo "$GITHUB_REPOSITORY" --clobber
