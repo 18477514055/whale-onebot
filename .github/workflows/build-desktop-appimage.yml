@@ -1,0 +1,85 @@
+name: Build Desktop AppImage (Linux)
+
+# [layer: tooling][layer: shell-desktop] P14 R1「双架构强制」的落地手段。
+# 桌面控制台是电脑端唯一入口（D296），但本机是 Windows，打不出 AppImage
+# ⇒ 改由 ubuntu runner 产出，与 Windows 包一起进同一个 Release。
+#
+# 用法：
+#   gh workflow run build-desktop-appimage.yml -f version=1.3.1
+# 产出：一个名为 desktop-linux-appimage 的 artifact，内含
+#   Whale-OneBot-<ver>-linux-x64.AppImage + .sha256
+# 之后由发版流程下载并上传到 shell-desktop-v<ver> Release。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "桌面控制台版本号（必须与 desktop/package.json 一致）"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # 校验：传进来的版本号必须与 package.json 一致，否则打出来的包名会撒谎（P14 §三.2）
+      - name: Verify version matches desktop/package.json
+        run: |
+          PKG_VER="$(node -p "require('./desktop/package.json').version")"
+          if [ "$PKG_VER" != "${{ inputs.version }}" ]; then
+            echo "::error::inputs.version=${{ inputs.version }} but desktop/package.json=$PKG_VER"
+            exit 1
+          fi
+          echo "version ok: $PKG_VER"
+
+      # extraResources 依赖这些目录存在（Windows 上由本机构建脚本准备）
+      - name: Assert extraResources inputs exist
+        run: |
+          set -e
+          for p in linux/daemon linux/p2p linux/cli linux/web-ui/dist runtime-core src \
+                   android windows/native/x64 input/agent-app node_modules/ws; do
+            if [ ! -e "$p" ]; then echo "::error::missing extraResource input: $p"; exit 1; fi
+          done
+          echo "all extraResource inputs present"
+
+      - name: Install desktop deps
+        working-directory: desktop
+        run: npm install --no-audit --no-fund
+
+      # AppImage 打包需要 libfuse2（electron-builder 会调 appimagetool）
+      - name: Install AppImage toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfuse2 file
+
+      - name: Build AppImage
+        working-directory: desktop
+        run: npx electron-builder --linux AppImage --x64
+
+      - name: Checksum
+        working-directory: desktop/dist-electron
+        run: |
+          set -e
+          ls -la
+          for f in *.AppImage; do
+            sha256sum "$f" > "$f.sha256"
+            echo "--- $f"; cat "$f.sha256"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux-appimage
+          path: |
+            desktop/dist-electron/*.AppImage
+            desktop/dist-electron/*.AppImage.sha256
+          if-no-files-found: error
+          retention-days: 30

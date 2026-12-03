@@ -25,7 +25,10 @@ const args = process.argv.slice(2);
 const argVal = (k, d) => { const i = args.indexOf('--' + k); return i >= 0 && args[i + 1] ? args[i + 1] : d; };
 
 const arch = argVal('arch', 'x64');
-const version = argVal('version', '1.3.0');
+// ★ 版本号必须从真源读，不许写死（P14 §三.2：版本号归属该单元，跟着源码走）。
+//   历史事故：这里曾硬编码 '1.3.0'，根 package.json 升到 1.3.1 后产物名仍是 1.3.0。
+const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+const version = argVal('version', rootPkg.version);
 if (!['x64', 'arm64'].includes(arch)) throw new Error(`Unsupported --arch=${arch}`);
 
 const distDir = path.join(ROOT, 'dist');
@@ -246,13 +249,29 @@ try {
   ].join('\n');
   fs.writeFileSync(path.join(pkgDir, 'install.sh'), installSh, { encoding: 'utf8', mode: 0o755 });
 
+  // ★ 各部件版本一律从真源读（P14 §三.2），不写死 —— 否则清单里的版本会和产物对不上。
+  const protocolVer = (() => {
+    try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'protocol', 'package.json'), 'utf8')).version; }
+    catch { return 'unknown'; }
+  })();
+  const builtinCoreVer = (() => {
+    // 内置核心版本以最新已打的核心 zip 名为准（核心有自己的版本线，见 P14 R3）
+    try {
+      const zips = fs.readdirSync(path.join(ROOT, 'dist'))
+        .filter((n) => /^bot-core-[\d.]+\.zip$/.test(n))
+        .map((n) => n.replace(/^bot-core-|\.zip$/g, ''))
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      return zips[zips.length - 1] || 'unknown';
+    } catch { return 'unknown'; }
+  })();
+
   fs.writeFileSync(path.join(pkgDir, 'BUNDLE_MANIFEST.json'), JSON.stringify({
     name: 'whale-onebot-linux',
     version,
     arch,
     nodeVersion: 'v24.20.0',
-    protocolVersion: '1.0.0',
-    builtinCoreVersion: '1.2.31',
+    protocolVersion: protocolVer,
+    builtinCoreVersion: builtinCoreVer,
     includesTencentBinaries: false,
     builtAt: new Date().toISOString()
   }, null, 2) + '\n', 'utf8');

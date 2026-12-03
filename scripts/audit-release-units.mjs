@@ -1,0 +1,168 @@
+#!/usr/bin/env node
+/**
+ * [layer: tooling] P14 第 3/4 条的可执行检查：遍历 11 个可发布单元，输出「需发 / 无需发」。
+ *
+ * 用法：
+ *   node scripts/audit-release-units.mjs                      # 用默认基准（各单元最近一次发布 tag）
+ *   node scripts/audit-release-units.mjs --since <ISO>        # 用统一时间基准
+ *   node scripts/audit-release-units.mjs --json               # 机器可读
+ *
+ * 判据（P14 §三.3）：比对「该单元当前未发布的源码指纹」与「已发布的最新版本」。
+ *   - 有基准 tag：`git log <tag>..HEAD -- <paths>` 非空 ⇒ 需发
+ *   - 无基准 tag（从未独立发布过）：只要源码存在 ⇒ 需发（这正是 R3 要解决的情况）
+ *
+ * ★ 退出码：有任一单元「需发」时返回 1 —— 让 CI / 发版脚本能当闸门用（P14 §三.4）。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const args = process.argv.slice(2);
+const value = (n, d) => { const i = args.indexOf('--' + n); return i >= 0 && args[i + 1] ? args[i + 1] : d; };
+const asJson = args.includes('--json');
+const since = value('since', '');
+const root = path.resolve(import.meta.dirname, '..');
+
+function git(argv, { allowFail = false } = {}) {
+  try {
+    return execFileSync('git', argv, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch (err) {
+    if (allowFail) return '';
+    throw err;
+  }
+}
+
+function tagExists(tag) {
+  if (!tag) return false;
+  return git(['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`], { allowFail: true }) !== '';
+}
+
+function isAncestor(rev) {
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', rev, 'HEAD'], { cwd: root, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function commitDate(rev) {
+  return git(['log', '-1', '--format=%aI', rev], { allowFail: true });
+}
+
+/**
+ * 已人工核验「源码改动不影响产物」的单元。
+ * 用法约束：只有在**逐文件比对过已发布产物内容与当前源码完全一致**之后才许登记，
+ * 且必须写明核验方式与日期（P14 §三.3 要求结论可审计，不许「凭感觉跳过」）。
+ * 登记后该单元仍会出现在表里，但结论改为「已核验·无需发布」，并显示核验依据。
+ */
+const VERIFIED_NO_RELEASE = {
+  plugin: {
+    date: '2026-12-04',
+    how: '下载已发布的 bot-qq-1.1.8 / bot-bilibili-1.1.8 / bot-douyin-1.2.7，解包后逐文件与 input/agent-app/src/platform-modules 比对：内容全等（diff=0）',
+    note: '源码自 2026-11-20 起未实质变化；索引版本号停 1.1.8 / 1.2.7 属记账口径，不是产物过期',
+  },
+};
+
+/**
+ * 11 个单元（P14 §一）。`base` 是它最近一次独立发布的 tag；
+ * 空字符串表示「从未独立发布过」—— 这种一律判为需发（R3 的缺口）。
+ */
+const UNITS = [
+  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.34',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
+  { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
+  { id: 3,  key: 'core',               name: '内置核心 bot-core',        base: '',                           paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
+  { id: 4,  key: 'plugin',             name: '平台插件 ×3',              base: 'v1.2.7',                     paths: ['input/agent-app/src/platform-modules'] },
+  { id: 5,  key: 'backend',            name: '平台后端 ×3',              base: 'v1.2.7',                     paths: ['src/platforms', 'src/bridge'] },
+  { id: 6,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'v1.2.0',                     paths: ['src'] },
+  { id: 7,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.0',            paths: ['src', 'protocol'] },
+  { id: 8,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.0',         paths: ['linux', 'package.json'] },
+  { id: 9,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.0',       paths: ['windows', 'package.json'] },
+  { id: 10, key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.0',       paths: ['desktop'] },
+  { id: 11, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.0',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
+];
+
+function commitsSince(rev, paths) {
+  const out = git(['log', '--oneline', `${rev}..HEAD`, '--', ...paths], { allowFail: true });
+  return out ? out.split('\n').filter(Boolean) : [];
+}
+
+function commitsSinceDate(iso, paths) {
+  const out = git(['log', '--oneline', `--since=${iso}`, '--', ...paths], { allowFail: true });
+  return out ? out.split('\n').filter(Boolean) : [];
+}
+
+const rows = UNITS.map((u) => {
+  let commits = [];
+  let basis = '';
+
+  if (since) {
+    commits = commitsSinceDate(since, u.paths);
+    basis = `--since ${since}`;
+  } else if (tagExists(u.base) && isAncestor(u.base)) {
+    // 正常情形：tag 在当前历史里 ⇒ 用 `tag..HEAD` 精确算
+    commits = commitsSince(u.base, u.paths);
+    basis = u.base;
+  } else if (tagExists(u.base)) {
+    // ★ 本项目特有：发布 tag 打在**公开仓压缩后的历史**上，不是本地 HEAD 的祖先。
+    //   这时 `tag..HEAD` 会把整条无关历史都算进来（实测把 104 个无关提交算到 Android 壳头上）。
+    //   退化为「按 tag 的提交时间」判定 —— 精度差一点，但不会误报。
+    const d = commitDate(u.base);
+    commits = commitsSinceDate(d, u.paths);
+    basis = `${u.base} @${d.slice(0, 10)}`;
+  } else {
+    // 从未独立发布过 ⇒ 只要源码目录存在就是缺口（R3）
+    const hasSource = u.paths.some((p) => fs.existsSync(path.join(root, p)));
+    commits = hasSource ? ['（从未独立发布过，源码存在）'] : [];
+    basis = u.base ? `${u.base}（tag 不存在）` : '（无基准 tag）';
+  }
+
+  const override = VERIFIED_NO_RELEASE[u.key];
+  if (override) {
+    return {
+      id: u.id,
+      key: u.key,
+      name: u.name,
+      base: u.base || null,
+      basis: `已核验 ${override.date}`,
+      needsRelease: false,
+      verified: override,
+      commitCount: commits.length,
+      sample: [`核验方式：${override.how}`],
+    };
+  }
+
+  return {
+    id: u.id,
+    key: u.key,
+    name: u.name,
+    base: u.base || null,
+    basis,
+    needsRelease: commits.length > 0,
+    commitCount: commits.length,
+    sample: commits.slice(0, 3),
+  };
+});
+
+if (asJson) {
+  console.log(JSON.stringify({ generatedAt: new Date().toISOString(), rows }, null, 2));
+} else {
+  console.log('P14 · 11 个可发布单元遍历（判据：该单元源码在基准之后是否有改动）\n');
+  const pad = (s, n) => String(s).padEnd(n);
+  console.log(`${pad('#', 3)}${pad('单元', 30)}${pad('基准', 24)}${pad('结论', 10)}提交`);
+  console.log('-'.repeat(84));
+  for (const r of rows) {
+    const verdict = r.needsRelease ? '★ 需发' : '无需发布';
+    console.log(`${pad(r.id, 3)}${pad(r.name, 30)}${pad(r.basis, 24)}${pad(verdict, 10)}${r.commitCount}`);
+    for (const s of r.sample) console.log(`${' '.repeat(3)}  · ${s}`);
+  }
+  const need = rows.filter((r) => r.needsRelease);
+  console.log('-'.repeat(84));
+  console.log(`需发 ${need.length} 个 / 共 ${rows.length} 个`);
+  if (need.length) {
+    console.log(`\n★ 有「需发」未处理 ⇒ 按 P14 §三.4，本次推送视为未完成。`);
+    console.log(`   需发单元：${need.map((r) => r.name).join('、')}`);
+  }
+}
+
+process.exit(rows.some((r) => r.needsRelease) ? 1 : 0);

@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const argVal = (k, d) => { const i = args.indexOf('--' + k); return i >= 0 && args[i + 1] ? args[i + 1] : d; };
-const version = argVal('version', '1.3.0');
+const version = argVal('version', JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version);
 
 const distDir = path.join(ROOT, 'dist');
 fs.mkdirSync(distDir, { recursive: true });
@@ -171,8 +171,20 @@ try {
     platform: 'win32',
     arch: 'x64',
     nodeVersion: 'v24.20.0',
-    protocolVersion: '1.0.0',
-    builtinCoreVersion: '1.2.31',
+    protocolVersion: (() => {
+      try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'protocol', 'package.json'), 'utf8')).version; }
+      catch { return 'unknown'; }
+    })(),
+    builtinCoreVersion: (() => {
+      // 内置核心有自己的版本线（P14 R3），从最新已打的核心 zip 读，不写死
+      try {
+        const zips = fs.readdirSync(path.join(ROOT, 'dist'))
+          .filter((n) => /^bot-core-[\d.]+\.zip$/.test(n))
+          .map((n) => n.replace(/^bot-core-|\.zip$/g, ''))
+          .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        return zips[zips.length - 1] || 'unknown';
+      } catch { return 'unknown'; }
+    })(),
     includesTencentBinaries: false,
     builtAt: new Date().toISOString()
   }, null, 2) + '\n', 'utf8');
