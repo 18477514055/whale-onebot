@@ -65,7 +65,11 @@ experiments/phone-arm64-firstload/*.bin
 /qq-onebot-ledger-memory/
 
 # 构建时从 android/*.mjs 复制进来的资产副本（源头在 android/ 下，不要提交两份）
-android/app/assets/
+# ★ 必须写成 `android/app/assets/*` 而不是 `android/app/assets/`：
+#   git 不会进入被排除的**目录**，所以 `!android/app/assets/core-release-pin.json`
+#   这种例外在目录级排除下永远不生效（实测该文件长期未被跟踪，谁都没发现）。
+#   改成排除「目录内容」后，目录本身仍可进入，例外规则才起作用。
+android/app/assets/*
 # 例外：发行索引的信任根，必须跟着代码走，否则复现不出「这个 APK 会去下哪个版本」
 !android/app/assets/core-release-pin.json
 
