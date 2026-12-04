@@ -78,17 +78,17 @@ const VERIFIED_NO_RELEASE = {
  *   当前基准对应 2026-12-04 那批发布。
  */
 const UNITS = [
-  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.35',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
+  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.36',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
-  { id: 3,  key: 'core',               name: '内置核心 bot-core',        base: 'core-v1.2.35',               paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
+  { id: 3,  key: 'core',               name: '内置核心 bot-core',        base: 'core-v1.2.36',               paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
   { id: 4,  key: 'plugin',             name: '平台插件 ×3',              base: 'v1.2.7',                     paths: ['input/agent-app/src/platform-modules'] },
-  { id: 5,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.35',            paths: ['src/platforms', 'src/bridge'] },
-  { id: 6,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'shell-desktop-v1.3.1',       paths: ['src'] },
-  { id: 7,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.1',            paths: ['src', 'protocol'] },
-  { id: 8,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.1',         paths: ['linux', 'package.json'] },
-  { id: 9,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.1',       paths: ['windows', 'package.json'] },
-  { id: 10, key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.1',       paths: ['desktop'] },
-  { id: 11, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.1',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
+  { id: 5,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.36',            paths: ['src/platforms', 'src/bridge'] },
+  { id: 6,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'shell-desktop-v1.3.2',       paths: ['src'] },
+  { id: 7,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.2',            paths: ['src', 'protocol'] },
+  { id: 8,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.2',         paths: ['linux', 'package.json'] },
+  { id: 9,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.2',       paths: ['windows', 'package.json'] },
+  { id: 10, key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.2',       paths: ['desktop'] },
+  { id: 11, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.2',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
 ];
 
 function commitsSince(rev, paths) {
