@@ -477,9 +477,10 @@ export class WebCgiClient {
     }
     const stripped = text.trim();
     if (stripped.startsWith('_Callback(')) {
-      const inner = stripped.slice('_Callback('.length, stripped.endsWith(');') ? -2 : -1);
+      const inner = stripped.slice('_Callback('.length, stripped.endsWith(');') ? -2 : -1).trim();
       try {
-        const parsed = Function(`"use strict"; return (${inner});`)();
+        // [layer: protocol] 严禁对不可信远端 JSONP 使用 Function/eval 执行代码，仅允许安全 JSON 解析
+        const parsed = JSON.parse(inner);
         const items = Array.isArray(parsed?.data?.data) ? parsed.data.data : [];
         return {
           feeds: items.slice(0, count).map((f) => ({
@@ -581,10 +582,10 @@ export class WebCgiClient {
     return { comment_id: String(json?.data?.id || '') };
   }
 
-  async likeQzone({ user_id, tid, unikekey } = {}) {
+  async likeQzone({ user_id, tid, unikey, unikekey } = {}) {
     const botUin = String(this.#getUin?.() || '');
     const targetUin = String(user_id || botUin);
-    const key = unikekey || `http://user.qzone.qq.com/${targetUin}/mood/${tid}`;
+    const key = unikey || unikekey || `http://user.qzone.qq.com/${targetUin}/mood/${tid}`;
     const form = new URLSearchParams({
       qzreferrer: `https://user.qzone.qq.com/${botUin}`,
       opuin: botUin,
@@ -610,8 +611,8 @@ export class WebCgiClient {
         body: form.toString(),
       },
     );
-    if (json && json.ret !== undefined && json.ret !== 0 && json.code !== 0) {
-      throw new BridgeError('QZONE_FAILED', `Qzone like returned ret=${json.ret}`, { retcode: 1500 });
+    if (json && ((json.ret !== undefined && json.ret !== 0) || (json.code !== undefined && json.code !== 0))) {
+      throw new BridgeError('QZONE_FAILED', `Qzone like returned ret=${json.ret ?? json.code}`, { retcode: 1500 });
     }
     if (!json && status >= 400) {
       throw new BridgeError('QZONE_FAILED', `Qzone like failed HTTP ${status}`, { retcode: 1500 });
@@ -772,7 +773,7 @@ export class WebCgiClient {
         body: form.toString(),
       },
     );
-    if (!json || (json.ret !== undefined && json.ret !== 0 && json.code !== 0)) {
+    if (!json || (json.ret !== undefined && json.ret !== 0) || (json.code !== undefined && json.code !== 0)) {
       throw new BridgeError('GROUP_ALBUM_FAILED', `cgi_upload_image returned ret=${json?.ret ?? json?.code ?? 'null'}`, { retcode: 1500 });
     }
     return {

@@ -6,7 +6,7 @@
 //
 // 说明：源码里其它地方一律 import 这里，不要再写字面量。
 export const BOT_UIN = (process.env.QQ_BOT_UIN || '').trim() || '10000';
-export const OWNER_UIN = (process.env.QQ_OWNER_UIN || '').trim() || '10001';
+export const OWNER_UIN = (process.env.QQ_OWNER_UIN || '').trim() || '10099';
 export const BOT_UID = (process.env.QQ_BOT_UID || '').trim() || 'u_placeholder';
 export const TEST_GROUP = (process.env.QQ_TEST_GROUP || '').trim() || '10002';
 

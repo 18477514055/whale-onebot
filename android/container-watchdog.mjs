@@ -550,7 +550,7 @@ export function classifyLoginError(result, errMsg = '', verifyUrl = '') {
     return {
       code: 'token_expired_140022015',
       phase: 'token-expired',
-      message: 'QQ 快登令牌已过期（140022015），请手动通过扫码或账密重新上线',
+      message: 'QQ 快登令牌已过期（140022015），请手动通过扫码重新上线',
       verifyUrl: '',
       needsManualLogin: true,
       blockAutoRestart: true

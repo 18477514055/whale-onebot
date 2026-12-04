@@ -4,7 +4,7 @@ const sdk=process.env.ANDROID_HOME||process.env.ANDROID_SDK_ROOT||(process.env.L
 test('verified attachment waits for every binding, consumes one request, ignores stale intents and stops', {skip:fs.existsSync(jar)?false:'Android 36 SDK needed for host JVM test'}, t=>{
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'whale-verify-attach-'));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
  const fixture=`package com.whaleonebot;import java.util.*;import java.io.*;import android.content.Context;import org.json.*;
- class ContainerService{File getFilesDir(){throw new AssertionError();}static boolean isRunning(){throw new AssertionError();}static ProcessBuilder containerBuilder(File f,String c){throw new AssertionError();}}
+ class ContainerService{static class LiveRuntimeProbe{int onebotPort;int agentPid;boolean agentAlive;boolean onebotAlive;}static LiveRuntimeProbe probeLiveRuntime(File f){return new LiveRuntimeProbe();}File getFilesDir(){throw new AssertionError();}static boolean isRunning(){throw new AssertionError();}static ProcessBuilder containerBuilder(File f,String c){throw new AssertionError();}}
  class BiliProtocolControl{static boolean owned(JSONObject r){throw new AssertionError();}static String lease(String b,JSONObject r,JSONObject copy){throw new AssertionError();}}
  public class Check{static void ok(boolean b){if(!b)throw new AssertionError();} public static void main(String[]args){Set<String> all=new HashSet<>(Arrays.asList("a","b"));BindingControl.VerifiedAttachBarrier gate=new BindingControl.VerifiedAttachBarrier("rev",all);
  ok(!gate.accept("rev","a",Collections.singleton("a")));ok(!gate.accept("other","b",all));ok(!gate.accept("rev","unrelated",all));ok(gate.accept("rev","b",all));ok(!gate.accept("rev","b",all));

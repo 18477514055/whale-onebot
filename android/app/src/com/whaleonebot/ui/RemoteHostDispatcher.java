@@ -95,13 +95,15 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
             case "login.requestQr":
                 return handleRequestQr();
             case "login.password":
-                return handlePasswordLogin(p);
             case "login.savedPassword":
-                return handleSavedPasswordLogin();
+            case "login.submitCaptcha":
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("error", "password_login_removed")
+                        .put("msg", "已移除账号密码登录，请使用扫码登录或本机免扫码快登")
+                        .toString();
             case "login.forgetSavedPassword":
                 return new JSONObject().put("ok", com.whaleonebot.QqCredentialVault.clear(ctx)).toString();
-            case "login.submitCaptcha":
-                return handleSubmitCaptcha(p);
             case "login.safeLogout":
                 return handleSessionAction("safe_logout", p);
             case "login.switchAccount":
@@ -125,10 +127,20 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
             }
             case "health.setConfig": {
                 File f = ctx.getFilesDir();
-                KeepAliveProfile next = KeepAliveProfile.fromJson(p.optString("configJson", ""));
+                String cfgJson = p.optString("configJson", "");
+                if (cfgJson.isEmpty() && p.has("mode")) {
+                    String m = p.optString("mode", "limited").trim().toLowerCase();
+                    if ("standard".equals(m)) m = KeepAliveProfile.MODE_LIMITED;
+                    cfgJson = new JSONObject()
+                            .put("keepaliveMode", m)
+                            .put("selfHealEnabled", !KeepAliveProfile.MODE_OFF.equals(m))
+                            .toString();
+                }
+                KeepAliveProfile next = KeepAliveProfile.fromJson(cfgJson);
                 boolean ok = ContainerService.saveKeepAliveProfile(ctx, f, next, p.optString("summary", ""));
                 return new JSONObject()
                         .put("ok", ok)
+                        .put("keepAliveMode", next.mode)
                         .put("configJson", next.toMergedJson(ContainerService.readHealthConfigRaw(f)))
                         .put("fullModeRejected", next.fullModeRejected)
                         .toString();
@@ -205,6 +217,8 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 boolean ok = target != null && BotRegistry.releaseOwner(target.coreInstanceId, target.id);
                 return new JSONObject().put("ok", ok).toString();
             }
+            case "bots.update":
+                return handleBotsUpdate(p);
             case "bots.setActive":
                 return new JSONObject().put("ok", true).put("activeBotId", p.optString("botId", "")).toString();
             case "bots.setBindingToken":
@@ -324,6 +338,26 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 return handleDashGet(p);
             case "dash.post":
                 return handleDashPost(p);
+            case "console_http":
+                return handleConsoleHttp(p);
+
+            // ---- 全端对等模型库 RPC ----
+            case "modelLibrary.get":
+            case "modelLibrary.preferences":
+            case "modelLibrary.upsertChannel":
+            case "modelLibrary.deleteChannel":
+            case "modelLibrary.probeLocal":
+            case "modelLibrary.fetchModels":
+            case "modelLibrary.testModel":
+            case "modelLibrary.localCatalog":
+            case "modelLibrary.downloadLocal":
+            case "modelLibrary.downloads":
+            case "modelLibrary.deleteLocal":
+            case "modelLibrary.resolvePatch":
+            case "modelLibrary.migrateFromBot":
+            case "modelLibrary.exportSync":
+            case "modelLibrary.applySync":
+                return AndroidModelLibrary.dispatch(ctx, method, p);
 
             // ---- 知识库 ----
             case "kb.load":
@@ -396,7 +430,7 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 QqClientInstaller.Result r = QqClientInstaller.install(ctx.getFilesDir(), temp, null);
                 if (!r.ok) throw new IOException(r.detail == null ? "QQ 安装包安装失败" : r.detail);
             } else if ("backup_restore".equals(kind)) {
-                String coreId = meta.optString("coreId", "");
+                String coreId = resolveBackupCoreId(meta.optString("coreId", ""), meta.optString("botId", ""));
                 CoreBackupSaf.restoreFromFile(ctx, coreId, temp);
             } else {
                 throw new IOException("不支持的上传流类型：" + kind);
@@ -411,8 +445,8 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         JSONObject meta = new JSONObject(metaJson == null || metaJson.isEmpty() ? "{}" : metaJson);
         String kind = meta.optString("kind", "");
         if ("backup_export".equals(kind)) {
-            String coreId = meta.optString("coreId", "");
             String botId = meta.optString("botId", "");
+            String coreId = resolveBackupCoreId(meta.optString("coreId", ""), botId);
             boolean release = meta.optBoolean("release", false);
             File tmpDir = new File(ctx.getFilesDir(), "tmp/remote-exports");
             tmpDir.mkdirs();
@@ -573,63 +607,6 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         return new JSONObject().put("ok", true).put("msg", "已向远端请求 1 张新二维码（按需出码）").toString();
     }
 
-    private String handlePasswordLogin(JSONObject p) throws Exception {
-        String uin = p.optString("uin", "").trim();
-        String password = p.optString("password", "");
-        boolean remember = p.optBoolean("remember", false);
-        if (!uin.matches("[1-9][0-9]{4,15}") || password.isEmpty()) {
-            return new JSONObject().put("ok", false).put("msg", "请输入有效的机器人 QQ 号与密码").toString();
-        }
-        if (remember) {
-            com.whaleonebot.QqCredentialVault.save(ctx, uin, password);
-        }
-        if (!ContainerService.isRunning()) ContainerService.start(ctx);
-        if (!ContainerService.botRunning(ctx)) ContainerService.startBot(ctx);
-        JSONObject cmd = new JSONObject()
-                .put("action", "password_login")
-                .put("uin", uin)
-                .put("password", password)
-                .put("force", p.optBoolean("force", true))
-                .put("requestId", p.optString("requestId", "pwd-" + System.currentTimeMillis()))
-                .put("at", System.currentTimeMillis());
-        boolean sent = ContainerService.sendBotCommand(ctx, cmd);
-        return new JSONObject().put("ok", sent)
-                .put("msg", sent ? "已通过加密通道提交账密登录，结果将在下方回执区实时更新（密码绝不打日志）" : "发送登录指令失败").toString();
-    }
-
-    private String handleSavedPasswordLogin() throws Exception {
-        com.whaleonebot.QqCredentialVault.SavedCredential cred = com.whaleonebot.QqCredentialVault.load(ctx);
-        if (cred == null) {
-            return new JSONObject().put("ok", false).put("msg", "被控机尚未记住密码，请先输入一次账密并勾选记住密码").toString();
-        }
-        if (!ContainerService.isRunning()) ContainerService.start(ctx);
-        if (!ContainerService.botRunning(ctx)) ContainerService.startBot(ctx);
-        JSONObject cmd = new JSONObject()
-                .put("action", "password_login")
-                .put("uin", cred.uin)
-                .put("password", cred.password)
-                .put("force", true)
-                .put("requestId", "pwd-" + System.currentTimeMillis())
-                .put("at", System.currentTimeMillis());
-        boolean sent = ContainerService.sendBotCommand(ctx, cmd);
-        return new JSONObject().put("ok", sent)
-                .put("msg", sent ? ("正在使用被控机已存加密凭据登录 " + cred.uin + "…") : "触发一键重登失败").toString();
-    }
-
-    private String handleSubmitCaptcha(JSONObject p) throws Exception {
-        JSONObject cmd = new JSONObject()
-                .put("action", "submit_captcha")
-                .put("ticket", p.optString("ticket", ""))
-                .put("randStr", p.optString("randStr", ""))
-                .put("sid", p.optString("sid", ""))
-                .put("newDeviceLoginSig", p.optString("newDeviceLoginSig", ""))
-                .put("unusualDeviceCheckSig", p.optString("unusualDeviceCheckSig", ""))
-                .put("at", System.currentTimeMillis());
-        boolean sent = ContainerService.sendBotCommand(ctx, cmd);
-        return new JSONObject().put("ok", sent)
-                .put("msg", sent ? "安全验证票据已回传给远端容器" : "回传验证票据失败").toString();
-    }
-
     private String handleSessionAction(String action, JSONObject p) throws Exception {
         if (p.optBoolean("clearSavedCred", false)) {
             com.whaleonebot.QqCredentialVault.clear(ctx);
@@ -730,6 +707,110 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         String use = (botId == null || botId.isEmpty()) ? (primary == null ? "whale-1" : primary.id) : botId;
         if ("whale-1".equals(use)) return new File(files, "rootfs/agent/data/config.json");
         return new File(files, "rootfs/agent/data/bots/" + use.replaceAll("[^A-Za-z0-9_-]", "_") + "/config.json");
+    }
+
+    private String resolveBackupCoreId(String coreId, String botId) {
+        if (coreId != null && !coreId.trim().isEmpty()) return coreId.trim();
+        BotRegistry.Bot target = (botId != null && !botId.trim().isEmpty()) ? BotRegistry.get(botId.trim()) : null;
+        if (target == null) {
+            List<BotRegistry.Bot> all = BotRegistry.list();
+            if (all != null && !all.isEmpty()) target = all.get(0);
+        }
+        if (target != null && target.coreInstanceId != null && !target.coreInstanceId.isEmpty()) {
+            return target.coreInstanceId;
+        }
+        return "legacy-whale-1";
+    }
+
+    private String handleBotsUpdate(JSONObject p) throws Exception {
+        String botId = p.optString("botId", "").trim();
+        BotRegistry.Bot cur = botId.isEmpty() ? null : BotRegistry.get(botId);
+        if (cur == null) {
+            List<BotRegistry.Bot> all = BotRegistry.list();
+            if (botId.isEmpty() && all != null && !all.isEmpty()) cur = all.get(0);
+        }
+        if (cur == null) {
+            return new JSONObject().put("ok", false).put("error", "Bot not found: " + botId).toString();
+        }
+        String nextName = p.has("name") ? p.optString("name", cur.name).trim() : cur.name;
+        if (!nextName.isEmpty() && !nextName.equals(cur.name)) {
+            String err = BotRegistry.rename(cur.id, nextName);
+            if (err != null) return new JSONObject().put("ok", false).put("error", err).toString();
+        }
+        if (p.has("platforms") && p.optJSONArray("platforms") != null) {
+            JSONArray arr = p.optJSONArray("platforms");
+            java.util.List<String> plats = new java.util.ArrayList<String>();
+            for (int i = 0; i < arr.length(); i++) {
+                String pl = arr.optString(i, "").trim();
+                if ("bili".equals(pl)) pl = BotRegistry.P_BILIBILI;
+                if (!pl.isEmpty() && !plats.contains(pl)) plats.add(pl);
+            }
+            if (!plats.isEmpty()) {
+                BotRegistry.Bot copy = BotRegistry.get(cur.id);
+                if (copy != null) {
+                    copy.platforms = plats;
+                    if (p.has("persona")) copy.persona = p.optString("persona", copy.persona);
+                    BotRegistry.update(copy);
+                }
+            }
+        }
+        BotRegistry.Bot updated = BotRegistry.get(cur.id);
+        JSONObject botOut = new JSONObject()
+                .put("id", updated != null ? updated.id : cur.id)
+                .put("name", updated != null ? updated.name : cur.name)
+                .put("coreInstanceId", updated != null ? updated.coreInstanceId : cur.coreInstanceId);
+        JSONArray platsOut = new JSONArray();
+        if (updated != null && updated.platforms != null) {
+            for (String pl : updated.platforms) platsOut.put(pl);
+        }
+        botOut.put("platforms", platsOut);
+        return new JSONObject().put("ok", true).put("bot", botOut).toString();
+    }
+
+    private String handleConsoleHttp(JSONObject p) throws Exception {
+        String method = p.optString("method", "GET").toUpperCase(java.util.Locale.ROOT);
+        String reqPath = p.optString("path", "/api/status");
+        if (!reqPath.startsWith("/")) reqPath = "/" + reqPath;
+        String body = p.isNull("body") ? null : p.optString("body", null);
+        int port = DashApi.localPort(ctx);
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + reqPath).openConnection();
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("Host", "127.0.0.1:" + port);
+            conn.setRequestProperty("Accept", "application/json");
+            if (body != null && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method))) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
+            }
+            int code = conn.getResponseCode();
+            InputStream in = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            if (in != null) {
+                try {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0 && bos.size() < 2 * 1024 * 1024) bos.write(buf, 0, n);
+                } finally {
+                    try { in.close(); } catch (Throwable ignored) {}
+                }
+            }
+            return new JSONObject()
+                    .put("status", code)
+                    .put("body", new String(bos.toByteArray(), StandardCharsets.UTF_8))
+                    .toString();
+        } catch (Throwable ex) {
+            return new JSONObject()
+                    .put("status", 503)
+                    .put("body", new JSONObject().put("error", ex.getMessage() == null ? "Agent unreachable" : ex.getMessage()).toString())
+                    .toString();
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private String handleDashGet(JSONObject p) throws Exception {

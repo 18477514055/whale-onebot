@@ -247,7 +247,7 @@ export default function DeviceDetailPage({
                   disabled={busy}
                   onClick={() => runAction(`切换保活模式为 ${m.label}`, () => callPeerRpc(peerId, 'health.setConfig', {
                     mode: m.id,
-                    configJson: JSON.stringify({ keepaliveMode: m.id === 'standard' ? 'limited' : m.id, selfHealEnabled: m.id !== 'off' })
+                    configJson: JSON.stringify({ mode: m.id, keepaliveMode: m.id === 'standard' ? 'limited' : m.id, selfHealEnabled: m.id !== 'off' })
                   }))}
                 >
                   {m.label}

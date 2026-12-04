@@ -694,7 +694,17 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
             <div className="grid-2" style={{ marginBottom: 10 }}>
               <div>
                 <label className="caption">来源设备</label>
-                <select className="f-select" value={syncForm.fromPeerId} onChange={(e) => setSyncForm({ ...syncForm, fromPeerId: e.target.value })}>
+                <select
+                  className="f-select"
+                  value={syncForm.fromPeerId}
+                  onChange={(e) => {
+                    const nextFrom = e.target.value;
+                    const nextTo = syncForm.toPeerId === nextFrom
+                      ? (onlinePeers.find((p) => p.peerId !== nextFrom)?.peerId || '')
+                      : syncForm.toPeerId;
+                    setSyncForm({ ...syncForm, fromPeerId: nextFrom, toPeerId: nextTo, selectedChannelIds: [] });
+                  }}
+                >
                   {onlinePeers.map((p) => <option key={p.peerId} value={p.peerId}>{osBadge(p.os).icon} {p.name}</option>)}
                 </select>
               </div>

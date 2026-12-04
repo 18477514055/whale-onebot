@@ -34,6 +34,7 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
   const [activeGroupId, setActiveGroupId] = useState(groups[0]?.id || 'group-0');
   const [query, setQuery] = useState('');
   const searchRef = useRef(null);
+  const rootRef = useRef(null);
 
   useEffect(() => {
     if (groups.length && !groups.some((g) => g.id === activeGroupId)) {
@@ -43,6 +44,8 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
 
   useEffect(() => {
     const onKey = (e) => {
+      // 仅当前可见标签页响应 Ctrl+S / Ctrl+F，杜绝后台隐藏标签页误保存
+      if (!rootRef.current || rootRef.current.offsetParent === null) return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === 'f') {
         e.preventDefault();
@@ -148,11 +151,15 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
       const text = raw && typeof raw === 'object' ? JSON.stringify(raw) : '{}';
       return (
         <input
+          key={`${f.path}:${text}`}
           className="f-input mono"
           defaultValue={text}
           placeholder='JSON 映射，如 {"123456": 0.3}'
           onBlur={(e) => {
-            try { updateField(f.path, JSON.parse(e.target.value || '{}')); } catch {}
+            try {
+              const parsed = JSON.parse(e.target.value || '{}');
+              if (JSON.stringify(parsed) !== text) updateField(f.path, parsed);
+            } catch {}
           }}
         />
       );
@@ -169,7 +176,7 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
   };
 
   return (
-    <div className="col" style={{ gap: 'var(--spacingVerticalL)' }}>
+    <div ref={rootRef} className="col" style={{ gap: 'var(--spacingVerticalL)' }}>
       <div className="f-card">
         <div className="row-between">
           <div>

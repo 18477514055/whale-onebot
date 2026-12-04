@@ -43,15 +43,14 @@ public final class BundledEnvironment {
         File tmp = new File(files, "tmp");
         if (!tmp.isDirectory() && !tmp.mkdirs()) return false;
         File qqKeep = new File(tmp, "qq-client-keep");
+        File qqStateKeep = new File(tmp, "qq-state-keep");
+        File deviceKeep = new File(tmp, "whale-device-keep");
+        File agentDataKeep = new File(tmp, "agent-data-keep");
         if (legacy.exists()) {
-            // ★ 2026-11-25 用户问「为什么每次更新都要重新下载 QQ」：
-            //   QQ 客户端是装在**环境目录里面**的（<rootfs>/opt/QQ），环境一旦整棵换掉它就跟没。
-            //   同一分区内的 rename 是瞬时的、不复制那 1.2 GB，所以在挪走旧 rootfs 之前
-            //   先把 opt/QQ 提到 tmp/qq-client-keep，铺完新环境再放回去 —— 环境换、客户端留。
+            // ★ 换环境前瞬时暂存 opt/QQ + 登录态 qq-state + 设备身份 device + agent/data，防止重铺环境丢失登录态与核心数据（P13）
             File oldQQ = new File(legacy, "opt/QQ");
             if (new File(oldQQ, "resources/app/wrapper.node").isFile()) {
                 if (new File(qqKeep, "resources/app/wrapper.node").isFile()) {
-                    // 上次铺环境异常中断时已经保住了一份完整 QQ，保留它，不冒删掉好客户端的风险。
                     android.util.Log.i("WhaleEnv", "ensure: 沿用上次已暂存的完整 QQ 客户端");
                 } else {
                     if (qqKeep.exists()) deleteTree(qqKeep);
@@ -62,6 +61,9 @@ public final class BundledEnvironment {
                     }
                 }
             }
+            stashDirIfPresent(new File(legacy, "opt/whale/qq-state"), qqStateKeep, "qq-state");
+            stashDirIfPresent(new File(legacy, "opt/whale/device"), deviceKeep, "device");
+            stashDirIfPresent(new File(legacy, "agent/data"), agentDataKeep, "agent/data");
             File aside = new File(files, "rootfs.broken-" + System.currentTimeMillis());
             if (legacy.renameTo(aside)) {
                 android.util.Log.w("WhaleEnv", "ensure: 现有 rootfs 不可用，已挪到 " + aside.getName() + " 再重新铺");
@@ -116,6 +118,9 @@ public final class BundledEnvironment {
                     }
                 }
             }
+            restoreDirIfPresent(qqStateKeep, new File(legacy, "opt/whale/qq-state"), "qq-state");
+            restoreDirIfPresent(deviceKeep, new File(legacy, "opt/whale/device"), "device");
+            restoreDirIfPresent(agentDataKeep, new File(legacy, "agent/data"), "agent/data");
             ensureBundledAgentApp(ctx, legacy);
             return QqClientInstaller.usable(legacy);
         } catch (Throwable e) {
@@ -227,6 +232,34 @@ public final class BundledEnvironment {
             else android.util.Log.i("WhaleEnv", "已预埋内置资产至离线缓存: " + sha.substring(0, 12));
         } catch (Throwable e) {
             tmpSlot.delete();
+        }
+    }
+
+    /** 换环境前瞬时暂存持久状态目录（同一分区 rename，不拷贝大文件），避免重铺丢失登录态/设备身份/核心数据。 */
+    private static void stashDirIfPresent(File src, File keep, String label) {
+        if (src == null || !src.isDirectory()) return;
+        if (keep.isDirectory()) {
+            android.util.Log.i("WhaleEnv", "ensure: 沿用上次已暂存的 " + label);
+            return;
+        }
+        if (keep.exists()) deleteTree(keep);
+        if (src.renameTo(keep)) {
+            android.util.Log.i("WhaleEnv", "ensure: 已暂存旧环境里的 " + label);
+        } else {
+            android.util.Log.w("WhaleEnv", "ensure: 暂存 " + label + " 失败");
+        }
+    }
+
+    /** 新环境铺完后将暂存目录放回原位；若新环境自带空占位目录则先清理再放回。 */
+    private static void restoreDirIfPresent(File keep, File dest, String label) {
+        if (keep == null || !keep.isDirectory()) return;
+        File parent = dest.getParentFile();
+        if (parent != null && !parent.isDirectory()) parent.mkdirs();
+        if (dest.exists()) deleteTree(dest);
+        if (keep.renameTo(dest)) {
+            android.util.Log.i("WhaleEnv", "ensure: 已将 " + label + " 恢复到新环境");
+        } else {
+            android.util.Log.w("WhaleEnv", "ensure: 恢复 " + label + " 失败（仍保留在 tmp/" + keep.getName() + "）");
         }
     }
 }

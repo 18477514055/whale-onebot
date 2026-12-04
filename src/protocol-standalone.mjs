@@ -29,7 +29,17 @@ import {
   unpackWindowsExeRootless
 } from '../linux/daemon/qq-client.mjs';
 
-export const PROTOCOL_VERSION = '1.0.0';
+function resolveProtocolVersion() {
+  try {
+    const pkgPath = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'protocol', 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const v = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))?.version;
+      if (v) return String(v);
+    }
+  } catch {}
+  return '1.0.2';
+}
+export const PROTOCOL_VERSION = resolveProtocolVersion();
 
 function getSeaModule() {
   try {

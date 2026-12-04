@@ -70,8 +70,60 @@ public class ContainerService extends Service {
     /** 启动来源：{"user","watchdog"}。C1：只有"watchdog"才自动拉 QQ。 */
     static volatile String launchSource = "user";
     static final String EXTRA_LAUNCH_SOURCE = "launch_source";
-    /** 用户明确要求停止（此时意外退出不再自动重启）。 */
+    /** 用户明确要求停止（持久化到 SharedPreferences，防止系统杀后台后丢失用户意图）。 */
     private static volatile boolean botStopRequested = false;
+    private static final String PREF_RUNTIME = "whale_runtime_prefs";
+    private static final String KEY_BOT_STOP_REQUESTED = "bot_stop_requested";
+
+    private static void setBotStopRequested(Context c, boolean stopped) {
+        botStopRequested = stopped;
+        if (c == null) return;
+        try {
+            c.getApplicationContext()
+                    .getSharedPreferences(PREF_RUNTIME, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_BOT_STOP_REQUESTED, stopped)
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean loadBotStopRequested(Context c) {
+        if (c == null) return botStopRequested;
+        try {
+            boolean saved = c.getApplicationContext()
+                    .getSharedPreferences(PREF_RUNTIME, MODE_PRIVATE)
+                    .getBoolean(KEY_BOT_STOP_REQUESTED, botStopRequested);
+            botStopRequested = saved;
+            return saved;
+        } catch (Throwable ignored) {
+            return botStopRequested;
+        }
+    }
+
+    /** 自动安全销毁已移除账密登录的历史本地凭据目录（files/qq-vault）。 */
+    private static void purgeLegacyPasswordVault(Context c) {
+        if (c == null) return;
+        try {
+            File files = c.getFilesDir();
+            if (files == null) return;
+            File vault = new File(files, "qq-vault");
+            if (!vault.exists()) return;
+            File[] children = vault.listFiles();
+            if (children != null) {
+                for (File f : children) {
+                    try {
+                        if (f.isFile() && f.length() > 0 && f.length() < 65536) {
+                            byte[] zeros = new byte[(int) f.length()];
+                            java.nio.file.Files.write(f.toPath(), zeros);
+                        }
+                    } catch (Throwable ignored) {}
+                    try { f.delete(); } catch (Throwable ignored) {}
+                }
+            }
+            vault.delete();
+            android.util.Log.i("WhaleLog", "LEGACY_PASSWORD_VAULT_PURGED");
+        } catch (Throwable ignored) {}
+    }
     /** 用户在容器未启动时显式点了「打开 QQ」，容器就绪后必须一次性拉起 QQ（不受自愈总开关关闭吞掉）。 */
     private static volatile boolean pendingUserStartQq = false;
     /** 自动重启计数（防止无限重启打转）。 */
@@ -161,7 +213,7 @@ public class ContainerService extends Service {
             conn = (java.net.HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(800);
-            conn.setReadTimeout(1800);
+            conn.setReadTimeout(4000);
             conn.setDoOutput(true);
             byte[] body = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             conn.setFixedLengthStreamingMode(body.length);
@@ -784,7 +836,12 @@ public class ContainerService extends Service {
 
     /** 停掉机器人进程（不杀容器本身）。 */
     public static void stopBot() {
-        botStopRequested = true;
+        stopBot(true, null);
+    }
+
+    /** 内部受控停机：仅当用户主动关闭 QQ 时置 botStopRequested=true；自愈/重启路径绝不置 true 避免自我锁死。 */
+    private static void stopBot(boolean markUserStopped, Context c) {
+        if (markUserStopped) setBotStopRequested(c, true);
         Process p = botProc;
         botProc = null;
         if (p != null) { try { p.destroy(); } catch (Throwable ignored) {} }
@@ -820,12 +877,12 @@ public class ContainerService extends Service {
         final Context app = c.getApplicationContext();
         new Thread(() -> {
             pendingUserStartQq = false;
-            botStopRequested = true;
+            setBotStopRequested(app, true);
             try {
                 HealthEventWriter.write(app.getFilesDir(), "action", "USER_STOP_QQ",
                         null, null, "observed", "", "", "", "用户手动点击关闭 QQ（已抑制自动拉起）");
             } catch (Throwable ignored) {}
-            stopBot();
+            stopBot(true, app);
             waitStaleClear(800L);
             android.util.Log.i("WhaleLog", "QQ_STOPPED_BY_USER（用户主动关闭；已抑制自动拉起）");
         }, "whale-stop-qq").start();
@@ -843,7 +900,7 @@ public class ContainerService extends Service {
         if (c == null) return;
         final Context app = c.getApplicationContext();
         new Thread(() -> {
-            botStopRequested = false;
+            setBotStopRequested(app, false);
             try {
                 HealthEventWriter.write(app.getFilesDir(), "action", "USER_START_QQ",
                         null, null, "observed", "", "", "", "用户手动点击打开 QQ");
@@ -868,9 +925,11 @@ public class ContainerService extends Service {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                stopBot();
+                setBotStopRequested(app, false);
+                stopBot(false, app);
                 waitStaleClear(800L);
                 if (!running) {
+                    pendingUserStartQq = true;
                     start(app);
                 } else {
                     startBot(app);
@@ -886,7 +945,9 @@ public class ContainerService extends Service {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                stopBot();
+                setBotStopRequested(app, false);
+                pendingUserStartQq = true;
+                stopBot(false, app);
                 stop(app);
                 try { Thread.sleep(1200L); } catch (InterruptedException ignored) {}
                 start(app);
@@ -903,14 +964,14 @@ public class ContainerService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        loadBotStopRequested(this);
+        purgeLegacyPasswordVault(this);
         com.whaleonebot.net.MirrorPrefs.attach(this);
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(new NotificationChannel(CHANNEL, "WhaleOneBot 容器",
                     NotificationManager.IMPORTANCE_LOW));
         }
-        Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
-                ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
         try {
             startForeground(1, buildNotification());
         } catch (Throwable t) {
@@ -1079,24 +1140,34 @@ public class ContainerService extends Service {
                                 + (lastAuth.error.isEmpty() ? "" : ": " + lastAuth.error)
                                 + ") 已重试 " + botRestarts + " 次，停止自动重启，请复制诊断日志排查");
                     } else if (!botStopRequested && running && botRestarts < 20) {
-                        // ★ 2026-12-01 有限模式克制恢复：只有非 off 模式且共享 24h 重拉配额(<1)未用尽时，才复用快登重拉一次
-                        com.whaleonebot.ui.KeepAliveProfile prof = readKeepAliveProfile(files);
-                        if (!prof.effectiveHardFreezeRecovery()) {
-                            logLine("BOT: 当前保活模式为关闭（off），停止自动重拉（请手动点「打开 QQ」恢复）");
-                        } else if (!canConsumeDailyAutoRestart(files, prof)) {
-                            logLine("BOT: 24 小时自动快登重拉配额已用尽（" + readDailyRestartCount(files) + "/" + prof.reloginMaxPerDay
-                                    + "），停止自动重启并通知人工");
-                            postOfflineNotification(this,
-                                    "QQ 机器人已退出（今日自动恢复配额已用尽）",
-                                    "为保护登录态已停止自动重拉，请打开 App 手动点「打开 QQ」或扫码恢复。",
-                                    "");
-                        } else {
-                            recordDailyAutoRestart(files);
+                        // 若本次退出是容器已自计配额的受控重建或用户主动切号/重登干净重建，直接放行重拉避免双重扣减自杀！
+                        String countedReason = consumeQuotaAlreadyCountedFlag(files);
+                        if (countedReason != null) {
                             lastBotRestartAt = System.currentTimeMillis();
                             botRestarts++;
-                            logLine("BOT: 有限模式复用快登态，8s 后重拉一次（24h 配额已记账，第 " + botRestarts + " 次）");
-                            try { Thread.sleep(8000); } catch (InterruptedException ignored) {}
-                            if (!botStopRequested && running && readKeepAliveProfile(files).effectiveHardFreezeRecovery()) startBot(this);
+                            logLine("BOT: 容器受控干净重建（" + countedReason + "），2s 后直接拉起新子进程（避免双重扣减配额）");
+                            try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
+                            if (!botStopRequested && running) startBot(this);
+                        } else {
+                            // ★ 2026-12-01 有限模式克制恢复：只有非 off 模式且共享 24h 重拉配额(<1)未用尽时，才复用快登重拉一次
+                            com.whaleonebot.ui.KeepAliveProfile prof = readKeepAliveProfile(files);
+                            if (!prof.effectiveHardFreezeRecovery()) {
+                                logLine("BOT: 当前保活模式为关闭（off），停止自动重拉（请手动点「打开 QQ」恢复）");
+                            } else if (!canConsumeDailyAutoRestart(files, prof)) {
+                                logLine("BOT: 24 小时自动快登重拉配额已用尽（" + readDailyRestartCount(files) + "/" + prof.reloginMaxPerDay
+                                        + "），停止自动重启并通知人工");
+                                postOfflineNotification(this,
+                                        "QQ 机器人已退出（今日自动恢复配额已用尽）",
+                                        "为保护登录态已停止自动重拉，请打开 App 手动点「打开 QQ」或扫码恢复。",
+                                        "");
+                            } else {
+                                recordDailyAutoRestart(files);
+                                lastBotRestartAt = System.currentTimeMillis();
+                                botRestarts++;
+                                logLine("BOT: 有限模式复用快登态，8s 后重拉一次（24h 配额已记账，第 " + botRestarts + " 次）");
+                                try { Thread.sleep(8000); } catch (InterruptedException ignored) {}
+                                if (!botStopRequested && running && readKeepAliveProfile(files).effectiveHardFreezeRecovery()) startBot(this);
+                            }
                         }
                     }
                 } catch (Throwable t) { logLine("BOT FAIL: " + t); }
@@ -1302,6 +1373,22 @@ public class ContainerService extends Service {
             }
         } catch (Throwable ignored) { }
         return out;
+    }
+
+    private static String consumeQuotaAlreadyCountedFlag(File files) {
+        if (files == null) return null;
+        try {
+            File flag = new File(files, "rootfs/opt/whale/qq-state/quota-already-counted.flag");
+            if (!flag.isFile()) return null;
+            String raw = new String(java.nio.file.Files.readAllBytes(flag.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            flag.delete();
+            org.json.JSONObject obj = new org.json.JSONObject(raw);
+            long at = obj.optLong("at", 0L);
+            if (at > 0L && Math.abs(System.currentTimeMillis() - at) <= 60_000L) {
+                return obj.optString("reason", "container_rebuild");
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     private static boolean canConsumeDailyAutoRestart(File files, com.whaleonebot.ui.KeepAliveProfile prof) {
@@ -1525,7 +1612,7 @@ public class ContainerService extends Service {
                         HealthEventWriter.write(files, "action", "LIMITED_FREEZE_RECOVER", rule, snap, "observed", "", "", "",
                                 "本地硬冻结且温和唤醒 60s 无效，动用 24h 唯一配额复用快登态重拉 QQ");
                         logLine("LIMITED_FREEZE_RECOVER: 温和唤醒无效，使用 24h 配额复用快登重拉 QQ");
-                        stopBot();
+                        stopBot(false, this);
                         waitStaleClear(800L);
                         if (!botStopRequested && running) startBot(this);
                     } else {
@@ -1582,6 +1669,13 @@ public class ContainerService extends Service {
         } catch (Throwable ignored) { }
     }
 
+    /** 判断当前是否处于夜间免打扰时段（23:00–08:00），当 notifyAroundClock=false 时跳过夜间推送。 */
+    private static boolean isInQuietHoursNow() {
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        int hour = cal.get(java.util.Calendar.HOUR_OF_DAY);
+        return hour >= 23 || hour < 8;
+    }
+
     private void startOfflineAlertWatcher() {
         if (alertWatcher != null && alertWatcher.isAlive()) return;
         Thread th = new Thread(() -> {
@@ -1589,15 +1683,26 @@ public class ContainerService extends Service {
                 try {
                     Thread.sleep(5000L);
                     if (!running) continue;
+                    File fDir = svcFilesDir();
                     com.whaleonebot.ui.QqAuthState st =
-                            com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(svcFilesDir()), botStateAgeMs(svcFilesDir()));
+                            com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(fDir), botStateAgeMs(fDir));
                     if (st.isOnline()) {
                         lastAlertSignature = "";
                     } else if ("kicked-offline".equals(st.phase)
                             || "token-expired".equals(st.phase)
+                            || "waiting-manual-login".equals(st.phase)
                             || st.isSsoTicketInvalid()
                             || st.isAnomalyDegraded()
                             || ("degraded".equals(st.phase) && (st.needsManualLogin || (st.offlineReason != null && !st.offlineReason.isEmpty())))) {
+                        // 排除用户主动「安全下线/切换账号」造成的 waiting-manual-login，避免自己点下线还弹告警
+                        if ("waiting-manual-login".equals(st.phase)
+                                && ("manual_logout".equals(st.offlineReason) || "switch_account".equals(st.offlineReason))) {
+                            continue;
+                        }
+                        com.whaleonebot.ui.KeepAliveProfile prof = readKeepAliveProfile(fDir);
+                        if (!prof.notifyAroundClock && isInQuietHoursNow()) {
+                            continue;
+                        }
                         String sig = st.phase + "|" + st.offlineReason + "|" + st.verifyAt + "|" + st.isSsoTicketInvalid()
                                 + "|" + st.isAnomalyDegraded() + "|" + st.lastMsfError + "|" + st.lastOutboundFailCode;
                         if (!sig.equals(lastAlertSignature)) {

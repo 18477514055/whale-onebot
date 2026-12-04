@@ -139,7 +139,7 @@ describe('B 站行为层（离线单测）', () => {
     let dmCalled = 0;
     const clock = makeClock(t(13, 0));
     const behavior = createBehavior({
-      config: { 'browse.windows': ['09:00-12:00', '14:00-23:00'] },
+      config: { 'browse.windows': ['09:00-12:00', '14:00-23:00'], 'dm.enabled': true },
       call: async (action) => {
         if (String(action).startsWith('bili_dm_')) { dmCalled += 1; return { session_list: [] }; }
         called += 1;
@@ -177,6 +177,7 @@ describe('B 站行为层（离线单测）', () => {
         'browse.jitterPercent': 40,
         'read.enabled': false,
         'write.enabled': false,
+        'dm.enabled': true,
       },
       call: async (action) => {
         // 私信与取流走同一个 call：分开计数，否则「未到点也该查私信」这条变更会被读数掩盖。
@@ -349,6 +350,7 @@ describe('B 站行为层（离线单测）', () => {
         'write.enabled': true,
         'write.commentPerDay': 1,
         'write.replyOnly': false,
+        'write.reviewBeforeSend': false,
         'write.minChars': 5,
         'write.maxChars': 80,
       },
@@ -437,6 +439,7 @@ describe('B 站行为层（离线单测）', () => {
         'read.enabled': false,
         'write.enabled': true,
         'write.replyOnly': false,
+        'write.reviewBeforeSend': false,
         'write.minChars': 5,
         'risk.backoffMinutes': 15,
       },
@@ -493,8 +496,10 @@ describe('B 站行为层（离线单测）', () => {
         'read.enabled': true,
         'write.enabled': true,
         'write.replyOnly': false,
+        'write.reviewBeforeSend': false,
         'write.minChars': 5,
         'risk.stopOnVerify': true,
+        'dm.enabled': true,
       },
       call: async (action, params) => {
         actions.push(`${action}:${params.bvid || ''}`);
@@ -779,6 +784,7 @@ describe('B 站行为层（离线单测）', () => {
         'read.maxPerVideo': 2,
         'write.enabled': true,
         'write.replyOnly': true,
+        'write.reviewBeforeSend': false,
         'write.minChars': 5,
         'write.maxChars': 80,
       },

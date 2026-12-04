@@ -9,9 +9,21 @@ import { apiJson, callPeerRpc, osBadge } from '../api.js';
  */
 export default function VersionCenterPage({ onOpenDesktopSettings }) {
   const [overview, setOverview] = useState(null);
+  const [desktopVersion, setDesktopVersion] = useState('');
   const [checking, setChecking] = useState(false);
   const [busyId, setBusyId] = useState('');
   const [toast, setToast] = useState('');
+
+  useEffect(() => {
+    if (window.whaleDesktop?.getDesktopInfo) {
+      window.whaleDesktop.getDesktopInfo().then((info) => {
+        if (info?.version) setDesktopVersion(String(info.version));
+      }).catch(() => {});
+    }
+    apiJson('/api/host/info').then((info) => {
+      if (info?.version) setDesktopVersion((cur) => cur || String(info.version));
+    }).catch(() => {});
+  }, []);
 
   const notify = (m) => {
     setToast(m);
@@ -92,7 +104,7 @@ export default function VersionCenterPage({ onOpenDesktopSettings }) {
               <div>
                 <strong>桌面控制台壳（Whale OneBot Desktop）</strong>
                 <div className="caption">
-                  当前版本：v1.3.0 · 渠道平台视图：<span className="mono">{localItem.indexPlatform || 'desktop'}</span>
+                  当前版本：v{desktopVersion || localItem.desktopVersion || '1.3.2'} · 渠道平台视图：<span className="mono">{localItem.indexPlatform || 'desktop'}</span>
                   {localItem.sequence ? ` · 签名序号 seq=${localItem.sequence}` : ''}
                 </div>
               </div>

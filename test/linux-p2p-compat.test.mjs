@@ -251,10 +251,11 @@ test('L25 Concurrent Multi-Peer Control: 1 ControllerPool simultaneously driving
       force: true,
       requestId: 'req-p2p-1'
     });
-    assert.equal(pwdRpc.ok, true);
-    assert.equal(pwdRpc.requestId, 'req-p2p-1');
+    assert.equal(pwdRpc.ok, false);
+    assert.equal(pwdRpc.error, 'password_login_removed');
     const capRpc = await pool.callRpc(paired[1].peerId, 'login.submitCaptcha', { ticket: 'tkt_abc', randStr: '@xyz' });
-    assert.equal(capRpc.ok, true);
+    assert.equal(capRpc.ok, false);
+    assert.equal(capRpc.error, 'password_login_removed');
   } finally {
     pool.closeAll();
     for (const n of nodes) {

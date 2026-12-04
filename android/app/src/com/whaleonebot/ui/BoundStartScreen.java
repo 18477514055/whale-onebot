@@ -48,47 +48,28 @@ final class BoundStartScreen extends Screen {
     private TextView wakeBtn;
     private String previous;
 
-    // 多通道上线卡
+    // 纯扫码登录卡
     private LinearLayout loginCard;
     private TextView loginFoldBtn;
     private LinearLayout loginBody;
-    private LinearLayout verifyBanner;
-    private TextView verifyBtn;
-    private TextView tabQrBtn;
-    private TextView tabPwdBtn;
     private LinearLayout qrChannelPane;
-    private LinearLayout pwdChannelPane;
+    private TextView qrCountdownText;
     private TextView reqQrBtn;
+    private TextView openQqAppBtn;
     private TextView copyQrUrlBtn;
     private TextView saveBtn;
     private QrPanel qr;
-
-    // 账密通道引用
-    private LinearLayout savedCredBox;
-    private TextView savedCredLabel;
-    private TextView savedLoginBtn;
-    private LinearLayout pwdReceiptBox;
-    private TextView pwdReceiptText;
-    private String lastPwdReceiptSig = "";
-    private EditText etUin;
-    private EditText etPwd;
-    private CheckBox cbRemember;
 
     // 实时日志
     private ScrollView outerScroll;
     private TextView logText;
     private ScrollView logScroll;
     private String lastLog;
-    private int lastVerifyVis = -1;
-    private int lastSavedCredVis = -1;
-    private String lastSavedCredUin = "";
     private String lastFoldLabel = "";
 
-    private int activeTab = 0; // 0 = 一键拉起 QQ / 按需扫码, 1 = 账密登录
     private boolean manualExpandWhenOnline = false;
     /** 本次「连续在线」从哪一刻开始（elapsedRealtime）。用于折叠面板的滞回防抖，见 syncOnlineCollapse。 */
     private long onlineSinceAt = 0L;
-    private String lastVerifyUrlPrompted = "";
     private String lastHealthSig = "";
 
     BoundStartScreen(AppShell shell, BotRegistry.Bot bot, boolean dashboard) {
@@ -105,9 +86,6 @@ final class BoundStartScreen extends Screen {
         scroll.setDescendantFocusability(android.view.ViewGroup.FOCUS_BEFORE_DESCENDANTS);
         scroll.setFocusableInTouchMode(true);
         outerScroll = scroll;
-        lastVerifyVis = -1;
-        lastSavedCredVis = -1;
-        lastSavedCredUin = "";
         lastFoldLabel = "";
         root.addView(scroll);
 
@@ -216,43 +194,18 @@ final class BoundStartScreen extends Screen {
         loginBody = Ui.column(activity);
         loginCard.addView(loginBody, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
-        // 滑块 / 新设备验证高亮区（仅 verify-required 时显示）
-        verifyBanner = Ui.column(activity);
-        verifyBanner.setBackground(Drawables.round(
-                Ui.alpha(t.accent, t.dark ? 0.22f : 0.12f), t.accent, dp(1.2f), dp(Theme.R_BTN)));
-        verifyBanner.setPadding(dp(Theme.S3), dp(Theme.S2), dp(Theme.S3), dp(Theme.S2));
-        verifyBanner.addView(Ui.strong(activity, "需要完成腾讯安全滑块 / 新设备验证", Theme.T_BODY, t.toneStrong));
-        verifyBanner.addView(Ui.text(activity,
-                "将在当前手机（含远程主力机）弹出官方验证页，完成后自动回传票据继续登录。",
-                Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
-        verifyBtn = Ui.button(activity, t, "立即打开安全验证页", true);
-        verifyBtn.setOnClickListener(v -> openVerifyWebView(host().qqAuthState().verifyUrl));
-        verifyBanner.addView(verifyBtn, topMargin(dp(Theme.S2)));
-        verifyBanner.setVisibility(View.GONE);
-        loginBody.addView(verifyBanner, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-
-        // 分段切换按钮：通道 A（按需扫码） vs 通道 B（账密登录）
-        LinearLayout tabs = Ui.row(activity);
-        tabQrBtn = tabChip("扫码登录", activeTab == 0);
-        tabQrBtn.setOnClickListener(v -> {
-            activeTab = 0;
-            syncTabs();
-        });
-        tabPwdBtn = tabChip("账密登录（免扫码）", activeTab == 1);
-        tabPwdBtn.setOnClickListener(v -> {
-            activeTab = 1;
-            syncTabs();
-        });
-        tabs.addView(tabQrBtn, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-        LinearLayout.LayoutParams t2Lp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
-        t2Lp.leftMargin = dp(Theme.S2);
-        tabs.addView(tabPwdBtn, t2Lp);
-        loginBody.addView(tabs, topMargin(dp(Theme.S2)));
-
-        // ---- 通道 A：按需扫码 ----
+        // ---- 纯粹扫码登录区（已移除不稳定且高风控的账密通道，保留扫码 + 本机免扫码快登） ----
         qrChannelPane = Ui.column(activity);
+        qrChannelPane.addView(Ui.text(activity,
+                "推荐使用手机 QQ 扫码或一键拉起本机 QQ 完成授权；登录成功后重启自动复用快登票据，无需重复扫码。",
+                Theme.T_CAP, t.textSecondary), topMargin(dp(Theme.S1)));
 
-        reqQrBtn = Ui.button(activity, t, "获取二维码", true);
+        qrCountdownText = Ui.strong(activity, "", Theme.T_CAP, t.toneStrong);
+        qrCountdownText.setVisibility(View.GONE);
+        qrChannelPane.addView(qrCountdownText, topMargin(dp(Theme.S1)));
+
+        LinearLayout qrMainRow = Ui.row(activity);
+        reqQrBtn = Ui.button(activity, t, "获取 / 刷新二维码", true);
         reqQrBtn.setOnClickListener(v -> {
             if (RemoteBridge.qqClientVersion(activity) == null) {
                 host().toast("容器里还没有 QQ：先去「环境配置」装 QQ 安装包，回来再登录");
@@ -261,7 +214,14 @@ final class BoundStartScreen extends Screen {
             }
             confirmProxyIfHijacked(() -> shell.requestQr());
         });
-        qrChannelPane.addView(reqQrBtn, topMargin(dp(Theme.S2)));
+        openQqAppBtn = Ui.button(activity, t, "一键拉起手机 QQ", false);
+        openQqAppBtn.setOnClickListener(v -> openQrInLocalQq());
+        Ui.enabled(openQqAppBtn, false);
+        qrMainRow.addView(reqQrBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1.15f));
+        LinearLayout.LayoutParams oqLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+        oqLp.leftMargin = dp(Theme.S2);
+        qrMainRow.addView(openQqAppBtn, oqLp);
+        qrChannelPane.addView(qrMainRow, topMargin(dp(Theme.S2)));
 
         LinearLayout qrAux = Ui.row(activity);
         copyQrUrlBtn = Ui.button(activity, t, "复制授权链接", false);
@@ -280,80 +240,6 @@ final class BoundStartScreen extends Screen {
         qrChannelPane.addView(qr, topMargin(dp(Theme.S3)));
         loginBody.addView(qrChannelPane, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
-        // ---- 通道 B：账密登录 + 被控机加密记住密码 + 一键重登 ----
-        pwdChannelPane = Ui.column(activity);
-        savedCredBox = Ui.column(activity);
-        savedCredBox.setBackground(Drawables.round(t.ghostFill, t.accent, dp(1), dp(Theme.R_BTN)));
-        savedCredBox.setPadding(dp(Theme.S3), dp(Theme.S2), dp(Theme.S3), dp(Theme.S2));
-        savedCredLabel = Ui.strong(activity, "", Theme.T_BODY, t.textPrimary);
-        savedCredBox.addView(savedCredLabel, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-        savedCredBox.addView(Ui.text(activity,
-                "密码仅以 Android Keystore AES-GCM 加密保存在运行机器人的设备本地，绝不自动偷偷重登。",
-                Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
-        LinearLayout savedBtns = Ui.row(activity);
-        savedLoginBtn = Ui.button(activity, t, "一键账密重登", true);
-        savedLoginBtn.setOnClickListener(v -> host().quickSavedPasswordLogin());
-        TextView forgetBtn = Ui.button(activity, t, "清除记住的密码", false);
-        forgetBtn.setOnClickListener(v -> PromptSheet.showConfirm(
-                activity, "清除记住的加密密码？",
-                "仅删除被控机 Keystore 加密保存的 QQ 密码，不影响机器人数据与当前在线态。",
-                "清除", () -> host().forgetSavedPassword(), "取消"));
-        savedBtns.addView(savedLoginBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1.2f));
-        LinearLayout.LayoutParams fgLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
-        fgLp.leftMargin = dp(Theme.S2);
-        savedBtns.addView(forgetBtn, fgLp);
-        savedCredBox.addView(savedBtns, topMargin(dp(Theme.S2)));
-        savedCredBox.setVisibility(View.GONE);
-        pwdChannelPane.addView(savedCredBox, topMargin(dp(Theme.S2)));
-
-        pwdChannelPane.addView(Ui.strong(activity, "机器人 QQ 号（严禁填写主号）", Theme.T_BODY, t.textPrimary), topMargin(dp(Theme.S3)));
-        etUin = new EditText(activity);
-        etUin.setSingleLine(true);
-        etUin.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-        etUin.setHint("输入机器人小号 QQ 号");
-        Ui.styleInput(etUin, activity, t);
-        pwdChannelPane.addView(etUin, topMargin(dp(Theme.S1)));
-
-        pwdChannelPane.addView(Ui.strong(activity, "QQ 密码", Theme.T_BODY, t.textPrimary), topMargin(dp(Theme.S2)));
-        etPwd = new EditText(activity);
-        etPwd.setSingleLine(true);
-        etPwd.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        etPwd.setHint("仅加密提交给本机/远端容器，绝不打印日志");
-        Ui.styleInput(etPwd, activity, t);
-        pwdChannelPane.addView(etPwd, topMargin(dp(Theme.S1)));
-
-        cbRemember = new CheckBox(activity);
-        cbRemember.setText("在运行机本地加密记住密码（仅用于手动点击「一键重登」）");
-        cbRemember.setTextColor(t.textSecondary);
-        cbRemember.setTextSize(Theme.T_CAP);
-        pwdChannelPane.addView(cbRemember, topMargin(dp(Theme.S2)));
-
-        TextView submitPwdBtn = Ui.button(activity, t, "提交账密登录", true);
-        submitPwdBtn.setOnClickListener(v -> {
-            final String u = etUin.getText() == null ? "" : etUin.getText().toString().trim();
-            final String p = etPwd.getText() == null ? "" : etPwd.getText().toString();
-            if (!u.matches("[1-9][0-9]{4,15}") || p.isEmpty()) {
-                host().toast("请输入有效的机器人 QQ 号和密码");
-                return;
-            }
-            confirmProxyIfHijacked(() -> {
-                host().passwordLogin(u, p, cbRemember.isChecked());
-                etPwd.setText(""); // 提交后立即清空输入框内存回显
-            });
-        });
-        pwdChannelPane.addView(submitPwdBtn, topMargin(dp(Theme.S2)));
-
-        // 实时账密提交回执条（显示正在替换旧会话/成功/失败原因/滑块状态）
-        pwdReceiptBox = Ui.column(activity);
-        pwdReceiptBox.setBackground(Drawables.round(t.ghostFill, t.accent, dp(1), dp(Theme.R_BTN)));
-        pwdReceiptBox.setPadding(dp(Theme.S3), dp(Theme.S2), dp(Theme.S3), dp(Theme.S2));
-        pwdReceiptText = Ui.text(activity, "", Theme.T_CAP, t.textPrimary);
-        pwdReceiptBox.addView(pwdReceiptText, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-        pwdReceiptBox.setVisibility(View.GONE);
-        pwdChannelPane.addView(pwdReceiptBox, topMargin(dp(Theme.S2)));
-        loginBody.addView(pwdChannelPane, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-        syncTabs();
-
         // ---------------- 3. 机器人业务与绑定控制 ----------------
         buildBotBlock(col);
         add(col, "管理账号绑定", false, v -> shell.pushBot(bot.id));
@@ -368,27 +254,21 @@ final class BoundStartScreen extends Screen {
         refresh();
     }
 
-    private void syncTabs() {
-        applyTabStyle(tabQrBtn, activeTab == 0);
-        applyTabStyle(tabPwdBtn, activeTab == 1);
-        if (qrChannelPane != null) qrChannelPane.setVisibility(activeTab == 0 ? View.VISIBLE : View.GONE);
-        if (pwdChannelPane != null) pwdChannelPane.setVisibility(activeTab == 1 ? View.VISIBLE : View.GONE);
-    }
-
-    private void applyTabStyle(TextView tv, boolean on) {
-        if (tv == null) return;
-        tv.setBackground(Drawables.round(on ? t.accent : t.ghostFill,
-                on ? 0 : t.ghostStroke, dp(1), dp(Theme.R_BTN)));
-        tv.setTextColor(on ? t.onAccent : t.textPrimary);
-    }
-
-    private TextView tabChip(String text, boolean on) {
-        TextView tv = Ui.strong(activity, text, Theme.T_CAP, on ? t.onAccent : t.textPrimary);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(10), dp(10), dp(10), dp(10));
-        tv.setClickable(true);
-        applyTabStyle(tv, on);
-        return tv;
+    private void openQrInLocalQq() {
+        String url = host().qrUrl();
+        if (!QqAuthState.isSafeHttpsTencentUrl(url)) {
+            host().toast("请先点击「获取 / 刷新二维码」生成有效授权码");
+            return;
+        }
+        try {
+            android.content.Intent intent = new android.content.Intent(
+                    android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity.startActivity(intent);
+        } catch (Throwable ex) {
+            copyQrUrl();
+            host().toast("未能直接拉起 QQ，已自动复制授权链接");
+        }
     }
 
     /**
@@ -453,7 +333,7 @@ final class BoundStartScreen extends Screen {
                         "安全下线", () -> host().qqSessionAction("safe_logout", false, ""), "取消");
             } else if (idx == 2) {
                 PromptSheet.showConfirm(activity, "确认切换机器人账号？",
-                        "将清除旧 QQ 号登录态与已记住的加密密码（保留聊天与记忆数据），之后可登录新机器人小号（仍禁止登录主号）。",
+                        "将清除旧 QQ 号登录态（保留聊天与记忆数据），之后可扫码登录新机器人小号（仍禁止登录主号）。",
                         "切换账号", () -> {
                             manualExpandWhenOnline = true;
                             host().qqSessionAction("switch_account", true, "");
@@ -463,8 +343,6 @@ final class BoundStartScreen extends Screen {
                         "将释放当前会话并立即按需请求 1 张新二维码，不会影响聊天与记忆数据。",
                         "强制重登", () -> {
                             manualExpandWhenOnline = true;
-                            activeTab = 0;
-                            syncTabs();
                             host().qqSessionAction("force_relogin", false, "qr");
                         }, "取消");
             } else if (idx == 4) {
@@ -493,30 +371,6 @@ final class BoundStartScreen extends Screen {
                 "当前手机开启了全局代理（如 sing-box/Clash），此时连接 QQ 极易导致 MSF -10003 掉线或被腾讯安全中心风控。\n\n建议前往「登录健康中心」复制绕行规则后再上线。",
                 "继续执行", proceed,
                 "先不执行");
-    }
-
-    private void openVerifyWebView(String url) {
-        if (!QqAuthState.isSafeHttpsTencentUrl(url)) {
-            host().toast("暂无可用的安全验证链接");
-            return;
-        }
-        QqVerifyWebView.open(activity, url, new QqVerifyWebView.Callback() {
-            @Override
-            public void onVerified(String ticket, String randStr, String sid) {
-                host().submitCaptcha(ticket, randStr, sid);
-            }
-
-            @Override
-            public void onExtendedVerified(String ticket, String randStr, String sid,
-                                           String newDeviceLoginSig, String unusualDeviceCheckSig) {
-                host().submitCaptcha(ticket, randStr, sid, newDeviceLoginSig, unusualDeviceCheckSig);
-            }
-
-            @Override
-            public void onCancelled() {
-                host().toast("已取消安全验证");
-            }
-        });
     }
 
     private void copyQrUrl() {
@@ -637,73 +491,29 @@ final class BoundStartScreen extends Screen {
             syncOnlineCollapse(auth);
         }
 
-        // 2. 滑块/新设备验证横幅（仅状态变化时刷新 Visibility，避免每秒触发外层重排抖动）
-        if (verifyBanner != null) {
-            boolean hasVerify = auth.hasVerifyChallenge();
-            int wantVerify = hasVerify ? View.VISIBLE : View.GONE;
-            if (lastVerifyVis != wantVerify) {
-                lastVerifyVis = wantVerify;
-                verifyBanner.setVisibility(wantVerify);
-            }
-            String verifyPromptKey = auth.verifyUrl + "|" + auth.verifyAt;
-            if (hasVerify && !verifyPromptKey.equals(lastVerifyUrlPrompted)) {
-                lastVerifyUrlPrompted = verifyPromptKey;
-                host().toast("QQ 登录需要安全滑块验证，请点击顶部高亮按钮完成");
-            }
-        }
-
-        // 3. 按钮与授权码状态
+        // 2. 按钮与纯扫码倒计时状态（修复 wakeBtn 在掉线态反被置灰的 Bug）
         Ui.enabled(startBtn, !running);
         Ui.enabled(stopBtn, running);
-        if (wakeBtn != null) Ui.enabled(wakeBtn, running && logged);
+        if (wakeBtn != null) Ui.enabled(wakeBtn, running);
 
         boolean qrLive = host().qrLive();
         String qrUrl = host().qrUrl();
         boolean hasQrUrl = QqAuthState.isSafeHttpsTencentUrl(qrUrl);
+        if (openQqAppBtn != null) Ui.enabled(openQqAppBtn, hasQrUrl);
         if (copyQrUrlBtn != null) Ui.enabled(copyQrUrlBtn, hasQrUrl);
         if (saveBtn != null) Ui.enabled(saveBtn, qrLive);
+        if (qrCountdownText != null) {
+            if (qrLive && auth.qrAt > 0L) {
+                long remainSec = Math.max(0L, (120_000L - (System.currentTimeMillis() - auth.qrAt)) / 1000L);
+                qrCountdownText.setVisibility(View.VISIBLE);
+                qrCountdownText.setText(remainSec > 0
+                        ? ("二维码有效倒计时：" + remainSec + " 秒（过期可随时点「获取 / 刷新二维码」）")
+                        : "二维码即将过期或已失效，请点「获取 / 刷新二维码」重新生成");
+            } else {
+                qrCountdownText.setVisibility(View.GONE);
+            }
+        }
         if (qr != null) qr.refresh();
-
-        // 4. 记住密码快捷卡片（仅状态或账号变化时更新，避免每秒 setText 触发 ScrollView 跳动）
-        QqCredentialVault.Summary cred = host().savedCredSummary();
-        if (savedCredBox != null) {
-            boolean showSaved = cred != null && cred.hasSaved;
-            int wantSaved = showSaved ? View.VISIBLE : View.GONE;
-            if (lastSavedCredVis != wantSaved) {
-                lastSavedCredVis = wantSaved;
-                savedCredBox.setVisibility(wantSaved);
-            }
-            String uinText = showSaved && cred.uin != null ? cred.uin : "";
-            if (showSaved && savedCredLabel != null && !uinText.equals(lastSavedCredUin)) {
-                lastSavedCredUin = uinText;
-                savedCredLabel.setText("已加密记住账号：" + uinText);
-            }
-        }
-
-        // 4.2 实时账密提交回执（直接呈现于登录表单下方，并在状态跃迁为终态时弹窗/Toast）
-        if (pwdReceiptBox != null && pwdReceiptText != null) {
-            boolean showPwdRec = !auth.pwdLoginStatus.isEmpty();
-            pwdReceiptBox.setVisibility(showPwdRec ? View.VISIBLE : View.GONE);
-            if (showPwdRec) {
-                String recSig = auth.pwdLoginRequestId + "|" + auth.pwdLoginStatus + "|" + auth.pwdLoginAt + "|" + auth.pwdLoginMessage;
-                if (!recSig.equals(lastPwdReceiptSig)) {
-                    boolean firstSeen = lastPwdReceiptSig.isEmpty();
-                    lastPwdReceiptSig = recSig;
-                    boolean ok = "succeeded".equals(auth.pwdLoginStatus);
-                    boolean err = "failed".equals(auth.pwdLoginStatus) || "skipped".equals(auth.pwdLoginStatus);
-                    int stroke = err ? 0x99D9534F : (ok ? (t.dark ? 0xFF34D399 : 0xFF16A34A) : t.accent);
-                    int fill = err ? 0x1ED9534F : t.ghostFill;
-                    pwdReceiptBox.setBackground(Drawables.round(fill, stroke, dp(1), dp(Theme.R_BTN)));
-                    String prefix = ok ? "✓ 账密成功：" : ("verify-required".equals(auth.pwdLoginStatus) ? "⚠ 需安全校验："
-                            : (err ? "✕ 账密未通过：" : "⏳ 处理中："));
-                    String msg = prefix + (auth.pwdLoginMessage.isEmpty() ? auth.pwdLoginStatus : auth.pwdLoginMessage);
-                    pwdReceiptText.setText(msg);
-                    if (!firstSeen && ("succeeded".equals(auth.pwdLoginStatus) || "failed".equals(auth.pwdLoginStatus) || "verify-required".equals(auth.pwdLoginStatus))) {
-                        host().toast(msg);
-                    }
-                }
-            }
-        }
 
         // 5. 绑定与运行端三态明细
         JSONObject result = RemoteBridge.bindingStatus(activity, bot.id);

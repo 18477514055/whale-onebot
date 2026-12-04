@@ -25,6 +25,26 @@ import { createKnowledgeHub } from './knowledge-hub.mjs';
 export const PENDING_COMMAND_FILE = 'bili-pending-cmd.jsonl';
 
 const dataDir = path.resolve(process.argv[2] || '/agent/data');
+const PID_FILE = path.join(dataDir, '.bili-worker.pid');
+// 单实例防重复：启动前清理同一 dataDir 下遗留的旧 worker 孤儿进程，避免并发抢占数据目录
+try {
+  fs.mkdirSync(dataDir, { recursive: true });
+  if (fs.existsSync(PID_FILE)) {
+    const oldPid = Number(String(fs.readFileSync(PID_FILE, 'utf8')).trim());
+    if (Number.isSafeInteger(oldPid) && oldPid > 1 && oldPid !== process.pid) {
+      try { process.kill(oldPid, 'SIGTERM'); } catch {}
+    }
+  }
+  fs.writeFileSync(PID_FILE, String(process.pid), { mode: 0o600 });
+} catch {}
+function releasePidFile() {
+  try {
+    if (fs.existsSync(PID_FILE) && String(fs.readFileSync(PID_FILE, 'utf8')).trim() === String(process.pid)) {
+      fs.unlinkSync(PID_FILE);
+    }
+  } catch {}
+}
+process.on('exit', releasePidFile);
 const log = {
   log: (...args) => console.log('[bili-worker]', ...args),
   warn: (...args) => console.warn('[bili-worker]', ...args),

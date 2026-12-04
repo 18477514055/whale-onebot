@@ -66,6 +66,7 @@ export const LOCAL_LIGHTWEIGHT_MODELS = Object.freeze([
     files: [
       { rel: 'onnx/model_quantized.onnx', hfRepo: 'Xenova/bge-small-zh-v1.5', hfPath: 'onnx/model_quantized.onnx', msRepo: 'BAAI/bge-small-zh-v1.5', msPath: 'onnx/model.onnx' },
       { rel: 'tokenizer.json', hfRepo: 'Xenova/bge-small-zh-v1.5', hfPath: 'tokenizer.json', msRepo: 'BAAI/bge-small-zh-v1.5', msPath: 'tokenizer.json' },
+      { rel: 'tokenizer_config.json', hfRepo: 'Xenova/bge-small-zh-v1.5', hfPath: 'tokenizer_config.json', msRepo: 'BAAI/bge-small-zh-v1.5', msPath: 'tokenizer_config.json' },
       { rel: 'config.json', hfRepo: 'Xenova/bge-small-zh-v1.5', hfPath: 'config.json', msRepo: 'BAAI/bge-small-zh-v1.5', msPath: 'config.json' }
     ]
   },
@@ -83,6 +84,7 @@ export const LOCAL_LIGHTWEIGHT_MODELS = Object.freeze([
     files: [
       { rel: 'onnx/model_quantized.onnx', hfRepo: 'Xenova/bge-base-zh-v1.5', hfPath: 'onnx/model_quantized.onnx', msRepo: 'BAAI/bge-base-zh-v1.5', msPath: 'onnx/model.onnx' },
       { rel: 'tokenizer.json', hfRepo: 'Xenova/bge-base-zh-v1.5', hfPath: 'tokenizer.json', msRepo: 'BAAI/bge-base-zh-v1.5', msPath: 'tokenizer.json' },
+      { rel: 'tokenizer_config.json', hfRepo: 'Xenova/bge-base-zh-v1.5', hfPath: 'tokenizer_config.json', msRepo: 'BAAI/bge-base-zh-v1.5', msPath: 'tokenizer_config.json' },
       { rel: 'config.json', hfRepo: 'Xenova/bge-base-zh-v1.5', hfPath: 'config.json', msRepo: 'BAAI/bge-base-zh-v1.5', msPath: 'config.json' }
     ]
   },
@@ -100,6 +102,7 @@ export const LOCAL_LIGHTWEIGHT_MODELS = Object.freeze([
     files: [
       { rel: 'onnx/model_quantized.onnx', hfRepo: 'Xenova/bge-m3', hfPath: 'onnx/model_quantized.onnx', msRepo: 'BAAI/bge-m3', msPath: 'onnx/model.onnx' },
       { rel: 'tokenizer.json', hfRepo: 'Xenova/bge-m3', hfPath: 'tokenizer.json', msRepo: 'BAAI/bge-m3', msPath: 'tokenizer.json' },
+      { rel: 'tokenizer_config.json', hfRepo: 'Xenova/bge-m3', hfPath: 'tokenizer_config.json', msRepo: 'BAAI/bge-m3', msPath: 'tokenizer_config.json' },
       { rel: 'config.json', hfRepo: 'Xenova/bge-m3', hfPath: 'config.json', msRepo: 'BAAI/bge-m3', msPath: 'config.json' }
     ]
   },
@@ -117,6 +120,7 @@ export const LOCAL_LIGHTWEIGHT_MODELS = Object.freeze([
     files: [
       { rel: 'onnx/model_quantized.onnx', hfRepo: 'Xenova/bge-reranker-base', hfPath: 'onnx/model_quantized.onnx', msRepo: 'BAAI/bge-reranker-base', msPath: 'onnx/model.onnx' },
       { rel: 'tokenizer.json', hfRepo: 'Xenova/bge-reranker-base', hfPath: 'tokenizer.json', msRepo: 'BAAI/bge-reranker-base', msPath: 'tokenizer.json' },
+      { rel: 'tokenizer_config.json', hfRepo: 'Xenova/bge-reranker-base', hfPath: 'tokenizer_config.json', msRepo: 'BAAI/bge-reranker-base', msPath: 'tokenizer_config.json' },
       { rel: 'config.json', hfRepo: 'Xenova/bge-reranker-base', hfPath: 'config.json', msRepo: 'BAAI/bge-reranker-base', msPath: 'config.json' }
     ]
   },
@@ -134,6 +138,7 @@ export const LOCAL_LIGHTWEIGHT_MODELS = Object.freeze([
     files: [
       { rel: 'onnx/model_quantized.onnx', hfRepo: 'onnx-community/bge-reranker-v2-m3-ONNX', hfPath: 'onnx/model_quantized.onnx', msRepo: 'BAAI/bge-reranker-v2-m3', msPath: 'onnx/model.onnx' },
       { rel: 'tokenizer.json', hfRepo: 'onnx-community/bge-reranker-v2-m3-ONNX', hfPath: 'tokenizer.json', msRepo: 'BAAI/bge-reranker-v2-m3', msPath: 'tokenizer.json' },
+      { rel: 'tokenizer_config.json', hfRepo: 'onnx-community/bge-reranker-v2-m3-ONNX', hfPath: 'tokenizer_config.json', msRepo: 'BAAI/bge-reranker-v2-m3', msPath: 'tokenizer_config.json' },
       { rel: 'config.json', hfRepo: 'onnx-community/bge-reranker-v2-m3-ONNX', hfPath: 'config.json', msRepo: 'BAAI/bge-reranker-v2-m3', msPath: 'config.json' }
     ]
   }
@@ -600,10 +605,14 @@ export class ModelLibraryStore {
     });
   }
 
-  /** 流式下载轻量向量或重排模型到 `<WHALE_HOME>/models/<category>/<id>/`，记录真实字节进度。 */
+  /** 流式下载轻量向量或重排模型到 `<WHALE_HOME>/models/<category>/<id>/`，记录真实字节进度（防并发重入 + 提前挂流错误处理）。 */
   async downloadLocalModel({ modelId, mirror = '', customMirror = '' } = {}) {
     const spec = LOCAL_LIGHTWEIGHT_MODELS.find((m) => m.id === modelId);
     if (!spec) throw new Error(`未知的轻量模型：${modelId}`);
+    const existing = this.downloads.get(spec.id);
+    if (existing && existing.status === 'downloading') {
+      return { ok: true, alreadyDownloading: true, download: existing };
+    }
     const doc = this._loadRaw();
     const useMirror = mirror || doc.mirrorPreference || 'hf-mirror';
     const useCustom = customMirror || doc.customMirror || '';
@@ -643,24 +652,37 @@ export class ModelLibraryStore {
 
           const partPath = `${outPath}.part`;
           const ws = fs.createWriteStream(partPath);
+          let wsErr = null;
+          const onWsError = (e) => { wsErr = e; };
+          ws.on('error', onWsError);
           try {
             if (res.body && typeof res.body.getReader === 'function') {
               const reader = res.body.getReader();
               while (true) {
+                if (wsErr) throw wsErr;
                 const { done, value } = await reader.read();
                 if (done) break;
                 const buf = Buffer.from(value);
                 progress.bytesDone += buf.length;
-                if (!ws.write(buf)) await new Promise((r) => ws.once('drain', r));
+                if (!ws.write(buf)) {
+                  await new Promise((resolve, reject) => {
+                    const cleanup = () => { ws.off('drain', onDrain); ws.off('error', onErr); };
+                    const onDrain = () => { cleanup(); resolve(); };
+                    const onErr = (e) => { cleanup(); reject(e); };
+                    ws.once('drain', onDrain);
+                    ws.once('error', onErr);
+                  });
+                }
               }
             } else {
               const buf = Buffer.from(await res.arrayBuffer());
               progress.bytesDone += buf.length;
               ws.write(buf);
             }
+            if (wsErr) throw wsErr;
             await new Promise((resolve, reject) => {
-              ws.on('finish', resolve);
-              ws.on('error', reject);
+              ws.once('finish', resolve);
+              ws.once('error', reject);
               ws.end();
             });
             fs.renameSync(partPath, outPath);
@@ -843,8 +865,10 @@ export class ModelLibraryStore {
       const existing = this._loadRaw().channels.find((c) => c.baseUrl === baseUrl);
       const modelEntry = classifyModelId(botCfg.api.model, 'llm');
       if (!existing) {
+        let hostLabel = baseUrl;
+        try { hostLabel = new URL(baseUrl).hostname || baseUrl; } catch {}
         imported.push(this.upsertChannel({
-          name: `已迁移聊天接口 (${new URL(baseUrl).hostname})`,
+          name: `已迁移聊天接口 (${hostLabel})`,
           kind: isLoopbackUrl(baseUrl) ? 'local' : 'cloud',
           baseUrl,
           apiKey: botCfg.api.apiKey && botCfg.api.apiKey !== '******' ? botCfg.api.apiKey : undefined,
@@ -874,21 +898,28 @@ export class ModelLibraryStore {
     const key = this.getChannelSecret(ch.id);
     const modelObj = (ch.models || []).find((m) => m.id === modelId) || classifyModelId(modelId);
 
+    const providerPatch = {
+      providers: [{ id: ch.id, name: ch.name || ch.id, protocol: ch.protocol || 'openai', baseUrl: ch.baseUrl }],
+      ...(key ? { providerKeys: { [ch.id]: key } } : {})
+    };
     switch (slot) {
       case 'chat':
         return {
           api: { baseUrl: ch.baseUrl, model: modelId, provider: ch.id, ...(key ? { apiKey: key } : {}) },
           llm: { baseUrl: ch.baseUrl, model: modelId, ...(key ? { apiKey: key } : {}) },
+          ...providerPatch,
           modelAssignments: { chat: { channelId: ch.id, modelId } }
         };
       case 'memory':
         return {
           memory: { useChatModel: false, provider: ch.id, model: modelId },
+          ...providerPatch,
           modelAssignments: { memory: { channelId: ch.id, modelId } }
         };
       case 'vision':
         return {
-          api: { vision: true },
+          api: { vision: true, visionModel: modelId },
+          vision: { enabled: true, baseUrl: ch.baseUrl, model: modelId, ...(key ? { apiKey: key } : {}) },
           modelAssignments: { vision: { channelId: ch.id, modelId } }
         };
       case 'asr':
@@ -908,7 +939,7 @@ export class ModelLibraryStore {
         };
       case 'video':
         return {
-          videoGen: { enabled: true, adapter: modelObj.adapter || ch.protocol || 'openai', baseUrl: ch.baseUrl, model: modelId, ...(key ? { apiKey: key } : {}) },
+          videoGen: { enabled: true, adapter: modelObj.adapter || 'auto', baseUrl: ch.baseUrl, model: modelId, ...(key ? { apiKey: key } : {}) },
           modelAssignments: { video: { channelId: ch.id, modelId } }
         };
       case 'embedding':
@@ -922,6 +953,7 @@ export class ModelLibraryStore {
             ...(key ? { apiKey: key } : {})
           },
           memory: { embeddingProvider: ch.id, embeddingModel: modelId },
+          ...providerPatch,
           modelAssignments: { embedding: { channelId: ch.id, modelId } }
         };
       case 'rerank':

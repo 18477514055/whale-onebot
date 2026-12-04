@@ -349,7 +349,10 @@ function healthSample(partial) {
   try { return healthLog.sample({ bootId: BOOT_ID, ...partial }); } catch { return null; }
 }
 
+let healthWriterStarting = false;
 async function startHealthWriter() {
+  if (finished || healthWriter || healthWriterStarting) return;
+  healthWriterStarting = true;
   try {
     const script = HEALTH_WRITER_SCRIPT;
     if (!fs.existsSync(script)) { healthWriterState = 'absent'; return; }
@@ -364,15 +367,17 @@ async function startHealthWriter() {
       else if (m?.t === 'stats' && Number(m.writtenLines) > 0) healthWrittenLines = Number(m.writtenLines);
     });
     child.on('exit', () => {
-      healthWriter = null;
+      if (healthWriter === child) healthWriter = null;
       healthWriterState = 'exited';
       if (!finished) { const t = setTimeout(() => { void startHealthWriter(); }, 5000); t.unref?.(); }
     });
-    child.on('error', () => { healthWriter = null; healthWriterState = 'error'; });
+    child.on('error', () => { if (healthWriter === child) healthWriter = null; healthWriterState = 'error'; });
     healthWriter = child;
   } catch {
     healthWriter = null;
     healthWriterState = 'error';
+  } finally {
+    healthWriterStarting = false;
   }
 }
 
@@ -583,16 +588,24 @@ function scheduleSsoAnomalyObservation(errCode, rawMsg) {
 /** 桥/协议层上报的出入站计数 → 静默状态机（只计数，不下结论）。 */
 function healthCountHook(code, extra) {
   try {
-    const n = Number(extra?.n) > 0 ? Number(extra.n) : 1;
+    const rawN = extra && Object.hasOwn(extra, 'n') ? Number(extra.n) : 1;
+    const n = Number.isFinite(rawN) ? rawN : 0;
+    const isUpdateReceipt = extra?.update === true;
     switch (code) {
       case 'INBOUND_BATCH':
+        if (isUpdateReceipt) break;
+        if (n <= 0) break;
         trafficBucket.inboundBatches += n;
-        if (silence) { silence.noteInboundBatch(n); lastInboundAt = Date.now(); }
+        lastInboundAt = Date.now();
+        if (silence) silence.noteInboundBatch(n);
         break;
       case 'INBOUND_MESSAGE': {
+        // 严禁将本地发送状态回执（onMsgInfoListUpdate）或 0 条投影当成真实入站消息，杜绝断链后洗白假绿灯
+        if (isUpdateReceipt || n <= 0) break;
         const nowIn = Date.now();
         trafficBucket.inboundMessages += n;
-        if (silence) { silence.noteInboundMessage(n); lastInboundAt = nowIn; }
+        lastInboundAt = nowIn;
+        if (silence) silence.noteInboundMessage(n);
         state.lastHealthyAt = nowIn;
         msfDisconnectedSince = 0;
         healthAnomaly.noteInbound(nowIn);
@@ -610,8 +623,10 @@ function healthCountHook(code, extra) {
         break;
       }
       case 'INBOUND_PROCESSED':
+        if (isUpdateReceipt || n <= 0) break;
         trafficBucket.inboundProcessed += n;
-        if (silence) { silence.noteInboundProcessed(n); lastInboundAt = Date.now(); }
+        lastInboundAt = Date.now();
+        if (silence) silence.noteInboundProcessed(n);
         break;
       case 'OUTBOUND_ATTEMPT':
         trafficBucket.outboundAttempts += n;
@@ -787,7 +802,8 @@ void initHealth();
  * 改为在登录成功或优雅退出前留出短暂宽限窗口，交由 NTQQ 原生引擎自身完成 WAL 落盘。
  */
 async function checkpointLoginDb(reason = 'periodic') {
-  if (reason === 'shutdown' || reason === 'safe_logout' || reason === 'switch_account' || reason === 'watchdog-restart') {
+  // 对全部退出、重建、登录成功与安全下线路径均留出 1.2s WAL 刷盘宽限，避免 login.db 票据未落盘丢失
+  if (reason !== '30m-timer' && reason !== 'periodic') {
     await new Promise(r => setTimeout(r, 1200));
     log('LOGIN_DB_FLUSH_GRACE done reason=' + reason);
   }
@@ -1003,6 +1019,11 @@ function clearQrArtifacts() {
   state.qrAt = 0;
 }
 
+function stopAuxiliaryWorkers() {
+  try { biliWorkerProc?.kill('SIGTERM'); } catch {}
+  try { healthWriter?.kill('SIGTERM'); } catch {}
+}
+
 function die(phase, error) {
   if (finished) return;
   finished = true;
@@ -1010,6 +1031,7 @@ function die(phase, error) {
   log('FATAL phase=' + phase + ' ' + (error?.stack || error?.message || error || ''));
   recordBlackbox('FATAL', phase + ' ' + errDetail);
   dumpBlackbox('fatal-' + phase + '-' + errDetail.slice(0, 48));
+  stopAuxiliaryWorkers();
   // 覆盖旧的 offlineReason（绝不保留陈旧的 manual_logout 误导诊断），并把真实错误写进 offlineMessage
   save(phase, {
     error: errDetail,
@@ -1037,6 +1059,7 @@ async function shutdown() {
   try { fs.unlinkSync(CTL_FILE); } catch {}
   try { ctlServer?.close?.(); } catch {}
   try { agentProc?.kill('SIGTERM'); } catch {}
+  stopAuxiliaryWorkers();
   try { originalChat?.close(); } catch {}
   try { await onebot?.close?.(); } catch {}
   await checkpointLoginDb('shutdown');
@@ -1198,10 +1221,38 @@ function enterManualOffline(classified) {
   log('MANUAL_LOGIN_REQUIRED phase=' + phase + ' reason=' + reasonCode + ' msg=' + reasonMsg);
 }
 
+const SKIP_AUTO_QUICK_FLAG = path.join(STATE, 'skip-auto-quick-once.json');
+const QUOTA_ALREADY_COUNTED_FLAG = path.join(STATE, 'quota-already-counted.flag');
+function writeQuotaCountedFlag(reason) {
+  try {
+    fs.writeFileSync(QUOTA_ALREADY_COUNTED_FLAG, JSON.stringify({ at: Date.now(), reason: String(reason || '') }), { mode: 0o600 });
+  } catch {}
+}
+
 async function tryQuickLogin() {
   if (authenticated) return true;
+  // 若上一次是用户主动 safe_logout / switch_account / force_relogin 触发的干净子进程重建，本次开机跳过自动快登，直接停在待扫码态或按需出码
+  if (fs.existsSync(SKIP_AUTO_QUICK_FLAG)) {
+    let skipInfo = {};
+    try { skipInfo = JSON.parse(fs.readFileSync(SKIP_AUTO_QUICK_FLAG, 'utf8')); } catch {}
+    try { fs.unlinkSync(SKIP_AUTO_QUICK_FLAG); } catch {}
+    const act = String(skipInfo.action || 'manual_logout');
+    enterManualOffline({
+      code: act === 'switch_account' ? 'switch_account' : 'manual_logout',
+      phase: 'waiting-manual-login',
+      message: act === 'switch_account'
+        ? '已安全退出旧账号（聊天与记忆数据已完整保留），请使用扫码登录新账号'
+        : (act === 'force_relogin'
+          ? '已释放旧连接，请使用一键拉起 QQ 或扫码重新上线'
+          : '已安全下线（聊天与记忆数据已完整保留），需要时随时可扫码重新上线')
+    });
+    if (act === 'force_relogin' && skipInfo.mode === 'qr') {
+      requestQrOnce('force_relogin');
+    }
+    return false;
+  }
   if (typeof login.getLoginList !== 'function' || typeof login.quickLoginWithUin !== 'function') {
-    enterManualOffline({ code: 'quick_login_unavailable', phase: 'waiting-manual-login', message: '本地快登不可用，请手动登录 QQ' });
+    enterManualOffline({ code: 'quick_login_unavailable', phase: 'waiting-manual-login', message: '本地快登不可用，请扫码登录 QQ' });
     return false;
   }
   let probe = await probeQuickLoginAvailable();
@@ -1214,7 +1265,7 @@ async function tryQuickLogin() {
     enterManualOffline({
       code: 'no_quick_login_entry',
       phase: 'waiting-manual-login',
-      message: '本机没有可用的免扫码快登记录，请选择一键拉起 QQ、扫码或账密登录'
+      message: '本机没有可用的免扫码快登记录，请选择一键拉起 QQ 或扫码登录'
     });
     return false;
   }
@@ -1564,22 +1615,7 @@ const listener = {
     }
   },
   onPasswordLoginFailed(err) {
-    log('password-login-failed ' + JSON.stringify(err ?? null));
-    if (!authenticated) {
-      const ch = extractLoginChallengeFields(err);
-      const pendingUin = pendingPwdLogin?.uin || state.uin || '';
-      const pendingReqId = pendingPwdLogin?.requestId || activePwdRequestId;
-      pendingPwdLogin = applyPasswordChallengeResult(pendingPwdLogin, pendingUin, ch);
-      const classified = classifyLoginError(ch.result, ch.errMsg || '账密登录失败', ch.verifyUrl);
-      updatePwdLoginStatus(classified.verifyUrl ? 'verify-required' : 'failed', {
-        requestId: pendingReqId,
-        uin: pendingUin,
-        code: ch.result || classified.code,
-        message: classified.message,
-        verifyUrl: classified.verifyUrl
-      });
-      enterManualOffline(classified);
-    }
+    log('password-login-failed (deprecated) ' + JSON.stringify(err ?? null));
   },
   onLoginConnected() {
     loginConnected = true;
@@ -1587,6 +1623,12 @@ const listener = {
     if (authenticated || quickTriedOnBoot) return;
     quickTriedOnBoot = true;
     void tryQuickLogin();
+  },
+  // wrapper.node 真实回调名为 onLoginDisConnected（大写 C），同时保留小写别名防兼容差异
+  onLoginDisConnected() {
+    loginConnected = false;
+    log('login-disconnected');
+    state.msfStatus = 'login-disconnected';
   },
   onLoginDisconnected() {
     loginConnected = false;
@@ -1638,16 +1680,10 @@ async function executeCommand(cmd) {
     requestQrOnce('cmd');
     return;
   }
-  if (action === 'password_login') {
-    await performPasswordLogin(cmd.uin, cmd.password, null, {
-      force: cmd.force !== false,
-      requestId: cmd.requestId || ''
-    });
-    return { ok: true, status: state.pwdLoginStatus };
-  }
-  if (action === 'submit_captcha') {
-    await handleSubmitCaptcha(cmd);
-    return;
+  if (action === 'password_login' || action === 'submit_captcha') {
+    const msg = '已移除账号密码登录，请使用「一键拉起 QQ / 扫码登录」或本机免扫码快登';
+    log('CMD_DEPRECATED action=' + action + ' -> qr-only');
+    return { ok: false, error: 'password_login_removed', message: msg };
   }
   if (action === 'wake_session') {
     const wakeReason = String(cmd?.reason || '').trim();
@@ -1676,33 +1712,60 @@ async function executeCommand(cmd) {
   }
   if (action === 'safe_logout' || action === 'switch_account' || action === 'force_relogin') {
     const prevUin = state.uin || BOT_UIN;
-    // 解耦：仅释放 QQ 协议与 OneBot 通道，绝不杀 Agent 本体与 B 站 worker
+    const hadSessionInit = initStarted;
+    // 解耦：仅释放 QQ 协议与 OneBot 通道
     try { originalChat?.close?.(); } catch {}
     try { await onebot?.close?.(); } catch {}
     onebot = null;
     originalChat = null;
     authenticated = false;
-    initStarted = false;
-    initAccepted = false;
-    botStarting = false;
     clearQrArtifacts();
-    if (action === 'switch_account' || action === 'safe_logout') {
-      try { fs.unlinkSync(path.join(STATE, 'identity.json')); } catch {}
-    }
+    // 仅 switch_account 删除 identity.json；safe_logout 保留 identity.json 避免多账号时快登退化
     if (action === 'switch_account') {
+      try { fs.unlinkSync(path.join(STATE, 'identity.json')); } catch {}
       switchAccountPending = true;
       BOT_UIN = '';
       try { if (prevUin && typeof login.resetLoginInfo === 'function') await login.resetLoginInfo(String(prevUin)); } catch {}
     }
     await checkpointLoginDb(action);
+    // ★ Q7 根治同进程二次 session.init() 污染原生 C++ nt_1 单例：
+    //   若本进程已初始化过 nt_1 会话，不再留在同进程原地等下次登录二次 init，而是写入一次性标记后优雅重启干净子进程（~2s）。
+    if (hadSessionInit) {
+      try {
+        fs.writeFileSync(SKIP_AUTO_QUICK_FLAG, JSON.stringify({
+          action,
+          mode: String(cmd?.mode || ''),
+          at: Date.now()
+        }), { mode: 0o600 });
+      } catch {}
+      writeQuotaCountedFlag('user_' + action);
+      save('recovering', {
+        uin: null,
+        uid: null,
+        needsManualLogin: false,
+        offlineReason: 'clean_reinit_' + action,
+        offlineMessage: action === 'switch_account'
+          ? '正在清理旧会话并准备切换新账号（约 2 秒）…'
+          : (action === 'force_relogin'
+            ? '正在重建干净 QQ 登录通道，请稍候扫码…'
+            : '正在安全下线并释放原生会话（约 2 秒）…')
+      });
+      stopAuxiliaryWorkers();
+      log('CLEAN_REINIT_EXIT action=' + action + ' (avoid in-process double session.init)');
+      setTimeout(() => process.exit(1), 150).unref();
+      return { ok: true, action, mode: 'clean-reinit' };
+    }
+    initStarted = false;
+    initAccepted = false;
+    botStarting = false;
     enterManualOffline({
       code: action === 'switch_account' ? 'switch_account' : 'manual_logout',
       phase: 'waiting-manual-login',
       message: action === 'switch_account'
-        ? '已安全退出旧账号（聊天与记忆数据已完整保留），请选择新账号重新登录'
+        ? '已安全退出旧账号（聊天与记忆数据已完整保留），请扫码登录新账号'
         : (action === 'force_relogin'
-          ? '已释放旧连接，请选择扫码或账密重新上线'
-          : '已安全下线（聊天与记忆数据已完整保留），需要时随时可重新上线')
+          ? '已释放旧连接，请使用一键拉起 QQ 或扫码重新上线'
+          : '已安全下线（聊天与记忆数据已完整保留），需要时随时可扫码重新上线')
     });
     if (action === 'force_relogin' && cmd.mode === 'qr') {
       requestQrOnce('force_relogin');
@@ -1785,6 +1848,8 @@ async function hotReconnectInProcess(reason = 'manual') {
       detail: '进程内 login list 已空，重启一次重新枚举（用户触发，非自动重登）'
     });
     try { await checkpointLoginDb('hot-reconnect-rebuild'); } catch {}
+    writeQuotaCountedFlag('hot_reconnect_no_quick');
+    stopAuxiliaryWorkers();
     setTimeout(() => process.exit(1), 150).unref();
     return { ok: false, reason: 'clean-rebuild-dispatched' };
   }
@@ -1809,6 +1874,8 @@ async function hotReconnectInProcess(reason = 'manual') {
     offlineMessage: '原生传输层重连未恢复，正在走干净免扫码快登重建 QQ 会话…'
   });
   await checkpointLoginDb('watchdog-restart');
+  writeQuotaCountedFlag('hot_reconnect_clean_rebuild');
+  stopAuxiliaryWorkers();
   dumpBlackbox('hot-reconnect-clean-rebuild-reason-' + reason);
   log('HOT_RECONNECT_CLEAN_REBUILD exiting for clean quick-login session rebuild');
   setTimeout(() => process.exit(1), 150).unref();
@@ -1851,6 +1918,18 @@ function startLocalControlServer() {
           chunks.push(c);
         }
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const act = String(body?.action || '').trim();
+        // 长耗时命令先立刻返回 200 ACK 并共享 cmdBusy 锁，避免 Java 1.8s 读超时触发 cmd.json 回退并发执行两遍
+        const isLongCmd = ['hot_reconnect', 'safe_logout', 'switch_account', 'force_relogin'].includes(act);
+        if (isLongCmd) {
+          if (cmdBusy) return reply(200, { ok: true, accepted: false, busy: true });
+          cmdBusy = true;
+          reply(200, { ok: true, accepted: true, action: act });
+          Promise.resolve(executeCommand(body))
+            .catch(e => log('CTL_CMD_EXEC_ERR ' + (e?.message ?? e)))
+            .finally(() => { cmdBusy = false; });
+          return;
+        }
         const out = await executeCommand(body);
         return reply(200, out || { ok: true });
       } catch (e) {
@@ -2075,11 +2154,12 @@ async function evaluateLimitedMsfHardFreeze() {
     const dailyBudgetOk = dailyHistory.length < reloginMaxPerDay
       && (!lastDailyAt || (now - lastDailyAt) >= reloginCooldownMs);
     const canRebuild = ql.available && dailyBudgetOk
-      && (triggerKind === 'sso_ticket_storm' || !isMsfTicketInvalidError(state.lastMsfError));
+      && (stormTrigger || !isMsfTicketInvalidError(state.lastMsfError));
 
     if (canRebuild) {
       limitedMsfAlerted = true;
       try { recordRestartTimestamp(dailyStampFile, now, 86_400_000); } catch {}
+      writeQuotaCountedFlag('limited_' + triggerKind);
       healthEmit({
         kind: 'decision', code: 'LIMITED_QUICK_REBUILD', evidence: 'observed',
         rule: { id: 'limitedQuickRebuild', threshold: reloginMaxPerDay, actual: dailyHistory.length + 1 },
@@ -2098,6 +2178,7 @@ async function evaluateLimitedMsfHardFreeze() {
           : '检测到 QQ 长连接硬假死且温和唤醒未恢复，正在复用快登态重拉一次…'
       });
       await checkpointLoginDb('limited-hard-freeze-rebuild');
+      stopAuxiliaryWorkers();
       dumpBlackbox('limited-' + triggerKind + '-down-' + Math.round(downMs / 1000) + 's');
       log('LIMITED_QUICK_REBUILD exiting for guarded quick-login recovery kind=' + triggerKind + ' downMs=' + downMs);
       process.exit(1);
@@ -2171,7 +2252,15 @@ function initializeSession() {
   const depends = {
     onRegisterProxyOnlineResp: (info) => {
       log('MSF onRegisterProxyOnlineResp ' + JSON.stringify(info ?? null));
+      const now = Date.now();
+      const activeStorm = ssoStorm.snapshot().count >= 3;
+      const anomalyEval = healthAnomaly.evaluate(now);
+      const awaitingWakeVerify = Boolean(anomalyEval.postWakePending || anomalyEval.postWakeSilentSuspected);
       state.msfStatus = 'proxy-online';
+      if (awaitingWakeVerify || activeStorm) {
+        log('MSF_PROXY_ONLINE_GUARDED awaitingWakeVerify=' + awaitingWakeVerify + ' activeStorm=' + activeStorm);
+        return;
+      }
       msfDisconnectedSince = 0;
       if (msfDisconnectTimer) { clearTimeout(msfDisconnectTimer); msfDisconnectTimer = null; }
       originalChat?.setMsfStatus?.('online');
@@ -2187,11 +2276,12 @@ function initializeSession() {
       const s = typeof status === 'object' ? JSON.stringify(status) : String(status ?? '');
       const now = Date.now();
       state.msfStatus = s;
-      originalChat?.setMsfStatus?.(s);
       healthAnomaly.noteMsfStatus(s, now);
       if (isMsfDisconnectedStatus(s)) {
+        originalChat?.setMsfStatus?.(s);
         scheduleMsfDisconnectRecovery(s);
       } else if (isMsfZeroStatus(s)) {
+        originalChat?.setMsfStatus?.(s);
         // 持续 0 由 healthAnomaly 追踪；不在 1s 内抢判，仅落盘以便观测
         save(state.phase, { msfStatus: s });
       } else if (s === '1' || s === 'online' || s === 'connected') {
@@ -2200,12 +2290,11 @@ function initializeSession() {
         const awaitingWakeVerify = Boolean(anomalyEval.postWakePending || anomalyEval.postWakeSilentSuspected);
         // ★ 2026-12-02 Q2 + 手机端假绿灯根治：
         //   1) 空抖动 0->1 / 2->1 绝不刷新 state.lastHealthyAt，也不清零唤醒恢复与出站连败审计；
-        //   2) 处于温和唤醒待验真期（postWakePending）或已实锤唤醒哑火时，msf.online() 引发的本地状态翻 1 可能是假绿灯：
-        //      此时绝不调用 originalChat.setMsfStatus('online') 伪造在线，也绝不把 degraded 翻回绿灯，必须等真实入站或出站成功验真！
+        //   2) 处于温和唤醒待验真期或票据风暴期时，绝不提前通知 originalChat.setMsfStatus('online') 伪造在线！
         if (msfDisconnectTimer) { clearTimeout(msfDisconnectTimer); msfDisconnectTimer = null; }
-        if (awaitingWakeVerify) {
+        if (awaitingWakeVerify || activeStorm) {
           log('MSF_ONLINE_AWAITING_REAL_TRAFFIC postWakePending=' + anomalyEval.postWakePending
-            + ' postWakeSilent=' + anomalyEval.postWakeSilentSuspected);
+            + ' postWakeSilent=' + anomalyEval.postWakeSilentSuspected + ' activeStorm=' + activeStorm);
           save(state.phase, { msfStatus: s });
         } else {
           msfDisconnectedSince = 0;
@@ -2343,9 +2432,10 @@ async function startBot() {
     onUnknown: v => { log('bridge unknown ' + JSON.stringify(v)); save('action-unknown'); },
     imagePlacement,
   });
-  // 监听被踢下线原生事件：立刻切换为 kicked-offline 并禁止自动重启/刷码
+  // 监听被踢下线原生事件（native-bridge/original-chat-bridge 发射事件名为 'event'，非 'notice'！）：
+  // 立刻切换为 kicked-offline 并禁止自动重启/刷码
   if (typeof originalChat.on === 'function') {
-    originalChat.on('notice', (ev) => {
+    originalChat.on('event', (ev) => {
       if (ev?.meta_event_type === 'lifecycle' && ev?.reason === 'kicked_offline') {
         log('NATIVE_KICKED_OFFLINE event received');
         authenticated = false;
@@ -2399,7 +2489,9 @@ async function startBot() {
   startBiliWorker();
 
   if (heartbeatTimer) clearInterval(heartbeatTimer);
+  let heartbeatTickCount = 0;
   heartbeatTimer = setInterval(() => {
+    heartbeatTickCount += 1;
     if (!finished) { try { startBiliWorker(); } catch (e) { log('bili worker check failed: ' + e.message); } }
     const d = state.diag ?? {};
     let phase = state.phase;
@@ -2409,11 +2501,11 @@ async function startBot() {
     const ssoStormPresent = ssoStorm.snapshot().count >= 3;
     const anomalyNow = authenticated ? healthAnomaly.evaluate(Date.now()) : null;
     if (authenticated && anomalyNow?.anyDegraded) {
-      // ★ 2026-12-02 Q1/Q2 保守纯观测：唤醒后哑火 / 持续 MSF=0 / 连出 1504 只如实标为疑似掉线并推送通知，绝不自动快登重启！
+      // ★ 2026-12-02 Q1/Q2 保守纯观测：唤醒后哑火 / 持续 MSF=0 / 连出 1504 如实标为疑似掉线并推送通知
       const reason = anomalyNow.reason;
       if (state.offlineReason !== reason || phase !== 'degraded') {
         const detailMsg = anomalyNow.postWakeSilentSuspected
-          ? '温和唤醒后 msf 虽翻回在线，但观察期仍零入站/零出站，可能已静默哑火（纯观测保号，未自动重启）'
+          ? '温和唤醒后 msf 虽翻回在线，但观察期仍零入站/零出站，可能已静默哑火'
           : (anomalyNow.outboundFailActive
             ? `近期消息发送连续失败（${anomalyNow.lastOutboundFailCode || '1504'} ×${anomalyNow.outboundFailCount} 且无成功出站），实际可能已掉线`
             : `QQ 长连接持续处于未知中间态（MSF=0 已持续 ${Math.round(anomalyNow.msfZeroHeldMs / 1000)}s），可能已静默断连`);
@@ -2434,26 +2526,25 @@ async function startBot() {
       }
     }
     if (authenticated && (msfDownSustained || ssoStormPresent)) {
-      // 有限模式下每 30 秒由纯本地零发包检测器检查「MSF 断链/票据风暴 + 零入站≥3m」严格硬假死（关闭模式仅标降级不动作）
-      if (healthTick2 % 10 === 0) void evaluateLimitedMsfHardFreeze();
-    } else if (authenticated && msfDownSustained && !selfHealOn()) {
-      // ★ D291：总开关关着 ⇒ 不改 phase（不自己判"降级"），但把"长连接确实断了多久"记下来。
-      noteSelfHealSkipped('heartbeat_force_degraded', { downMs: Date.now() - msfDisconnectedSince });
-      if (phase !== 'degraded' && authenticated) {
-        if (agentProc && agentProc.exitCode === null && agentProc.signalCode === null) phase = 'agent-running';
-        else if (onebot) phase = 'onebot-ready';
+      if (!selfHealOn()) {
+        // 关闭模式仅记观测事件与离线提示，绝不触发自动唤醒或重启
+        if (heartbeatTickCount % 10 === 0) {
+          noteSelfHealSkipped('heartbeat_msf_down', { downMs: msfDisconnectedSince ? Date.now() - msfDisconnectedSince : 0 });
+        }
+      } else if (heartbeatTickCount % 10 === 0) {
+        // 有限模式下每 30 秒由独立本地计数器触发检查「MSF 断链/票据风暴 + 零入站≥3m」严格硬假死
+        void evaluateLimitedMsfHardFreeze();
       }
     } else if (authenticated && phase !== 'degraded') {
       if (agentProc && agentProc.exitCode === null && agentProc.signalCode === null) phase = 'agent-running';
       else if (onebot) phase = 'onebot-ready';
     }
-    // ★★ 2026-11-29 22:45 真机事故的兜底修复（安全层：不产生任何登录/鉴权事件）：
-    //    今晚的现场是 —— 内核 100ms 内就从 2 恢复到 1，我们也确实恢复过一次；
-    //    但 5 秒后的唤醒探活因为 `state.msfStatus` 被写成 `'online'` 而判成"内核不在线"，
-    //    又把它按回 degraded，之后**两个小时没有任何路径能捞回来**（机器人一句话不说）。
-    //    ⇒ degraded 不能是单向门：每 3 秒对账一次，只要内核明确在线且已持续 ≥120 秒且无持续票据风暴，就拉回来。
+    // degraded 不能是单向门：包含 msf_zero_sustained 在内，只要内核明确持续在线 ≥120 秒且无票据风暴/哑火即对账恢复
     if (phase === 'degraded' && authenticated && msfLooksOnline() && !ssoStormPresent && selfHealOn()
-        && (state.offlineReason === 'native_probe_failed' || state.offlineReason === 'msf_disconnected')) {
+        && !anomalyNow?.postWakeSilentSuspected && !anomalyNow?.outboundFailActive
+        && (state.offlineReason === 'native_probe_failed'
+            || state.offlineReason === 'msf_disconnected'
+            || state.offlineReason === 'msf_zero_sustained')) {
       if (!degradedSinceAt) degradedSinceAt = Date.now();
       else if (Date.now() - degradedSinceAt >= 120_000) {
         const stuckMs = Date.now() - degradedSinceAt;
@@ -2677,6 +2768,7 @@ async function startBot() {
           } else {
             try { recordRestartTimestamp(restartStampFile, now); } catch {}
             try { recordRestartTimestamp(dailyStampFile, now, 86_400_000); } catch {}
+            writeQuotaCountedFlag('watchdog_quick_restart');
             save('recovering', {
               needsManualLogin: false,
               offlineReason: msfTicketInvalid ? ('msf_ticket_invalid_' + state.lastMsfError)
@@ -2684,6 +2776,7 @@ async function startBot() {
               offlineMessage: '三重证据成立，正在做一次免扫码快登恢复…'
             });
             await checkpointLoginDb('watchdog-restart');
+            stopAuxiliaryWorkers();
             log('NATIVE_WATCHDOG_QUICK_RESTART triggering guarded quick-login recovery msfErr='
               + String(state.lastMsfError || '') + ' msfStatus=' + String(state.msfStatus || ''));
             dumpBlackbox('watchdog-' + decision + '-msf-' + String(state.lastMsfError || state.msfStatus || 'none'));
@@ -2815,7 +2908,7 @@ let agentAttachedToken = '';
 
 function agentConsolePort() {
   try {
-    const cfg = JSON.parse(fs.readFileSync('/agent/data/config.json', 'utf8'));
+    const cfg = JSON.parse(fs.readFileSync(path.join(AGENT_DATA_DIR, 'config.json'), 'utf8'));
     const p = Number(cfg?.server?.port);
     if (Number.isFinite(p) && p > 0) return p;
   } catch { /* default */ }
@@ -2867,20 +2960,27 @@ function startBiliWorker() {
   try { endpoint = fs.existsSync(path.join(dataDir, 'bili-protocol.json')); } catch { endpoint = false; }
   if (!endpoint) return;
   biliWorkerTries++;
+  const startedAt = Date.now();
   const out = fs.openSync(path.join(RUNTIME, 'bili-worker.log'), 'a', 0o600);
-  biliWorkerProc = spawn(process.execPath, [entry, dataDir], {
-    cwd: AGENT_APP_DIR,
-    stdio: ['ignore', out, out],
-    env: { PATH: CHILD_PATH_ENV, HOME: AGENT_HOME_DIR, TMPDIR: path.join(AGENT_HOME_DIR, 'tmp'), TZ: 'Asia/Shanghai',
-      QQ_AGENT_DATA_DIR: dataDir },
-  });
-  log('BILI_WORKER_STARTED pid=' + biliWorkerProc.pid);
-  biliWorkerProc.on('exit', (code, sig) => {
+  try {
+    biliWorkerProc = spawn(process.execPath, [entry, dataDir], {
+      cwd: AGENT_APP_DIR,
+      stdio: ['ignore', out, out],
+      env: { PATH: CHILD_PATH_ENV, HOME: AGENT_HOME_DIR, TMPDIR: path.join(AGENT_HOME_DIR, 'tmp'), TZ: 'Asia/Shanghai',
+        QQ_AGENT_DATA_DIR: dataDir },
+    });
+  } finally {
+    try { fs.closeSync(out); } catch {}
+  }
+  const procRef = biliWorkerProc;
+  log('BILI_WORKER_STARTED pid=' + procRef.pid);
+  procRef.on('exit', (code, sig) => {
     log('BILI_WORKER_EXIT code=' + code + ' signal=' + sig);
-    biliWorkerProc = null;
+    if (Date.now() - startedAt > 5 * 60_000) biliWorkerTries = 0;
+    if (biliWorkerProc === procRef) biliWorkerProc = null;
     if (!finished) setTimeout(() => { try { startBiliWorker(); } catch (e) { log('bili worker retry failed: ' + e.message); } }, 15000).unref?.();
   });
-  biliWorkerProc.on('error', (e) => log('BILI_WORKER_ERROR ' + e.message));
+  procRef.on('error', (e) => log('BILI_WORKER_ERROR ' + e.message));
 }
 
 async function startAgent(child) {
@@ -2976,11 +3076,17 @@ async function startAgent(child) {
     agentEnv.WHALE_ONEBOT_HTTP_URL = 'http://127.0.0.1:' + child.port;
   }
   agentAttachedToken = wantToken;
-  const proc = spawn(process.execPath, [entry], {
-    cwd: appDir,
-    stdio: ['ignore', out, err],
-    env: agentEnv,
-  });
+  let proc;
+  try {
+    proc = spawn(process.execPath, [entry], {
+      cwd: appDir,
+      stdio: ['ignore', out, err],
+      env: agentEnv,
+    });
+  } finally {
+    try { fs.closeSync(out); } catch {}
+    try { fs.closeSync(err); } catch {}
+  }
   log('agent textTimeoutMs=' + textTimeoutMs + ' mode=' + (child ? 'qq-attached' : 'qq-detached'));
   agentProc = proc;
   agentSpawning = false;

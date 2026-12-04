@@ -92,10 +92,12 @@ export default function App() {
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
 
-  // 持久化标签页（遵循桌面设置 restoreTabsOnStartup）
+  // 持久化标签页（遵循桌面设置 restoreTabsOnStartup；关闭时清空旧存储避免下次仍恢复）
   useEffect(() => {
     if (desktopSettings.restoreTabsOnStartup !== false) {
       persistTabs(tabs, activeTabId);
+    } else {
+      try { window.localStorage.removeItem('whale_open_tabs_v1'); } catch {}
     }
   }, [tabs, activeTabId, desktopSettings.restoreTabsOnStartup]);
 
@@ -202,7 +204,14 @@ export default function App() {
     });
   }, [loadPeersAndBots, themes]);
 
-  // 后台掉线 / 哑火 / 安全滑块桌面系统告警通知
+  // 后台掉线 / 哑火桌面系统告警通知（通过 peersRef + connectedKey 避免每 6 秒 setPeers 引发全网轮询风暴）
+  const peersRef = useRef(peers);
+  useEffect(() => { peersRef.current = peers; }, [peers]);
+  const connectedPeerKey = useMemo(
+    () => (peers || []).filter((p) => p.connected).map((p) => p.peerId).sort().join(','),
+    [peers]
+  );
+
   useEffect(() => {
     if (desktopSettings.desktopNotifications === false) {
       setGlobalAlertBanner('');
@@ -212,7 +221,7 @@ export default function App() {
       Notification.requestPermission().catch(() => {});
     }
     const probeAlerts = async () => {
-      const connectedPeers = (peers || []).filter((p) => p.connected);
+      const connectedPeers = (peersRef.current || []).filter((p) => p.connected);
       const banners = [];
       for (const p of connectedPeers) {
         try {
@@ -241,12 +250,13 @@ export default function App() {
     probeAlerts();
     const t = setInterval(probeAlerts, 15000);
     return () => clearInterval(t);
-  }, [peers, desktopSettings.desktopNotifications]);
+  }, [connectedPeerKey, desktopSettings.desktopNotifications]);
 
   const changeTheme = useCallback((id) => {
     setThemeId(id);
     window.localStorage.setItem('whale_theme', id);
     syncHtmlTheme(id, themes);
+    emitSettingSaved({ scope: 'theme', summary: id, updatedAt: Date.now() });
   }, [themes]);
 
   const updateDesktopSettings = useCallback(async (patch) => {

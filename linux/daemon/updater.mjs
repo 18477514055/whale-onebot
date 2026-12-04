@@ -295,6 +295,12 @@ export class LinuxCoreUpdater {
     this.repoRoot = path.resolve(repoRoot);
     this.generationsDir = path.join(this.whaleHome, 'cores', 'generations');
     this.activeMetaPath = path.join(this.whaleHome, 'cores', 'active.json');
+    this.networkOptions = { mirrorPreset: 'auto', customMirror: '', proxyUrl: '' };
+  }
+
+  /** 接收桌面设置的 GitHub 镜像与外网下载代理配置（仅用于外网更新元数据与包下载，绝不影响 QQ 通道）。 */
+  setNetworkOptions(opts = {}) {
+    this.networkOptions = { ...this.networkOptions, ...(opts || {}) };
   }
 
   getActiveMeta() {

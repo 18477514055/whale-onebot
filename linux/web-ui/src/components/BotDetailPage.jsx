@@ -121,8 +121,9 @@ export default function BotDetailPage({
   }, [peerId, botId, dirty]);
 
   useEffect(() => {
+    setModelLibSource(peerId);
     refresh(true);
-    loadModelLib(modelLibSource);
+    loadModelLib(peerId);
   }, [peerId, botId]);
 
   useEffect(() => {
@@ -214,10 +215,10 @@ export default function BotDetailPage({
   };
 
   const handleMigrateLegacy = async () => {
-    await runAction('从该机器人旧配置归集渠道到模型库', () => apiJson(`/api/model-library/migrate-from-bot?peerId=${encodeURIComponent(modelLibSource)}`, {
+    await runAction('从该机器人旧配置归集渠道到模型库', () => apiJson(`/api/model-library/migrate-from-bot?peerId=${encodeURIComponent(peerId)}`, {
       method: 'POST',
       body: JSON.stringify({ botId: bot.id })
-    }).then(() => loadModelLib(modelLibSource)));
+    }).then(() => loadModelLib(peerId)));
   };
 
   const handleRenameSave = async () => {

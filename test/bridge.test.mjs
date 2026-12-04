@@ -281,11 +281,12 @@ test('old callbacks cannot enter a detached session', async () => {
 test('get/recall/read/emoji preserve native message context', async () => {
   const f = fixture(); await f.bridge.attach();
   f.receive([raw()]); await tick();
-  const result = await f.bridge.call('get_msg', { message_id: 1 });
-  assert.equal(result.message_id, 1);
-  await f.bridge.call('delete_msg', { message_id: 1 });
-  await f.bridge.call('mark_msg_as_read', { message_id: 1 });
-  await f.bridge.call('set_msg_emoji_like', { message_id: 1, emoji_id: '66' });
+  const mid = f.bridge.messages.byId.keys().next().value;
+  const result = await f.bridge.call('get_msg', { message_id: mid });
+  assert.equal(result.message_id, mid);
+  await f.bridge.call('delete_msg', { message_id: mid });
+  await f.bridge.call('mark_msg_as_read', { message_id: mid });
+  await f.bridge.call('set_msg_emoji_like', { message_id: mid, emoji_id: '66' });
   assert.deepEqual(f.calls.find(x => x[0] === 'recall')[2], ['90071992547409931']);
   assert.deepEqual(f.calls.find(x => x[0] === 'emoji').slice(2), ['51', '66', '1', true]);
   f.bridge.detach();
@@ -787,14 +788,15 @@ test('indexed message readback does not overwrite a newer update while identity 
 test('reply accepts cached same-chat message and rejects cross-chat references', async () => {
   const f = fixture(); await f.bridge.attach();
   f.receive([raw({ msgSeq: '90071992547409933', clientSeq: '90071992547409935' })]); await tick();
-  await f.bridge.call('send_group_msg', { group_id: 20001, message: '[CQ:reply,id=1]hello' });
+  const mid = f.bridge.messages.byId.keys().next().value;
+  await f.bridge.call('send_group_msg', { group_id: 20001, message: `[CQ:reply,id=${mid}]hello` });
   const [reply, body] = f.calls.find(x => x[0] === 'send')[3];
   assert.deepEqual(reply, { elementType: 7, elementId: '', replyElement: {
     replayMsgId: '90071992547409931', replayMsgSeq: '90071992547409933', replyMsgClientSeq: '90071992547409935',
     senderUin: FRIEND, senderUinStr: FRIEND, senderUidStr: 'u_fixture', replyMsgTime: '1700000000',
   } });
   assert.equal(body.textElement.content, 'hello');
-  await assert.rejects(f.bridge.call('send_group_msg', { group_id: 20002, message: '[CQ:reply,id=1]hello' }), { code: 'INVALID_PARAMS' });
+  await assert.rejects(f.bridge.call('send_group_msg', { group_id: 20002, message: `[CQ:reply,id=${mid}]hello` }), { code: 'INVALID_PARAMS' });
   assert.equal(f.calls.filter(x => x[0] === 'send').length, 1);
   f.bridge.detach();
 });
@@ -1033,9 +1035,10 @@ test('outbound group mentions preserve separate QQ and NT UID fields', async t =
   const f = fixture();
   await f.bridge.attach();
   t.after(() => f.bridge.detach());
+  const expectedId = f.bridge.messages.next;
   const response = await f.bridge.call('send_group_msg', { group_id: 20001,
     message: '[CQ:at,qq=10001][CQ:at,qq=all][CQ:at,qq=10001]' });
-  assert.equal(response.message_id, 1);
+  assert.equal(response.message_id, expectedId);
   assert.deepEqual(f.calls.filter(entry => entry[0] === 'resolve'), [['resolve', [FRIEND]]]);
   const [first, all, repeated] = f.calls.find(entry => entry[0] === 'send')[3];
   assert.equal(first.elementId, '');
@@ -1245,7 +1248,7 @@ test('message reaction query uses the indexed group and returns typed totals wit
   await f.bridge.attach();
   const core = new OneBotCore({ bridge: f.bridge });
   t.after(() => { core.close(); f.bridge.detach(); });
-  f.bridge.messages.put(raw());
+  const mid = f.bridge.messages.put(raw());
   f.msg.getMsgsByMsgId = async (peer, ids) => {
     assert.deepEqual(peer, { chatType: 2, peerUid: '20001', guildId: '' });
     assert.deepEqual(ids, ['90071992547409931']);
@@ -1257,7 +1260,7 @@ test('message reaction query uses the indexed group and returns typed totals wit
       ] }),
     ] };
   };
-  const result = await core.dispatch({ action: 'get_msg_emoji_likes', params: { message_id: 1 } });
+  const result = await core.dispatch({ action: 'get_msg_emoji_likes', params: { message_id: mid } });
   assert.equal(result.status, 'ok');
   assert.deepEqual(result.data, [
     { emoji_id: '14', emoji_type: 1, count: 3, users: [], users_complete: false },
@@ -1269,18 +1272,18 @@ test('message reaction query rejects private messages, wrong-peer results and ma
   const f = fixture();
   await f.bridge.attach();
   t.after(() => f.bridge.detach());
-  f.bridge.messages.put(raw({ chatType: 1, peerUid: 'u_fixture' }));
-  f.bridge.messages.put(raw());
-  await assert.rejects(f.bridge.call('get_msg_emoji_likes', { message_id: 1 }), { code: 'INVALID_PARAMS' });
+  const privId = f.bridge.messages.put(raw({ chatType: 1, peerUid: 'u_fixture' }));
+  const grpId = f.bridge.messages.put(raw());
+  await assert.rejects(f.bridge.call('get_msg_emoji_likes', { message_id: privId }), { code: 'INVALID_PARAMS' });
   assert.equal(f.calls.filter(entry => entry[0] === 'get').length, 0);
   f.msg.getMsgsByMsgId = async () => ({ result: 0, msgList: [raw({ peerUid: '20002' })] });
-  await assert.rejects(f.bridge.call('get_msg_emoji_likes', { message_id: 2 }), { code: 'MESSAGE_NOT_FOUND' });
+  await assert.rejects(f.bridge.call('get_msg_emoji_likes', { message_id: grpId }), { code: 'MESSAGE_NOT_FOUND' });
   f.msg.getMsgsByMsgId = async () => ({ result: 0, msgList: [raw({
     emojiLikesList: [{ emojiId: '14', emojiType: '1', likesCnt: '9007199254740993' }],
   })] });
-  await assert.rejects(f.bridge.call('get_msg_emoji_likes', { message_id: 2 }), { code: 'INVALID_PARAMS' });
+  await assert.rejects(f.bridge.call('get_msg_emoji_likes', { message_id: grpId }), { code: 'INVALID_PARAMS' });
   f.msg.getMsgsByMsgId = async () => ({ result: 0, msgList: [raw()] });
-  assert.deepEqual(await f.bridge.call('get_msg_emoji_likes', { message_id: 2 }), []);
+  assert.deepEqual(await f.bridge.call('get_msg_emoji_likes', { message_id: grpId }), []);
 });
 
 test('message reaction summary includes responders only after the native total and final page agree', async t => {

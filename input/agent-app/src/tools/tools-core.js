@@ -1445,13 +1445,16 @@ export function buildToolDefs() {
           let fallbackReason = '';
           try {
             const target = parseChatKeyForMedia(ctx.chatKey);
-            if (target && ctx.onebot?.sendVideo) {
+            const sendApi = typeof ctx.onebot?.call === 'function'
+              ? ctx.onebot.call.bind(ctx.onebot)
+              : (typeof ctx.onebot?.callApi === 'function' ? ctx.onebot.callApi.bind(ctx.onebot) : null);
+            if (target && typeof ctx.onebot?.sendVideo === 'function') {
               await ctx.onebot.sendVideo(target, result.videoUrl);
               sent = true;
-            } else if (target && typeof ctx.onebot?.callApi === 'function') {
+            } else if (target && sendApi) {
               const action = target.type === 'group' ? 'send_group_msg' : 'send_private_msg';
               const idField = target.type === 'group' ? { group_id: Number(target.id) } : { user_id: Number(target.id) };
-              await ctx.onebot.callApi(action, { ...idField, message: [{ type: 'video', data: { file: result.videoUrl } }] });
+              await sendApi(action, { ...idField, message: [{ type: 'video', data: { file: result.videoUrl } }] });
               sent = true;
             } else {
               fallbackReason = '当前通道不支持直发视频段，已返回视频链接';

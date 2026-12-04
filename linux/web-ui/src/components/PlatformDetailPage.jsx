@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiJson, callPeerConsole, callPeerRpc } from '../api.js';
 import ConfigEditor from './ConfigEditor.jsx';
 import QrCodeBlock from './QrCodeBlock.jsx';
@@ -48,11 +48,8 @@ export default function PlatformDetailPage({
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
 
-  // QQ 登录态表单
-  const [loginMode, setLoginMode] = useState('qr');
+  // QQ 扫码登录展开状态
   const [expandLogin, setExpandLogin] = useState(false);
-  const [pwdForm, setPwdForm] = useState({ uin: '', password: '', remember: true });
-  const [captchaForm, setCaptchaForm] = useState({ ticket: '', randStr: '', sid: '', newDeviceLoginSig: '', unusualDeviceCheckSig: '' });
 
   // B 站与抖音状态
   const [biliInfo, setBiliInfo] = useState(null);
@@ -61,6 +58,10 @@ export default function PlatformDetailPage({
   const [douyinCookie, setDouyinCookie] = useState('');
   const [douyinUrl, setDouyinUrl] = useState('');
 
+  const dirtyRef = useRef(false);
+  useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
+  const [qrNow, setQrNow] = useState(() => Date.now());
+
   const notify = (m) => {
     setToast(m);
     setTimeout(() => setToast((cur) => (cur === m ? '' : cur)), 4500);
@@ -68,7 +69,7 @@ export default function PlatformDetailPage({
 
   const refresh = useCallback(async (forceConfig = false) => {
     try {
-      const snap = await callPeerRpc(peerId, 'system.snapshot', {});
+      const snap = await callPeerRpc(peerId, 'system.snapshot', { botId });
       setSnapshot(snap);
 
       if (platform === 'bilibili') {
@@ -77,11 +78,11 @@ export default function PlatformDetailPage({
         try { setDouyinInfo(await callPeerRpc(peerId, 'douyin.summary', { botId })); } catch {}
       }
 
-      if (!dirty || forceConfig) {
+      if (!dirtyRef.current || forceConfig) {
         try {
           const cfgRes = await callPeerRpc(peerId, 'config.load', { botId });
           setConfig(cfgRes?.config || (cfgRes?.json ? JSON.parse(cfgRes.json) : {}));
-          if (forceConfig) { setDirty(false); setConflictNotice(null); }
+          if (forceConfig) { setDirty(false); dirtyRef.current = false; setConflictNotice(null); }
         } catch {}
       }
 
@@ -98,20 +99,25 @@ export default function PlatformDetailPage({
         setLogs(snap?.containerLog ? String(snap.containerLog).split('\n').filter(Boolean) : []);
       } else if (logRole === 'bili') {
         try {
-          const bLog = await callPeerRpc(peerId, 'bili.blackbox', { lines: 80 });
+          const bLog = await callPeerRpc(peerId, 'bili.blackbox', { botId, lines: 80 });
           setLogs(bLog?.log ? String(bLog.log).split('\n').filter(Boolean) : []);
         } catch { setLogs([]); }
       }
     } catch (err) {
       notify(`刷新失败：${err.message}`);
     }
-  }, [peerId, botId, platform, isLocal, hostApiPrefix, logRole, dirty]);
+  }, [peerId, botId, platform, isLocal, hostApiPrefix, logRole]);
 
   useEffect(() => {
     refresh(true);
     const t = setInterval(() => refresh(false), isLocal ? 4000 : 6000);
     return () => clearInterval(t);
-  }, [peerId, botId, platform, logRole]);
+  }, [refresh, isLocal]);
+
+  useEffect(() => {
+    const t = setInterval(() => setQrNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
 
   useEffect(() => {
     return subscribeSettingSaved((ev) => {
@@ -157,23 +163,25 @@ export default function PlatformDetailPage({
     }
   };
 
-  const handlePasswordSubmit = async () => {
-    const cleanUin = pwdForm.uin.trim();
-    if (!/^[1-9][0-9]{4,15}$/.test(cleanUin) || !pwdForm.password) {
-      notify('请输入有效的机器人 QQ 号与密码');
-      return;
-    }
-    const pwd = pwdForm.password;
-    setPwdForm((cur) => ({ ...cur, password: '' }));
-    await runAction('提交账密登录', () => callPeerRpc(peerId, 'login.password', {
-      uin: cleanUin, password: pwd, remember: pwdForm.remember, force: true, requestId: `pwd-${Date.now()}`
-    }));
-  };
-
   const qqHealth = parseQqHealth(snapshot);
   const qrImgB64 = snapshot?.qrPngB64 || '';
   const qrUrl = snapshot?.qrUrl || '';
-  const showLoginForm = !qqHealth.online || expandLogin || Boolean(qqHealth.verifyUrl) || Boolean(qrUrl) || Boolean(qrImgB64);
+  const qrRemainSec = (() => {
+    if (Number(snapshot?.qrLeftSec) > 0) return Number(snapshot.qrLeftSec);
+    if (qqHealth.qrAt > 0 && (qrImgB64 || qrUrl)) {
+      return Math.max(0, Math.round((120_000 - (qrNow - qqHealth.qrAt)) / 1000));
+    }
+    return 0;
+  })();
+  const handleDownloadQr = () => {
+    if (!qrImgB64) { notify('当前没有可保存的二维码图片'); return; }
+    const a = document.createElement('a');
+    a.href = qrImgB64.startsWith('data:') ? qrImgB64 : `data:image/png;base64,${qrImgB64}`;
+    a.download = `qq-login-qr-${Date.now()}.png`;
+    a.click();
+    notify('二维码图片已保存');
+  };
+  const showLoginForm = !qqHealth.online || expandLogin || Boolean(qrUrl) || Boolean(qrImgB64);
   const originLabel = origin === 'device' ? `机器详情 (${peer?.name || peerId})` : (origin === 'monitor' ? '监测中心' : '全部机器人');
 
   return (
@@ -234,81 +242,56 @@ export default function PlatformDetailPage({
             <div className="muted" style={{ marginBottom: 12 }}>
               {qqHealth.offlineMessage || (qqHealth.online
                 ? `QQ 原生会话在线（${qqHealth.uin} · MSF=${qqHealth.msfStatus || '1'}）`
-                : '当前未上线，可在下方按需选择扫码或账密重新上线')}
+                : '当前未上线，请在下方点击「请求 / 刷新二维码」扫码重新上线')}
             </div>
             <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
               <button className="f-btn primary" disabled={busy} onClick={() => runAction('打开 QQ 进程', () => callPeerRpc(peerId, 'container.startQq', { botId }))}>打开 QQ</button>
               <button className="f-btn" disabled={busy} onClick={() => runAction('关闭 QQ 进程', () => callPeerRpc(peerId, 'container.stopQq', { botId }))}>关闭 QQ</button>
               <button className="f-btn" disabled={busy} onClick={() => runAction('启动 Agent 核心', () => callPeerRpc(peerId, 'container.start', { botId }))}>启动核心</button>
               <button className="f-btn" disabled={busy} onClick={() => runAction('热重连 QQ', () => callPeerRpc(peerId, 'container.hotReconnectQq', { botId }))}>热重连 QQ</button>
-              <button className="f-btn" disabled={busy} onClick={() => runAction('温和唤醒', () => callPeerRpc(peerId, 'login.wakeSession', { reason: 'manual' }))}>温和唤醒</button>
-              <button className="f-btn" disabled={busy} onClick={() => runAction('安全下线', () => callPeerRpc(peerId, 'login.safeLogout', {}))}>安全下线</button>
-              <button className="f-btn" disabled={busy} onClick={() => { setExpandLogin(true); runAction('切换账号', () => callPeerRpc(peerId, 'login.switchAccount', {})); }}>切换账号</button>
+              <button className="f-btn" disabled={busy} onClick={() => runAction('温和唤醒', () => callPeerRpc(peerId, 'login.wakeSession', { botId, reason: 'manual' }))}>温和唤醒</button>
+              <button className="f-btn" disabled={busy} onClick={() => runAction('安全下线', () => callPeerRpc(peerId, 'login.safeLogout', { botId }))}>安全下线</button>
+              <button className="f-btn" disabled={busy} onClick={() => { setExpandLogin(true); runAction('切换账号', () => callPeerRpc(peerId, 'login.switchAccount', { botId })); }}>切换账号</button>
               <button className="f-btn danger" disabled={busy} onClick={() => runAction('停止实例', () => callPeerRpc(peerId, 'container.stop', { botId }))}>停止容器</button>
             </div>
           </section>
 
-          {qqHealth.verifyUrl && (
-            <section className="f-card accent-border" style={{ borderColor: 'var(--statusErrFg)' }}>
-              <div className="f-card-header">
-                <h2 className="f-card-title">🛡️ 需要完成腾讯安全滑块 / 新设备验证</h2>
-                <span className="f-pill err">verify-required</span>
+          {!qqHealth.online && (qqHealth.offlineAlert || qqHealth.ssoInvalid || qqHealth.anomalyDegraded || qqHealth.msfDisconnected) && (
+            <section className="f-card accent-border row-between" style={{ borderColor: 'var(--statusErrFg)', padding: '12px 16px' }}>
+              <div>
+                <strong>⚠ QQ 会话已掉线或需要重新扫码授权</strong>
+                <div className="caption">{qqHealth.offlineMessage || qqHealth.badge} · 点击右侧立即拉取最新二维码</div>
               </div>
-              <div className="grid-2">
-                <div className="col">
-                  <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
-                    {window.whaleDesktop?.openVerifyWindow && (
-                      <button
-                        className="f-btn primary"
-                        disabled={busy}
-                        onClick={async () => {
-                          const res = await window.whaleDesktop.openVerifyWindow(qqHealth.verifyUrl);
-                          if (!res?.ok) { notify(res?.error || '安全验证窗口打开失败'); return; }
-                          const payload = { ticket: res.ticket || '', randStr: res.randStr || '', sid: res.sid || '', newDeviceLoginSig: res.newDeviceLoginSig || '', unusualDeviceCheckSig: res.unusualDeviceCheckSig || '' };
-                          setCaptchaForm(payload);
-                          await runAction(res.captured ? '提交自动捕获的验证票据' : '继续提交账密登录', () => callPeerRpc(peerId, 'login.submitCaptcha', payload));
-                        }}
-                      >
-                        🛡️ 打开内置安全验证窗口
-                      </button>
-                    )}
-                    <a className="f-btn" href={qqHealth.verifyUrl} target="_blank" rel="noreferrer">外部浏览器打开 ↗</a>
-                  </div>
-                  <div className="row" style={{ gap: 6, marginTop: 6 }}>
-                    <input className="f-input" placeholder="ticket (可选)" value={captchaForm.ticket} onChange={(e) => setCaptchaForm({ ...captchaForm, ticket: e.target.value })} />
-                    <input className="f-input" placeholder="randStr" value={captchaForm.randStr} onChange={(e) => setCaptchaForm({ ...captchaForm, randStr: e.target.value })} />
-                    <button className="f-btn primary" disabled={busy} onClick={() => runAction('提交验证并继续登录', () => callPeerRpc(peerId, 'login.submitCaptcha', captchaForm))}>我已验证</button>
-                  </div>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
-                  <QrCodeBlock text={qqHealth.verifyUrl} size={156} label="手机扫码完成安全校验" />
-                </div>
-              </div>
+              <button className="f-btn primary sm" disabled={busy} onClick={() => { setExpandLogin(true); runAction('请求 QQ 二维码', () => callPeerRpc(peerId, 'login.requestQr', { botId })); }}>
+                立即扫码上线
+              </button>
             </section>
           )}
 
           <section className="f-card">
             <div className="f-card-header">
               <div className="row">
-                <h2 className="f-card-title">QQ 登录通道</h2>
+                <h2 className="f-card-title">QQ 扫码登录（纯粹扫码 + 免扫码快登）</h2>
                 {qqHealth.online && (
                   <button className="f-btn sm" onClick={() => setExpandLogin((v) => !v)}>{showLoginForm ? '收起' : '展开换号'}</button>
                 )}
               </div>
-              <div className="segmented" role="tablist">
-                <button role="tab" aria-selected={loginMode === 'qr'} className={`segmented-btn ${loginMode === 'qr' ? 'active' : ''}`} onClick={() => setLoginMode('qr')}>按需扫码登录</button>
-                <button role="tab" aria-selected={loginMode === 'pwd'} className={`segmented-btn ${loginMode === 'pwd' ? 'active' : ''}`} onClick={() => setLoginMode('pwd')}>账密登录（免扫码）</button>
-              </div>
+              {(qrImgB64 || qrUrl) && (
+                <span className={`f-pill ${qrRemainSec > 15 ? 'ok' : 'warn'}`}>
+                  {qrRemainSec > 0 ? `二维码有效 ${qrRemainSec}s` : '二维码即将过期，可一键刷新'}
+                </span>
+              )}
             </div>
-            {showLoginForm && loginMode === 'qr' && (
+            {showLoginForm && (
               <div className="grid-2" style={{ alignItems: 'center' }}>
                 <div className="col">
                   <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
-                    <button className="f-btn primary" disabled={busy} onClick={() => runAction('请求 QQ 二维码', () => callPeerRpc(peerId, 'login.requestQr', {}))}>请求 1 张新二维码</button>
+                    <button className="f-btn primary" disabled={busy} onClick={() => runAction('请求 QQ 二维码', () => callPeerRpc(peerId, 'login.requestQr', { botId }))}>获取 / 刷新二维码</button>
+                    {qrImgB64 && <button className="f-btn" onClick={handleDownloadQr}>保存二维码图片</button>}
                     {qrUrl && <button className="f-btn" onClick={() => { navigator.clipboard?.writeText(qrUrl); notify('已复制授权链接'); }}>复制授权链接</button>}
-                    <button className="f-btn" disabled={busy} onClick={() => runAction('清旧连接重出码', () => callPeerRpc(peerId, 'login.forceRelogin', { mode: 'qr' }))}>清旧连接重出码</button>
+                    <button className="f-btn" disabled={busy} onClick={() => runAction('清旧连接重出码', () => callPeerRpc(peerId, 'login.forceRelogin', { botId, mode: 'qr' }))}>清旧连接重出码</button>
                   </div>
-                  <div className="caption">已关闭后台循环刷码，需要上线时按需点击请求二维码。</div>
+                  <div className="caption">已关闭后台循环刷码，需要上线时按需点击请求；扫码成功后重启自动复用快登态。</div>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'center' }}>
                   {qrImgB64 ? (
@@ -318,30 +301,6 @@ export default function PlatformDetailPage({
                   ) : (
                     <div className="caption" style={{ padding: 24, border: '1px dashed var(--colorNeutralStroke1)', borderRadius: 12 }}>等待按需请求二维码</div>
                   )}
-                </div>
-              </div>
-            )}
-            {showLoginForm && loginMode === 'pwd' && (
-              <div className="col">
-                {snapshot?.hasSavedCred && (
-                  <div className="row-between" style={{ padding: '8px 12px', borderRadius: 10, background: 'var(--colorNeutralBackground3)' }}>
-                    <span className="caption">已保存加密凭据：QQ <strong>{snapshot.savedCredUin}</strong></span>
-                    <div className="row" style={{ gap: 6 }}>
-                      <button className="f-btn primary sm" disabled={busy} onClick={() => runAction('使用已存加密凭据登录', () => callPeerRpc(peerId, 'login.savedPassword', {}))}>一键重登</button>
-                      <button className="f-btn sm" disabled={busy} onClick={() => runAction('清除凭据', () => callPeerRpc(peerId, 'login.forgetSavedPassword', {}))}>清除</button>
-                    </div>
-                  </div>
-                )}
-                <div className="grid-2">
-                  <div><label className="caption">机器人 QQ 号（严禁输入主号）</label><input className="f-input" value={pwdForm.uin} onChange={(e) => setPwdForm({ ...pwdForm, uin: e.target.value })} /></div>
-                  <div><label className="caption">QQ 密码</label><input className="f-input" type="password" value={pwdForm.password} onChange={(e) => setPwdForm({ ...pwdForm, password: e.target.value })} /></div>
-                </div>
-                <div className="row-between">
-                  <label className="row caption" style={{ gap: 6, cursor: 'pointer' }}>
-                    <input type="checkbox" checked={pwdForm.remember} onChange={(e) => setPwdForm({ ...pwdForm, remember: e.target.checked })} />
-                    在目标设备加密记住密码
-                  </label>
-                  <button className="f-btn primary" disabled={busy} onClick={handlePasswordSubmit}>提交账密登录</button>
                 </div>
               </div>
             )}
@@ -379,7 +338,9 @@ export default function PlatformDetailPage({
         <section className="f-card col">
           <div className="f-card-header">
             <h2 className="f-card-title">🎵 抖音（测试版）账号登录与作品队列</h2>
-            <span className={`f-pill ${douyinInfo?.verified ? 'ok' : 'warn'}`}>{douyinInfo?.verified ? `已验证 (${douyinInfo.uid || 'OK'})` : '未登录'}</span>
+            <span className={`f-pill ${(douyinInfo?.verified || douyinInfo?.configured) ? 'ok' : 'warn'}`}>
+              {douyinInfo?.verified ? `已验证 (${douyinInfo.uid || 'OK'})` : (douyinInfo?.configured || douyinInfo?.saved ? '已配置待探测' : '未登录')}
+            </span>
           </div>
           <div className="row" style={{ gap: 8 }}>
             <input className="f-input" style={{ flex: 1 }} type="password" placeholder="粘贴抖音网页版 Cookie" value={douyinCookie} onChange={(e) => setDouyinCookie(e.target.value)} />

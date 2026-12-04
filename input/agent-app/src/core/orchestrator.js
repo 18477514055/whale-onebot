@@ -39,6 +39,7 @@ import {
 } from './group-dynamics.js';
 import { lessonsForPrompt } from '../lessons/store.js';
 import { runPostTurnLearning } from '../learning/post-turn-learner.js';
+import { videoGenConfigured } from '../llm/video-gen.js';
 // ── 主动开话题的时间段：窗口外不主动开口（聊天回复不受影响）──
 
 // 主动开话题的"上次判定时间"要落盘：否则服务一重启，15 秒后的第一个 tick 就又能开一次话题，
@@ -2548,6 +2549,7 @@ export class Orchestrator {
       // 生图的唯一发送路径是"进表情库 → send_sticker"；表情包功能关掉时那条路也没了，
       // 留着它会真的花钱生成一张发不出去的图（2026-10-17 审查）
       if ((!imageGenEnabled || !stickerEnabled) && d.name === 'generate_image') return false;
+      if (!videoGenConfigured(cfg) && d.name === 'generate_video') return false;
       // 平台能力开关（2026-10-07 协议端 1.14.22 能力接入，控制台「平台能力」页）：
       // 关掉就连工具带提示词一起撤 —— 与"表情包/搜索/ASR"同一口径，
       // 留着只会让模型去调一个必然不可用的工具。映射表在 core/platform-gates.js（与测试共用一份）。

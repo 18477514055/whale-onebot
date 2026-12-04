@@ -142,7 +142,11 @@ export async function generateVideo({
 
   const controller = new AbortController();
   const onParentAbort = () => controller.abort(signal.reason || new Error('已取消'));
-  signal?.addEventListener('abort', onParentAbort, { once: true });
+  if (signal?.aborted) {
+    controller.abort(signal.reason || new Error('已取消'));
+  } else {
+    signal?.addEventListener('abort', onParentAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(new Error('视频生成超时')), timeoutMs);
   const releaseTimeGuard = watchTimeWindow((err) => controller.abort(err), '');
 
@@ -219,6 +223,10 @@ export async function generateVideo({
         if (!pollRes.ok) {
           throw new Error(`视频进度查询失败（HTTP ${pollRes.status}）：${pollJson?.error?.message || pollJson?.message || pollText.slice(0, 160)}`);
         }
+        if (pollJson?.error) {
+          const reason = pollJson.error?.message || (typeof pollJson.error === 'string' ? pollJson.error : JSON.stringify(pollJson.error));
+          throw new Error(`视频生成失败：${reason}`);
+        }
         const status = String(
           pollJson?.status
           || pollJson?.task_status
@@ -227,14 +235,14 @@ export async function generateVideo({
           || (pollJson?.done === true ? 'succeeded' : 'running')
         ).toLowerCase();
 
+        if (['failed', 'error', 'cancelled', 'canceled', 'expired'].includes(status)) {
+          const reason = pollJson?.error?.message || pollJson?.message || pollJson?.output?.message || status;
+          throw new Error(`视频生成失败：${reason}`);
+        }
         videoUrl = extractVideoUrl(pollJson);
         if (videoUrl || ['succeeded', 'succeed', 'completed', 'done', 'success'].includes(status)) {
           if (!videoUrl) throw new Error('视频任务已完成但未返回可访问的视频地址');
           break;
-        }
-        if (['failed', 'error', 'cancelled', 'canceled', 'expired'].includes(status)) {
-          const reason = pollJson?.error?.message || pollJson?.message || pollJson?.output?.message || status;
-          throw new Error(`视频生成失败：${reason}`);
         }
       }
     }

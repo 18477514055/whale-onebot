@@ -3,7 +3,6 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('whaleDesktop', {
   isElectron: true,
   platform: process.platform,
-  openVerifyWindow: (verifyUrl) => ipcRenderer.invoke('whale:open-verify-window', verifyUrl),
   focusMainWindow: () => ipcRenderer.invoke('whale:focus-main-window'),
   getDesktopInfo: () => ipcRenderer.invoke('whale:get-desktop-info'),
   getDesktopSettings: () => ipcRenderer.invoke('whale:get-desktop-settings'),

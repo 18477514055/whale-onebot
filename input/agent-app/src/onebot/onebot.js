@@ -102,7 +102,10 @@ class LocalUpstreamOneBotClient {
     // OneBot 地址与 token 走环境变量强制注入，不依赖 config.json（它可能被业务程序重写）。
     if (process.env.WHALE_ONEBOT_WS_URL) wsUrl = process.env.WHALE_ONEBOT_WS_URL;
     if (process.env.WHALE_ONEBOT_HTTP_URL) httpUrl = process.env.WHALE_ONEBOT_HTTP_URL;
-    accessToken = process.env.WHALE_ONEBOT_TOKEN; httpToken = process.env.WHALE_ONEBOT_TOKEN;
+    if (process.env.WHALE_ONEBOT_TOKEN) {
+      accessToken = process.env.WHALE_ONEBOT_TOKEN;
+      httpToken = process.env.WHALE_ONEBOT_TOKEN;
+    }
     this.wsUrl = String(wsUrl || 'ws://127.0.0.1:3001');
     this.httpUrl = String(httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
     this.accessToken = String(accessToken || '');

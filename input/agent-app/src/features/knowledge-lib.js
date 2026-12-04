@@ -1384,7 +1384,7 @@ async function searchIndex(db,dataDir,q,allLibs,want,vec,limit) {
   let rerankEngine = 'passthrough';
   if (finalRanked.length > 1) {
     try {
-      const rr = await rerankDocuments(query, finalRanked, { getText: (m) => m.text, topN: max });
+      const rr = await rerankDocuments(q, finalRanked, { getText: (m) => m.text, topN: max });
       if (rr?.items?.length) {
         finalRanked = rr.items;
         rerankEngine = rr.engine || 'passthrough';

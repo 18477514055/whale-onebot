@@ -451,13 +451,15 @@ export function validateParams(action, input) {
     const keys = Object.keys(params);
     if (keys.some(key => !['group_id', 'content', 'image', 'pinned'].includes(key)))
       throw new TypeError('Expected group_id, content and optional image/pinned');
+    if (!/^[1-9]\d{0,15}$/.test(String(params.group_id)) || !Number.isSafeInteger(Number(params.group_id)))
+      throw new TypeError('Invalid group_id');
     const content = typeof params.content === 'string' ? params.content.trim() : '';
     if (!content || content.length > 2000) throw new TypeError('Group notice content must be 1 to 2000 characters');
     if (params.image !== undefined &&
         (typeof params.image !== 'string' || !params.image || params.image.length > 4096))
       throw new TypeError('Invalid notice image path');
     return {
-      group_id: params.group_id,
+      group_id: Number(params.group_id),
       content,
       ...(params.image !== undefined && { image: params.image }),
       pinned: params.pinned === true || params.pinned === 'true',
@@ -490,6 +492,10 @@ export function validateParams(action, input) {
     } else if (kind === 'nodes') {
       params[key] = normalizeMessage(value);
       if (!params[key].length || params[key].some(x => x.type !== 'node')) throw new TypeError('Expected forward nodes');
+    } else if (kind === 'number') {
+      if (value === undefined || value === null || value === '' || !Number.isFinite(Number(value)))
+        throw new TypeError(`Invalid ${key}`);
+      params[key] = Number(value);
     }
   }
   for (const key of ['enable','approve','reject_add_request','is_dismiss','no_cache','auto_escape']) if (key in params) {

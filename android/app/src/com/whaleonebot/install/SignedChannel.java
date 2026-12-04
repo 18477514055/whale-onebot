@@ -51,8 +51,18 @@ final class SignedChannel {
     throw last != null ? last : new IOException("Signed channel unavailable");
   }
 
+  private static URL withCacheBuster(URL url) {
+    try {
+      String raw = url.toString();
+      String sep = raw.contains("?") ? "&" : "?";
+      return new URL(raw + sep + "_ts=" + System.currentTimeMillis());
+    } catch (Throwable ignored) {
+      return url;
+    }
+  }
+
   private static byte[] fetchOne(URL startUrl, ReleaseCache.Transport transport) throws IOException {
-    URL url = startUrl;
+    URL url = withCacheBuster(startUrl);
     for (int i = 0; i < 6; i++) {
       HttpURLConnection c = transport.open(url);
       try {
@@ -62,6 +72,8 @@ final class SignedChannel {
         c.setUseCaches(false);
         c.setRequestProperty("User-Agent", "WhaleOneBot-Android");
         c.setRequestProperty("Accept-Encoding", "identity");
+        c.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0");
+        c.setRequestProperty("Pragma", "no-cache");
         int status = c.getResponseCode();
         if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
           url = ReleaseCache.redirect(url, c.getHeaderField("Location"));

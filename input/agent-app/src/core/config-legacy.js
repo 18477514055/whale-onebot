@@ -1790,7 +1790,7 @@ function migrateConfig(parsed) {
   // 漏了 api 与 providers[]（2026-10-04 复审 P3 实测：api.hasApiKey / api.hasKey /
   // providers[].hasKey 全部落盘）。官方界面逐字段构造 patch，不会回传这些位，
   // 但剥离规则按"所有段"统一，不留例外。
-  for (const sec of ['api', 'conversation', 'server', 'onebot', 'tts', 'asr', 'imageGen', 'webSearch', 'identityPilot', 'sticker']) {
+  for (const sec of ['api', 'conversation', 'server', 'onebot', 'tts', 'asr', 'imageGen', 'videoGen', 'embedding', 'rerank', 'webSearch', 'identityPilot', 'sticker']) {
     if (isPlainObject(out[sec])) {
       for (const key of Object.keys(out[sec])) if (/^has[A-Z]/.test(key)) delete out[sec][key];
     }
@@ -2259,7 +2259,7 @@ export function updateConfig(patch, { force = false } = {}) {
   if ('personaPerChat' in safePatch && !isPlainObject(safePatch.personaPerChat)) delete safePatch.personaPerChat;
   // 三个带凭据的段同理：它们被 migrateConfig 归一化成 {}，等于**整段清空**（连 keys 映射与
   // 归属钉一起丢），而不是"这次没改"。坏输入最该被忽略，不该当成用户要求清空（2026-10-03 全量审查）。
-  for (const sec of ['asr', 'tts', 'imageGen']) {
+  for (const sec of ['asr', 'tts', 'imageGen', 'videoGen', 'embedding', 'rerank']) {
     if (sec in safePatch && !isPlainObject(safePatch[sec])) delete safePatch[sec];
   }
   // 下面这些段是直接写属性用的（next.api.maxRunTokens = …），客户端送来标量或数组时

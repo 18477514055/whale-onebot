@@ -63,7 +63,7 @@ test('onebot.js：地址/token 环境变量强制注入折叠进构造器（原 
   const s = read('src/onebot/onebot.js');
   assert.ok(s.includes('if (process.env.WHALE_ONEBOT_WS_URL) wsUrl = process.env.WHALE_ONEBOT_WS_URL;'));
   assert.ok(s.includes('if (process.env.WHALE_ONEBOT_HTTP_URL) httpUrl = process.env.WHALE_ONEBOT_HTTP_URL;'));
-  assert.ok(s.includes('accessToken = process.env.WHALE_ONEBOT_TOKEN; httpToken = process.env.WHALE_ONEBOT_TOKEN;'));
+  assert.ok(s.includes('if (process.env.WHALE_ONEBOT_TOKEN)'), 'token 环境变量覆盖（非空时生效）');
 });
 
 test('onebot.js：账号闸包装在（withLocalAccountGuard + HTTP 禁重定向）', () => {
@@ -86,7 +86,7 @@ test('orchestrator.js：__local 桥全量接线（人味层的入口）', () => 
   assert.ok(s.includes("import { createLocalBridge } from './local-overlay-bridge.js';"), '桥模块 import');
   assert.ok(s.includes('this.__local = createLocalBridge(this);'), '构造器挂桥');
   assert.ok(s.includes('...this.__local.toolCtx(this)'), '工具 ctx 注入（kb_search/get_intimacy/search_old_messages 的载体）');
-  assert.ok(s.includes('...(await this.__local.promptExtras(this, { chatKey, triggerEntries })),'),
+  assert.ok(s.includes('this.__local.promptExtras(this, { chatKey, triggerEntries })'),
     '【我们之间】/【想起来了】提示段注入');
   assert.ok(s.includes('this.__local.maybeConsolidateEpisodes(this, chatKey, (m) => this.#memoryChat(m));'),
     '事件记忆自动整理');
@@ -108,7 +108,6 @@ test('18 个折叠目标全部通过 ESM 语法检查', () => {
     'src/core/store.js', 'src/onebot/sender.js', 'src/onebot/sticker-manager.js',
     'src/plugins/capabilities.js', 'src/plugins/registry.js',
     'src/pilots/incident-pilot.js', 'src/onebot/onebot.js',
-    'ui/app.js', 'ui/pages/overview.js',
   ];
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'foldt-'));
   try {

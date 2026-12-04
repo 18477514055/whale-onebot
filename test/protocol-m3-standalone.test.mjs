@@ -12,12 +12,12 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 test('M3 standalone protocol manifest & Node source CLI (--version + OneBot 11 HTTP/WS/ReverseWS)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'protocol', 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'whale-onebot-protocol');
-  assert.equal(pkg.version, '1.0.0');
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
   assert.equal(pkg.license, 'AGPL-3.0-only');
 
   const cliPath = path.join(REPO_ROOT, 'src', 'protocol-standalone.mjs');
   const verOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' }).trim();
-  assert.ok(verOut.includes('whale-onebot-protocol v1.0.0'));
+  assert.ok(verOut.includes(`whale-onebot-protocol v${pkg.version}`));
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-m3-test-'));
   const token = 'whale_m3_unit_test_token_12345';

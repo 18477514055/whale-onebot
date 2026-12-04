@@ -117,16 +117,21 @@ export function resolveOnlineEmbeddingConfig(dataDir = DATA_DIR) {
   const merged = { ...fileEnv, ...process.env };
   const pick = (...keys) => { for (const k of keys) if (merged[k]) return String(merged[k]).trim(); return ''; };
 
-  let baseUrl = pick('LIVING_MEMORY_EMBEDDING_BASE_URL', 'HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL', 'ECNU_BASE_URL', 'ECNU_API_BASE');
-  let apiKey = pick('LIVING_MEMORY_EMBEDDING_API_KEY', 'HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY', 'ECNU_API_KEY', 'HINDSIGHT_API_LLM_API_KEY');
-  let model = pick('LIVING_MEMORY_EMBEDDING_MODEL', 'HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL', 'ECNU_EMBEDDING_MODEL');
+  let baseUrl = '';
+  let apiKey = '';
+  let model = '';
 
-  // 最优先：模型库写入的 cfg.embedding 在线 API 配置
+  // 最优先：模型库写入的 cfg.embedding 在线 API 配置（整组采用，不与环境变量/ecnu.env 混拼）
   const cfgObj = getConfig() || {};
+  const cleanKey = (k) => { const s = String(k || '').trim(); return s === '******' ? '' : s; };
   if (cfgObj.embedding?.enabled && cfgObj.embedding?.mode !== 'local-onnx' && cfgObj.embedding?.baseUrl && cfgObj.embedding?.model) {
-    baseUrl = baseUrl || String(cfgObj.embedding.baseUrl).trim();
-    apiKey = apiKey || String(cfgObj.embedding.apiKey || '').trim();
-    model = model || String(cfgObj.embedding.model).trim();
+    baseUrl = String(cfgObj.embedding.baseUrl).trim();
+    apiKey = cleanKey(cfgObj.embedding.apiKey);
+    model = String(cfgObj.embedding.model).trim();
+  } else {
+    baseUrl = pick('LIVING_MEMORY_EMBEDDING_BASE_URL', 'HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL', 'ECNU_BASE_URL', 'ECNU_API_BASE');
+    apiKey = cleanKey(pick('LIVING_MEMORY_EMBEDDING_API_KEY', 'HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY', 'ECNU_API_KEY', 'HINDSIGHT_API_LLM_API_KEY'));
+    model = pick('LIVING_MEMORY_EMBEDDING_MODEL', 'HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL', 'ECNU_EMBEDDING_MODEL');
   }
 
   // 回落读取主配置 config.json 中已配好的模型渠道（例如 custom_siliconflow / openai）
@@ -136,7 +141,7 @@ export function resolveOnlineEmbeddingConfig(dataDir = DATA_DIR) {
     const p = providerFromConfig(pid) || providerFromConfig('siliconflow');
     if (p) {
       baseUrl = baseUrl || p.base;
-      apiKey = apiKey || p.key;
+      apiKey = apiKey || cleanKey(p.key);
       model = model || String(cfg.memory?.embeddingModel || process.env.QQ_MEMORY_EMBED_MODEL || 'BAAI/bge-m3').trim();
     }
   }
@@ -307,14 +312,22 @@ function embedOfflinePack(pack, texts) {
 
 /** 返回当前生效的语义检索引擎层级与通俗中文说明（供手机端与诊断接口直接展示）。 */
 export function semanticEngineStatus(dataDir = DATA_DIR) {
+  const cfgObj = getConfig() || {};
+  const localOnnxEnabled = cfgObj.embedding?.enabled === true
+    && cfgObj.embedding?.mode === 'local-onnx'
+    && Boolean(String(cfgObj.embedding?.localPath || '').trim());
   const online = resolveOnlineEmbeddingConfig(dataDir);
   const offline = loadOfflineVectorPack(dataDir);
-  const activeTier = online.enabled ? 'online' : (offline ? 'offline-pack' : 'fts-synonym');
-  const activeLabel = activeTier === 'online'
-    ? `在线向量模型（${online.model}）`
-    : activeTier === 'offline-pack'
-      ? `离线轻量中文向量包（${offline.vocab.size} 词 / ${offline.dim} 维）`
-      : '内置高级语义增强检索（FTS5 全文 + 中文近义词扩展 + 实体关联）';
+  const activeTier = localOnnxEnabled
+    ? 'local-onnx'
+    : (online.enabled ? 'online' : (offline ? 'offline-pack' : 'fts-synonym'));
+  const activeLabel = activeTier === 'local-onnx'
+    ? `本机轻量 ONNX 向量模型（${cfgObj.embedding?.model || path.basename(String(cfgObj.embedding?.localPath || ''))}）`
+    : activeTier === 'online'
+      ? `在线向量模型（${online.model}）`
+      : activeTier === 'offline-pack'
+        ? `离线轻量中文向量包（${offline.vocab.size} 词 / ${offline.dim} 维）`
+        : '内置高级语义增强检索（FTS5 全文 + 中文近义词扩展 + 实体关联）';
   let offlineBytes = 0;
   try {
     const p = offlineModelPath(dataDir);

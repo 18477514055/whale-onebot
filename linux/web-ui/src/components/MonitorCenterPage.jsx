@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiJson, callPeerRpc, osBadge } from '../api.js';
 import { parseQqHealth } from '../utils/qqHealth.js';
 
@@ -12,11 +12,17 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
   const [filterPlatform, setFilterPlatform] = useState('all');
   const [rows, setRows] = useState([]); // per peer telemetry
   const [loading, setLoading] = useState(false);
+  const peersRef = useRef(peers);
+  useEffect(() => { peersRef.current = peers; }, [peers]);
+  const peersKey = useMemo(
+    () => (peers || []).map((p) => `${p.peerId}:${p.connected ? 1 : 0}`).sort().join(','),
+    [peers]
+  );
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const results = await Promise.all((peers || []).map(async (peer) => {
+      const results = await Promise.all((peersRef.current || []).map(async (peer) => {
         if (!peer.connected) {
           return { peer, connected: false, qqHealth: null, doctor: null, archive: null, bili: null, douyin: null, bots: [], snapshot: null };
         }
@@ -36,7 +42,10 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             activeBot ? callPeerRpc(peer.peerId, 'douyin.summary', { botId: activeBot.id }) : Promise.resolve(null)
           ]);
           const archRaw = archRes.status === 'fulfilled' ? archRes.value : null;
-          const archive = archRaw?.archiveJson ? JSON.parse(archRaw.archiveJson) : (archRaw?.archive || archRaw);
+          let archive = archRaw?.archive || archRaw;
+          if (archRaw?.archiveJson) {
+            try { archive = JSON.parse(archRaw.archiveJson); } catch { archive = null; }
+          }
 
           return {
             peer,
@@ -58,7 +67,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
     } finally {
       setLoading(false);
     }
-  }, [peers]);
+  }, [peersKey]);
 
   useEffect(() => {
     loadAll();
@@ -160,7 +169,9 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
         const botId = item.activeBot?.id || item.bots?.[0]?.id || '';
         const botName = item.activeBot?.name || item.bots?.[0]?.name || '默认机器人';
         const biliText = item.bili?.state || '未启动';
-        const dyText = item.douyin?.saved ? (item.douyin.verified ? `已验证 (${item.douyin.uid || 'OK'})` : '已保存') : '未登录';
+        const dyText = (item.douyin?.saved || item.douyin?.configured)
+          ? (item.douyin.verified ? `已验证 (${item.douyin.uid || 'OK'})` : '已配置待探测')
+          : '未登录';
         return (
           <section key={item.peer.peerId} className="f-card col">
             <div className="f-card-header">

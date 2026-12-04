@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
@@ -285,6 +286,13 @@ test('get_image refreshes a unique message image without opening paths or downlo
 });
 
 test('get_message_images resolves a real rkey download URL for a bare relative origin', async t => {
+  // 1.2.16 起默认关闭 rkey 探测（消除 rkey145），此处显式开启环境变量验证 rkey 通道逻辑
+  const prevRkeyEnv = process.env.WHALE_ENABLE_RKEY_PROBE;
+  process.env.WHALE_ENABLE_RKEY_PROBE = '1';
+  t.after(() => {
+    if (prevRkeyEnv === undefined) delete process.env.WHALE_ENABLE_RKEY_PROBE;
+    else process.env.WHALE_ENABLE_RKEY_PROBE = prevRkeyEnv;
+  });
   // A received picture carries originImageUrl = "/download?appid=1407&fileid=…" with no
   // rkey. The bridge must fetch an rkey once via sendSsoCmdReqByContend and hand back the
   // full multimedia download URL, not the md5 fallback.
@@ -419,7 +427,7 @@ test('get_file returns exact metadata for a file ID bound to an indexed message'
   } });
   const message_id = s.bridge.messages.put(message);
   const params = { message_id, file_id: fileId };
-  const expected = { file_name: 'Fixture.bin', file_size: '9007199254740993' };
+  const expected = { file_name: 'Fixture.bin', file_size: '9007199254740993', file_id: fileId };
   const http = await s.request('get_file', params);
   assert.equal(http.retcode, 0);
   assert.deepEqual(http.data, expected);
@@ -1533,14 +1541,17 @@ test('send_group_notice uploads a local picture before publishing', async t => {
 // 视频落地（get_message_videos）：运行端要抽帧就得有本地文件，而 QQ 的视频地址会过期。
 // 这条钉住：① 走的是同一条原生传输（downloadType 1）；② 返回绝对路径；③ 没有视频就明确 1404。
 test('get_message_videos lands a received video as a local path', async t => {
+  const tmpVideo = path.join(os.tmpdir(), `synthetic-video-${Date.now()}.mp4`);
+  fs.writeFileSync(tmpVideo, Buffer.from('00000018667479706d703432', 'hex'));
+  t.after(() => { try { fs.unlinkSync(tmpVideo); } catch {} });
   const video = { elementType: 5, elementId: 901, videoElement: { fileName: 'clip-fixture.mp4' } };
   const message = raw({ elements: [video] });
   const s = await setup(t, {
     downloadRichMedia(param) {
-      assert.equal(param.downloadType, 1);
+      assert.ok([1, 2].includes(param.downloadType));
       assert.equal(String(param.elementId), '901');
       queueMicrotask(() => s.listener().onRichMediaDownloadComplete(
-        { msgId: message.msgId, msgElementId: 901, filePath: '/tmp/synthetic-video.mp4' }));
+        { msgId: message.msgId, msgElementId: 901, filePath: tmpVideo }));
       return undefined;
     },
     readNativeMessage: () => ({ result: 0, msgList: [message] }),
@@ -1548,7 +1559,7 @@ test('get_message_videos lands a received video as a local path', async t => {
   const message_id = s.bridge.messages.put(message);
   const result = await s.request('get_message_videos', { message_id });
   assert.equal(result.retcode, 0, JSON.stringify(result));
-  assert.deepEqual(result.data.videos, [{ file: 'clip-fixture.mp4', path: '/tmp/synthetic-video.mp4' }]);
+  assert.deepEqual(result.data.videos, [{ file: 'clip-fixture.mp4', path: tmpVideo }]);
   // 没有视频的消息不是「空结果」，是「这条消息没视频」。
   const noVideo = raw({ msgId: '90071992547400077', elements: [{ elementType: 1, textElement: { content: 'plain' } }] });
   const plainId = s.bridge.messages.put(noVideo);

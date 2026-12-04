@@ -35,17 +35,17 @@
 
 | 产物 | 当前版本 | tag 形式 | 版本号写在哪 |
 |---|---|---|---|
-| **桌面控制台** | `1.3.1` | `shell-desktop-v1.3.1` | `desktop/package.json` |
-| **Android 壳** | `1.2.35`（12036） | `v1.2.35` | `android/app/AndroidManifest.xml` |
-| **内置核心** | `1.2.35` | **`core-v1.2.35`**（独立 tag，R3） | 打包时 `--ver` |
+| **桌面控制台** | `1.3.2` | `shell-desktop-v1.3.2` | `desktop/package.json` |
+| **Android 壳** | `1.2.36`（12037） | `v1.2.36` | `android/app/AndroidManifest.xml` |
+| **内置核心** | `1.2.36` | **`core-v1.2.36`**（独立 tag，R3） | 打包时 `--ver` |
 | **平台插件 ×3** | qq `1.1.8` / bili `1.1.8` / douyin `1.2.7` | 随核心 tag | `<core>/src/platform-modules/<p>/` |
-| **平台后端 ×3** | 全部 `1.2.35` | **`backend-v1.2.35`** | `src/platforms/<p>/`、`src/bridge/` |
-| **桌面协议端** | `1.0.1` | 随 `shell-desktop-v1.3.1` | `src/` 整棵树 |
-| **协议端 SEA ×3** | `1.0.1` | `protocol-v1.0.1` | `protocol/package.json` |
-| **Linux 裸包** | `1.3.1` | `shell-linux-v1.3.1` | 根 `package.json` |
-| **Windows 裸包** | `1.3.1` | `shell-windows-v1.3.1` | 根 `package.json` |
+| **平台后端 ×3** | 全部 `1.2.36` | **`backend-v1.2.36`** | `src/platforms/<p>/`、`src/bridge/` |
+| **桌面协议端** | `1.0.2` | 随 `shell-desktop-v1.3.2` | `src/` 整棵树 |
+| **协议端 SEA ×3** | `1.0.2` | `protocol-v1.0.2` | `protocol/package.json` |
+| **Linux 裸包** | `1.3.2` | `shell-linux-v1.3.2` | 根 `package.json` |
+| **Windows 裸包** | `1.3.2` | `shell-windows-v1.3.2` | 根 `package.json` |
 | **手机环境包** | `1.1.8` | 随 `v1.1.8` | 环境构建输入 |
-| **Docker 镜像** | `1.3.1` | 派生自 `shell-linux-v1.3.1` | 同上 |
+| **Docker 镜像** | `1.3.2` | 派生自 `shell-linux-v1.3.2` | 同上 |
 
 **规则**：某个产物改了才升它的版本号；**不要求各单元同版本号**；`versionCode` 只对 Android 有意义，必须单调递增（P7）。
 

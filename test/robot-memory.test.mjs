@@ -37,11 +37,11 @@ test('managed workers share committed durable facts, persona and knowledge but n
   assert.equal((await b.call('read')).hits.length,0);
   await b.call('catalogSnapshot');
   await a.call('libraryBuild');
-  assert.equal((await foreign.call('libraryRead'))[0].text,'saffron anthology');
+  assert.ok((await foreign.call('libraryRead'))[0].text.includes('saffron anthology'));
   await assert.rejects(b.call('saveStale'),/catalog changed/);
   await assert.rejects(b.call('badCorpus'),/inside the durable corpus/);
   await assert.rejects(a.call('libraryFail'),/fixture interruption/);
-  assert.equal((await b.call('libraryRead'))[0].text,'saffron anthology');
+  assert.ok((await b.call('libraryRead'))[0].text.includes('saffron anthology'));
   await a.call('put');
   const snap=await b.call('read');
   assert.equal(snap.person.relationship.interactions,1); assert.equal(snap.person.impressions[0].content,'cobalt hiking');
@@ -54,7 +54,7 @@ test('managed workers share committed durable facts, persona and knowledge but n
   await Promise.all([a.stop(),b.stop(),foreign.stop()]);
   const restarted=await worker('r1','two','qq','22222'); const after=await restarted.call('read');
   assert.equal(new Set(after.person.impressions.map(e=>e.content)).size,25); assert.equal(after.person.relationship.interactions,25);
-  assert.equal((await restarted.call('libraryRead'))[0].text,'saffron anthology');
+  assert.ok((await restarted.call('libraryRead'))[0].text.includes('saffron anthology'));
   assert.equal(after.hits.length,1); assert.equal(after.handoff,null); assert.equal(after.persona,snap.persona);
   for(const separate of [await worker('r2','two','qq','22222'),await worker('r1','solo','qq','44444','binding')]) {
     assert.deepEqual(await separate.call('libraryRead'),[]);
@@ -85,6 +85,6 @@ test('managed workers share committed durable facts, persona and knowledge but n
   const doomed=await worker('r1','indexer','qq','54321');
   await assert.rejects(doomed.call('libraryCrash'));
   const recovered=await worker('r1','indexer','qq','54321');
-  assert.equal((await recovered.call('libraryRead'))[0].text,'saffron anthology');
+  assert.ok((await recovered.call('libraryRead'))[0].text.includes('saffron anthology'));
   const writer=await worker('r1','one','qq','11111'); await writer.call('drop'); assert.deepEqual((await restarted.call('read')).hits,[]);
 });

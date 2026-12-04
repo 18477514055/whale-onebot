@@ -262,6 +262,16 @@ export default function DesktopSettingsPage({
               <option value="cdn-gh-proxy">cdn.gh-proxy.org</option>
               <option value="custom">自定义镜像前缀</option>
             </select>
+            {localSettings.mirrorPreset === 'custom' && (
+              <input
+                className="f-input mono"
+                style={{ marginTop: 6 }}
+                placeholder="例如 https://ghfast.top/"
+                value={localSettings.customMirror || ''}
+                onChange={(e) => setLocalSettings({ ...localSettings, customMirror: e.target.value })}
+                onBlur={() => patchSetting({ customMirror: localSettings.customMirror }, '更新自定义 GitHub 镜像')}
+              />
+            )}
           </div>
           <div>
             <label className="caption">轻量向量/重排模型默认下载源</label>

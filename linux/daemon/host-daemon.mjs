@@ -197,18 +197,45 @@ export class WhaleLinuxDaemon {
     this._peerReconnectState = state;
     this._peerReconnectTick = tick;
     // 启动 8s 后先试一次（等 P2P host 与网络就绪），之后每 60s 巡检。
-    const kick = setTimeout(() => { tick().catch(() => {}); }, 8000);
-    if (kick.unref) kick.unref();
+    this._peerReconnectKick = setTimeout(() => { this._peerReconnectKick = null; tick().catch(() => {}); }, 8000);
+    if (this._peerReconnectKick.unref) this._peerReconnectKick.unref();
     this._peerReconnectTimer = setInterval(() => { tick().catch(() => {}); }, RETRY_BASE_MS);
     if (this._peerReconnectTimer.unref) this._peerReconnectTimer.unref();
   }
 
   _stopPeerAutoReconnect() {
+    if (this._peerReconnectKick) {
+      clearTimeout(this._peerReconnectKick);
+      this._peerReconnectKick = null;
+    }
     if (this._peerReconnectTimer) {
       clearInterval(this._peerReconnectTimer);
       this._peerReconnectTimer = null;
     }
     this._peerReconnectTick = null;
+  }
+
+  /** 接收来自桌面设置的镜像/代理配置（Q14：proxyUrl 仅用于外网模型/更新下载，绝不注入 QQ 长连接与本地回环）。 */
+  applyNetworkSettings(settings = {}) {
+    this.networkSettings = { ...(this.networkSettings || {}), ...settings };
+    if (this.modelLibrary && typeof this.modelLibrary.updatePreferences === 'function') {
+      const prefPatch = {};
+      if (typeof settings.hfMirror === 'string') {
+        prefPatch.customMirror = settings.hfMirror.trim();
+        if (settings.hfMirror.includes('hf-mirror.com')) prefPatch.mirrorPreference = 'hf-mirror';
+        else if (settings.hfMirror.trim()) prefPatch.mirrorPreference = 'custom';
+      }
+      if (typeof settings.modelScopeEnabled === 'boolean') {
+        prefPatch.modelScopeEnabled = settings.modelScopeEnabled;
+      }
+      if (typeof settings.proxyUrl === 'string') {
+        prefPatch.proxyUrl = settings.proxyUrl.trim();
+      }
+      try { this.modelLibrary.updatePreferences(prefPatch); } catch {}
+    }
+    if (this.updater && typeof this.updater.setNetworkOptions === 'function') {
+      try { this.updater.setNetworkOptions(this.networkSettings); } catch {}
+    }
   }
 
   attachM3({ backupInterop, updater } = {}) {
@@ -720,51 +747,12 @@ export class WhaleLinuxDaemon {
             return await proxyToLocalPort(req, res, wslPort, '/api/peers/local/rpc');
           }
           if (sub === 'backup-export' && (method === 'GET' || method === 'POST')) {
-          const botId = urlObj.searchParams.get('botId') || '';
-          const coreId = urlObj.searchParams.get('coreId') || '';
-          let buf;
-          if (peerId === 'local') {
-            if (!this.backupInterop) return sendJson(res, 501, { ok: false, error: 'Backup interop not mounted' });
-            const bot = this.supervisor.getBot(botId || undefined);
-            if (!bot) return sendJson(res, 404, { ok: false, error: 'Bot not found' });
-            const tmp = path.join(this.supervisor.paths.backupsDir, `dl-${Date.now()}.whalebackup`);
-            await this.backupInterop.exportBackup({ dataDir: this.supervisor.botPaths(bot).dataDir, outputFile: tmp, botName: bot.name });
-            buf = fs.readFileSync(tmp);
-            try { fs.unlinkSync(tmp); } catch {}
-          } else {
-            if (!this.controllerPool) return sendJson(res, 501, { ok: false, error: 'P2P controller pool not attached' });
-            const out = await this.controllerPool.downloadStream(peerId, { kind: 'backup_export', coreId, botId, release: false }, 120000);
-            buf = out.data;
+            return await proxyToLocalPort(req, res, wslPort, '/api/peers/local/backup-export' + (urlObj.search || ''));
           }
-          res.writeHead(200, {
-            'Content-Type': 'application/octet-stream',
-            'Content-Disposition': `attachment; filename="whale-backup-${Date.now()}.whalebackup"`,
-            'Content-Length': buf.length
-          });
-          return res.end(buf);
-        }
-        if (sub === 'backup-restore' && method === 'POST') {
-          const body = await readJsonBody(req);
-          const buf = Buffer.from(String(body.base64 || ''), 'base64');
-          if (!buf.length) return sendJson(res, 400, { ok: false, error: 'Empty backup file' });
-          if (peerId === 'local') {
-            if (!this.backupInterop) return sendJson(res, 501, { ok: false, error: 'Backup interop not mounted' });
-            const bot = this.supervisor.getBot(body.botId || undefined);
-            if (!bot) return sendJson(res, 404, { ok: false, error: 'Bot not found' });
-            const tmp = path.join(this.supervisor.paths.backupsDir, `up-${Date.now()}.whalebackup`);
-            fs.writeFileSync(tmp, buf);
-            try {
-              await this.backupInterop.importBackup({ archiveFile: tmp, dataDir: this.supervisor.botPaths(bot).dataDir });
-            } finally { try { fs.unlinkSync(tmp); } catch {} }
-            return sendJson(res, 200, { ok: true });
+          if (sub === 'backup-restore' && method === 'POST') {
+            return await proxyToLocalPort(req, res, wslPort, '/api/peers/local/backup-restore' + (urlObj.search || ''));
           }
-          if (!this.controllerPool) return sendJson(res, 501, { ok: false, error: 'P2P controller pool not attached' });
-          const resStream = await this.controllerPool.uploadStream(peerId, {
-            kind: 'backup_restore', coreId: String(body.coreId || ''), botId: String(body.botId || '')
-          }, buf);
-          return sendJson(res, 200, { ok: true, ...resStream });
-        }
-        if (sub.startsWith('console/')) {
+          if (sub.startsWith('console/')) {
             const consoleSubPath = '/api/peers/local/' + sub + (urlObj.search || '');
             return await proxyToLocalPort(req, res, wslPort, consoleSubPath);
           }
@@ -1086,6 +1074,29 @@ export class WhaleLinuxDaemon {
         } catch (err) {
           items.push({ peerId: 'local', name: `${os.hostname()}（本机）`, os: process.platform === 'win32' ? 'windows' : 'linux', isLocal: true, connected: true, ok: false, error: err?.message || String(err) });
         }
+        // 1.5) 本机 WSL 2 节点（若已挂载部署管理器）
+        if (this.deployManager?.wslBridge?.port) {
+          try {
+            const wslPort = this.deployManager.wslBridge.port;
+            const wr = await fetch(`http://127.0.0.1:${wslPort}/api/peers/local/rpc`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ method: 'version.status', params: {} }),
+              signal: AbortSignal.timeout(8000)
+            });
+            const wj = await wr.json();
+            items.push({
+              peerId: 'local-wsl2',
+              name: '本机 WSL 2',
+              os: 'linux',
+              isLocal: true,
+              connected: Boolean(wr.ok),
+              ...(wj?.result || {})
+            });
+          } catch {
+            items.push({ peerId: 'local-wsl2', name: '本机 WSL 2', os: 'linux', isLocal: true, connected: false, ok: false, error: 'WSL 2 节点未启动' });
+          }
+        }
         // 2) 全部已连接远端设备（各走自身端隔离索引）
         const remotes = this.controllerPool ? this.controllerPool.listPeers() : [];
         await Promise.all(remotes.map(async (rp) => {
@@ -1169,8 +1180,9 @@ export class WhaleLinuxDaemon {
       return res.end(`<!doctype html><html><meta charset="utf-8"><title>Whale OneBot Linux</title><body style="font-family:sans-serif;padding:32px"><h2>Whale OneBot Linux Host Daemon 运行中</h2><p>API 已就绪（<code>/api/host/info</code>、<code>/api/peers</code>）。前端 dist 尚未构建，请运行 Web SPA 构建。</p></body></html>`);
     }
     let rel = urlObj.pathname === '/' ? '/index.html' : urlObj.pathname;
-    let filePath = path.resolve(this.webDistDir, '.' + rel);
-    if (!filePath.startsWith(path.resolve(this.webDistDir))) {
+    const baseRoot = path.resolve(this.webDistDir);
+    let filePath = path.resolve(baseRoot, '.' + rel);
+    if (filePath !== baseRoot && !filePath.startsWith(baseRoot + path.sep)) {
       res.writeHead(403);
       return res.end('Forbidden');
     }

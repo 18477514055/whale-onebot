@@ -132,6 +132,7 @@ process.on('message', () => { lastActivity = Date.now(); });
 setInterval(() => {
   if (Date.now() - lastActivity > idleLimitMs) {
     try { if (fd !== null) fs.closeSync(fd); } catch {}
+    try { if (trafficFd !== null) fs.closeSync(trafficFd); } catch {}
     process.exit(0);
   }
 }, 60_000).unref?.();

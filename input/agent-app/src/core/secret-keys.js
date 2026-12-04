@@ -79,7 +79,7 @@ export function sanitizeConfigSecrets(cfg) {
   // 只匹配字段名，"按服务 id / 主机存 Key" 的 keys 映射（{ siliconflow: 'sk-…' }）会整包穿过去、
   // 明文下发。前端的"哪几家存过"口径由各自的派生结论另行下发：ttsKeyServices（tts）、
   // keyHosts（imageGen）、keySlots（asr）。
-  for (const section of ['tts', 'imageGen', 'asr']) {
+  for (const section of ['tts', 'imageGen', 'asr', 'videoGen']) {
     const node = out[section];
     // 类型无关：手改坏的 keys（字符串/数组/数字）同样不能明文下发 —— 名称不含 apikey/secret，
     // 走到这里之前谁也拦不住它（2026-10-02 全量审查实测：`"keys":"sk-xxx"` 会原样发给浏览器）。

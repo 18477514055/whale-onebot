@@ -91,8 +91,7 @@ test('P0 精华：set_essence_msg 用索引里的 msgRandom/msgSeq 调内核 add
   await primeMessage(f);
 
   const list = await f.bridge.call('get_group_msg_history', { group_id: Number(GROUP) }, {}).catch(() => null);
-  // 索引里的 message_id 从 1 开始递增；直接取第一条
-  const messageId = 1;
+  const messageId = f.bridge.messages.byId.keys().next().value;
   await f.bridge.call('set_essence_msg', { group_id: Number(GROUP), message_id: messageId });
   const hit = f.calls.find(c => c[0] === 'essence-add');
   assert.ok(hit, '应调用 addGroupEssence');
@@ -106,7 +105,8 @@ test('P0 精华：del_essence_msg 调 removeGroupEssence', async t => {
   await f.bridge.attach();
   await primeMessage(f);
 
-  await f.bridge.call('del_essence_msg', { group_id: Number(GROUP), message_id: 1 });
+  const messageId = f.bridge.messages.byId.keys().next().value;
+  await f.bridge.call('del_essence_msg', { group_id: Number(GROUP), message_id: messageId });
   const hit = f.calls.find(c => c[0] === 'essence-del');
   assert.ok(hit, '应调用 removeGroupEssence');
   assert.deepEqual(hit[1], { groupCode: GROUP, msgRandom: 77, msgSeq: 51 });
@@ -151,7 +151,8 @@ test('P0 单条转发：forward_group_single_msg 传 (msgIds, srcPeer, [dstPeer]
   await f.bridge.attach();
   await primeMessage(f);
 
-  await f.bridge.call('forward_group_single_msg', { group_id: 39999, message_id: 1 });
+  const messageId = f.bridge.messages.byId.keys().next().value;
+  await f.bridge.call('forward_group_single_msg', { group_id: 39999, message_id: messageId });
   const hit = f.calls.find(c => c[0] === 'forward');
   assert.ok(hit, '应调用 forwardMsg');
   assert.deepEqual(hit[1], ['90071992547409931']);            // 原生 msgId 数组
@@ -170,7 +171,8 @@ test('P0 单条转发：forward_friend_single_msg 目标是私聊 peer', async t
   await f.bridge.attach();
   await primeMessage(f);
 
-  await f.bridge.call('forward_friend_single_msg', { user_id: Number(FRIEND_UIN), message_id: 1 });
+  const messageId = f.bridge.messages.byId.keys().next().value;
+  await f.bridge.call('forward_friend_single_msg', { user_id: Number(FRIEND_UIN), message_id: messageId });
   const hit = f.calls.find(c => c[0] === 'forward');
   assert.ok(hit, '应调用 forwardMsg');
   assert.equal(hit[3][0].chatType, 1, '私聊 chatType 必须是 1');

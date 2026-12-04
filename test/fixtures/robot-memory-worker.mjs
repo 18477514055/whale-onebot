@@ -7,6 +7,7 @@ const { notePersonaInteraction,personaStateSnapshot } = await import('../../inpu
 globalThis.fetch = () => { throw Error('Offline fixture forbids network'); };
 const config = getConfig();
 config.knowledge.enabled = true;
+config.moodEngine = { ...(config.moodEngine || {}), enabled: false };
 config.humanize.enabled = true;
 config.humanize.personaState.enabled = true;
 const memory = new MemoryStore();

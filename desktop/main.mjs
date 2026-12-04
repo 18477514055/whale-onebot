@@ -139,6 +139,11 @@ function saveDesktopSettings(patch = {}) {
     } catch {}
   }
 
+  // 即时将 5 项镜像/外网下载代理设置同步给内嵌 daemon（proxyUrl 仅限外网模型/更新下载，绝不注入 QQ 长连接）
+  if (daemon && typeof daemon.applyNetworkSettings === 'function') {
+    try { daemon.applyNetworkSettings(desktopSettings); } catch {}
+  }
+
   return { ...desktopSettings };
 }
 
@@ -259,6 +264,9 @@ async function startEmbeddedHub() {
     daemon.port = 0;
     const addr = await daemon.start();
     daemonUrl = addr.url;
+  }
+  if (typeof daemon.applyNetworkSettings === 'function') {
+    try { daemon.applyNetworkSettings(desktopSettings); } catch {}
   }
   appendStartupLog('INFO', `daemon ready at ${daemonUrl}`);
   return daemonUrl;
@@ -450,15 +458,28 @@ function createMainWindow(urlPath = '/') {
 }
 
 function showAndNavigate(payload = null) {
+  let created = false;
   if (!mainWindow || mainWindow.isDestroyed()) {
     if (!daemonUrl) return;
     mainWindow = createMainWindow('/');
+    created = true;
   }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
   if (payload) {
-    try { mainWindow.webContents.send('whale:navigate', payload); } catch {}
+    const sendNav = () => {
+      try {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('whale:navigate', payload);
+        }
+      } catch {}
+    };
+    if (created || mainWindow.webContents.isLoading()) {
+      mainWindow.webContents.once('did-finish-load', sendNav);
+    } else {
+      sendNav();
+    }
   }
 }
 
@@ -515,7 +536,6 @@ if (!gotLock) {
       loadDesktopSettings();
       await startEmbeddedHub();
 
-      ipcMain.handle('whale:open-verify-window', (_ev, verifyUrl) => openVerifyModalWindow(verifyUrl));
       ipcMain.handle('whale:focus-main-window', () => {
         showAndNavigate();
         return { ok: true };
@@ -586,11 +606,17 @@ if (!gotLock) {
     }
   });
 
-  app.on('before-quit', async () => {
+  let daemonStopping = false;
+  app.on('before-quit', (event) => {
     isQuitting = true;
-    if (daemon) {
-      try { await daemon.stop(); } catch {}
+    if (daemon && !daemonStopping) {
+      event.preventDefault();
+      daemonStopping = true;
+      const d = daemon;
       daemon = null;
+      Promise.resolve(d.stop()).catch(() => {}).finally(() => {
+        app.quit();
+      });
     }
   });
 }

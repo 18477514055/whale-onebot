@@ -35,7 +35,9 @@ const NOW_CONFIG = {
   'browse.windows': ['00:00-23:59'],
   'browse.sources': ['recommend'],
   'browse.maxPerRun': 1,
+  'browse.skipPercent': 0,
   'browse.gapMinutes': 1,
+  'write.enabled': true,
 };
 
 function fakeApp(calls = []) {
@@ -184,13 +186,13 @@ describe('B 站行为层运行端宿主（离线单测）', () => {
     assert.ok(names.includes('bili_recommend'), '真实动作名必须出现在调用里');
     assert.ok(!names.some((n) => /^(recommend|search|favorites)$/.test(n)), '抽象名不应泄漏到协议端');
 
-    await wait(60);
-    // 流水是按 2 秒一次冲盘的：等它真落盘再停，否则「tick 还没写完就 stop」会读到不存在的文件。
-    const actionsPath = path.join(dir, ACTIONS_FILE);
-    for (let i = 0; i < 120 && !fs.existsSync(actionsPath); i += 1) await wait(25);
+    await wait(200);
+    // teardown() 会立即触发一次 box.drain() 将内存事件冲盘，确保动作流水稳定落盘
     host.stop();
     host.stop(); // 幂等：重复停不抛
 
+    const actionsPath = path.join(dir, ACTIONS_FILE);
+    for (let i = 0; i < 40 && !fs.existsSync(actionsPath); i += 1) await wait(25);
     const actions = fs.readFileSync(actionsPath, 'utf8').split('\n').filter(Boolean);
     assert.ok(actions.length >= 1, '流水至少一行');
     assert.ok(actions.every((line) => { JSON.parse(line); return true; }), '每行都是完整 JSON');

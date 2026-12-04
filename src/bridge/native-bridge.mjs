@@ -877,9 +877,14 @@ export class NativeBridge extends EventEmitter {
           const items = page?.item;
           if (!request || !Array.isArray(items) || items.length > 200 || items.includes(undefined))
             return;
-          // 允许空群文件目录在明确 isEnd/retCode=0 时直接结束，避免永远等待超时 1502
+          // 仅允许明确绑定（或显式空结束 isEnd=true 且无其他群 peerId 冲突）且 reqId 匹配的空群文件目录结束
           if (items.length === 0) {
-            if (page?.isEnd === true || page?.retCode === 0) this.receipts.emit('group-files', page);
+            const peerOk = page?.peerId === undefined || page.peerId === '' || page.peerId === request.code;
+            const reqOk = Number.isSafeInteger(page?.reqId) && page.reqId > 0
+              && !this.recentGroupFileReceipts.has(`${request.code}:${request.folderId ?? '/'}:${page.reqId}`);
+            if (peerOk && reqOk && page?.isEnd === true && page?.retCode === 0) {
+              this.receipts.emit('group-files', page);
+            }
             return;
           }
           if (!items.every(item => item?.peerId === request.code))
@@ -3233,7 +3238,11 @@ export class NativeBridge extends EventEmitter {
           const filePath = done.filePath;
           if (!isAbsPath(filePath)) continue;
           const bytes = await readFile(filePath).catch(() => { mediaDiagnostics.inlineReadError++; return null; });
-          if (!bytes?.length) continue;
+          if (!bytes?.length) {
+            // [layer: protocol] 坏路径或空文件立即移除已完成记录，避免 15s 轮询窗口高频重复读取
+            completions.delete(matchKey);
+            continue;
+          }
           paths.set(index, filePath);
           if (bytes.length > PICTURE_INLINE_MAX_BYTES || total + bytes.length > PICTURE_INLINE_TOTAL_BYTES) {
             mediaDiagnostics.inlineTooLarge++;
@@ -3247,10 +3256,11 @@ export class NativeBridge extends EventEmitter {
       }
     };
     // 阶 1：优先下载原图（downloadType=1）；若前 65% 时间未完成，补发 720p 缩略图兜底（downloadType=2）
-    const totalWaitMs = Math.max(this.timeoutMs, 15000);
+    // 严格遵守 this.timeoutMs 预算（留出兜底余量），绝不反超调用方超时导致整条 get_message_images 变成 1502
+    const totalWaitMs = Math.max(120, Math.min(Math.floor(this.timeoutMs * 0.75), 15000));
     await triggerDownload(PICTURE_DOWNLOAD_TYPE, 0);
     await pollUntil(Date.now() + Math.floor(totalWaitMs * 0.65));
-    if (targets.some(t => !paths.has(t.index)) && !options?.signal?.aborted) {
+    if (targets.some(t => !paths.has(t.index)) && !options?.signal?.aborted && totalWaitMs >= 1500) {
       await triggerDownload(2, 720);
       await pollUntil(Date.now() + Math.floor(totalWaitMs * 0.35));
     }

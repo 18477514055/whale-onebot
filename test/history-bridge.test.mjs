@@ -203,10 +203,11 @@ test('whole-page validation rejects peer, IDs, sequences, identity, time and ele
     raw('52', { elements: [{ elementType: 2, picElement: {} }] }), raw('52', { elements: [{ elementType: '999' }] }),
     raw('52', { elements: [{ elementType: 16, multiForwardMsgElement: { resId: '' } }] }),
   ];
+  const initialNext = f.bridge.messages.next;
   for (const invalid of invalidRows) {
     f.state.response = { result: 0, needContinueGetMsg: false, msgList: [raw('51'), invalid] };
     await assert.rejects(f.bridge.call('get_group_msg_history', { group_id: 20001 }));
-    assert.equal(f.bridge.messages.byId.size, 0); assert.equal(f.bridge.messages.next, 1); assert.equal(f.bridge.forwards.size, 0);
+    assert.equal(f.bridge.messages.byId.size, 0); assert.equal(f.bridge.messages.next, initialNext); assert.equal(f.bridge.forwards.size, 0);
   }
   for (const duplicate of [raw('51'), raw('52', { msgId: raw('51').msgId })]) {
     f.state.response = { result: 0, needContinueGetMsg: false, msgList: [raw('51'), duplicate] }; await assert.rejects(f.bridge.call('get_group_msg_history', { group_id: 20001 }));

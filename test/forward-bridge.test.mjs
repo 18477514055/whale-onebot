@@ -65,7 +65,8 @@ const reference = id => ({ type: 'node', data: { id } });
 test('reference forwarding builds once and confirms the final message ID through the shared send path', async t => {
   const f = await fixture(t);
   await f.receive();
-  const result = await f.bridge.call('send_forward_msg', { group_id: 20002, messages: [reference(1)] });
+  const id1 = f.events[0].message_id;
+  const result = await f.bridge.call('send_forward_msg', { group_id: 20002, messages: [reference(id1)] });
   assert.deepEqual(f.calls[0], ['build', { srcMsgIds: ['90071992547409931'], srcContact: { chatType: 2, peerUid: '20001', guildId: '' } }]);
   assert.deepEqual(f.calls[1].slice(0, 3), ['send', '0', { chatType: 2, peerUid: '20002', guildId: '90071992547409955' }]);
   assert.equal(f.bridge.messages.get(result.message_id).msgId, '90071992547409956');
@@ -75,13 +76,15 @@ test('invalid source batches stay unsubmitted and an incomplete build locks late
   const f = await fixture(t);
   await f.receive();
   await f.receive(outer({ msgId: '90071992547409932', peerUid: '20003' }));
-  await assert.rejects(f.bridge.call('send_group_forward_msg', { group_id: 20002, messages: [reference(1), reference(2)] }));
-  await assert.rejects(f.bridge.call('send_forward_msg', { group_id: 20002, user_id: 10001, messages: [reference(1)] }));
+  const id1 = f.events[0].message_id;
+  const id2 = f.events[1].message_id;
+  await assert.rejects(f.bridge.call('send_group_forward_msg', { group_id: 20002, messages: [reference(id1), reference(id2)] }));
+  await assert.rejects(f.bridge.call('send_forward_msg', { group_id: 20002, user_id: 10001, messages: [reference(id1)] }));
   assert.deepEqual(f.calls, []);
   f.state.buildResponse = { result: 0, rspInfo: { elements: [] } };
   const core = new OneBotCore({ freezeOnUnknown: true, bridge: f.bridge, minimumWriteIntervalMs: 0 });
   t.after(() => core.close());
-  const request = { action: 'send_group_forward_msg', params: { group_id: 20002, messages: [reference(1)] } };
+  const request = { action: 'send_group_forward_msg', params: { group_id: 20002, messages: [reference(id1)] } };
   // P4：发送类动作拿不到确定结果 ⇒ 按已接受回成功（不再回 1504，也不再有 1503 闩锁）；
   // 但**绝不会重试**：原生 build 只被调用一次。
   const first = await core.dispatch(request);
@@ -115,15 +118,17 @@ test('forward ID resolves exact outer triple and returns standard singular messa
 test('legacy outer message reference uses the same checked read path and rejects ambiguity', async t => {
   const f = await fixture(t);
   const token = await f.receive();
-  const result = await f.bridge.call('get_forward_msg', { message_id: 1 });
+  const id1 = f.events[0].message_id;
+  const result = await f.bridge.call('get_forward_msg', { message_id: id1 });
   assert.equal(result.message.length, 1);
   assert.deepEqual(f.calls.map(call => call[0]), ['outer', 'multi']);
-  await assert.rejects(f.bridge.call('get_forward_msg', { message_id: 1, id: token }), { code: 'INVALID_PARAMS' });
-  await assert.rejects(f.bridge.call('get_forward_msg', { message_id: 2 }), { code: 'MESSAGE_NOT_FOUND' });
+  await assert.rejects(f.bridge.call('get_forward_msg', { message_id: id1, id: token }), { code: 'INVALID_PARAMS' });
+  await assert.rejects(f.bridge.call('get_forward_msg', { message_id: id1 + 1 }), { code: 'MESSAGE_NOT_FOUND' });
   const card = outer({ msgId: '90071992547409932' });
   card.elements.push({ ...card.elements[0], multiForwardMsgElement: { resId: 'another-id' } });
   await f.receive(card);
-  await assert.rejects(f.bridge.call('get_forward_msg', { message_id: 2 }), { code: 'FORWARD_NOT_FOUND' });
+  const id2 = f.events[1].message_id;
+  await assert.rejects(f.bridge.call('get_forward_msg', { message_id: id2 }), { code: 'FORWARD_NOT_FOUND' });
   assert.deepEqual(f.calls.map(call => call[0]), ['outer', 'multi']);
 });
 
@@ -312,8 +317,9 @@ test('eviction during a native read cancels its authority without minting replac
 
 test('ordinary get_msg rechecks identity before it can mint a new forward context', async t => {
   const f = await fixture(t); await f.receive(outer({ elements: [{ elementType: 1, textElement: { content: 'plain outer' } }] }));
+  const id1 = f.events[0].message_id;
   f.state.outerRead = async () => { f.state.identity = { user_id: BOT, online: true, sessionId: 'changed' }; return { result: 0, msgList: [outer()] }; };
-  await assert.rejects(f.bridge.call('get_msg', { message_id: 1 }), { code: 'STALE_SESSION' });
+  await assert.rejects(f.bridge.call('get_msg', { message_id: id1 }), { code: 'STALE_SESSION' });
   assert.equal(f.bridge.forwards.size, 0);
 });
 

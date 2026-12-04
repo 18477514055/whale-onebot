@@ -143,10 +143,18 @@ export function isVerifyError(err) {
  * @param {Record<string, unknown>} [userConfig]
  */
 export function mergeConfig(userConfig = {}) {
-  return {
+  const user = (userConfig && typeof userConfig === 'object') ? userConfig : {};
+  const merged = {
     ...DEFAULT_CONFIG,
-    ...(userConfig && typeof userConfig === 'object' ? userConfig : {}),
+    ...user,
   };
+  // 若用户显式指定了分区但未显式设置 browse.freeBrowse，自动切为分区巡看，避免默认值悄悄忽略分区
+  if (!Object.hasOwn(user, 'browse.freeBrowse')
+      && Array.isArray(user['browse.partitions'])
+      && user['browse.partitions'].length > 0) {
+    merged['browse.freeBrowse'] = false;
+  }
+  return merged;
 }
 
 /**

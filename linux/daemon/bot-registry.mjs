@@ -168,18 +168,43 @@ export class BotSupervisor {
     const idx = reg.bots.length + 1;
     const id = `bot-${crypto.randomBytes(4).toString('hex')}`;
     const resolvedCoreId = coreId || `core-${crypto.randomBytes(4).toString('hex')}`;
-    const baseOffset = (idx - 1) * 10;
+    // 扫描已占用的端口集合，避免删后重建撞端口；且 botWsPort 与 biliPort 错开（不再同为 3002）
+    const usedPorts = new Set();
+    for (const existing of reg.bots) {
+      for (const k of ['botPort', 'botWsPort', 'agentPort', 'biliPort', 'bindingPort']) {
+        const v = Number(existing?.[k]);
+        if (Number.isFinite(v) && v > 0) usedPorts.add(v);
+      }
+    }
+    let slot = 0;
+    let ports;
+    while (slot < 500) {
+      const baseOffset = slot * 10;
+      const cand = {
+        botPort: 3001 + baseOffset,
+        botWsPort: 3002 + baseOffset,
+        biliPort: 3003 + baseOffset,
+        bindingPort: 3004 + baseOffset,
+        agentPort: 3210 + baseOffset
+      };
+      if (!Object.values(cand).some((p) => usedPorts.has(p))) {
+        ports = cand;
+        break;
+      }
+      slot += 1;
+    }
+    if (!ports) throw new Error('可用端口槽位已耗尽');
     const bot = {
       id,
       name: String(name || `机器人 ${idx}`).trim(),
       coreId: resolvedCoreId,
       coreMode: coreMode === 'external' ? 'external' : 'builtin',
       platforms: Array.isArray(platforms) && platforms.length ? [...new Set(platforms)] : ['qq'],
-      botPort: 3001 + baseOffset,
-      botWsPort: 3001 + baseOffset + 1,
-      agentPort: 3210 + baseOffset,
-      biliPort: 3002 + baseOffset,
-      bindingPort: 3003 + baseOffset,
+      botPort: ports.botPort,
+      botWsPort: ports.botWsPort,
+      agentPort: ports.agentPort,
+      biliPort: ports.biliPort,
+      bindingPort: ports.bindingPort,
       ...(typeof onebotToken === 'string' && onebotToken.trim().length >= 16 ? { onebotToken: onebotToken.trim() } : {}),
       autoStart: false,
       fakeHostname: stableDeviceHostname(`${os.hostname()}:${id}`),
@@ -284,13 +309,16 @@ export class BotSupervisor {
   }
 
   setKeepAliveMode(mode) {
-    if (!['standard', 'enhanced', 'extreme'].includes(mode)) {
+    // ★ Q5 全端统一三档语义：off / limited / standard（向下兼容旧 enhanced/extreme 映射到 standard）
+    const raw = String(mode || '').trim().toLowerCase();
+    const normalized = (raw === 'enhanced' || raw === 'extreme') ? 'standard' : raw;
+    if (!['off', 'limited', 'standard'].includes(normalized)) {
       throw new Error(`Invalid keepAliveMode: ${mode}`);
     }
     const reg = this.loadRegistry();
-    reg.keepAliveMode = mode;
+    reg.keepAliveMode = normalized;
     this.saveRegistry(reg);
-    return mode;
+    return normalized;
   }
 
   botPaths(bot) {
@@ -377,6 +405,20 @@ export class BotSupervisor {
     if (!fs.existsSync(entryJs)) {
       throw new Error(`Agent entry not found: ${serverJs}`);
     }
+    // 同步确保该机器人的 config.json 里 server.port 与 bot.agentPort 对齐，确保 console/app.js 监听正确端口
+    try {
+      const cfgFile = path.join(bp.dataDir, 'config.json');
+      let cfg = {};
+      if (fs.existsSync(cfgFile)) {
+        try { cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')); } catch {}
+      }
+      if (!cfg.server || typeof cfg.server !== 'object') cfg.server = {};
+      if (Number(cfg.server.port) !== Number(bot.agentPort)) {
+        cfg.server.port = Number(bot.agentPort);
+        cfg.server.host = '127.0.0.1';
+        fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2), 'utf8');
+      }
+    } catch {}
     const runtimeKind = process.platform === 'win32' ? 'windows' : 'linux';
     const env = {
       ...process.env,
@@ -384,6 +426,7 @@ export class BotSupervisor {
       WHALE_HOME: this.paths.home,
       WHALE_BOT_ID: bot.id,
       WHALE_CORE_ID: bot.coreId,
+      QQ_AGENT_DATA_DIR: bp.dataDir,
       AGENT_DATA_DIR: bp.dataDir,
       DATA_DIR: bp.dataDir,
       WEB_PORT: String(bot.agentPort),
@@ -392,6 +435,7 @@ export class BotSupervisor {
       ONEBOT_URL: `http://127.0.0.1:${bot.botPort}`,
       WHALE_ONEBOT_HTTP_URL: `http://127.0.0.1:${bot.botPort}`,
       WHALE_ONEBOT_WS_URL: `ws://127.0.0.1:${bot.botWsPort || (bot.botPort + 1)}`,
+      ...(bot.onebotToken ? { WHALE_ONEBOT_TOKEN: String(bot.onebotToken) } : {}),
       WHALE_AGENT_ONLY: '1',
       WHALE_NATIVE_DIR: this.nativeDir
     };

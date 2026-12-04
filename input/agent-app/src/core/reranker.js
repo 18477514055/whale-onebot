@@ -16,12 +16,12 @@ function normalizeBaseUrl(raw) {
 
 export function resolveRerankConfig(cfg = getConfig()) {
   const r = cfg?.rerank || {};
-  const mode = r.mode || (r.localPath ? 'local-onnx' : 'api');
   const baseUrl = normalizeBaseUrl(r.baseUrl || process.env.WHALE_RERANK_BASE_URL || '');
   const apiKey = String(r.apiKey || process.env.WHALE_RERANK_API_KEY || '').trim();
   const model = String(r.model || process.env.WHALE_RERANK_MODEL || '').trim();
   const localPath = String(r.localPath || process.env.WHALE_RERANK_LOCAL_PATH || '').trim();
-  const enabled = r.enabled === true && Boolean((mode === 'local-onnx' && localPath) || (baseUrl && model));
+  const mode = r.mode || (localPath ? 'local-onnx' : 'api');
+  const enabled = r.enabled === true && (mode === 'local-onnx' ? Boolean(localPath) : Boolean(baseUrl && model));
   return {
     enabled,
     mode,

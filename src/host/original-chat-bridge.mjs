@@ -200,8 +200,9 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
   const projectBatch = (list, kind) => {
     const update = kind === 'onMsgInfoListUpdate';
     bump(update ? 'updateCallbacks' : 'receiveCallbacks');
-    // ★ D290：入站批次计数（INBOUND_BATCH，n=1 = 一次原生回调）。只打点不改控制流。
-    reportHealth('INBOUND_BATCH', { kind, update, size: Array.isArray(list) ? list.length : -1 });
+    // ★ D290：仅真实入站回调（!update）记入 INBOUND_BATCH/INBOUND_MESSAGE；
+    //   onMsgInfoListUpdate（update=true，含本地发消息失败超时回执）绝不可充当真实入站，防止断链后洗白假绿灯。
+    if (!update) reportHealth('INBOUND_BATCH', { kind, update, size: Array.isArray(list) ? list.length : -1 });
     if (closed || !Array.isArray(list) || list.length > 512) { bump('rejectedBatches'); diagnostics(); return []; }
     const result = [];
     let projected = 0;
@@ -217,11 +218,9 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
         catch { bump('projectionFailures'); }
       }
     }
-    // ★ D290：本批成功投影条数 → INBOUND_MESSAGE；随后交出去、真正进入 OneBot 事件流的条数
-    //   → INBOUND_PROCESSED（= 本次 projectBatch 返回给原生监听器的列表长度，含 update 车道的
-    //   精简回执条目；后续 core 的重复/契约过滤在本函数之外，这里不推测）。
-    reportHealth('INBOUND_MESSAGE', { kind, update, n: projected });
-    reportHealth('INBOUND_PROCESSED', { kind, update, n: result.length, projected });
+    // ★ D290：仅真实入站且 projected > 0 时上报 INBOUND_MESSAGE / INBOUND_PROCESSED
+    if (!update && projected > 0) reportHealth('INBOUND_MESSAGE', { kind, update, n: projected });
+    if (!update && result.length > 0) reportHealth('INBOUND_PROCESSED', { kind, update, n: result.length, projected });
     diagnostics();
     return result;
   };

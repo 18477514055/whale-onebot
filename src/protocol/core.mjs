@@ -483,7 +483,9 @@ export class OneBotCore extends EventEmitter {
         if(wording)return result(error.retcode,null,wording);
       }
       if(submitted && !timedOut && error instanceof BridgeError && ['not_started','rejected'].includes(error.outcome)) {
-        try{this.outcomeStore?.confirmed();}catch{this.metrics.outcomeRecordFailed=(this.metrics.outcomeRecordFailed??0)+1;return result(1504,null,'Outcome record could not be cleared; action outcome unknown');}
+        if (latching) {
+          try{this.outcomeStore?.confirmed();}catch{this.metrics.outcomeRecordFailed=(this.metrics.outcomeRecordFailed??0)+1;return result(1504,null,'Outcome record could not be cleared; action outcome unknown');}
+        }
         const code=[1400,1403,1404,1500,1502,1503].includes(error.retcode)?error.retcode:1500;
         return result(code,null,error.outcome==='rejected'?'Native operation rejected':'Action was not submitted');
       }
@@ -496,7 +498,7 @@ export class OneBotCore extends EventEmitter {
         }
         this.metrics.unknownOutcomes++;this.metrics.lastUnknownAction=action;this.metrics.lastUnknownLatching=!!latching;
         // P4：发送类动作按「已接受」回给运行端（附 null id），不再回 1504。
-        if (ACCEPT_WITHOUT_RECEIPT(action)) { this.metrics.acceptedWithoutReceipt=(this.metrics.acceptedWithoutReceipt??0)+1; try{this.outcomeStore?.confirmed();}catch{} return result(0,{message_id:null,accepted_without_receipt:true}); }
+        if (ACCEPT_WITHOUT_RECEIPT(action)) { this.metrics.acceptedWithoutReceipt=(this.metrics.acceptedWithoutReceipt??0)+1; if (latching) { try{this.outcomeStore?.confirmed();}catch{} } return result(0,{message_id:null,accepted_without_receipt:true}); }
         return result(1504, null, 'Action outcome unknown; do not retry automatically');
       }
       if (this.#authorizationPolicy === 'native-session' && !verifying && epoch === this.#epoch && (submitted || reading)) {
@@ -504,27 +506,17 @@ export class OneBotCore extends EventEmitter {
         // binding died. Explicit bridge invalidation still revokes it immediately.
         if (submitted) {
           // 默认只记账不冻结；严格模式才关闸。
-                    this.metrics.unknownOutcomes++;this.metrics.lastUnknownAction=action;this.metrics.lastUnknownLatching=!!latching;
-          if (ACCEPT_WITHOUT_RECEIPT(action)) { this.metrics.acceptedWithoutReceipt=(this.metrics.acceptedWithoutReceipt??0)+1; try{this.outcomeStore?.confirmed();}catch{} return result(0,{message_id:null,accepted_without_receipt:true}); }
+          this.metrics.unknownOutcomes++;this.metrics.lastUnknownAction=action;this.metrics.lastUnknownLatching=!!latching;
+          if (ACCEPT_WITHOUT_RECEIPT(action)) { this.metrics.acceptedWithoutReceipt=(this.metrics.acceptedWithoutReceipt??0)+1; if (latching) { try{this.outcomeStore?.confirmed();}catch{} } return result(0,{message_id:null,accepted_without_receipt:true}); }
           return result(1504,null,'Action outcome unknown; do not retry automatically');
         }
         return result(timedOut?1502:1503,null,'Native query did not complete');
       }
-      // In native-session mode an action-scoped failure is NOT evidence that the
-      // session authorization died — #verify already revokes it when the identity is
-      // unavailable or changes, and the bridge revokes it on an explicit native
-      // session change. Invalidating here detached the whole bridge on one stray send
-      // error; every later action then answered 1404 'Bridge capability unavailable'
-      // (which the OneBot HTTP layer reports as HTTP 404) until the driver reattached,
-      // which is exactly the "goes quiet for a while, then recovers" symptom seen
-      // overnight on 2026-11-16.
-      // ★ P4：发送类动作**在 invalidate 之前**就按「已接受」返回 —— 否则一次拿不到回执的发送
-      //   会顺手把这个会话判掉，后面的消息自然也发不出去。
       if (submitted && ACCEPT_WITHOUT_RECEIPT(action)) {
         this.metrics.unknownOutcomes++;this.metrics.lastUnknownAction=action;this.metrics.lastUnknownLatching=!!latching;
         this.metrics.acceptedWithoutReceipt=(this.metrics.acceptedWithoutReceipt??0)+1;
-        try{this.outcomeStore?.confirmed();}catch{}
-                return result(0,{message_id:null,accepted_without_receipt:true});
+        if (latching) { try{this.outcomeStore?.confirmed();}catch{} }
+        return result(0,{message_id:null,accepted_without_receipt:true});
       }
       if (this.#authorizationPolicy === 'native-session') this.metrics.lastActionFailure = action;
       else if (epoch===this.#epoch && !(verifying && probeSequence<this.#acceptedProbe)) this.invalidate();

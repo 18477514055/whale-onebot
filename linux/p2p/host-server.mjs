@@ -133,6 +133,7 @@ export class P2pHostServer {
     const lanIp = netInfo.tailscaleIp || netInfo.lanIps[0] || '127.0.0.1';
     const lanEndpoint = `${lanIp}:${this.listenPort}`;
     const ipv6Endpoint = netInfo.ipv6Ips[0] ? `[${netInfo.ipv6Ips[0]}]:${this.listenPort}` : '';
+    const osTag = process.platform === 'win32' ? 'windows' : 'linux';
     const uri = encodePairUri({
       deviceId: this.identity.deviceId,
       deviceName: this.deviceName,
@@ -141,7 +142,7 @@ export class P2pHostServer {
       lanEndpoint,
       ipv6Endpoint,
       expiresAt,
-      osTag: 'linux'
+      osTag
     });
     return {
       uri,
@@ -347,67 +348,21 @@ export class P2pHostServer {
           await sup.sendQqCommand(activeBot.id, { action: 'request_qr' });
         }
         return { ok: true, msg: '已向 QQ 请求 1 张新二维码', qrUrl: activeBot ? sup.getBotStatus(activeBot.id)?.runtime?.qq?.qrUrl || '' : '' };
-      case 'login.password': {
-        if (!activeBot || !p.uin || !p.password) {
-          return { ok: false, msg: '缺少活跃机器人或 QQ 号/密码' };
-        }
-        if (p.remember !== false) {
-          this.daemon.vault.set(`qq:${activeBot.id}`, { uin: String(p.uin).trim(), password: String(p.password) });
-        }
-        if (!sup.getBotStatus(activeBot.id)?.runtime?.qq?.running) {
-          sup.startQq(activeBot.id, { autoLogin: false });
-        }
-        const requestId = String(p.requestId || `pwd-${Date.now()}`);
-        await sup.sendQqCommand(activeBot.id, {
-          action: 'password_login',
-          uin: String(p.uin).trim(),
-          password: String(p.password),
-          force: p.force !== false,
-          requestId
-        });
-        return { ok: true, requestId, msg: '已通过加密通道提交账密登录，结果将在下方回执区实时更新' };
-      }
-      case 'login.savedPassword': {
-        const cred = activeBot ? this.daemon.vault.get(`qq:${activeBot.id}`) : null;
-        if (!cred?.uin || !cred?.password) {
-          return { ok: false, msg: '当前节点尚未保存加密 QQ 凭据' };
-        }
-        if (!sup.getBotStatus(activeBot.id)?.runtime?.qq?.running) {
-          sup.startQq(activeBot.id, { autoLogin: false });
-        }
-        const requestId = String(p.requestId || `pwd-${Date.now()}`);
-        await sup.sendQqCommand(activeBot.id, {
-          action: 'password_login',
-          uin: String(cred.uin),
-          password: String(cred.password),
-          force: true,
-          requestId
-        });
-        return { ok: true, requestId, msg: `正在使用已存加密凭据登录 ${cred.uin}…` };
-      }
+      case 'login.password':
+      case 'login.savedPassword':
+      case 'login.submitCaptcha':
+        return { ok: false, error: 'password_login_removed', msg: '已移除账号密码登录，请使用扫码登录或本机免扫码快登' };
       case 'login.forgetSavedPassword':
         return { ok: activeBot ? this.daemon.vault.delete(`qq:${activeBot.id}`) : false };
-      case 'login.submitCaptcha':
-        if (activeBot) {
-          await sup.sendQqCommand(activeBot.id, {
-            action: 'submit_captcha',
-            ticket: p.ticket || '',
-            randStr: p.randStr || '',
-            sid: p.sid || '',
-            newDeviceLoginSig: p.newDeviceLoginSig || '',
-            unusualDeviceCheckSig: p.unusualDeviceCheckSig || ''
-          });
-        }
-        return { ok: true, msg: '安全验证票据已回传给 QQ 容器' };
       case 'login.safeLogout':
         if (activeBot) await sup.sendQqCommand(activeBot.id, { action: 'safe_logout' });
         return { ok: true, msg: '已安全下线（数据完整保留）' };
       case 'login.switchAccount':
         if (activeBot) {
-          if (p.clearSavedCred) this.daemon.vault.delete(`qq:${activeBot.id}`);
+          this.daemon.vault.delete(`qq:${activeBot.id}`);
           await sup.sendQqCommand(activeBot.id, { action: 'switch_account' });
         }
-        return { ok: true, msg: '已清除旧账号登录态，请登录新小号' };
+        return { ok: true, msg: '已清除旧账号登录态，请扫码登录新小号' };
       case 'login.forceRelogin':
         if (activeBot) {
           await sup.sendQqCommand(activeBot.id, { action: 'force_relogin', mode: p.mode || '' });
@@ -423,9 +378,19 @@ export class P2pHostServer {
       case 'health.setConfig': {
         let mode = p.mode;
         if (!mode && p.configJson) {
-          try { mode = JSON.parse(p.configJson).mode; } catch {}
+          try {
+            const parsed = JSON.parse(p.configJson);
+            mode = parsed.mode || parsed.keepaliveMode;
+          } catch {}
         }
-        if (mode && ['standard', 'enhanced', 'extreme'].includes(mode)) sup.setKeepAliveMode(mode);
+        if (mode) {
+          const normalized = (mode === 'enhanced' || mode === 'extreme') ? 'standard' : String(mode).trim().toLowerCase();
+          if (['off', 'limited', 'standard'].includes(normalized)) {
+            sup.setKeepAliveMode(normalized);
+          } else {
+            return { ok: false, error: `Unsupported keepAliveMode: ${mode}`, keepAliveMode: sup.loadRegistry().keepAliveMode };
+          }
+        }
         return { ok: true, keepAliveMode: sup.loadRegistry().keepAliveMode };
       }
       case 'health.archive':
@@ -627,7 +592,7 @@ export class P2pHostServer {
         channel: ch,
         myIdentity: this.identity,
         myDeviceName: this.deviceName,
-        myOs: 'linux',
+        myOs: process.platform === 'win32' ? 'windows' : 'linux',
         authenticate: (info) => this._authenticateClient(info),
         rpcHandler: (method, params) => this.dispatchLocalRpc(method, params),
         streamReceiver: {

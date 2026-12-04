@@ -36,9 +36,9 @@
 
 | 产物 | 当前版本 | 形态 |
 |---|---|---|
-| **协议端** `whale-onebot-protocol` | `v1.0.0` | Linux x64/arm64、Windows x64 **单可执行文件**，下载即跑，免装 Node |
-| **机器人核心** `whale-core` | `v1.2.35` | `bot-core-*.zip`，独立升级与签名校验 |
-| **外壳** Android / Linux / Windows / 桌面 | Android `v1.2.35`、PC `v1.3.1` | APK / `.tar.gz` / `.zip` / `.exe` / Docker 镜像 |
+| **协议端** `whale-onebot-protocol` | `v1.0.2` | Linux x64/arm64、Windows x64 **单可执行文件**，下载即跑，免装 Node |
+| **机器人核心** `whale-core` | `v1.2.36` | `bot-core-*.zip`，独立升级与签名校验 |
+| **外壳** Android / Linux / Windows / 桌面 | Android `v1.2.36`、PC `v1.3.2` | APK / `.tar.gz` / `.zip` / `.exe` / `.AppImage` / Docker 镜像 |
 
 ### 覆盖范围
 
@@ -176,8 +176,8 @@ Node 24 SEA 单可执行文件：三平台（Linux x64 / Linux arm64 / Windows x
 **怎么做的**：一个宿主管家 Daemon 按 `bots.json` 托管多台机器人实例，每台有独立数据目录（排他锁）与独立回环端口。QQ 运行时由 `whale qq-install` 从腾讯官方源拉 `.deb` 并**免 root 解包**到自有目录 —— 不污染系统、也不需要 `apt`。
 
 ```bash
-tar -xzf whale-onebot-linux-x64-1.3.1.tar.gz
-cd whale-onebot-linux-x64-1.3.1
+tar -xzf whale-onebot-linux-x64-1.3.2.tar.gz
+cd whale-onebot-linux-x64-1.3.2
 ./bin/whale doctor        # 5 项原生自检
 ./bin/whale qq-install    # 免 root 装 QQ 运行时
 ./bin/whale daemon        # 起守护进程
