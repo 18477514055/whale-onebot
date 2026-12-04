@@ -797,7 +797,7 @@ export const DEFAULT_CONFIG = {
   // 表情包
   sticker: {
     enabled: true,
-    promptMaxStickers: 3,
+    promptMaxStickers: 8,
     collectEnabled: true,
     // 别人发来的表情包自动进库（同图只存一次，受 maxCollectPerHour 限频）
     autoCollect: true,
@@ -805,7 +805,7 @@ export const DEFAULT_CONFIG = {
     // [layer: core-bot] P1 表情包情感-向量检索引擎（后台关闭思考主模型精标 + [sticker: 意图] 本地 5ms 选图）
     vectorSearchEnabled: true,
     autoTagOldEnabled: true,
-    minMatchScore: 0.35,
+    minMatchScore: 0.22,
     repeatBlockMinutes: 30,
     repeatDecayMinutes: 120,
     maxCollectPerHourPerChat: 3,   // 每会话每小时收藏上限（#9 双闸；上一行是全局）
@@ -815,7 +815,7 @@ export const DEFAULT_CONFIG = {
     // 发表情包的积极程度（0=不鼓励 1=偶尔 2=较积极 3=很积极）。
     // 这是在提示词层面引导模型"更愿意用表情回应"，不是强制每次都发 ——
     // 强制会显得机械，引导才能让它在合适的时候自然用上。
-    encourage: 1
+    encourage: 2
   },
   // QQ 平台能力（协议端 SnowLuma ≥1.14.20 提供）：每个开关关掉后，对应工具会从模型工具表
   // 里摘除、提示词也不再教用法（与"表情包/搜索/ASR"同一口径，避免模型调用必然失败的工具）。
@@ -945,6 +945,29 @@ export const DEFAULT_CONFIG = {
     // 单个 server 形状：
     // { id, enabled, transport: 'stdio', command, args: [], env: {}, cwd,
     //   timeoutMs: 30000, maxCallsPerMinute: 30, toolMounting: 'direct' | 'meta' }
+  },
+  // 跨平台管理员账号库与报错分流（Q10 / Q11）：
+  // - accounts: 跨平台管理员清单（QQ / B站 / 抖音 / 其他），归属机器人本体而非单一平台
+  // - sendErrorsToAdmin: 默认 false（不再把技术报错塞进与机器人的私聊）
+  // - errorReceiver: 独立报错接收账号（可跨平台汇总；留空且上面关闭则私聊完全静默，只落监测中心）
+  admin: {
+    ownerUin: '',
+    accounts: [],
+    sendErrorsToAdmin: false,
+    errorReceiver: { platform: 'qq', accountId: '' }
+  },
+  // 固定回复规则（Q12 / Q13）：命中后直接由自动回复机发出，不唤醒模型，同时落消息库与长期记忆库
+  cannedReplies: {
+    enabled: true,
+    rules: []
+  },
+  // 桌面本地工作助手隔离分区（Q16）：默认关闭；开启后工作助手写入此隔离区，群聊/普通私聊绝对不可见，
+  // 仅工作助手与跨平台管理员私聊可读。
+  workPartition: {
+    enabled: false,
+    memoryWriteEnabled: false,
+    kbWriteEnabled: false,
+    retentionDays: 90
   },
   // 群管理动作（禁言/踢人/撤回/设管理员）：只对全局管理员开放。
   moderation: {

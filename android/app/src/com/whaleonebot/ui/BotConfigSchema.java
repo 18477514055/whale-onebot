@@ -1276,6 +1276,28 @@ final class BotConfigSchema {
                                         i("autoUpdate.intervalHours", "检查间隔（小时）", "默认 6。", 1, 720, 1),
                                         s("autoUpdate.ownerUin", "通知给哪个 QQ（可选）",
                                                 "填 QQ 号，更新结果会私聊告诉它。留空 = 不通知。", null))
+                        }),
+
+                // -------------------------------------------------- 23 管理员报错分流与固定回复开关
+                new Group("管理员分流与工作分区",
+                        "控制报错是否发到管理员私聊、独立报错接收账号、固定回复总开关以及桌面工作分区开关。",
+                        IconView.SHIELD,
+                        new Section[]{
+                                sec("报错分流（默认静默）",
+                                        "默认关闭向管理员私聊抛报错，仅在监测中心记录；填独立接收账号可跨平台汇总。",
+                                        s("admin.ownerUin", "主管理员 QQ（兼容旧字段）", "与跨平台管理员库双向同步。", null),
+                                        b("admin.sendErrorsToAdmin", "向管理员私聊发送技术报错",
+                                                "默认关。开启后异常与告警会私聊通知管理员。", false),
+                                        e("admin.errorReceiver.platform", "独立报错接收平台",
+                                                "支持跨平台汇总（如 QQ 接收全部平台报错）。",
+                                                arr("qq", "bilibili", "douyin", "other"),
+                                                arr("QQ", "B站", "抖音", "其他")),
+                                        s("admin.errorReceiver.accountId", "独立报错接收账号（留空静默）",
+                                                "关闭上方开关且留空时，所有报错私聊完全静默。", null)),
+                                sec("固定回复与工作分区",
+                                        "固定回复规则明细请在上方「固定回复规则」专页管理。",
+                                        b("cannedReplies.enabled", "启用固定回复机", "默认开。命中不唤醒模型，自动落双库。", true),
+                                        b("workPartition.enabled", "启用桌面工作助手隔离分区", "默认关。仅桌面工作助手与管理员私聊可见。", false))
                         })
         };
         GROUPS = visible(all);

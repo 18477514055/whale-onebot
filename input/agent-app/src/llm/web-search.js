@@ -199,7 +199,7 @@ async function bingHtmlSearch(query, { searchUrl, maxResults, deadline }) {
   return results;
 }
 
-/** Bing 搜索：优先 RSS，失败或为空时回退原 HTML 结果页。searchUrl 可换成非 Bing 地址。 */
+/** Bing 搜索：优先 RSS，失败或为空时回退 HTML，再自动兜底 360 / 搜狗，避免验证码页直接报错。 */
 export async function bingSearch(query) {
   const cfg = getConfig().webSearch ?? {};
   const searchUrl = String(cfg.searchUrl || 'https://cn.bing.com/search');
@@ -211,7 +211,19 @@ export async function bingSearch(query) {
       if (results.length) return { query, results };
     } catch { /* RSS 不可用时保留原 HTML 解析路径 */ }
   }
-  return { query, results: await bingHtmlSearch(query, { searchUrl, maxResults, deadline }) };
+  try {
+    return { query, results: await bingHtmlSearch(query, { searchUrl, maxResults, deadline }) };
+  } catch (bingErr) {
+    if (!isBingSearchUrl(searchUrl)) throw bingErr;
+    // 默认 Bing 遇验证页/超时时自动兜底 360 与搜狗，避免频繁搜索报错
+    for (const fallback of [so360Search, sogouSearch]) {
+      try {
+        const fb = await fallback(query);
+        if (Array.isArray(fb?.results) && fb.results.length) return fb;
+      } catch { /* 尝试下一回退源 */ }
+    }
+    throw bingErr;
+  }
 }
 
 // 抖音站内内容基本不进 Bing 的索引；中文新梗在 Bing 上还常被拆成单字（"奶绿波"只剩"奶"）。

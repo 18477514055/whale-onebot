@@ -337,16 +337,26 @@ final class PluginsScreen extends Screen {
             return;
         }
         if (facet == F_PENDING) {
+            final String pluginId = DashApi.str(m, "pluginId");
             String preview = DashApi.str(m, "preview");
             String msg = (preview.length() > 0 ? ("内容预览：" + preview + "\n\n") : "") + "请选择批准或拒绝该插件写入请求：";
-            PromptSheet.confirm(activity, t, "审批插件写操作 · " + title, msg, "批准执行", false,
-                    new Runnable() {
-                        @Override
-                        public void run() {
-                            postPluginAction("/api/plugins/approval",
-                                    "{\"id\":" + jsonQ(id) + ",\"decision\":\"approve\"}", "已批准执行", F_PENDING);
+            final String approveBody = "{\"id\":" + jsonQ(pluginId.length() > 0 ? pluginId : id)
+                    + ",\"pluginId\":" + jsonQ(pluginId)
+                    + ",\"pendingId\":" + jsonQ(id)
+                    + ",\"decision\":\"approve\"}";
+            final String rejectBody = "{\"id\":" + jsonQ(pluginId.length() > 0 ? pluginId : id)
+                    + ",\"pluginId\":" + jsonQ(pluginId)
+                    + ",\"pendingId\":" + jsonQ(id)
+                    + ",\"decision\":\"reject\"}";
+            PromptSheet.choose(activity, t, "审批插件写操作 · " + title + "\n" + msg,
+                    new String[]{"批准执行一次", "拒绝此请求"},
+                    idx -> {
+                        if (idx == 0) {
+                            postPluginAction("/api/plugins/approval", approveBody, "已批准执行", F_PENDING);
+                        } else if (idx == 1) {
+                            postPluginAction("/api/plugins/approval", rejectBody, "已拒绝此请求", F_PENDING);
                         }
-                    });
+                    }, null, null);
             return;
         }
         if (facet == F_CATALOG) {

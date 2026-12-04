@@ -517,6 +517,9 @@ final class CoreManagerScreen extends Screen {
     String pluginState(CoreInventory.Instance c, String platform) {
         try {
             File active = CoreInstaller.active(activity.getFilesDir(), c.id);
+            if (active != null && new File(active, "src/platform-bridges/" + platform + "/index.mjs").isFile()) {
+                return "已内置于核心";
+            }
             return active != null && new File(active, "src/platform-modules/" + platform + "/.bot-module.json").isFile()
                     ? "已安装" : "待安装";
         } catch (Exception ex) {
@@ -528,6 +531,9 @@ final class CoreManagerScreen extends Screen {
         try {
             File active = CoreInstaller.active(activity.getFilesDir(), c.id);
             if (active == null) return "待安装";
+            if (new File(active, "src/platform-bridges/" + platform + "/index.mjs").isFile()) {
+                return "已内置于核心";
+            }
             File receipt = new File(active, "src/platform-modules/" + platform + "/.bot-module.json");
             if (!receipt.isFile()) return "待安装";
             byte[] raw = java.nio.file.Files.readAllBytes(receipt.toPath());

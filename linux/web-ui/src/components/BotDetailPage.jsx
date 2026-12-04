@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiJson, callPeerConsole, callPeerRpc, osBadge } from '../api.js';
 import ConfigEditor from './ConfigEditor.jsx';
+import MarketPage from './MarketPage.jsx';
 import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
 
@@ -61,7 +62,16 @@ export default function BotDetailPage({
   const [config, setConfig] = useState({});
   const [dirty, setDirty] = useState(false);
   const [conflictNotice, setConflictNotice] = useState(null);
-  const [sectionTab, setSectionTab] = useState('overview'); // 'overview' | 'models' | 'global-config'
+  const [sectionTab, setSectionTab] = useState('overview'); // 'overview' | 'models' | 'admin' | 'canned' | 'work-partition' | 'global-config'
+  // 管理员与报错分流 / 固定回复编辑草稿状态
+  const [newAdmin, setNewAdmin] = useState({ platform: 'qq', accountId: '', label: '', primary: true });
+  const [newRule, setNewRule] = useState({
+    name: '', platform: 'qq', triggers: '', replies: '',
+    exactMatch: false, requireAt: true, allowPrivate: false, onlyAdmin: false, maskInMemory: false,
+    dynamic: '', chatCooldownSec: 120
+  });
+  const [testInput, setTestInput] = useState({ text: '', kind: 'group', mentionsSelf: true, senderId: '' });
+  const [testResult, setTestResult] = useState(null);
 
   // 按 Q3-2：远程设备已有机器人默认使用该设备自己的模型库，也支持切换选用本机模型库
   const [modelLibSource, setModelLibSource] = useState(peerId);
@@ -336,16 +346,28 @@ export default function BotDetailPage({
 
       {toast && <div className="f-card accent-border" style={{ padding: '10px 16px' }} role="status">{toast}</div>}
 
-      {/* 子视图切换：总览与平台卡片 / 模型分配 / 跨平台全局配置 */}
-      <div className="segmented" role="tablist" style={{ alignSelf: 'flex-start' }}>
+      {/* 子视图切换：总览与平台卡片 / 模型分配 / 管理员与报错分流 / 固定回复 / 工作分区 / 跨平台全局配置 */}
+      <div className="segmented" role="tablist" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
         <button role="tab" aria-selected={sectionTab === 'overview'} className={`segmented-btn ${sectionTab === 'overview' ? 'active' : ''}`} onClick={() => setSectionTab('overview')}>
-          📊 总览与已连接平台
+          📊 总览与平台
         </button>
         <button role="tab" aria-selected={sectionTab === 'models'} className={`segmented-btn ${sectionTab === 'models' ? 'active' : ''}`} onClick={() => setSectionTab('models')}>
-          🧩 模型分配（从模型库挑）
+          🧩 模型分配
+        </button>
+        <button role="tab" aria-selected={sectionTab === 'admin'} className={`segmented-btn ${sectionTab === 'admin' ? 'active' : ''}`} onClick={() => setSectionTab('admin')}>
+          🛡️ 管理员与报错分流
+        </button>
+        <button role="tab" aria-selected={sectionTab === 'canned'} className={`segmented-btn ${sectionTab === 'canned' ? 'active' : ''}`} onClick={() => setSectionTab('canned')}>
+          ⚡ 固定回复
+        </button>
+        <button role="tab" aria-selected={sectionTab === 'work-partition'} className={`segmented-btn ${sectionTab === 'work-partition' ? 'active' : ''}`} onClick={() => setSectionTab('work-partition')}>
+          💼 工作分区
+        </button>
+        <button role="tab" aria-selected={sectionTab === 'market'} className={`segmented-btn ${sectionTab === 'market' ? 'active' : ''}`} onClick={() => setSectionTab('market')}>
+          📦 插件/技能/MCP 市场
         </button>
         <button role="tab" aria-selected={sectionTab === 'global-config'} className={`segmented-btn ${sectionTab === 'global-config' ? 'active' : ''}`} onClick={() => setSectionTab('global-config')}>
-          ⚙️ 跨平台全局设置（人设/记忆/知识库/插件）
+          ⚙️ 全局设置
         </button>
       </div>
 
@@ -364,12 +386,31 @@ export default function BotDetailPage({
               </div>
             </section>
             <section className="f-card">
-              <div className="caption">运行状态 / 会话数</div>
-              <div className="metric-val">{consoleStatus?.sessionsCount ?? consoleStatus?.chats ?? (consoleStatus ? '在线' : '待机')}</div>
+              <div className="caption">运行状态 / 活跃会话</div>
+              <div className="metric-val">
+                {consoleStatus
+                  ? `${consoleStatus.orchestrator?.activeSessions ?? consoleStatus.sessions?.active ?? 0} 活跃`
+                  : '待机'}
+              </div>
+              {consoleStatus?.onebot && (
+                <div className="caption" style={{ marginTop: 4 }}>
+                  OneBot：{consoleStatus.onebot.connected ? '在线' : '离线'}
+                  {consoleStatus.incidents?.open ? ` · 未处置异常 ${consoleStatus.incidents.open}` : ''}
+                </div>
+              )}
             </section>
             <section className="f-card">
-              <div className="caption">记忆 / 知识库条目</div>
-              <div className="metric-val">{consoleStatus?.memoryCount ?? consoleStatus?.memories ?? '—'}</div>
+              <div className="caption">今日用量 / 预算</div>
+              <div className="metric-val">
+                {consoleStatus?.usage
+                  ? `${Math.round((Number(consoleStatus.usage.todayTokens || consoleStatus.usage.tokens || 0)) / 1000)}k tok`
+                  : '—'}
+              </div>
+              {consoleStatus?.usage?.todayYuan != null && (
+                <div className="caption" style={{ marginTop: 4 }}>
+                  今日估算 ¥{Number(consoleStatus.usage.todayYuan).toFixed(2)}
+                </div>
+              )}
             </section>
           </div>
 
@@ -506,7 +547,412 @@ export default function BotDetailPage({
         </section>
       )}
 
-      {/* 子视图 3：跨平台全局设置（影响该机器人所有平台） */}
+      {/* 子视图 3：跨平台管理员账号库与报错分流（Q10 / Q11） */}
+      {sectionTab === 'admin' && (() => {
+        const adminCfg = config?.admin || {};
+        const accounts = Array.isArray(adminCfg.accounts) && adminCfg.accounts.length
+          ? adminCfg.accounts
+          : (adminCfg.ownerUin ? [{ id: `adm_qq_${adminCfg.ownerUin}`, platform: 'qq', accountId: adminCfg.ownerUin, label: '主管理员', primary: true }] : []);
+        const sendErrorsToAdmin = adminCfg.sendErrorsToAdmin === true;
+        const receiver = adminCfg.errorReceiver || { platform: 'qq', accountId: '' };
+
+        const saveAdmin = (nextAdmin, msg) => {
+          const qqPrimary = (nextAdmin.accounts || []).find((a) => a.platform === 'qq' && a.primary)
+            || (nextAdmin.accounts || []).find((a) => a.platform === 'qq');
+          const next = {
+            ...config,
+            admin: {
+              ...adminCfg,
+              ...nextAdmin,
+              ownerUin: qqPrimary?.accountId || ''
+            }
+          };
+          setConfig(next);
+          handleSaveConfig(next, msg);
+        };
+
+        return (
+          <div className="col" style={{ gap: 14 }}>
+            <section className="f-card col">
+              <div className="f-card-header">
+                <div>
+                  <h2 className="f-card-title">🛡️ 跨平台管理员账号库（归属机器人本体）</h2>
+                  <div className="caption">登记管理员在 QQ / B站 / 抖音等各平台的账号，机器人在所有平台聊天与权限判定中统一识别</div>
+                </div>
+              </div>
+              {accounts.length === 0 ? (
+                <div className="caption">尚未登记管理员账号。</div>
+              ) : (
+                <div className="col" style={{ gap: 8 }}>
+                  {accounts.map((acc, idx) => (
+                    <div key={acc.id || `${acc.platform}:${acc.accountId}`} className="f-list-row row-between">
+                      <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+                        <span className="f-pill">{acc.platform === 'bilibili' ? 'B站' : acc.platform === 'douyin' ? '抖音' : acc.platform === 'qq' ? 'QQ' : '其他'}</span>
+                        <strong>{acc.accountId}</strong>
+                        {acc.label && <span className="caption">备注：{acc.label}</span>}
+                        {acc.primary && <span className="f-pill ok">主账号</span>}
+                      </div>
+                      <button
+                        className="f-btn danger sm"
+                        disabled={busy}
+                        onClick={() => {
+                          const nextAccs = accounts.filter((_, i) => i !== idx);
+                          saveAdmin({ accounts: nextAccs }, '删除管理员账号');
+                        }}
+                      >删除</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                <select className="f-select" style={{ width: 120 }} value={newAdmin.platform} onChange={(e) => setNewAdmin({ ...newAdmin, platform: e.target.value })}>
+                  <option value="qq">QQ</option>
+                  <option value="bilibili">B站</option>
+                  <option value="douyin">抖音</option>
+                  <option value="other">其他</option>
+                </select>
+                <input
+                  className="f-input"
+                  style={{ width: 200 }}
+                  placeholder="账号 ID（QQ号 / B站UID 等）"
+                  value={newAdmin.accountId}
+                  onChange={(e) => setNewAdmin({ ...newAdmin, accountId: e.target.value })}
+                />
+                <input
+                  className="f-input"
+                  style={{ width: 160 }}
+                  placeholder="备注（可选）"
+                  value={newAdmin.label}
+                  onChange={(e) => setNewAdmin({ ...newAdmin, label: e.target.value })}
+                />
+                <button
+                  className="f-btn primary sm"
+                  disabled={busy}
+                  onClick={() => {
+                    const aid = newAdmin.accountId.trim();
+                    if (!aid) return notify('请填写账号 ID');
+                    if (newAdmin.platform === 'qq' && !/^\d{5,15}$/.test(aid)) return notify('QQ 号必须为 5-15 位数字');
+                    const nextAccs = [
+                      ...accounts.filter((a) => !(a.platform === newAdmin.platform && a.accountId === aid)),
+                      { id: `adm_${newAdmin.platform}_${aid}`, platform: newAdmin.platform, accountId: aid, label: newAdmin.label.trim(), primary: true }
+                    ];
+                    setNewAdmin({ platform: 'qq', accountId: '', label: '', primary: true });
+                    saveAdmin({ accounts: nextAccs }, `添加管理员 ${newAdmin.platform}:${aid}`);
+                  }}
+                >+ 添加管理员</button>
+              </div>
+            </section>
+
+            <section className="f-card col">
+              <div className="f-card-header">
+                <div>
+                  <h2 className="f-card-title">🔕 报错私聊分流设置（默认静默，不打扰私聊）</h2>
+                  <div className="caption">关闭「向管理员发送报错」且独立接收账号留空时，所有技术报错仅落监测中心，不再往私聊刷屏</div>
+                </div>
+              </div>
+              <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={sendErrorsToAdmin}
+                  disabled={busy}
+                  onChange={(e) => saveAdmin({ sendErrorsToAdmin: e.target.checked }, e.target.checked ? '开启向管理员发送报错' : '关闭向管理员发送报错')}
+                />
+                <span>向管理员账号私聊发送技术报错（默认关闭）</span>
+              </label>
+
+              <div className="col" style={{ gap: 6, marginTop: 10 }}>
+                <div className="caption">独立报错接收账号（可选 · 支持跨平台汇总，例如指定一个 QQ 或 B站号集中接收全部平台报错）：</div>
+                <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                  <select
+                    className="f-select"
+                    style={{ width: 130 }}
+                    value={receiver.platform || 'qq'}
+                    onChange={(e) => {
+                      const next = { ...config, admin: { ...adminCfg, errorReceiver: { ...receiver, platform: e.target.value } } };
+                      setConfig(next);
+                      setDirty(true);
+                    }}
+                  >
+                    <option value="qq">QQ</option>
+                    <option value="bilibili">B站</option>
+                    <option value="douyin">抖音</option>
+                    <option value="other">其他</option>
+                  </select>
+                  <input
+                    className="f-input"
+                    style={{ width: 240 }}
+                    placeholder="接收报错的账号 ID（留空则静默）"
+                    value={receiver.accountId || ''}
+                    onChange={(e) => {
+                      const next = { ...config, admin: { ...adminCfg, errorReceiver: { ...receiver, accountId: e.target.value } } };
+                      setConfig(next);
+                      setDirty(true);
+                    }}
+                  />
+                  <button
+                    className="f-btn primary sm"
+                    disabled={busy}
+                    onClick={() => saveAdmin({ errorReceiver: { platform: receiver.platform || 'qq', accountId: (receiver.accountId || '').trim() } }, '保存报错接收账号')}
+                  >保存接收账号</button>
+                  {receiver.accountId && (
+                    <button
+                      className="f-btn sm"
+                      disabled={busy}
+                      onClick={() => saveAdmin({ errorReceiver: { platform: 'qq', accountId: '' } }, '清空报错接收账号（静默）')}
+                    >清空（完全静默）</button>
+                  )}
+                </div>
+              </div>
+            </section>
+          </div>
+        );
+      })()}
+
+      {/* 子视图 4：固定回复规则管理（Q12 / Q13） */}
+      {sectionTab === 'canned' && (() => {
+        const cannedCfg = config?.cannedReplies || { enabled: true, rules: [] };
+        const rules = Array.isArray(cannedCfg.rules) ? cannedCfg.rules : [];
+
+        const saveCanned = (nextCanned, msg) => {
+          const next = { ...config, cannedReplies: { ...cannedCfg, ...nextCanned } };
+          setConfig(next);
+          handleSaveConfig(next, msg);
+        };
+
+        const runDryTest = async () => {
+          try {
+            const res = await callPeerConsole(peerId, `api/canned-replies/test?botId=${encodeURIComponent(bot.id)}`, {
+              method: 'POST',
+              body: JSON.stringify(testInput)
+            });
+            setTestResult(res);
+          } catch (err) {
+            setTestResult({ ok: false, error: err.message });
+          }
+        };
+
+        return (
+          <div className="col" style={{ gap: 14 }}>
+            <section className="f-card col">
+              <div className="f-card-header">
+                <div>
+                  <h2 className="f-card-title">⚡ 自动固定回复机（零同步模型唤醒 + 双库落盘）</h2>
+                  <div className="caption">命中触发词后直接由自动回复机发出，不消耗模型 Token；同时写入消息库与长期记忆库，后续聊起时机器人可见</div>
+                </div>
+                <label className="row" style={{ gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={cannedCfg.enabled !== false}
+                    disabled={busy}
+                    onChange={(e) => saveCanned({ enabled: e.target.checked }, e.target.checked ? '启用固定回复' : '停用固定回复')}
+                  />
+                  <span>启用总开关</span>
+                </label>
+              </div>
+
+              {rules.length === 0 ? (
+                <div className="caption">暂无固定回复规则，可在下方新增。</div>
+              ) : (
+                <div className="col" style={{ gap: 8 }}>
+                  {rules.map((r, idx) => (
+                    <div key={r.id || idx} className="f-list-row row-between" style={{ alignItems: 'flex-start' }}>
+                      <div className="col" style={{ gap: 4 }}>
+                        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          <strong>{r.name || `规则 #${idx + 1}`}</strong>
+                          <span className="f-pill">{r.platform || 'qq'}</span>
+                          <span className="f-pill">{r.exactMatch ? '精确匹配' : '包含匹配'}</span>
+                          {r.requireAt !== false && <span className="f-pill">群需@</span>}
+                          {r.allowPrivate && <span className="f-pill">含私聊</span>}
+                          {r.onlyAdmin && <span className="f-pill warn">仅管理员</span>}
+                          {r.maskInMemory && <span className="f-pill">记忆脱敏</span>}
+                        </div>
+                        <div className="caption">触发词：{(r.triggers || []).join(' / ')}</div>
+                        <div className="caption" style={{ whiteSpace: 'pre-wrap' }}>回复：{(r.replies || []).join('\n')}</div>
+                      </div>
+                      <button
+                        className="f-btn danger sm"
+                        disabled={busy}
+                        onClick={() => saveCanned({ rules: rules.filter((_, i) => i !== idx) }, `删除规则「${r.name || idx + 1}」`)}
+                      >删除</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="f-card col">
+              <h3 className="f-card-title">+ 新增固定回复规则</h3>
+              <div className="grid-2" style={{ gap: 10 }}>
+                <input className="f-input" placeholder="规则名称（如 群规 / 指令清单）" value={newRule.name} onChange={(e) => setNewRule({ ...newRule, name: e.target.value })} />
+                <select className="f-select" value={newRule.platform} onChange={(e) => setNewRule({ ...newRule, platform: e.target.value })}>
+                  <option value="qq">适用平台：QQ（默认）</option>
+                  <option value="all">适用平台：全部平台</option>
+                  <option value="bilibili">适用平台：B站</option>
+                  <option value="douyin">适用平台：抖音</option>
+                </select>
+                <input className="f-input" placeholder="触发词（逗号分隔，如 指令,菜单,help）" value={newRule.triggers} onChange={(e) => setNewRule({ ...newRule, triggers: e.target.value })} />
+                <select className="f-select" value={newRule.dynamic} onChange={(e) => setNewRule({ ...newRule, dynamic: e.target.value })}>
+                  <option value="">静态固定文本</option>
+                  <option value="commands">动态模板：指令清单 ({'{commands}'})</option>
+                  <option value="intimacy">动态模板：查亲密度 ({'{score}/{tier}'})</option>
+                </select>
+              </div>
+              <textarea
+                className="f-input"
+                rows={3}
+                placeholder="固定回复正文（每行将按一条消息依次发出）"
+                value={newRule.replies}
+                onChange={(e) => setNewRule({ ...newRule, replies: e.target.value })}
+              />
+              <div className="row" style={{ gap: 14, flexWrap: 'wrap' }}>
+                <label className="row" style={{ gap: 4 }}><input type="checkbox" checked={newRule.exactMatch} onChange={(e) => setNewRule({ ...newRule, exactMatch: e.target.checked })} /> 精确匹配</label>
+                <label className="row" style={{ gap: 4 }}><input type="checkbox" checked={newRule.requireAt} onChange={(e) => setNewRule({ ...newRule, requireAt: e.target.checked })} /> 群聊需 @</label>
+                <label className="row" style={{ gap: 4 }}><input type="checkbox" checked={newRule.allowPrivate} onChange={(e) => setNewRule({ ...newRule, allowPrivate: e.target.checked })} /> 允许私聊</label>
+                <label className="row" style={{ gap: 4 }}><input type="checkbox" checked={newRule.onlyAdmin} onChange={(e) => setNewRule({ ...newRule, onlyAdmin: e.target.checked })} /> 仅管理员</label>
+                <label className="row" style={{ gap: 4 }}><input type="checkbox" checked={newRule.maskInMemory} onChange={(e) => setNewRule({ ...newRule, maskInMemory: e.target.checked })} /> 记忆中脱敏占位</label>
+                <button
+                  className="f-btn primary sm"
+                  disabled={busy}
+                  onClick={() => {
+                    const triggers = newRule.triggers.split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
+                    const replies = newRule.replies.split('\n').map((s) => s.trim()).filter(Boolean);
+                    if (!triggers.length || !replies.length) return notify('触发词与回复正文均不能为空');
+                    const item = {
+                      id: `rule-${Date.now()}`,
+                      name: newRule.name.trim() || triggers[0],
+                      enabled: true,
+                      platform: newRule.platform,
+                      triggers,
+                      replies,
+                      exactMatch: newRule.exactMatch,
+                      requireAt: newRule.requireAt,
+                      allowPrivate: newRule.allowPrivate,
+                      onlyAdmin: newRule.onlyAdmin,
+                      maskInMemory: newRule.maskInMemory,
+                      chatCooldownMs: Math.max(0, Number(newRule.chatCooldownSec) || 0) * 1000,
+                      ...(newRule.dynamic ? { dynamic: newRule.dynamic } : {})
+                    };
+                    setNewRule({ name: '', platform: 'qq', triggers: '', replies: '', exactMatch: false, requireAt: true, allowPrivate: false, onlyAdmin: false, maskInMemory: false, dynamic: '', chatCooldownSec: 120 });
+                    saveCanned({ rules: [...rules, item] }, `新增固定回复「${item.name}」`);
+                  }}
+                >保存规则</button>
+              </div>
+            </section>
+
+            <section className="f-card col">
+              <h3 className="f-card-title">🧪 在线触发试跑（不发消息、不写库）</h3>
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <input className="f-input" style={{ flex: 1, minWidth: 200 }} placeholder="模拟收到的消息内容，如：指令" value={testInput.text} onChange={(e) => setTestInput({ ...testInput, text: e.target.value })} />
+                <select className="f-select" style={{ width: 110 }} value={testInput.kind} onChange={(e) => setTestInput({ ...testInput, kind: e.target.value })}>
+                  <option value="group">群聊</option>
+                  <option value="private">私聊</option>
+                </select>
+                <label className="row" style={{ gap: 4 }}><input type="checkbox" checked={testInput.mentionsSelf} onChange={(e) => setTestInput({ ...testInput, mentionsSelf: e.target.checked })} /> 已 @ 机器人</label>
+                <button className="f-btn sm" onClick={runDryTest}>试跑匹配</button>
+              </div>
+              {testResult && (
+                <div className="caption" style={{ marginTop: 6 }}>
+                  {testResult.error
+                    ? `试跑失败（请确认机器人核心已启动）：${testResult.error}`
+                    : testResult.matched
+                      ? `✅ 命中规则「${testResult.ruleName}」，将自动回复：${(testResult.replies || []).join(' | ')}`
+                      : '⚪ 未命中任何固定回复规则（将交给模型正常处理）'}
+                </div>
+              )}
+            </section>
+          </div>
+        );
+      })()}
+
+      {/* 子视图 5：桌面工作助手隔离分区设置（Q16） */}
+      {sectionTab === 'work-partition' && (() => {
+        const wp = config?.workPartition || { enabled: false, memoryWriteEnabled: false, kbWriteEnabled: false, retentionDays: 90 };
+        const enabled = wp.enabled === true;
+        const saveWp = (patch, msg) => {
+          const nextWp = { ...wp, ...patch };
+          if (!nextWp.enabled) {
+            nextWp.memoryWriteEnabled = false;
+            nextWp.kbWriteEnabled = false;
+          }
+          const next = { ...config, workPartition: nextWp };
+          setConfig(next);
+          handleSaveConfig(next, msg);
+        };
+        return (
+          <section className="f-card col" style={{ gap: 14 }}>
+            <div className="f-card-header">
+              <div>
+                <h2 className="f-card-title">💼 桌面工作助手隔离分区（单向严格隔离）</h2>
+                <div className="caption">为本地 OpenAI 模型网关（DSH / Cursor 等外部 Agent）提供独立的工作记忆与工作知识库分区</div>
+              </div>
+              <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={enabled}
+                  disabled={busy}
+                  onChange={(e) => saveWp({ enabled: e.target.checked, memoryWriteEnabled: e.target.checked ? true : false }, e.target.checked ? '开启工作助手隔离分区' : '关闭工作助手隔离分区')}
+                />
+                <strong>{enabled ? '已开启工作分区' : '已关闭（锁定状态）'}</strong>
+              </label>
+            </div>
+
+            <div className="f-card" style={{ background: 'var(--colorNeutralBackground2)' }}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>🔒 严格单向可见性规则</div>
+              <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, lineHeight: 1.7 }}>
+                <li><strong>桌面工作助手网关</strong>：可读机器人全部通用知识库 + 群/私聊记忆 + 工作分区；新产生的工作记忆仅写入本隔离分区。</li>
+                <li><strong>所有群聊 &amp; 非管理员私聊</strong>：<strong>绝对不可见</strong>工作分区中的任何记忆或知识库条目，杜绝工作信息泄露到群里。</li>
+                <li><strong>跨平台管理员私聊（特例放行）</strong>：在「管理员与报错分流」登记的任一平台管理员与机器人私聊时，<strong>允许读取</strong>工作分区记忆与工作知识库。</li>
+              </ul>
+            </div>
+
+            <div className="col" style={{ gap: 10, opacity: enabled ? 1 : 0.55 }}>
+              <label className="row" style={{ gap: 8 }}>
+                <input
+                  type="checkbox"
+                  disabled={!enabled || busy}
+                  checked={enabled && wp.memoryWriteEnabled === true}
+                  onChange={(e) => saveWp({ memoryWriteEnabled: e.target.checked }, '更新工作记忆写入开关')}
+                />
+                <span>允许桌面工作助手将对话写入工作记忆分区（自动过滤工具调用 JSON 噪音）</span>
+              </label>
+              <label className="row" style={{ gap: 8 }}>
+                <input
+                  type="checkbox"
+                  disabled={!enabled || busy}
+                  checked={enabled && wp.kbWriteEnabled === true}
+                  onChange={(e) => saveWp({ kbWriteEnabled: e.target.checked }, '更新工作知识库开关')}
+                />
+                <span>启用工作专属知识库分区（可在知识库中为资料勾选「工作分区」）</span>
+              </label>
+              <div className="row" style={{ gap: 8 }}>
+                <span className="caption">工作记忆保留天数（0 = 永久保留）：</span>
+                <input
+                  className="f-input"
+                  type="number"
+                  min={0}
+                  max={3650}
+                  style={{ width: 110 }}
+                  disabled={!enabled || busy}
+                  value={wp.retentionDays ?? 90}
+                  onChange={(e) => {
+                    setConfig({ ...config, workPartition: { ...wp, retentionDays: Math.max(0, Number(e.target.value) || 0) } });
+                    setDirty(true);
+                  }}
+                />
+                <button className="f-btn sm" disabled={!enabled || busy} onClick={() => saveWp({ retentionDays: wp.retentionDays ?? 90 }, '保存工作分区保留天数')}>保存天数</button>
+              </div>
+            </div>
+          </section>
+        );
+      })()}
+
+      {/* 子视图 6：插件 / 技能 / MCP 市场（Q17 / Q18） */}
+      {sectionTab === 'market' && (
+        <MarketPage peerId={peerId} botId={bot.id} botName={bot.name || bot.id} />
+      )}
+
+      {/* 子视图 6：跨平台全局设置（影响该机器人所有平台） */}
       {sectionTab === 'global-config' && (
         <ConfigEditor
           schema={schema}

@@ -80,13 +80,68 @@ function packageConfig(entry, pkg) {
   return { command: safeRuntimeCommand(pkg.runtimeHint), args, env };
 }
 
+function remoteHttpConfig(entry) {
+  const remotes = Array.isArray(entry?.remotes) ? entry.remotes : [];
+  for (const r of remotes) {
+    const type = String(r?.type || r?.transportType || '').toLowerCase();
+    const url = String(r?.url || '').trim();
+    if (!url || !/^https?:\/\//i.test(url)) continue;
+    if (!type || type.includes('http') || type.includes('sse')) {
+      const headers = {};
+      if (Array.isArray(r?.headers)) {
+        for (const h of r.headers) {
+          const name = String(h?.name || '').trim();
+          if (name && /^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+            headers[name] = String(h?.default ?? '');
+          }
+        }
+      }
+      return {
+        transport: 'http',
+        url,
+        headers
+      };
+    }
+  }
+  return null;
+}
+
 export function mapRegistryEntry(entry) {
   const name = String(entry?.name || '').trim();
   if (!name) return null;
   const packages = Array.isArray(entry.packages) ? entry.packages : [];
+  const remote = remoteHttpConfig(entry);
   const stdio = packages.find((pkg) =>
     pkg?.transport?.type === 'stdio' && ['npm', 'oci'].includes(pkg.registryType)
     && (pkg.registryType === 'oci' || pkg.identifier));
+
+  // Q18：优先支持远程 HTTP/SSE MCP（手机与桌面端均可免依赖直连！）
+  if (remote) {
+    return {
+      id: safeId(name),
+      title: String(entry.title || name),
+      name,
+      description: String(entry.description || ''),
+      repository: String(entry.repository?.url || ''),
+      version: String(entry.version || ''),
+      category: '官方目录',
+      transport: 'http',
+      mobileFriendly: true,
+      source: 'registry',
+      unsupported: false,
+      config: {
+        id: safeId(name),
+        enabled: false,
+        transport: 'http',
+        url: remote.url,
+        headers: remote.headers,
+        timeoutMs: 25000,
+        maxCallsPerMinute: 30,
+        toolMounting: 'direct'
+      }
+    };
+  }
+
   if (!stdio) {
     return {
       id: safeId(name),
@@ -98,7 +153,7 @@ export function mapRegistryEntry(entry) {
       category: '官方目录',
       source: 'registry',
       unsupported: true,
-      reason: '只提供远程 HTTP 或未声明可运行的 stdio 包'
+      reason: '未声明可用的远程 HTTP/SSE 端点或标准 npm/oci stdio 包'
     };
   }
   const config = packageConfig(entry, stdio);
@@ -111,6 +166,8 @@ export function mapRegistryEntry(entry) {
     repository: String(entry.repository?.url || ''),
     version: String(entry.version || ''),
     category: '官方目录',
+    transport: 'stdio',
+    mobileFriendly: false,
     source: 'registry',
     unsupported: false,
     config: {

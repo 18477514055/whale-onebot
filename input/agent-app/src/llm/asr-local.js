@@ -115,3 +115,49 @@ export async function localWhisperTranscribe(wavPath, {
     });
   });
 }
+
+/**
+ * 本机 Sherpa-ONNX 离线转写（默认适配 SenseVoiceSmall INT8，支持中英日韩粤，手机 ARM64 与 PC 均轻量可跑）。
+ */
+export async function localSherpaTranscribe(wavPath, {
+  bin = 'sherpa-onnx-offline', modelDir, language = 'auto', threads = 2,
+  timeoutMs = 10 * 60 * 1000, signal
+} = {}) {
+  if (!modelDir) throw new Error('未配置 Sherpa-ONNX 本地模型目录（asr.localModel）');
+  if (signal?.aborted) throw signal.reason ?? new Error('已中止');
+  const modelPath = modelDir.endsWith('.onnx') ? modelDir : `${modelDir}/model.int8.onnx`;
+  const tokensPath = modelDir.endsWith('.onnx') ? `${dirname(modelDir)}/tokens.txt` : `${modelDir}/tokens.txt`;
+  const args = [
+    `--sense-voice-model=${modelPath}`,
+    `--tokens=${tokensPath}`,
+    `--sense-voice-language=${language || 'auto'}`,
+    '--sense-voice-use-itn=1',
+    `--num-threads=${Math.max(1, Number(threads) || 2)}`,
+    wavPath
+  ];
+  return await new Promise((resolve, reject) => {
+    let done = false;
+    let out = '';
+    let errOut = '';
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const settle = (fn, val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      fn(val);
+    };
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} settle(reject, new Error('Sherpa-ONNX 转写超时')); }, timeoutMs);
+    const onAbort = () => { try { child.kill('SIGKILL'); } catch {} settle(reject, signal?.reason ?? new Error('已中止')); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child.stdout.on('data', (c) => { out += c.toString('utf8'); });
+    child.stderr.on('data', (c) => { errOut = (errOut + c.toString('utf8')).slice(-600); });
+    child.on('error', (e) => settle(reject, new Error(`找不到 ${bin}（请安装 sherpa-onnx CLI）：${e.message}`)));
+    child.on('close', (code) => {
+      if (code !== 0) return settle(reject, new Error(`Sherpa-ONNX 转写失败（exit ${code}）：${errOut.trim().slice(-200)}`));
+      const combined = `${out}\n${errOut}`;
+      const m = combined.match(/"text"\s*:\s*"([^"]+)"/) || combined.match(/text\s*[:：]\s*(.+)/i);
+      settle(resolve, (m ? m[1] : out.trim().split(/\r?\n/).pop() || '').trim());
+    });
+  });
+}

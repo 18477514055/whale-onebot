@@ -46,6 +46,23 @@ import { primaryLibraryHits } from '../memory/legacy-companion-read.js';
 import { robotDurable, safeDurableFile } from '../memory/robot-durable.js';
 import { expandSemanticTerms, semanticEngineStatus } from '../core/semantic-engine.js';
 import { rerankDocuments } from '../core/reranker.js';
+import { isAnyPlatformAdmin } from '../core/admin-registry.js';
+
+/**
+ * 严格单向隔离权限判断（Q16）：
+ * - 桌面工作助手网关（isWorkGateway === true）：允许读取工作分区（需 workPartition.enabled === true）；
+ * - 跨平台管理员私聊（private:<id> 且该账号在管理员账号库中）：特例允许读取工作分区；
+ * - 群聊与非管理员私聊：一律禁止读取工作分区。
+ */
+export function canAccessWorkPartition(config = {}, { isWorkGateway = false, chatKey = '', senderId = '', platform = '' } = {}) {
+  if (config?.workPartition?.enabled !== true) return false;
+  if (isWorkGateway === true) return true;
+  const ck = String(chatKey || '');
+  if (!ck.startsWith('private:')) return false;
+  const peer = String(senderId || ck.slice('private:'.length)).trim();
+  if (!peer) return false;
+  return isAnyPlatformAdmin(config, peer, platform);
+}
 
 const catalogRevision = Symbol('catalogRevision');
 function managedCorpus(store, source) {
@@ -178,6 +195,7 @@ export function loadLibraries(dataDir) {
       dirs: (Array.isArray(lib.dirs) ? lib.dirs : []).map(String).filter(Boolean),
       exts: (Array.isArray(lib.exts) && lib.exts.length ? lib.exts : ['.md', '.txt']).map((x) => String(x).toLowerCase()),
       enabled: lib.enabled !== false,
+      partition: lib.partition === 'work' ? 'work' : 'general',
       note: String(lib.note || '')
     };
   }
@@ -640,11 +658,16 @@ export function ensureLibraryManifests(dataDir) {
 }
 
 /** 渲染常驻极简元认知书架目录（每个启用库 1 行 ~50 字，解决“有库不知查/无库瞎调用”）。 */
-export function renderKnowledgeShelfPrompt(dataDir) {
-  const manifests = ensureLibraryManifests(dataDir);
+export function renderKnowledgeShelfPrompt(dataDir, { allowWorkPartition = false } = {}) {
+  const allLibs = loadLibraries(dataDir);
+  const manifests = ensureLibraryManifests(dataDir).filter((m) => {
+    const lib = allLibs[m.libId];
+    if (lib?.partition === 'work' && !allowWorkPartition) return false;
+    return true;
+  });
   if (!manifests.length) return '';
   const lines = manifests.slice(0, 10).map((m) =>
-    `- ${m.displayName}（lib="${m.libId}"，${m.chunkTotal}段）：${m.summaryText}`
+    `- ${m.displayName}（lib="${m.libId}"，${m.chunkTotal}段${allLibs[m.libId]?.partition === 'work' ? '，工作分区' : ''}）：${m.summaryText}`
   );
   return [
     '【你的本地参考资料书架（仅在聊到相关具体事实时按需用 kb_search 翻阅，别硬背、别提“资料库”）】',
@@ -1175,20 +1198,26 @@ const KW_ALIAS_BONUS = 120;   // ★ 通过中英别名命中的加分（强于�
  * 混合检索：向量召回（有 vec 时）+ 关键词打分，两路结果合并去重。
  * @returns {Promise<{results:Array<{lib,source,text,score,how}>, stats:object}>}
  */
-export async function search(dataDir, query, { libs = null, limit = DEFAULT_LIMIT } = {}) {
-  const found = await searchManagedOrStandalone(dataDir,query,{libs,limit});
-  const remaining=Math.min(20,Math.max(1,Number(limit)||DEFAULT_LIMIT))-found.results.length;
-  if(remaining>0) found.results.push(...primaryLibraryHits(String(query||'').trim(),libs,remaining));
+export async function search(dataDir, query, { libs = null, limit = DEFAULT_LIMIT, allowWorkPartition = false } = {}) {
+  const found = await searchManagedOrStandalone(dataDir, query, { libs, limit, allowWorkPartition });
+  const remaining = Math.min(20, Math.max(1, Number(limit) || DEFAULT_LIMIT)) - found.results.length;
+  if (remaining > 0) found.results.push(...primaryLibraryHits(String(query || '').trim(), libs, remaining));
   return found;
 }
-async function searchManagedOrStandalone(dataDir,query,{libs,limit}) {
+async function searchManagedOrStandalone(dataDir, query, { libs, limit, allowWorkPartition = false }) {
   const q = String(query || '').trim();
   if (!q) return { results: [], stats: { reason: 'empty query' } };
 
   const allLibs = loadLibraries(dataDir);
+  const permitted = (id) => {
+    const lib = allLibs[id];
+    if (!lib) return false;
+    if (lib.partition === 'work' && !allowWorkPartition) return false;
+    return true;
+  };
   const want = Array.isArray(libs) && libs.length
-    ? libs.filter((id) => allLibs[id])
-    : Object.keys(allLibs).filter((id) => allLibs[id].enabled);
+    ? libs.filter((id) => permitted(id))
+    : Object.keys(allLibs).filter((id) => allLibs[id].enabled && permitted(id));
   if (!want.length) return { results: [], stats: { reason: '没有启用任何库', libs: Object.keys(allLibs) } };
 
   const file = indexPath(dataDir);
@@ -1425,9 +1454,10 @@ export async function searchWithHyde(dataDir, query, {
   libs = null,
   limit = DEFAULT_LIMIT,
   hydeChat = null,
-  lowConfidenceThreshold = 0.25
+  lowConfidenceThreshold = 0.25,
+  allowWorkPartition = false
 } = {}) {
-  const first = await search(dataDir, query, { libs, limit });
+  const first = await search(dataDir, query, { libs, limit, allowWorkPartition });
   const threshold = Math.max(0.05, Math.min(0.8, Number(lowConfidenceThreshold) || 0.25));
   const firstConf = Number(first?.stats?.topConfidence) || 0;
   if ((first.results?.length > 0 && firstConf >= threshold) || typeof hydeChat !== 'function') {
@@ -1459,7 +1489,7 @@ export async function searchWithHyde(dataDir, query, {
       stats: { ...first.stats, hydeUsed: false, lowConfidence: !first.results?.length || firstConf < threshold }
     };
   }
-  const second = await search(dataDir, rewritten, { libs, limit });
+  const second = await search(dataDir, rewritten, { libs, limit, allowWorkPartition });
   const secondConf = Number(second?.stats?.topConfidence) || 0;
   const best = secondConf >= firstConf && second.results?.length ? second : first;
   const finalConf = Math.max(firstConf, secondConf);

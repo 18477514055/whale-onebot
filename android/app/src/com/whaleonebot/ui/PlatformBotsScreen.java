@@ -127,7 +127,7 @@ final class PlatformBotsScreen extends Screen {
         box.addView(nameLine(b), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
         CoreInventory.Instance core=BotRegistry.coreForBot(b.id);
         if(core!=null && CoreManagerScreen.managed(core)){
-            boolean ready=false;try{java.io.File app=com.whaleonebot.install.CoreInstaller.active(activity.getFilesDir(),core.id);ready=app!=null && new java.io.File(app,"src/platform-modules/"+platformId+"/.bot-module.json").isFile();}catch(Exception ignored){}
+            boolean ready=false;try{java.io.File app=com.whaleonebot.install.CoreInstaller.active(activity.getFilesDir(),core.id);ready=app!=null && (new java.io.File(app,"src/platform-bridges/"+platformId+"/index.mjs").isFile() || new java.io.File(app,"src/platform-modules/"+platformId+"/.bot-module.json").isFile());}catch(Exception ignored){}
             box.addView(Ui.text(activity,ready?"平台插件已安装":"平台插件待安装 · 设置 → 机器人",Theme.T_BODY,t.textSecondary));
         }
         // 只显示本平台（多平台混排会让人以为进了错页）

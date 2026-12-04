@@ -169,11 +169,19 @@ export function registerPluginRoutes(router, deps = {}) {
   // 对象级批准：批准/拒绝的是**一条待批请求**（绑定动作+目标），不再是"类别通行证"。
   router.add('POST', '/api/plugins/approval', async (req, res) => {
     const body = await readBody(req).catch(() => ({}));
-    const id = String(body.id || '').trim();
+    let pendingId = String(body.pendingId || '').trim();
+    let id = String(body.pluginId || body.id || '').trim();
+    // 兼容旧版手机 APK 只传 { id: pendingId, decision } 而未传 pendingId 的情况
+    if (!pendingId && id) {
+      const byPending = listPendingApprovals(dataDir).find((item) => item.id === id);
+      if (byPending) {
+        pendingId = byPending.id;
+        id = String(byPending.pluginId || '').trim();
+      }
+    }
     if (!pluginIdValid(id)) return json(res, 400, { ok: false, error: '插件 id 不合法' });
     const entry = pluginEntryOf(id);
     if (!entry) return json(res, 404, { ok: false, error: '这个插件没有安装' });
-    const pendingId = String(body.pendingId || '').trim();
     if (!pendingId) return json(res, 400, { ok: false, error: '缺少待批请求编号（pendingId）' });
     // 待批编号必须属于 URL 里的插件：否则可以借 A 插件的请求批准 B 插件的动作，
     // 审计还会记在 A 名下（2026-10-24 审查 P2）。

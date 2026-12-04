@@ -7,6 +7,10 @@
 // volc / minimax 按官方文档实现、机器上没有凭据未实测；doubao 2026-09-28 用真实账号实测通过
 // （音频、语速、音量、格式、错误码都核过）。mimo 2026-10-25 用 token-plan 账号实测通过。
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { synthesizeSpeech as openaiSpeech } from './tts-openai.js';
 import { synthesizeDoubao, explainVolcError } from './tts-doubao.js';
 import { synthesizeMimo } from './tts-mimo.js';
@@ -112,16 +116,127 @@ export async function synthesizeMinimax({ cfg, text, signal = null, fetchFn = fe
   return { buffer, format: 'mp3' };
 }
 
+/** 免费免 Key Edge-TTS 适配器（优先调用本机 edge-tts CLI 或 Python edge_tts 模块）。 */
+export async function synthesizeEdgeTts({ cfg, text, signal = null }) {
+  const body = String(text || '').trim().slice(0, 500);
+  if (!body) throw new Error('要合成的文本为空');
+  const voice = String(cfg?.voice || 'zh-CN-XiaoxiaoNeural').trim() || 'zh-CN-XiaoxiaoNeural';
+  const rateNum = Number(cfg?.speed);
+  const pct = Number.isFinite(rateNum) && rateNum !== 1 ? Math.round((Math.min(2, Math.max(0.5, rateNum)) - 1) * 100) : 0;
+  const rate = `${pct >= 0 ? '+' : ''}${pct}%`;
+  const tmpFile = path.join(os.tmpdir(), `whale-edge-tts-${crypto.randomUUID()}.mp3`);
+  const candidates = [
+    { bin: 'edge-tts', args: ['--voice', voice, `--rate=${rate}`, '--text', body, '--write-media', tmpFile] },
+    { bin: 'python3', args: ['-m', 'edge_tts', '--voice', voice, `--rate=${rate}`, '--text', body, '--write-media', tmpFile] },
+    { bin: 'python', args: ['-m', 'edge_tts', '--voice', voice, `--rate=${rate}`, '--text', body, '--write-media', tmpFile] }
+  ];
+  let lastErr = '';
+  try {
+    for (const c of candidates) {
+      try {
+        await new Promise((resolve, reject) => {
+          const child = spawn(c.bin, c.args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+          let errOut = '';
+          const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} reject(new Error('edge-tts 超时')); }, Number(cfg?.timeoutMs) || 30000);
+          const onAbort = () => { try { child.kill('SIGKILL'); } catch {} reject(signal?.reason || new Error('已中止')); };
+          signal?.addEventListener('abort', onAbort, { once: true });
+          child.stderr.on('data', (d) => { errOut = (errOut + d).slice(-400); });
+          child.on('error', (e) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); reject(e); });
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
+            if (code === 0 && fs.existsSync(tmpFile) && fs.statSync(tmpFile).size > 0) resolve();
+            else reject(new Error(errOut.trim() || `exit ${code}`));
+          });
+        });
+        const buffer = fs.readFileSync(tmpFile);
+        return { buffer, format: 'mp3' };
+      } catch (e) {
+        lastErr = e?.message || String(e);
+      }
+    }
+    throw new Error(`Edge-TTS 不可用（请安装 pip install edge-tts）：${lastErr}`);
+  } finally {
+    try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+  }
+}
+
+/** 本地离线开源 TTS 适配器（sherpa-onnx / kokoro-onnx，自动探测本机推理 CLI）。 */
+export async function synthesizeLocalOnnxTts({ cfg, text, signal = null, provider = 'sherpa-onnx' }) {
+  const body = String(text || '').trim().slice(0, 400);
+  if (!body) throw new Error('要合成的文本为空');
+  const modelDir = String(cfg?.localModelPath || '').trim();
+  if (!modelDir || !fs.existsSync(modelDir)) {
+    throw new Error(`${provider} 本地语音模型未下载，请先在「模型库 → 语音」中从国内镜像下载`);
+  }
+  const tmpWav = path.join(os.tmpdir(), `whale-local-tts-${crypto.randomUUID()}.wav`);
+  try {
+    if (provider === 'sherpa-onnx') {
+      const files = fs.readdirSync(modelDir);
+      const onnx = files.find((f) => f.endsWith('.onnx'));
+      const tokens = files.find((f) => f === 'tokens.txt');
+      const lexicon = files.find((f) => f === 'lexicon.txt');
+      if (!onnx || !tokens) throw new Error(`sherpa-onnx 模型目录缺少 .onnx 或 tokens.txt：${modelDir}`);
+      const bin = String(cfg?.localBin || 'sherpa-onnx-offline-tts').trim();
+      const args = [
+        `--vits-model=${path.join(modelDir, onnx)}`,
+        `--vits-tokens=${path.join(modelDir, tokens)}`,
+        ...(lexicon ? [`--vits-lexicon=${path.join(modelDir, lexicon)}`] : []),
+        `--output-filename=${tmpWav}`,
+        body
+      ];
+      await new Promise((resolve, reject) => {
+        const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+        let errOut = '';
+        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} reject(new Error('sherpa-onnx TTS 超时')); }, Number(cfg?.timeoutMs) || 60000);
+        const onAbort = () => { try { child.kill('SIGKILL'); } catch {} reject(signal?.reason || new Error('已中止')); };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        child.stderr.on('data', (d) => { errOut = (errOut + d).slice(-400); });
+        child.on('error', (e) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); reject(new Error(`找不到 ${bin}：${e.message}`)); });
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          if (code === 0 && fs.existsSync(tmpWav) && fs.statSync(tmpWav).size > 0) resolve();
+          else reject(new Error(errOut.trim() || `exit ${code}`));
+        });
+      });
+      return { buffer: fs.readFileSync(tmpWav), format: 'wav' };
+    }
+    // kokoro-onnx: 调用 kokoro-tts CLI 或 python kokoro_onnx
+    const bin = String(cfg?.localBin || 'kokoro-tts').trim();
+    const args = ['--model', modelDir, '--voice', String(cfg?.voice || 'zf_xiaoxiao'), '--output', tmpWav, body];
+    await new Promise((resolve, reject) => {
+      const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+      let errOut = '';
+      const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} reject(new Error('kokoro-onnx TTS 超时')); }, Number(cfg?.timeoutMs) || 60000);
+      child.stderr.on('data', (d) => { errOut = (errOut + d).slice(-400); });
+      child.on('error', (e) => { clearTimeout(timer); reject(new Error(`找不到 ${bin}（需安装 kokoro-onnx 运行时）：${e.message}`)); });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0 && fs.existsSync(tmpWav) && fs.statSync(tmpWav).size > 0) resolve();
+        else reject(new Error(errOut.trim() || `exit ${code}`));
+      });
+    });
+    return { buffer: fs.readFileSync(tmpWav), format: 'wav' };
+  } finally {
+    try { if (fs.existsSync(tmpWav)) fs.unlinkSync(tmpWav); } catch {}
+  }
+}
+
 /** 统一入口：按 cfg.provider 分发（缺省 openai 兼容）。 */
 export async function synthesizeSpeech(args = {}) {
   // 地址决定实际打到谁家：先用 baseUrl 反查预设（火山 v1 与豆包 v3 同域名、按路径区分），
   // 认不出才用配置里的 provider（手写的 config.json 也就不用再猜 provider）
   const declared = String(args?.cfg?.provider || '').trim().toLowerCase();
+  if (declared === 'edge-tts') return synthesizeEdgeTts(args);
+  if (declared === 'sherpa-onnx' || declared === 'kokoro-onnx') return synthesizeLocalOnnxTts({ ...args, provider: declared });
   const inferred = ttsServiceOfBaseUrl(args?.cfg?.baseUrl || '')?.provider || '';
-  const provider = inferred || (['openai', 'volc', 'volcengine', 'doubao', 'minimax', 'mimo'].includes(declared) ? declared : 'openai');
+  const provider = inferred || (['openai', 'volc', 'volcengine', 'doubao', 'minimax', 'mimo', 'edge-tts', 'sherpa-onnx', 'kokoro-onnx'].includes(declared) ? declared : 'openai');
   // Key 按"当前这家"取（keys 映射 → 旧的单 apiKey 兜底），再交给适配器
   const resolved = { ...(args.cfg || {}), apiKey: ttsKeyFor(args?.cfg, ttsServiceOf(args?.cfg)?.id) };
   const next = { ...args, cfg: resolved };
+  if (provider === 'edge-tts') return synthesizeEdgeTts(next);
+  if (provider === 'sherpa-onnx' || provider === 'kokoro-onnx') return synthesizeLocalOnnxTts({ ...next, provider });
   if (provider === 'mimo') return synthesizeMimo(next);
   if (provider === 'doubao') return synthesizeDoubao(next);
   if (provider === 'volc' || provider === 'volcengine') return synthesizeVolc(next);

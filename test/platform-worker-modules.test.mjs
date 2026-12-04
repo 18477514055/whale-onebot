@@ -8,14 +8,14 @@ import { once, EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { createTransport } from '../src/transport/index.mjs';
 const root=path.join(import.meta.dirname,'..'), source=path.join(root,'input','agent-app');
-function stage(from,to,omit){
- if(from===omit) return;
+function stage(from,to,omits){
+ if(omits && omits.has(from)) return;
  const s=fs.lstatSync(from);if(s.isSymbolicLink()) throw Error('Unexpected link in source');
- if(s.isDirectory()){fs.mkdirSync(to);for(const f of fs.readdirSync(from))stage(path.join(from,f),path.join(to,f),omit);}else if(s.isFile())fs.copyFileSync(from,to);else throw Error('Nonregular source');
+ if(s.isDirectory()){fs.mkdirSync(to);for(const f of fs.readdirSync(from))stage(path.join(from,f),path.join(to,f),omits);}else if(s.isFile())fs.copyFileSync(from,to);else throw Error('Nonregular source');
 }
 for(const platform of ['qq','bilibili'])test(`${platform}-only install: real guarded HTTP+WS reply, absent module fails before spawn`,{timeout:15000},async t=>{
  const other=platform==='qq'?'bilibili':'qq',scratch=fs.mkdtempSync(path.join(root,'.tmp','module-worker-')),app=path.join(scratch,'runtime');fs.mkdirSync(app);
- const omit=path.join(source,'src','platform-modules',other);stage(path.join(source,'src'),path.join(app,'src'),omit);stage(path.join(source,'package.json'),path.join(app,'package.json'));assert.ok(!fs.existsSync(path.join(app,'src','platform-modules',other)));
+ const omits=new Set([path.join(source,'src','platform-modules',other),path.join(source,'src','platform-bridges',other)]);stage(path.join(source,'src'),path.join(app,'src'),omits);stage(path.join(source,'package.json'),path.join(app,'package.json'));assert.ok(!fs.existsSync(path.join(app,'src','platform-modules',other)) && !fs.existsSync(path.join(app,'src','platform-bridges',other)));
  const token=randomUUID(), selfId='990091',peer=990092,events=new EventEmitter(),sends=[];
  const transport=await createTransport({token,platform,selfId:+selfId,events,heartbeatMs:0,dispatch:async q=>{if(q.action==='send_private_msg')sends.push(q.params);return {status:'ok',retcode:0,data:q.action==='get_login_info'?{user_id:selfId,platform}:{message_id:1001}};}});
  const binding={id:'worker',selfId,platform,httpUrl:`http://127.0.0.1:${transport.address.port}`,wsUrl:`ws://127.0.0.1:${transport.wsAddress.port}`,consolePort:24091,tokenEnv:'WHALE_BINDING_TOKEN_SYNTHETIC'};

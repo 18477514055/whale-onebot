@@ -269,6 +269,10 @@ final class NativeManageScreen extends Screen {
         btns.addView(reloadBtn, rlp);
         top.addView(btns, mt(dp(Theme.S2)));
 
+        TextView regBtn = Ui.button(activity, t, "🌐 搜索官方 MCP Registry（支持远程 HTTP/SSE）", false);
+        regBtn.setOnClickListener(v -> showSearchMcpRegistryDialog());
+        top.addView(regBtn, mt(dp(Theme.S1)));
+
         // 已配置的 MCP 服务
         LinearLayout curCard = Ui.addCard(content, activity, t, Theme.S2);
         curCard.addView(Ui.strong(activity, "已配置 MCP 服务（" + (statusRows == null ? 0 : statusRows.size()) + "）", Theme.T_BODY, t.textPrimary));
@@ -335,6 +339,49 @@ final class NativeManageScreen extends Screen {
                 mktCard.addView(r, mt(dp(Theme.S1)));
             }
         }
+    }
+
+    private void showSearchMcpRegistryDialog() {
+        ModelsScreen.W.textDialog(activity, t, "搜索官方 MCP Registry",
+                "输入关键词（如 search / github / wiki / fetch），将优先展示支持手机直连的远程 HTTP/SSE MCP",
+                "", InputType.TYPE_CLASS_TEXT, false, null, query -> {
+                    final String q = query == null ? "" : query.trim();
+                    host().toast("正在查询官方 MCP Registry…");
+                    new Thread(() -> {
+                        String path = "/api/mcp/registry?q=" + android.net.Uri.encode(q) + "&limit=15";
+                        DashApi.Result r = DashApi.get(activity, path, 15000);
+                        Map<String, Object> obj = BotConfigJson.asObject(r.data);
+                        List<Object> list = obj == null ? null : BotConfigJson.asArray(obj.get("results"));
+                        activity.runOnUiThread(() -> {
+                            if (!r.ok || list == null || list.isEmpty()) {
+                                host().toast(r.ok ? "官方 Registry 未检索到匹配项" : ("查询失败：" + r.error));
+                                return;
+                            }
+                            final List<Map<String, Object>> usable = new ArrayList<Map<String, Object>>();
+                            final List<String> labels = new ArrayList<String>();
+                            for (Object o : list) {
+                                Map<String, Object> m = BotConfigJson.asObject(o);
+                                if (m == null || Boolean.TRUE.equals(m.get("unsupported"))) continue;
+                                Map<String, Object> cfg = BotConfigJson.asObject(m.get("config"));
+                                if (cfg == null) continue;
+                                usable.add(m);
+                                String tr = "http".equals(DashApi.str(m, "transport", "")) ? "HTTP·手机友好" : "stdio·桌面";
+                                labels.add(DashApi.str(m, "title", DashApi.str(m, "id", "mcp")) + " [" + tr + "]");
+                            }
+                            if (usable.isEmpty()) {
+                                host().toast("返回结果中没有可直接导入的服务");
+                                return;
+                            }
+                            PromptSheet.choose(activity, t, "选择要导入的官方 MCP（共 " + usable.size() + " 项）",
+                                    labels.toArray(new String[0]), idx -> {
+                                        if (idx < 0 || idx >= usable.size()) return;
+                                        Map<String, Object> pick = usable.get(idx);
+                                        Map<String, Object> cfg = BotConfigJson.asObject(pick.get("config"));
+                                        if (cfg != null) importMcpServer(cfg, DashApi.str(pick, "title", "官方 MCP"));
+                                    }, null, null);
+                        });
+                    }, "mcp-registry").start();
+                });
     }
 
     private void showAddRemoteMcpDialog() {

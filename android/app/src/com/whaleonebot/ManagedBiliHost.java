@@ -28,7 +28,7 @@ final class ManagedBiliHost {
     }
     static synchronized ProcessBuilder builder(Context ctx,String bot,String slot,String core)throws Exception{
         File files=ctx.getFilesDir();if(!InstalledRuntimeHost.valid(core)||!InstalledRuntimeHost.valid(slot)||!InstalledRuntimeHost.owner(files,bot,core))throw new IOException();
-        File app=CoreInstaller.active(files,core);if(app==null||!new File(app,"src/platform-modules/bilibili/.bot-module.json").isFile())throw new IOException();
+        File app=CoreInstaller.active(files,core);if(app==null||(!new File(app,"src/platform-bridges/bilibili/index.mjs").isFile()&&!new File(app,"src/platform-modules/bilibili/.bot-module.json").isFile()))throw new IOException();
         File root=CoreInstaller.environmentForApp(files,app);if(!new File(root,"opt/whale/bili-protocol/src/platforms/bilibili/service.mjs").isFile())throw new IOException();
         File bin=new File(files,"bin"),ld=new File(files,"libexec/proot"),adapter=new File(files,"managed-adapters/bili");
         for(String n:new String[]{"proot","libtalloc.so.2","libandroid-shmem.so"})asset(ctx,n,bin,n.equals("proot"));for(String n:new String[]{"loader","loader32"})asset(ctx,"libexec/proot/"+n,ld,true);

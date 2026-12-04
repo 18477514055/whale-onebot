@@ -41,6 +41,7 @@ export const PROVIDER_PRESETS = Object.freeze([
   { id: 'openai', name: 'OpenAI', kind: 'cloud', protocol: 'openai', baseUrl: 'https://api.openai.com/v1', categories: ['llm', 'audio', 'image', 'video', 'embedding'], sampleModels: [{ id: 'gpt-4o-mini', category: 'llm', tags: ['vision', 'tools'] }, { id: 'gpt-image-1', category: 'image' }, { id: 'whisper-1', category: 'audio', subtype: 'asr' }, { id: 'gpt-4o-mini-tts', category: 'audio', subtype: 'tts' }, { id: 'text-embedding-3-small', category: 'embedding' }] },
   { id: 'gemini', name: 'Google Gemini / Veo', kind: 'cloud', protocol: 'openai', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', categories: ['llm', 'image', 'video', 'embedding'], sampleModels: [{ id: 'gemini-2.5-flash', category: 'llm', tags: ['vision', 'reasoning', 'tools'] }, { id: 'veo-2.0-generate-001', category: 'video', adapter: 'veo' }] },
   { id: 'openrouter', name: 'OpenRouter', kind: 'cloud', protocol: 'openai', baseUrl: 'https://openrouter.ai/api/v1', categories: ['llm', 'embedding'], sampleModels: [{ id: 'anthropic/claude-sonnet-4', category: 'llm', tags: ['vision', 'reasoning', 'tools'] }] },
+  { id: 'edge-tts', name: 'Edge-TTS（微软免费免 Key 语音）', kind: 'cloud', protocol: 'edge-tts', baseUrl: '', categories: ['audio'], sampleModels: [{ id: 'zh-CN-XiaoxiaoNeural', category: 'audio', subtype: 'tts' }, { id: 'zh-CN-YunxiNeural', category: 'audio', subtype: 'tts' }, { id: 'zh-CN-XiaoyiNeural', category: 'audio', subtype: 'tts' }] },
   // 本地模型与本地云端账号池
   { id: 'cliproxyapi', name: 'CLIProxyAPI / EasyCLIProxyAPI（本地云端账号池）', kind: 'local-pool', protocol: 'openai', baseUrl: 'http://127.0.0.1:8317/v1', categories: ['llm', 'image', 'video', 'embedding', 'audio'], sampleModels: [] },
   { id: 'newapi', name: 'NewAPI / OneAPI（本地聚合池）', kind: 'local-pool', protocol: 'openai', baseUrl: 'http://127.0.0.1:3000/v1', categories: ['llm', 'audio', 'image', 'video', 'embedding', 'rerank'], sampleModels: [] },
@@ -140,6 +141,139 @@ export const LOCAL_LIGHTWEIGHT_MODELS = Object.freeze([
       { rel: 'tokenizer.json', hfRepo: 'onnx-community/bge-reranker-v2-m3-ONNX', hfPath: 'tokenizer.json', msRepo: 'BAAI/bge-reranker-v2-m3', msPath: 'tokenizer.json' },
       { rel: 'tokenizer_config.json', hfRepo: 'onnx-community/bge-reranker-v2-m3-ONNX', hfPath: 'tokenizer_config.json', msRepo: 'BAAI/bge-reranker-v2-m3', msPath: 'tokenizer_config.json' },
       { rel: 'config.json', hfRepo: 'onnx-community/bge-reranker-v2-m3-ONNX', hfPath: 'config.json', msRepo: 'BAAI/bge-reranker-v2-m3', msPath: 'config.json' }
+    ]
+  },
+  // 开源免费语音转写 (STT)：whisper.cpp + sherpa-onnx (SenseVoiceSmall)
+  {
+    id: 'whisper-cpp-tiny',
+    name: 'Whisper.cpp Tiny (GGML 多语 STT)',
+    category: 'audio',
+    subtype: 'asr',
+    runtime: 'whisper.cpp',
+    dim: 0,
+    sizeMB: 75,
+    lang: '超轻量 STT',
+    recommended: false,
+    ollamaModel: '',
+    desc: '极速轻量本地离线语音转写模型，适合低配主机或手机端离线转写。',
+    files: [
+      { rel: 'ggml-tiny.bin', hfRepo: 'ggerganov/whisper.cpp', hfPath: 'ggml-tiny.bin', msRepo: 'AI-ModelScope/whisper.cpp', msPath: 'ggml-tiny.bin' }
+    ]
+  },
+  {
+    id: 'whisper-cpp-base',
+    name: 'Whisper.cpp Base (GGML 多语 STT)',
+    category: 'audio',
+    subtype: 'asr',
+    runtime: 'whisper.cpp',
+    dim: 0,
+    sizeMB: 142,
+    lang: '轻量 STT',
+    recommended: true,
+    ollamaModel: '',
+    desc: '均衡入门级离线 Whisper 模型，下载后自动绑定 asr.provider=local。',
+    files: [
+      { rel: 'ggml-base.bin', hfRepo: 'ggerganov/whisper.cpp', hfPath: 'ggml-base.bin', msRepo: 'AI-ModelScope/whisper.cpp', msPath: 'ggml-base.bin' }
+    ]
+  },
+  {
+    id: 'whisper-cpp-small',
+    name: 'Whisper.cpp Small (GGML 中文增强 STT)',
+    category: 'audio',
+    subtype: 'asr',
+    runtime: 'whisper.cpp',
+    dim: 0,
+    sizeMB: 466,
+    lang: '高准 STT',
+    recommended: false,
+    ollamaModel: '',
+    desc: '中文识别准确率显著提升的本地离线 Whisper 模型。',
+    files: [
+      { rel: 'ggml-small.bin', hfRepo: 'ggerganov/whisper.cpp', hfPath: 'ggml-small.bin', msRepo: 'AI-ModelScope/whisper.cpp', msPath: 'ggml-small.bin' }
+    ]
+  },
+  {
+    id: 'whisper-cpp-large-v3-turbo-q5',
+    name: 'Whisper.cpp Large-v3-Turbo Q5 (GGML)',
+    category: 'audio',
+    subtype: 'asr',
+    runtime: 'whisper.cpp',
+    dim: 0,
+    sizeMB: 574,
+    heavyWarning: true,
+    lang: '旗舰 STT',
+    recommended: false,
+    ollamaModel: '',
+    desc: 'Whisper v3 Turbo 量化旗舰版（>500MB，推荐 PC/高内存设备）。',
+    files: [
+      { rel: 'ggml-large-v3-turbo-q5_0.bin', hfRepo: 'ggerganov/whisper.cpp', hfPath: 'ggml-large-v3-turbo-q5_0.bin', msRepo: 'AI-ModelScope/whisper.cpp', msPath: 'ggml-large-v3-turbo-q5_0.bin' }
+    ]
+  },
+  {
+    id: 'sherpa-onnx-sensevoice-small-int8',
+    name: 'Sherpa-ONNX SenseVoiceSmall (INT8 STT)',
+    category: 'audio',
+    subtype: 'asr',
+    runtime: 'sherpa-onnx',
+    dim: 0,
+    sizeMB: 228,
+    lang: '中英日韩粤',
+    recommended: true,
+    ollamaModel: '',
+    desc: '阿里达摩院开源 SenseVoiceSmall 量化版，中文精度极高且 ARM64 手机与 PC 均轻量离线可跑。',
+    files: [
+      { rel: 'model.int8.onnx', hfRepo: 'csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17', hfPath: 'model.int8.onnx', msRepo: 'iic/SenseVoiceSmall', msPath: 'model.int8.onnx' },
+      { rel: 'tokens.txt', hfRepo: 'csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17', hfPath: 'tokens.txt', msRepo: 'iic/SenseVoiceSmall', msPath: 'tokens.txt' }
+    ]
+  },
+  // 开源免费语音输出 (TTS)：edge-tts + sherpa-onnx + kokoro-onnx
+  {
+    id: 'edge-tts-free',
+    name: 'Edge-TTS（微软免费神经网络语音）',
+    category: 'audio',
+    subtype: 'tts',
+    runtime: 'edge-tts',
+    dim: 0,
+    sizeMB: 0,
+    lang: '免 Key 零占用',
+    recommended: true,
+    ollamaModel: '',
+    desc: '免 API Key、零本地存储与算力占用，内置晓晓/云希/晓伊等多款自然中文音色，手机与 PC 均推荐首选。',
+    files: []
+  },
+  {
+    id: 'sherpa-onnx-vits-zh-fanchen',
+    name: 'Sherpa-ONNX VITS 中文离线语音 (TTS)',
+    category: 'audio',
+    subtype: 'tts',
+    runtime: 'sherpa-onnx',
+    dim: 0,
+    sizeMB: 78,
+    lang: '离线中文 TTS',
+    recommended: false,
+    ollamaModel: '',
+    desc: '轻量开源离线中文语音合成（ONNX），手机 ARM64 与 PC 无网可跑。',
+    files: [
+      { rel: 'vits-zh-hf-fanchen-C.onnx', hfRepo: 'csukuangfj/vits-zh-hf-fanchen-C', hfPath: 'vits-zh-hf-fanchen-C.onnx', msRepo: '', msPath: '' },
+      { rel: 'tokens.txt', hfRepo: 'csukuangfj/vits-zh-hf-fanchen-C', hfPath: 'tokens.txt', msRepo: '', msPath: '' },
+      { rel: 'lexicon.txt', hfRepo: 'csukuangfj/vits-zh-hf-fanchen-C', hfPath: 'lexicon.txt', msRepo: '', msPath: '' }
+    ]
+  },
+  {
+    id: 'kokoro-onnx-v1-int8',
+    name: 'Kokoro-ONNX v1.0 (INT8 多语 TTS)',
+    category: 'audio',
+    subtype: 'tts',
+    runtime: 'kokoro-onnx',
+    dim: 0,
+    sizeMB: 92,
+    lang: '自然拟人 TTS',
+    recommended: false,
+    ollamaModel: '',
+    desc: '高自然度开源轻量 TTS（82M 参数 INT8 量化），支持中英文离线合成。',
+    files: [
+      { rel: 'kokoro-v1.0.int8.onnx', hfRepo: 'onnx-community/Kokoro-82M-v1.0-ONNX', hfPath: 'onnx/model_quantized.onnx', msRepo: '', msPath: '' },
+      { rel: 'voices-v1.0.bin', hfRepo: 'onnx-community/Kokoro-82M-v1.0-ONNX', hfPath: 'voices/zf_xiaoxiao.bin', msRepo: '', msPath: '' }
     ]
   }
 ]);
@@ -582,33 +716,41 @@ export class ModelLibraryStore {
     }
   }
 
-  /** 返回向量/重排本地轻量模型清单及本地安装状态。 */
+  /** 返回向量/重排/语音本地轻量模型清单及本地安装状态。 */
   getLocalCatalog() {
     const doc = this._loadRaw();
     return LOCAL_LIGHTWEIGHT_MODELS.map((item) => {
       const dir = path.join(this.modelsDir, item.category, item.id);
+      const isZeroDownload = item.runtime === 'edge-tts' || !item.files.length;
       const installedFiles = item.files.filter((f) => fs.existsSync(path.join(dir, f.rel)));
-      const installed = installedFiles.length === item.files.length;
+      const installed = isZeroDownload ? true : installedFiles.length === item.files.length;
       const activeDownload = this.downloads.get(item.id) || null;
       return {
         ...item,
-        localDir: dir,
+        heavyWarning: Boolean(item.heavyWarning || item.sizeMB > 500),
+        localDir: isZeroDownload ? '' : dir,
         installed,
         download: activeDownload,
-        mirrors: [
+        mirrors: item.files.length ? [
           { id: 'hf-mirror', label: 'HF-Mirror 国内加速（推荐）', url: buildMirrorDownloadUrl(item.files[0], 'hf-mirror') },
           { id: 'modelscope', label: 'ModelScope 魔搭社区', url: buildMirrorDownloadUrl(item.files[0], 'modelscope') },
           { id: 'huggingface', label: 'HuggingFace 官方源', url: buildMirrorDownloadUrl(item.files[0], 'huggingface') }
-        ],
+        ] : [],
         preferredMirror: doc.mirrorPreference || 'hf-mirror'
       };
     });
   }
 
-  /** 流式下载轻量向量或重排模型到 `<WHALE_HOME>/models/<category>/<id>/`，记录真实字节进度（防并发重入 + 提前挂流错误处理）。 */
+  /** 流式下载轻量向量/重排/开源语音模型到 `<WHALE_HOME>/models/<category>/<id>/`，记录真实字节进度（防并发重入 + 提前挂流错误处理）。 */
   async downloadLocalModel({ modelId, mirror = '', customMirror = '' } = {}) {
     const spec = LOCAL_LIGHTWEIGHT_MODELS.find((m) => m.id === modelId);
     if (!spec) throw new Error(`未知的轻量模型：${modelId}`);
+    if (spec.runtime === 'edge-tts' || !spec.files.length) {
+      this._registerLocalDownloadedModel(spec, '');
+      const done = { id: spec.id, name: spec.name, category: spec.category, status: 'completed', fileIndex: 0, fileCount: 0, bytesDone: 0, bytesTotal: 0, error: '', startedAt: Date.now(), finishedAt: Date.now() };
+      this.downloads.set(spec.id, done);
+      return { ok: true, download: done };
+    }
     const existing = this.downloads.get(spec.id);
     if (existing && existing.status === 'downloading') {
       return { ok: true, alreadyDownloading: true, download: existing };
@@ -709,17 +851,18 @@ export class ModelLibraryStore {
 
   _registerLocalDownloadedModel(spec, destDir) {
     const doc = this._loadRaw();
-    const localChId = 'local-onnx-builtin';
+    const isEdge = spec.runtime === 'edge-tts';
+    const localChId = isEdge ? 'edge-tts-free' : 'local-onnx-builtin';
     let ch = doc.channels.find((c) => c.id === localChId);
     if (!ch) {
       ch = {
         id: localChId,
-        name: '本机轻量本地模型 (ONNX)',
-        kind: 'local',
-        protocol: 'local-onnx',
-        presetId: 'local-onnx',
+        name: isEdge ? 'Edge-TTS（微软免费神经网络语音）' : '本机轻量本地模型 (ONNX / 语音)',
+        kind: isEdge ? 'cloud' : 'local',
+        protocol: isEdge ? 'edge-tts' : 'local-onnx',
+        presetId: isEdge ? 'edge-tts' : 'local-onnx',
         baseUrl: '',
-        note: '由模型库从国内镜像下载的本地轻量向量与重排模型',
+        note: isEdge ? '免 Key 零本地占用的免费微软神经网络语音' : '由模型库从国内镜像下载的本地轻量向量、重排与开源语音模型',
         enabled: true,
         models: [],
         updatedAt: Date.now()
@@ -730,8 +873,9 @@ export class ModelLibraryStore {
       id: spec.id,
       name: spec.name,
       category: spec.category,
-      subtype: '',
-      tags: ['local-onnx'],
+      subtype: spec.subtype || '',
+      runtime: spec.runtime || 'onnx',
+      tags: [spec.runtime || 'local-onnx'],
       localPath: destDir,
       dim: spec.dim || 0,
       enabled: true
@@ -922,16 +1066,45 @@ export class ModelLibraryStore {
           vision: { enabled: true, baseUrl: ch.baseUrl, model: modelId, ...(key ? { apiKey: key } : {}) },
           modelAssignments: { vision: { channelId: ch.id, modelId } }
         };
-      case 'asr':
+      case 'asr': {
+        const rt = modelObj.runtime || '';
+        if (rt === 'whisper.cpp') {
+          const binFile = modelObj.localPath ? path.join(modelObj.localPath, (LOCAL_LIGHTWEIGHT_MODELS.find((x) => x.id === modelId)?.files?.[0]?.rel || '')) : '';
+          return {
+            asr: { enabled: true, provider: 'local', localModel: binFile || modelObj.localPath || '', model: modelId },
+            modelAssignments: { asr: { channelId: ch.id, modelId } }
+          };
+        }
+        if (rt === 'sherpa-onnx') {
+          return {
+            asr: { enabled: true, provider: 'sherpa-onnx', localModel: modelObj.localPath || '', model: modelId },
+            modelAssignments: { asr: { channelId: ch.id, modelId } }
+          };
+        }
         return {
           asr: { enabled: true, provider: ch.protocol === 'local' ? 'local' : 'openai', baseUrl: ch.baseUrl, model: modelId, ...(key ? { apiKey: key } : {}) },
           modelAssignments: { asr: { channelId: ch.id, modelId } }
         };
-      case 'tts':
+      }
+      case 'tts': {
+        const rt = modelObj.runtime || '';
+        if (ch.protocol === 'edge-tts' || rt === 'edge-tts') {
+          return {
+            tts: { enabled: true, provider: 'edge-tts', voice: /Neural$/i.test(modelId) ? modelId : 'zh-CN-XiaoxiaoNeural' },
+            modelAssignments: { tts: { channelId: ch.id, modelId } }
+          };
+        }
+        if (rt === 'sherpa-onnx' || rt === 'kokoro-onnx') {
+          return {
+            tts: { enabled: true, provider: rt, localModelPath: modelObj.localPath || '', model: modelId },
+            modelAssignments: { tts: { channelId: ch.id, modelId } }
+          };
+        }
         return {
           tts: { enabled: true, provider: 'openai', baseUrl: ch.baseUrl, model: modelId, ...(key ? { apiKey: key } : {}) },
           modelAssignments: { tts: { channelId: ch.id, modelId } }
         };
+      }
       case 'image':
         return {
           imageGen: { enabled: true, baseUrl: ch.baseUrl, model: modelId, ...(key ? { apiKey: key } : {}) },

@@ -1021,7 +1021,7 @@ export class NativeBridge extends EventEmitter {
     if (has(this.robot, 'getRobotUinRange')) available.push('get_robot_uin_range');
     if (has(this.recentContact, 'getRecentContactListSnapShot') && has(this.msg, 'getMsgsByMsgId') && has(this.group, 'getUidByUins'))
       available.push('get_recent_contact');
-    if (has(this.msg, 'fetchFavEmojiList')) available.push('fetch_custom_face');
+    if (has(this.msg, 'fetchFavEmojiList')) available.push('fetch_custom_face', 'fetch_custom_face_detail');
     if (has(this.msg, 'sendNudge')) available.push('friend_poke', 'group_poke');
     if (has(this.msg, 'setStatus')) available.push('set_online_status');
     if (has(this.group, 'getGroupHonorList')) available.push('get_group_honor_info');
@@ -1243,7 +1243,11 @@ export class NativeBridge extends EventEmitter {
         if (!imagePlacement)
           throw new BridgeError('UNSUPPORTED_SEGMENT', 'This native profile supports text, at, face and reply sends only', { retcode: 1404 });
         const file = segment.data.file;
-        if (typeof file !== 'string' || !file || file.length > 32768)
+        // 内联 base64:// 与 data:image/...;base64, 体积可达 16.8 MB 字符（对应 12 MiB 图片/动图表情），
+        // 此前硬限 32768 字符导致所有 >24KB 本地表情包与生图一律 retcode=1400 / HTTP 400（2026-12-05 根治）。
+        const isInline = typeof file === 'string' && (file.startsWith('base64://') || /^data:[^;]*;base64,/i.test(file));
+        const maxChars = isInline ? Math.ceil(IMAGE_INLINE_MAX_BYTES / 3) * 4 + 128 : 32768;
+        if (typeof file !== 'string' || !file || file.length > maxChars)
           throw invalid('Image segment requires a bounded file source');
         continue;
       }
@@ -1320,10 +1324,7 @@ export class NativeBridge extends EventEmitter {
           });
           result.push(element);
         } catch (error) {
-          if (error instanceof BridgeError) throw error;
-          // The App records an image/sticker send failure as a bare "HTTP 400" and
-          // keeps no wording, so the reason used to vanish. Record it here for both
-          // the mapped and the unmapped cases (names/codes plus a bounded message).
+          // 无论是否已封装为 BridgeError，均先写入 lastPrepareFailure，避免排查时线索丢失。
           mediaDiagnostics.lastPrepareFailure = {
             at: new Date().toISOString(),
             name: String(error?.name ?? 'Error'),
@@ -1334,10 +1335,8 @@ export class NativeBridge extends EventEmitter {
             subType: d.sub_type ?? null,
             chars: typeof d.file === 'string' ? d.file.length : null,
           };
+          if (error instanceof BridgeError) throw error;
           if (mediaDiagnostics.lastPrepareFailure.mapped)
-            // 1400 (invalid parameters), not 1404 (capability unavailable): nothing was
-            // submitted to native code, the request itself was refused. 1404 made the
-            // HTTP layer answer 404, which reads as "this endpoint does not exist".
             throw new BridgeError('IMAGE_PREPARE_FAILED', error?.message ?? 'Image preparation failed', { retcode: 1400 });
           throw error;
         }
@@ -2457,6 +2456,36 @@ export class NativeBridge extends EventEmitter {
         if (!this.attached || generation !== this.generation || options.signal?.aborted)
           throw new BridgeError('STALE_SESSION', 'Face query crossed a session change', { retcode: 1503 });
         return urls;
+      }
+      case 'fetch_custom_face_detail': {
+        const { count } = validateParams(action, params);
+        const generation = this.generation;
+        const result = await invoke(() => this.msg.fetchFavEmojiList('', count, true, true));
+        boundForwardResponse(result);
+        checkResult(result);
+        if (!Array.isArray(result.emojiInfoList) || result.emojiInfoList.length > count) throw forwardInvalid();
+        const details = [];
+        for (const entry of result.emojiInfoList) {
+          const url = typeof entry?.url === 'string' ? entry.url.trim() : '';
+          if (!url || url.length > 4096 || /[\\\x00-\x20\x7f]/.test(url)) continue;
+          const parsed = URL.parse(url);
+          if (parsed?.protocol !== 'https:' || parsed.username || parsed.password) continue;
+          const resId = String(entry?.resId || entry?.emojiId || entry?.md5 || '').trim();
+          const md5 = String(entry?.md5 || '').trim().toLowerCase();
+          details.push({
+            emoji_id: resId || md5 || url.slice(-24),
+            resId: resId || md5 || '',
+            url,
+            md5,
+            desc: String(entry?.desc || entry?.emojiDesc || entry?.name || '').trim(),
+            width: Number(entry?.width) || 0,
+            height: Number(entry?.height) || 0,
+          });
+        }
+        await this.probe();
+        if (!this.attached || generation !== this.generation || options.signal?.aborted)
+          throw new BridgeError('STALE_SESSION', 'Face detail query crossed a session change', { retcode: 1503 });
+        return details;
       }
       case 'translate_en2zh': {
         const { words } = validateParams(action, params);

@@ -50,6 +50,8 @@ final class DashboardHubScreen extends Screen {
         entry(c1.body, "待对账与纠偏", "发送待确认 / 失败记录与二次确认补发", v -> shell.pushReconcile());
         DashKit.divider(activity, t, c1.body);
         entry(c1.body, "异常与主机状态", "系统异常告警 · 7 天用量趋势 · 运行体检", v -> shell.pushOps());
+        DashKit.divider(activity, t, c1.body);
+        entry(c1.body, "运行控制与实时指标", "协议端心跳 · 主机内存磁盘 · 定时控制 · 一键体检", v -> shell.pushControl());
         col.addView(c1.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
 
         // 卡 2：关系与待审记录

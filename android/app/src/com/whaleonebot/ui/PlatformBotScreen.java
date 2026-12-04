@@ -126,13 +126,13 @@ final class PlatformBotScreen extends Screen {
                     @Override
                     public void onClick(View v) {
                         if (BotRegistry.P_BILIBILI.equals(platformId)) shell.pushBiliAccounts(bot.id,"dashboard");
-                        else if(BotRegistry.legacyQQ(bot)) shell.pushDashboardHub();
+                        else if(BotRegistry.legacyQQ(bot) || (bot != null && BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind))) shell.pushDashboardHub();
                         else shell.pushManagedQqDashboard(bot.id);
                     }
                 }), l3);
 
-        // 扩展中心与插件/技能/MCP/内容运营独立成卡，与看板、配置解耦零重叠
-        if (BotRegistry.P_QQ.equals(platformId) && BotRegistry.legacyQQ(bot)) {
+        // 扩展中心与插件/技能/MCP/内容运营独立成卡，对所有内置机器人开放（不再仅限 legacyQQ）
+        if (bot != null && BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind)) {
             LinearLayout.LayoutParams l4 = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
             l4.topMargin = dp(Theme.S2);
             col.addView(entryCard(IconView.BOX, "扩展中心",

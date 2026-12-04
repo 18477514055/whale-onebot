@@ -1,17 +1,17 @@
 {
   "version": 1,
-  "name": "Whale OneBot 精选 MCP 目录（手机适配版）",
+  "name": "Whale OneBot 精选 MCP 目录（手机 + 桌面全适配版）",
   "repository": "https://github.com/18477514055/whale-onebot",
-  "updatedAt": "2026-11-27",
-  "note": "面向手机端容器优化：优先推荐使用远程 HTTP / SSE MCP 服务，或运行容器内已装 Node 的轻量脚本，避免在手机上依赖 npx/uvx 下载失败。",
+  "updatedAt": "2026-12-05",
+  "note": "收录 15 个高频实用 MCP 工具：清晰标注「手机/全端友好（远程 HTTP/SSE 或本机 Node）」与「桌面推荐（stdio / npx）」两类，并支持在线检索官方 MCP Registry。",
   "servers": [
     {
       "id": "context7-remote",
       "title": "Context7 开源文档（远程 HTTP）",
-      "category": "知识",
+      "category": "知识文档",
       "transport": "http",
       "mobileFriendly": true,
-      "description": "免本地安装，直接通过 HTTPS 查询主流开源框架与库的最新文档和示例。",
+      "description": "免本地安装，经 HTTPS 实时查询 React / Vue / Node / Python 等主流开源框架最新文档与代码示例。",
       "config": {
         "id": "context7-remote",
         "enabled": true,
@@ -24,15 +24,71 @@
       }
     },
     {
+      "id": "deepwiki-remote",
+      "title": "DeepWiki GitHub 仓库问答（远程 HTTP）",
+      "category": "知识文档",
+      "transport": "http",
+      "mobileFriendly": true,
+      "description": "免密钥直连读取任意公开 GitHub 仓库的架构文档与代码问答，手机端即装即用。",
+      "config": {
+        "id": "deepwiki-remote",
+        "enabled": true,
+        "transport": "http",
+        "url": "https://mcp.deepwiki.com/mcp",
+        "headers": {},
+        "timeoutMs": 25000,
+        "maxCallsPerMinute": 20,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "tavily-remote",
+      "title": "Tavily 联网深搜（远程 HTTP）",
+      "category": "联网搜索",
+      "transport": "http",
+      "mobileFriendly": true,
+      "description": "面向 AI Agent 优化的高精度联网搜索与网页正文提取（需填写 Tavily API Key，支持远程直连）。",
+      "config": {
+        "id": "tavily-remote",
+        "enabled": false,
+        "transport": "http",
+        "url": "https://mcp.tavily.com/mcp/?tavilyApiKey=",
+        "headers": {},
+        "timeoutMs": 25000,
+        "maxCallsPerMinute": 20,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "exa-remote",
+      "title": "Exa 语义搜索（远程 HTTP）",
+      "category": "联网搜索",
+      "transport": "http",
+      "mobileFriendly": true,
+      "description": "面向技术论文、博客与代码语义检索的远程 MCP（需在 URL 或请求头填写 Exa API Key）。",
+      "config": {
+        "id": "exa-remote",
+        "enabled": false,
+        "transport": "http",
+        "url": "https://mcp.exa.ai/mcp",
+        "headers": {
+          "x-api-key": ""
+        },
+        "timeoutMs": 25000,
+        "maxCallsPerMinute": 20,
+        "toolMounting": "direct"
+      }
+    },
+    {
       "id": "remote-http-template",
-      "title": "自定义远程 MCP（HTTP / Streamable）",
+      "title": "自定义远程 MCP（HTTP / SSE）",
       "category": "通用",
       "transport": "http",
       "mobileFriendly": true,
-      "description": "接入任意支持 MCP Streamable HTTP 协议的云端或局域网服务（如自建笔记、日程、私有工具网关），支持 Bearer Token 请求头。",
+      "description": "接入任意支持 Streamable HTTP / SSE 协议的云端或局域网 MCP 网关，支持 Bearer Token 请求头。",
       "config": {
         "id": "my-remote-mcp",
-        "enabled": true,
+        "enabled": false,
         "transport": "http",
         "url": "https://example.com/mcp",
         "headers": {
@@ -49,13 +105,188 @@
       "category": "进阶",
       "transport": "stdio",
       "mobileFriendly": true,
-      "description": "直接用容器内置的 node 运行你放到数据目录里的自定义 MCP 脚本，无需 npx/uvx 联网装依赖。",
+      "description": "直接用内置 node 运行数据目录内的自定义 MCP 脚本，无需 npx/uvx 联网安装依赖，手机与电脑通用。",
       "config": {
         "id": "local-node-mcp",
         "enabled": false,
         "transport": "stdio",
         "command": "node",
         "args": ["/agent/data/mcp/server.mjs"],
+        "env": {},
+        "timeoutMs": 20000,
+        "maxCallsPerMinute": 30,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "fetch",
+      "title": "Fetch 网页抓取（官方 stdio · 桌面推荐）",
+      "category": "联网抓取",
+      "transport": "stdio",
+      "mobileFriendly": false,
+      "description": "抓取指定网页并转换为干净 Markdown，适合桌面端补充阅读长文与文档。",
+      "config": {
+        "id": "fetch",
+        "enabled": false,
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "mcp-fetch-server"],
+        "env": {},
+        "timeoutMs": 30000,
+        "maxCallsPerMinute": 20,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "playwright",
+      "title": "Playwright 浏览器自动化（桌面推荐）",
+      "category": "浏览器自动化",
+      "transport": "stdio",
+      "mobileFriendly": false,
+      "description": "驱动无头浏览器打开动态渲染页面、截图、填表与交互（仅推荐在 Windows / Linux 桌面端启用）。",
+      "config": {
+        "id": "playwright",
+        "enabled": false,
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@playwright/mcp@latest"],
+        "env": {},
+        "timeoutMs": 60000,
+        "maxCallsPerMinute": 15,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "github",
+      "title": "GitHub 仓库与 Issue 管理（桌面推荐）",
+      "category": "开发工具",
+      "transport": "stdio",
+      "mobileFriendly": false,
+      "description": "查询仓库代码、搜索 Issue/PR、查看提交记录（需配置 GITHUB_PERSONAL_ACCESS_TOKEN）。",
+      "config": {
+        "id": "github",
+        "enabled": false,
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-github"],
+        "env": {
+          "GITHUB_PERSONAL_ACCESS_TOKEN": ""
+        },
+        "timeoutMs": 30000,
+        "maxCallsPerMinute": 30,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "filesystem",
+      "title": "Filesystem 本地文件读写（桌面推荐）",
+      "category": "效率工具",
+      "transport": "stdio",
+      "mobileFriendly": false,
+      "description": "允许机器人/工作助手在指定安全白名单目录内读写本地文件（请将最后一个参数改为允许目录）。",
+      "config": {
+        "id": "filesystem",
+        "enabled": false,
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+        "env": {},
+        "timeoutMs": 20000,
+        "maxCallsPerMinute": 40,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "memory",
+      "title": "Memory 知识图谱记忆（官方 stdio · 桌面推荐）",
+      "category": "知识记忆",
+      "transport": "stdio",
+      "mobileFriendly": false,
+      "description": "基于本地实体关系图谱持久化记录跨任务知识点与实体关联。",
+      "config": {
+        "id": "memory",
+        "enabled": false,
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-memory"],
+        "env": {},
+        "timeoutMs": 20000,
+        "maxCallsPerMinute": 40,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "sequential-thinking",
+      "title": "Sequential Thinking 分步深度推理（桌面推荐）",
+      "category": "推理规划",
+      "transport": "stdio",
+      "mobileFriendly": false,
+      "description": "提供结构化多步思考与回溯工具，适合复杂排错、方案设计与长链路规划。",
+      "config": {
+        "id": "sequential-thinking",
+        "enabled": false,
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+        "env": {},
+        "timeoutMs": 20000,
+        "maxCallsPerMinute": 40,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "brave-search",
+      "title": "Brave Search 网页与新闻搜索（桌面推荐）",
+      "category": "联网搜索",
+      "transport": "stdio",
+      "mobileFriendly": false,
+      "description": "接入 Brave Search API 检索实时英文/多语言网页与新闻（需配置 BRAVE_API_KEY）。",
+      "config": {
+        "id": "brave-search",
+        "enabled": false,
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-brave-search"],
+        "env": {
+          "BRAVE_API_KEY": ""
+        },
+        "timeoutMs": 25000,
+        "maxCallsPerMinute": 20,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "time",
+      "title": "Time 时区与时间换算（桌面推荐）",
+      "category": "效率工具",
+      "transport": "stdio",
+      "mobileFriendly": false,
+      "description": "精准获取全球任意 IANA 时区当前时间并进行跨时区会议/日程换算。",
+      "config": {
+        "id": "time",
+        "enabled": false,
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-time"],
+        "env": {},
+        "timeoutMs": 15000,
+        "maxCallsPerMinute": 60,
+        "toolMounting": "direct"
+      }
+    },
+    {
+      "id": "sqlite",
+      "title": "SQLite 本地数据库查询（桌面推荐）",
+      "category": "数据查询",
+      "transport": "stdio",
+      "mobileFriendly": false,
+      "description": "只读/读写查询本地 SQLite 数据库表结构与 SQL 统计（请将数据库路径替换为实际文件）。",
+      "config": {
+        "id": "sqlite",
+        "enabled": false,
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "mcp-server-sqlite-npx", "./data.sqlite"],
         "env": {},
         "timeoutMs": 20000,
         "maxCallsPerMinute": 30,

@@ -40,6 +40,8 @@ import {
 import { lessonsForPrompt } from '../lessons/store.js';
 import { runPostTurnLearning } from '../learning/post-turn-learner.js';
 import { videoGenConfigured } from '../llm/video-gen.js';
+import { readErrorReceiver, sendPlatformErrorNotice } from './notify-owner.js';
+import { isAnyPlatformAdmin } from './admin-registry.js';
 // ── 主动开话题的时间段：窗口外不主动开口（聊天回复不受影响）──
 
 // 主动开话题的"上次判定时间"要落盘：否则服务一重启，15 秒后的第一个 tick 就又能开一次话题，
@@ -1369,14 +1371,19 @@ export class Orchestrator {
     const day = todayKey();
     if (this.#budgetNotifiedDay === day) return;
     this.#budgetNotifiedDay = day;
-    const owner = readOwnerUin(getConfig());
-    if (!/^\d{5,15}$/.test(owner)) return;
+    const cfg = getConfig();
+    const receiver = readErrorReceiver(cfg, 'qq');
+    if (!receiver || !receiver.accountId) return;
     const unpriced = budget.unpricedRuns > 0 ? `（另有 ${budget.unpricedRuns} 次运行未计价，未计入金额）` : '';
     const text = `每日花费已达上限：估算已用 ¥${budget.spentYuan.toFixed(2)} / ¥${budget.limitYuan}${unpriced}。`
       + (budget.onExceed === 'block'
         ? '超限策略＝停止：新消息将不处理，明天自动恢复。'
         : '超限策略＝降级：群里只回应 @，私聊不受限，明天自动恢复。');
-    Promise.resolve(this.sender?.sendTextBatch?.(`private:${owner}`, [text], {})).catch(() => { /* 通知失败静默 */ });
+    if (receiver.platform === 'qq' && /^\d{5,15}$/.test(receiver.accountId)) {
+      Promise.resolve(this.sender?.sendTextBatch?.(`private:${receiver.accountId}`, [text], {})).catch(() => { /* 通知失败静默 */ });
+    } else {
+      Promise.resolve(sendPlatformErrorNotice({ receiver, config: cfg, text })).catch(() => { /* 通知失败静默 */ });
+    }
   }
 
   #discardWaiting(sessionId) {
@@ -4413,9 +4420,7 @@ export class Orchestrator {
     const cfg = getConfig();
     // 整理这次调用是"另一个进程"：它看不到角色卡，也不知道谁是管理员。
     // 不点明身份的话，"他改人设、问人设"就容易被写成性格缺陷（"扬言改人设提示词"就是这么来的）。
-    const ownerUin = String(cfg?.admin?.ownerUin || '').trim();
-    // 必须挡住"两边都是空串"：没配管理员时 '' === '' 会把匿名遗留条目当成管理员本人
-    const isOwner = Boolean(ownerUin) && ownerUin === String(mem.userId || '').trim();
+    const isOwner = isAnyPlatformAdmin(cfg, String(mem.userId || '').trim());
     // 要算"90 天前"就得知道今天，整理这次调用看不到别的时间来源
     const today = todayKey();
     // 已有印象的人也要能看到最近的发言：否则整理只能合并/删除，结构上无法变丰富

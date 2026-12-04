@@ -366,6 +366,10 @@ public final class BotConfigScreen extends Screen {
                 v -> shell.pushPersonaTemplates()), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
         col.addView(l1EntryCard(IconView.GLOBE, "联网搜索", "搜索引擎与独立 Key",
                 v -> shell.pushWebSearch()), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        col.addView(l1EntryCard(IconView.SHIELD, "管理员与报错分流", "跨平台管理员账号库 · 报错私聊静默/分流",
+                v -> shell.pushAdminCanned("admin")), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        col.addView(l1EntryCard(IconView.WIZARD, "固定回复规则", "命中零模型唤醒 · 自动落消息库与记忆库",
+                v -> shell.pushAdminCanned("canned")), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
 
         // ---------------- 区块 2：资料与记忆 ----------------
         col.addView(blockLabel("资料与记忆", true), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S4)));

@@ -14,7 +14,7 @@ import {
   asrApiKey, asrConfigured, asrLocalBin, asrLocalModel, asrMaxPerHour, asrMaxPerHourPerChat, asrProvider, getConfig
 } from '../core/config.js';
 import { openAiCompatibleTranscribe, openAiProviderOptions, pcmToWav } from '../llm/asr-openai.js';
-import { localWhisperTranscribe, resolveWhisperBin } from '../llm/asr-local.js';
+import { localWhisperTranscribe, localSherpaTranscribe, resolveWhisperBin } from '../llm/asr-local.js';
 import { dashscopeOptions, dashscopeTranscribe } from '../llm/asr-dashscope.js';
 import { baiduOptions, baiduTranscribe } from '../llm/asr-baidu.js';
 import { tencentOptions, tencentTranscribe } from '../llm/asr-tencent.js';
@@ -288,6 +288,22 @@ async function transcribeInChunks(pcm, perChunk, { signal } = {}) {
 export async function runProvider(cfg, pcm, { signal } = {}) {
   const provider = asrProvider(cfg);
   if (provider === 'local') return await localTranscribe(cfg, pcm, signal);
+  if (provider === 'sherpa-onnx') {
+    const tmpWav = join(tmpdir(), `whale-sherpa-${Date.now()}-${Math.random().toString(36).slice(2)}.wav`);
+    try {
+      writeFileSync(tmpWav, pcmToWav(pcm));
+      return await localSherpaTranscribe(tmpWav, {
+        bin: cfg?.asr?.localBin || 'sherpa-onnx-offline',
+        modelDir: cfg?.asr?.localModel || cfg?.asr?.localModelPath || '',
+        language: cfg?.asr?.language || 'auto',
+        threads: cfg?.asr?.localThreads || 2,
+        timeoutMs: localTimeoutMs(pcm.length),
+        signal
+      });
+    } finally {
+      try { if (existsSync(tmpWav)) rmSync(tmpWav, { force: true }); } catch {}
+    }
+  }
   if (provider === 'openai') {
     const wav = pcmToWav(pcm);
     // 多数 OpenAI 兼容服务对上传体积有 25MB 上限，而 15 分钟 = 28.8MB 必被拒。

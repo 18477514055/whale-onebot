@@ -7,6 +7,7 @@
 // 本模块会被 ops 定时器在任意环境加载，不背它的部署依赖。
 // http-body.js 是零依赖实现（只有 node 内建），带它不违背上面的约束。
 import { readJsonBounded } from './http-body.js';
+import { resolveErrorReceiver, normalizePlatform } from './admin-registry.js';
 
 export function readOwnerUin(config = {}) {
   const hasAdmin = Boolean(
@@ -21,6 +22,72 @@ export function readOwnerUin(config = {}) {
     || config.identityPilot?.friendProposal?.ownerUin
     || ''
   ).trim();
+}
+
+/**
+ * 读取当前报错收件人（遵循 admin.sendErrorsToAdmin 开关与 admin.errorReceiver 跨平台分流）。
+ * 返回 null 表示按配置静默（不私聊发报错，只在监测中心记录）。
+ */
+export function readErrorReceiver(config = {}, sourcePlatform = 'qq') {
+  return resolveErrorReceiver(config, sourcePlatform);
+}
+
+/**
+ * 按目标平台投递报错通知（支持 QQ OneBot HTTP 与 B站协议端私信 HTTP）。
+ */
+export async function sendPlatformErrorNotice({
+  receiver,
+  config = {},
+  httpPort = 3390,
+  httpUrl = '',
+  token = '',
+  biliHttpUrl = '',
+  biliToken = '',
+  text,
+  fetchImpl = globalThis.fetch
+} = {}) {
+  if (!receiver || !receiver.accountId) {
+    return { ok: false, silent: true, detail: '报错私聊已关闭且未配置独立接收账号' };
+  }
+  const platform = normalizePlatform(receiver.platform);
+  if (platform === 'qq') {
+    return sendOwnerText({
+      httpPort,
+      httpUrl: httpUrl || String(config?.onebot?.httpUrl || ''),
+      token: token || String(config?.onebot?.httpAccessToken || config?.onebot?.accessToken || ''),
+      ownerUin: receiver.accountId,
+      text,
+      fetchImpl
+    });
+  }
+  if (platform === 'bilibili') {
+    const base = String(
+      biliHttpUrl
+      || config?.bilibili?.httpUrl
+      || process.env.BILI_PROTOCOL_HTTP_URL
+      || ''
+    ).trim().replace(/\/+$/, '');
+    if (!base) {
+      return { ok: false, detail: '未检测到 B站协议端 HTTP 地址，无法跨平台发送 B站报错私信' };
+    }
+    if (typeof fetchImpl !== 'function') return { ok: false, detail: '运行环境没有 fetch' };
+    try {
+      const headers = { 'content-type': 'application/json' };
+      const auth = String(biliToken || config?.bilibili?.token || process.env.BILI_PROTOCOL_TOKEN || '').trim();
+      if (auth) headers.authorization = `Bearer ${auth}`;
+      const res = await fetchImpl(`${base}/dm/send`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ receiver_id: String(receiver.accountId), content: String(text || '') }),
+        signal: AbortSignal.timeout(8000)
+      });
+      if (!res.ok) return { ok: false, detail: `B站协议端 HTTP ${res.status}` };
+      return { ok: true, detail: '' };
+    } catch (error) {
+      return { ok: false, detail: error?.message ?? String(error) };
+    }
+  }
+  return { ok: false, detail: `平台 ${platform} 暂不支持直接报错私信，已仅在监测中心记录` };
 }
 
 /**

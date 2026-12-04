@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { openDatabase } from '../core/sqlite.js';
 import { redactText } from '../core/redact.js';
+import { resolveErrorReceiver } from '../core/admin-registry.js';
 
 const DB_NAME = 'incident-pilot.sqlite';
 const INCIDENT_STATES = new Set(['open', 'acknowledged', 'resolved']);
@@ -56,14 +57,26 @@ export function normalizeIncidentSemantics({ code = '', category = '', source = 
     };
   }
 
+  // 1b. 瞬时网络抖动（DNS/TCP 瞬断、单轮截止超时）：降级为 info 静默落库，不抢占 TOOL_TIMEOUT
+  if (/getaddrinfo\s+EAI_AGAIN|read\s+ECONNABORTED|ECONNRESET|ETIMEDOUT|Run deadline exceeded/i.test(msg)) {
+    return {
+      semanticCode: 'TRANSIENT_NETWORK_BLIP',
+      titleZh: '网络瞬断或请求超时（已自动降级为静默日志）',
+      platform: inferPlatform('agent'),
+      severityOverride: 'info',
+      adviceZh: '属于网络波动、DNS 临时抖动或上游响应超时，已降级静默记录，无需人工干预。'
+    };
+  }
+
   // 2. QQ 未在线守卫拦截
   if (c === 'LOCAL_ACCOUNT_GUARD' || /Local account guard/i.test(msg)) {
+    const isReconnectGrace = /reconnect.?grace|重连过渡期|重连缓冲期/i.test(msg);
     return {
       semanticCode: 'LOCAL_ACCOUNT_GUARD',
-      titleZh: 'QQ 未就绪/掉线期间的发信守卫拦截',
+      titleZh: isReconnectGrace ? 'QQ 重连过渡期守卫拦截（已降噪）' : 'QQ 未就绪/掉线期间的发信守卫拦截',
       platform: 'qq',
-      severityOverride: null,
-      adviceZh: '协议连接尚未就绪或已断线导致无法发信；请先确认 QQ 在线后再检查。'
+      severityOverride: isReconnectGrace ? 'info' : null,
+      adviceZh: '协议连接尚未就绪或处于重连窗口期；请确认 QQ 登录后自动恢复。'
     };
   }
 
@@ -1079,21 +1092,23 @@ export class IncidentPilotManager {
     if (!this.active || !this.notify || !this.notifyAvailable()) return;
     const incident = this.get(id);
     if (!incident || incident.notifyState !== 'pending') return;
-    /*__local_notify_recipient__*/ // 异常告警独立收件人（本地补丁）：优先 notify.incidentUin，退回 incidentPilot.ownerUin
-    // 为什么需要：上游把「告警收件人」和「全局管理员」绑成同一个字段（config.js 的 mirrorAdminIntoLegacyPatch
-    // 会把 incidentPilot.ownerUin 镜像成 admin.ownerUin；控制台那个输入框是 hidden + data-global-admin-mirror）。
-    // 结果就是所有报错都涌向管理员私聊。这里让「谁收报错」可以单独指定，权限仍归 admin.ownerUin。
+    // Q11：统一走跨平台管理员与报错分流（默认静默，不往私聊发报错；仅开启开关或填了独立 errorReceiver 才发送）
     const __notifyCfg = this.config() || {};
-    const ownerUin = String(
-      __notifyCfg?.notify?.incidentUin || __notifyCfg?.incidentPilot?.ownerUin || ''
-    ).trim();
-    if (!/^\d{5,15}$/.test(ownerUin)) return;
+    const receiver = resolveErrorReceiver(__notifyCfg, incident.platform || 'qq');
+    if (!receiver || !receiver.accountId) {
+      this.db.prepare(`
+        UPDATE incidents SET notify_state='skipped', notify_error='报错私聊已关闭（仅监测中心记录）', version=version+1
+        WHERE id=? AND notify_state='pending'
+      `).run(incident.id);
+      return;
+    }
+    const targetArg = receiver.platform === 'qq' ? receiver.accountId : receiver;
     this.db.prepare(`
       UPDATE incidents SET notify_state='sending', notify_error='', version=version+1
       WHERE id=? AND notify_state='pending'
     `).run(incident.id);
     try {
-      await this.notify(incident, ownerUin);
+      await this.notify(incident, targetArg);
       if (!this.db) return;
       this.db.prepare(`
         UPDATE incidents SET notify_state='sent', notified_at=?, notify_error='',

@@ -221,6 +221,40 @@ final class ControlScreen extends Screen {
         LinearLayout col = Ui.column(activity);
         col.addView(header("控制"), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
+        LinearLayout actRow = Ui.row(activity);
+        TextView checkBtn = Ui.button(activity, t, "立即执行深度体检", true);
+        checkBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                android.widget.Toast.makeText(activity, "正在执行深度健康体检…", android.widget.Toast.LENGTH_SHORT).show();
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        final DashApi.Result r = DashApi.post(activity, "/api/health/check", "{}", 15000);
+                        activity.runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                android.widget.Toast.makeText(activity, r.ok ? "深度体检已完成，正在刷新" : ("体检失败：" + r.error), android.widget.Toast.LENGTH_SHORT).show();
+                                loadAll();
+                            }
+                        });
+                    }
+                }, "dm-health-check").start();
+            }
+        });
+        actRow.addView(checkBtn, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        TextView refBtn = Ui.button(activity, t, "刷新", false);
+        refBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                loadAll();
+            }
+        });
+        LinearLayout.LayoutParams rlp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
+        rlp.leftMargin = dp(Theme.S2);
+        actRow.addView(refBtn, rlp);
+        col.addView(actRow, mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+
         TextView sub = Ui.text(activity,
                 statusTree == null ? (fetching ? "读取中…" : "读不到数据")
                         : "更新于 " + DashApi.ago(fetchedAt),

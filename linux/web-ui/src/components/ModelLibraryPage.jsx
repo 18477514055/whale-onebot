@@ -56,6 +56,22 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
     loopbackReplacementHost: '',
     selectedChannelIds: []
   });
+  const [syncSourceChannels, setSyncSourceChannels] = useState([]);
+  const [syncSourceLoading, setSyncSourceLoading] = useState(false);
+
+  const loadSyncSourceChannels = async (peerId) => {
+    setSyncSourceLoading(true);
+    try {
+      const data = await apiJson(`/api/model-library?peerId=${encodeURIComponent(peerId)}`);
+      const list = (data?.channels || []).filter((c) => c.protocol !== 'local-onnx');
+      setSyncSourceChannels(list);
+      setSyncForm((cur) => cur.fromPeerId === peerId ? { ...cur, selectedChannelIds: list.map((c) => c.id) } : cur);
+    } catch {
+      setSyncSourceChannels([]);
+    } finally {
+      setSyncSourceLoading(false);
+    }
+  };
 
   const notify = (m) => {
     setToast(m);
@@ -291,6 +307,8 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
 
   const openSyncModal = () => {
     const otherPeers = peers.filter((p) => p.connected && p.peerId !== activePeerId);
+    const curList = (library?.channels || []).filter((c) => c.protocol !== 'local-onnx');
+    setSyncSourceChannels(curList);
     setSyncForm({
       fromPeerId: activePeerId,
       toPeerId: otherPeers[0]?.peerId || (activePeerId === 'local' ? '' : 'local'),
@@ -298,7 +316,7 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
       includeKeys: true,
       skipLoopback: false,
       loopbackReplacementHost: '',
-      selectedChannelIds: (library?.channels || []).filter((c) => c.protocol !== 'local-onnx').map((c) => c.id)
+      selectedChannelIds: curList.map((c) => c.id)
     });
     setShowSyncModal(true);
   };
@@ -341,7 +359,7 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
   );
 
   const onlinePeers = peers.filter((p) => p.connected);
-  const hasSelectedLoopback = (library?.channels || []).some((c) => syncForm.selectedChannelIds.includes(c.id) && c.isLoopback && !c.lanBaseUrl);
+  const hasSelectedLoopback = syncSourceChannels.some((c) => syncForm.selectedChannelIds.includes(c.id) && c.isLoopback && !c.lanBaseUrl);
 
   return (
     <div className="col" style={{ gap: 'var(--spacingVerticalL)' }}>
@@ -436,15 +454,32 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
         })}
       </div>
 
-      {/* 向量 / 重排专属：本地轻量模型国内镜像下载源中心（Q3-4） */}
-      {(activeCategory === 'embedding' || activeCategory === 'rerank') && (
+      {/* 向量 / 重排 / 语音专属：本地轻量模型国内镜像下载源中心 + 硅基流动外链（Q7/Q8） */}
+      {(activeCategory === 'embedding' || activeCategory === 'rerank' || activeCategory === 'audio') && (
         <section className="f-card accent-border col">
           <div className="f-card-header">
             <div>
               <h2 className="f-card-title">
-                ⬇️ 本地轻量{activeCategory === 'embedding' ? '向量 (Embedding)' : '重排 (Rerank)'}模型下载源（免梯国内加速）
+                ⬇️ {activeCategory === 'embedding' ? '本地轻量向量 (Embedding)' : activeCategory === 'rerank' ? '本地轻量重排 (Rerank)' : '免费 / 本地开源语音 (STT 转写 & TTS 输出)'}模型下载源（免梯国内加速）
               </h2>
-              <div className="caption">下载后自动注册进「本机轻量本地模型 (ONNX)」渠道，供全站机器人直接点选；同时保留纯 JS 词向量兜底与本机 Ollama 对接</div>
+              <div className="caption">
+                {activeCategory === 'audio'
+                  ? '内置开源免费本地 STT（Whisper.cpp / Sherpa-ONNX SenseVoiceSmall）与 TTS（免 Key 免费 Edge-TTS / Sherpa-ONNX / Kokoro-ONNX），全部按需下载、默认不预下。'
+                  : '下载后自动注册进本机轻量模型渠道，供全站机器人直接点选；也可注册硅基流动使用强力在线向量（BAAI/bge-m3）与重排（bge-reranker-v2-m3）。'}
+              </div>
+              {(activeCategory === 'embedding' || activeCategory === 'rerank') && (
+                <div className="row" style={{ gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+                  <a
+                    className="f-btn sm"
+                    href="https://cloud.siliconflow.cn"
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    🌐 前往硅基流动官网注册获取 API Key（强力向量/重排）↗
+                  </a>
+                </div>
+              )}
             </div>
             <div className="row" style={{ gap: 6 }}>
               <select className="f-select" style={{ width: 'auto' }} value={mirrorPref} onChange={(e) => setMirrorPref(e.target.value)}>
@@ -484,9 +519,15 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
                   )}
                   {dl?.status === 'error' && <div className="caption" style={{ color: 'var(--statusErrFg)' }}>下载失败：{dl.error}</div>}
                   <div className="row-between" style={{ marginTop: 4 }}>
-                    <span className="caption mono">Ollama: ollama pull {item.ollamaModel}</span>
+                    <span className="caption mono">
+                      {item.ollamaModel ? `Ollama: ollama pull ${item.ollamaModel}` : `引擎: ${item.runtime || 'onnx'}${item.heavyWarning ? ' · ⚠ >500MB 大体积' : ''}`}
+                    </span>
                     <div className="row" style={{ gap: 6 }}>
-                      {item.installed ? (
+                      {item.runtime === 'edge-tts' ? (
+                        <button className="f-btn primary sm" disabled={busy} onClick={() => handleDownloadLocalModel(item)}>
+                          一键启用免费 Edge-TTS
+                        </button>
+                      ) : item.installed ? (
                         <>
                           <span className="f-pill ok">✓ 已就绪</span>
                           <button className="f-btn sm danger" disabled={busy} onClick={() => handleDeleteLocalModel(item)}>删除</button>
@@ -572,6 +613,14 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
               <h2 className="f-card-title">{editingChannel.id ? `编辑渠道：${editingChannel.name}` : '添加模型渠道'}</h2>
               <button className="f-btn sm" onClick={() => setEditingChannel(null)}>关闭</button>
             </div>
+            {!editingChannel.id && (
+              <div className="row-between" style={{ padding: '6px 10px', borderRadius: 8, background: 'var(--colorNeutralBackground2)', marginBottom: 10 }}>
+                <span className="caption">需要强力向量（bge-m3）/ 重排（bge-reranker-v2-m3）或开源大模型？</span>
+                <a className="f-btn sm" href="https://cloud.siliconflow.cn" target="_blank" rel="noreferrer" style={{ textDecoration: 'none' }}>
+                  🌐 前往硅基流动官网注册 ↗
+                </a>
+              </div>
+            )}
             <div className="grid-2">
               <div>
                 <label className="caption">渠道名称 *</label>
@@ -703,6 +752,7 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
                       ? (onlinePeers.find((p) => p.peerId !== nextFrom)?.peerId || '')
                       : syncForm.toPeerId;
                     setSyncForm({ ...syncForm, fromPeerId: nextFrom, toPeerId: nextTo, selectedChannelIds: [] });
+                    loadSyncSourceChannels(nextFrom);
                   }}
                 >
                   {onlinePeers.map((p) => <option key={p.peerId} value={p.peerId}>{osBadge(p.os).icon} {p.name}</option>)}
@@ -732,28 +782,34 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
                 通过加密 P2P 连同 API Key 一起同步
               </label>
             </div>
-            {syncForm.fromPeerId === activePeerId && (
-              <div style={{ maxHeight: 150, overflowY: 'auto', border: '1px solid var(--colorNeutralStroke2)', borderRadius: 10, padding: 8, marginBottom: 10 }}>
-                <div className="caption" style={{ marginBottom: 4 }}>勾选要同步的渠道：</div>
-                {channels.filter((c) => c.protocol !== 'local-onnx').map((c) => (
-                  <label key={c.id} className="row" style={{ gap: 8, padding: '3px 0', cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={syncForm.selectedChannelIds.includes(c.id)}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setSyncForm((cur) => ({
-                          ...cur,
-                          selectedChannelIds: checked ? [...cur.selectedChannelIds, c.id] : cur.selectedChannelIds.filter((x) => x !== c.id)
-                        }));
-                      }}
-                    />
-                    <span>{c.name}</span>
-                    {c.isLoopback && <span className="f-pill warn">127.0.0.1</span>}
-                  </label>
-                ))}
+            <div style={{ maxHeight: 160, overflowY: 'auto', border: '1px solid var(--colorNeutralStroke2)', borderRadius: 10, padding: 8, marginBottom: 10 }}>
+              <div className="row-between" style={{ marginBottom: 4 }}>
+                <span className="caption">勾选要从来源设备同步的渠道（共 {syncSourceChannels.length} 个）：</span>
+                <button className="f-btn sm" type="button" onClick={() => loadSyncSourceChannels(syncForm.fromPeerId)}>↻ 刷新来源</button>
               </div>
-            )}
+              {syncSourceLoading ? (
+                <div className="caption">正在读取来源设备模型库…</div>
+              ) : !syncSourceChannels.length ? (
+                <div className="caption">来源设备暂无可同步渠道（请确保对端已更新至最新版并已导入渠道）。</div>
+              ) : syncSourceChannels.map((c) => (
+                <label key={c.id} className="row" style={{ gap: 8, padding: '3px 0', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={syncForm.selectedChannelIds.includes(c.id)}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setSyncForm((cur) => ({
+                        ...cur,
+                        selectedChannelIds: checked ? [...cur.selectedChannelIds, c.id] : cur.selectedChannelIds.filter((x) => x !== c.id)
+                      }));
+                    }}
+                  />
+                  <span>{c.name}</span>
+                  {(c.hasKey || c.hasApiKey) && <span className="f-pill ok">含 Key</span>}
+                  {c.isLoopback && <span className="f-pill warn">127.0.0.1</span>}
+                </label>
+              ))}
+            </div>
             {hasSelectedLoopback && (
               <div className="col" style={{ gap: 6, padding: 10, borderRadius: 10, background: 'var(--statusWarnBg)', marginBottom: 10 }}>
                 <span className="caption" style={{ color: 'var(--statusWarnFg)', fontWeight: 600 }}>

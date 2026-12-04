@@ -1644,6 +1644,7 @@ final class VersionScreen extends Screen {
 
     private static String readPluginVersion(File active, String platform) {
         if (active == null) return "待安装";
+        if (new File(active, "src/platform-bridges/" + platform + "/index.mjs").isFile()) return "已内置于核心";
         File receipt = new File(active, "src/platform-modules/" + platform + "/.bot-module.json");
         if (!receipt.isFile()) return "待安装";
         try (FileInputStream in = new FileInputStream(receipt)) {

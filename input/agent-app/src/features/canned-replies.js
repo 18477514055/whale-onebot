@@ -8,6 +8,7 @@
 //   插件 / MCP / 技能由 local-commands-catalog.js 单独渲染（那个文件是唯一真源，
 //   local-tools.js 的 list_commands 用的是同一份，两处永远一致）。
 import { catalogText } from './local-commands-catalog.js';
+import { isAdminAccount, normalizePlatform } from '../core/admin-registry.js';
 
 // 固定回复（"嵌进去的东西"）：命中「激发指令」就把**固定内容**原样发出去，完全不经过模型。
 //
@@ -42,38 +43,25 @@ export function normalizeCannedReplies(rawRules) {
       id: String(raw.id || '').trim() || `rule-${out.length + 1}`,
       name: String(raw.name || '').trim() || triggers[0],
       enabled: raw.enabled !== false,
+      // Q12：默认面向 QQ，同时预留多平台字段（'qq' | 'bilibili' | 'douyin' | 'all'）
+      platform: String(raw.platform || 'qq').trim().toLowerCase() || 'qq',
       triggers,
       matchAll: raw.matchAll === true,
-      // ★★★ 2026-11-01 加：**精确模式** —— 去掉 @ 之后整句必须**恰好等于**激发指令。
-      //   用户原话：「只要和机器人的任何聊天中包含指令两个字，就会艾特出那么长的一个指令清单，
-      //   这个不好。我们把这个固定回复限制在唯一一个就是艾特他，然后加一个空格，然后指令」
-      //   动机：`"指令"` 只有两个字，子串匹配会把「这个指令真难用」也当成请求 ⇒ 刷屏。
-      //   ★ 默认 false，**其它规则行为完全不变**，只对声明了 exactMatch 的规则生效。
       exactMatch: raw.exactMatch === true,
       replies,
       chats,
       requireAt: raw.requireAt !== false,      // 默认必须 @
       allowPrivate: raw.allowPrivate === true, // 默认私聊不触发
-      // ★★★ 2026-10-28 加：**只允许指定的人触发**（空数组 = 不限制）。
-      //   用户原话：「刚刚被监管警告了…以后这个赞赏链接**仅能被我艾特出来**。」
-      //   动机不是防滥用，是**合规**：赞助链接挂在"任何人 @ 一下就能拿到"的路径上，
-      //   在一个几百人的群里等于半公开投放。收窄到本人是唯一可控的做法。
-      //   ★ 用 QQ 号比对，不用昵称（昵称可改、可重名、可仿冒）。
+      onlyAdmin: raw.onlyAdmin === true,       // Q12：支持仅管理员可触发（走跨平台管理员账号库）
       onlyFrom: (Array.isArray(raw.onlyFrom) ? raw.onlyFrom : [])
         .map((u) => String(u ?? '').trim())
         .filter((u) => /^\d{5,15}$/.test(u)),
       replyToSender: raw.replyToSender !== false,
+      // Q13：默认真实正文落双库（messages.sqlite + living-memory），仅明确开启 maskInMemory 时才在存档中脱敏成占位符
+      maskInMemory: raw.maskInMemory === true,
       cooldownMs: Math.max(0, Number(raw.cooldownMs) || 0),
-      // 按"群"的冷却：不管是谁问，同一个群里这条规则多久内只发一次。
-      // 没有它时，一群人轮流问就会把同一段内容刷成屏。
       chatCooldownMs: Math.max(0, Number(raw.chatCooldownMs ?? 120000) || 0),
-      // ★ 2026-10-26 加：动态正文。
-      //   有些固定回复的内容**不是常量**（例如「亲密度」要按提问者实时算），
-      //   写死在 replies 里做不到。这里只登记"用哪个数据源"，真正的文本由
-      //   resolveDynamic() 在命中时生成 —— 内容仍然绕开模型，逐字可控。
       dynamic: typeof raw.dynamic === 'string' && raw.dynamic.trim() ? raw.dynamic.trim() : null,
-      // ★ 动态规则查不到数据时用的提示（例如「互动太少，暂时没有亲密度」）。
-      //   没有它就只能不发，让用户觉得"@了没反应"。
       notInRoster: (Array.isArray(raw.notInRoster) ? raw.notInRoster : [])
         .map((r) => String(r ?? '').trim())
         .filter(Boolean)
@@ -274,11 +262,13 @@ export function createCannedResponder({ sender, store, getConfig, log = console.
    *   即使因冷却而没发出去，也算 handled —— 目的就是绝不让模型碰这个话题。
    */
   async function maybeRespond({
-    chatKey, kind, senderId, senderName, text, mentionsSelf, dbId, selfNames
+    chatKey, kind, senderId, senderName, text, mentionsSelf, dbId, selfNames, platform = 'qq'
   }) {
     const rules = rulesNow();
     if (!rules.length) return { handled: false };
 
+    const cfgNow = getConfig() || {};
+    const currentPlatform = normalizePlatform(platform);
     const isPrivate = kind === 'private';
     // 只在"去掉 @自己"之后的正文里匹配，避免 @昵称 自己触发自己
     const body = stripSelfMentions(text, selfNames);
@@ -286,11 +276,9 @@ export function createCannedResponder({ sender, store, getConfig, log = console.
 
     for (const rule of rules) {
       if (!rule.enabled) continue;
+      if (rule.platform && rule.platform !== 'all' && normalizePlatform(rule.platform) !== currentPlatform) continue;
       if (rule.chats.length && !rule.chats.includes(chatKey)) continue;
-      // ★★★ 2026-10-28：**只允许指定的人触发**（onlyFrom 非空时生效）。
-      //   必须在最前面判 —— 连"命中但被拦"的痕迹都不该留，更不能进冷却占位。
-      //   ★ 这里**静默跳过**（不 log、不 markRead）：让这条消息继续走正常模型链路，
-      //     看起来就是"它根本没这条指令" —— 这正是用户要的效果（合规收口，不是"拒绝服务"）。
+      if (rule.onlyAdmin && !isAdminAccount(cfgNow, currentPlatform, String(senderId ?? '').trim())) continue;
       if (rule.onlyFrom.length && !rule.onlyFrom.includes(String(senderId ?? '').trim())) continue;
       if (isPrivate) {
         if (!rule.allowPrivate) continue;
@@ -312,45 +300,72 @@ export function createCannedResponder({ sender, store, getConfig, log = console.
         const who = personBlocked ? (senderName || senderId) : '本群';
         log(`[canned] ${chatKey} 命中「${rule.name}」，但${who} ${Math.ceil(waitMs / 1000)} 秒内已经发过，这次不发`);
         store?.markRead?.(chatKey, [dbId]);
-        return { handled: true, ruleId: rule.id, reason: 'cooldown' };
+        return { handled: true, ruleId: rule.id, ruleName: rule.name, reason: 'cooldown' };
       }
 
-      // ★ 动态正文在「命中之后、占冷却之前」生成：
-      //   生成不出来（例如查不到这个人的亲密度）就当没命中，交给别的链路，
-      //   绝不能因为算不出来就编一段话发出去。
       const replies = resolveDynamic(rule, { senderId, chatKey, intimacy, commands: commandsApi });
       if (!replies || !replies.length) {
         log(`[canned] ${chatKey} 命中「${rule.name}」，但动态内容生成失败（${rule.dynamic}），这次不发`);
-        return { handled: false, ruleId: rule.id, reason: 'dynamic-failed' };
+        return { handled: false, ruleId: rule.id, ruleName: rule.name, reason: 'dynamic-failed' };
       }
 
-      // ★ 先占位、再发送。
-      // 发送会被"像真人一样的停顿"和限频排队拖几十秒；如果等发完才记冷却，
-      // 排队期间进来的新请求看不到冷却，就会把同一段内容再发一遍（实测发生过）。
       lastSentAt.set(key, now);
       lastSentAt.set(chatKeyKey, now);
 
       try {
-        await sender.sendTextBatch(chatKey, replies, {
-          atUserId: rule.replyToSender && !isPrivate ? senderId : null,
-          // 发到 QQ 的是原文；写进聊天存档的只是占位符。
-          // 存档会进提示词 —— 存原文的话模型就能照抄着说（实测已发生）。
-          archiveText: `[已自动发出：${rule.name}]`
-        });
+        const sendOptions = {
+          atUserId: rule.replyToSender && !isPrivate ? senderId : null
+        };
+        // Q13：默认真实正文落库，事后模型可见；仅当显式开启 maskInMemory 时才脱敏为占位符
+        if (rule.maskInMemory === true) {
+          sendOptions.archiveText = `[已自动发出：${rule.name}]`;
+        }
+        await sender.sendTextBatch(chatKey, replies, sendOptions);
         log(`[canned] ${chatKey} 命中「${rule.name}」→ 已发固定回复 ${replies.length} 条（未经过模型）`);
         store?.markRead?.(chatKey, [dbId]);
-        return { handled: true, ruleId: rule.id, sent: replies.length };
+        return {
+          handled: true,
+          ruleId: rule.id,
+          ruleName: rule.name,
+          sent: replies.length,
+          replies,
+          maskInMemory: rule.maskInMemory === true
+        };
       } catch (error) {
-        // 发送失败（限频排队超时 / 观察模式 / 非活跃时间）：撤掉占位，
-        // 让群友等一下还能再要；消息不标记已读，交给日志说明。
         lastSentAt.delete(key);
         lastSentAt.delete(chatKeyKey);
         log(`[canned] ${chatKey} 固定回复「${rule.name}」发送失败：${error?.message ?? error}`);
-        return { handled: true, ruleId: rule.id, reason: 'send-failed' };
+        return { handled: true, ruleId: rule.id, ruleName: rule.name, reason: 'send-failed' };
       }
     }
     return { handled: false };
   }
 
-  return { maybeRespond, rulesNow, _cooldown: lastSentAt };
+  function dryRunMatch({
+    chatKey = 'group:0', kind = 'group', senderId = '', text = '', mentionsSelf = true, selfNames = [], platform = 'qq'
+  } = {}) {
+    const rules = rulesNow();
+    const cfgNow = getConfig() || {};
+    const currentPlatform = normalizePlatform(platform);
+    const isPrivate = kind === 'private';
+    const body = stripSelfMentions(text, selfNames);
+    for (const rule of rules) {
+      if (!rule.enabled) continue;
+      if (rule.platform && rule.platform !== 'all' && normalizePlatform(rule.platform) !== currentPlatform) continue;
+      if (rule.chats.length && !rule.chats.includes(chatKey)) continue;
+      if (rule.onlyAdmin && !isAdminAccount(cfgNow, currentPlatform, String(senderId ?? '').trim())) continue;
+      if (rule.onlyFrom.length && !rule.onlyFrom.includes(String(senderId ?? '').trim())) continue;
+      if (isPrivate) {
+        if (!rule.allowPrivate) continue;
+      } else if (rule.requireAt && !mentionsSelf) {
+        continue;
+      }
+      if (!triggersHit(body, rule)) continue;
+      const replies = resolveDynamic(rule, { senderId, chatKey, intimacy, commands: commandsApi });
+      return { matched: true, ruleId: rule.id, ruleName: rule.name, replies: replies || rule.replies };
+    }
+    return { matched: false };
+  }
+
+  return { maybeRespond, dryRunMatch, rulesNow, _cooldown: lastSentAt };
 }

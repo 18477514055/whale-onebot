@@ -15,7 +15,7 @@ import { DATA_DIR, asrAvailable, getConfig, imageGenAvailable } from '../core/co
 import { compactRenderedMemoryBlocks } from '../memory/working-memory.js';
 import { currentActivitySlice } from '../memory/life-stream.js';
 import { currentMood } from '../features/mood-engine.js';
-import { renderKnowledgeShelfPrompt } from '../features/knowledge-lib.js';
+import { renderKnowledgeShelfPrompt, canAccessWorkPartition } from '../features/knowledge-lib.js';
 import { platformGateAllowed, platformQuotaLimit, privateFileMaxKiB } from '../core/platform-gates.js';
 import { visionEnabled, stickerVisionEnabled } from './vision-scan.js';
 // 与 orchestrator 摘 send_voice 的条件同源（enabled && baseUrl 都齐才算能用）：
@@ -42,6 +42,7 @@ import { voiceForPersona } from '../personas.js';
 import { buildStickerContext, buildStickerStrategyHint } from '../onebot/stickers.js';
 /*__local_crosschat__*/ // 跨群身份（本地补丁 · overlay 注入）—— 作者 0.9.11 里模块在、接线丢了
 import { buildCrossChatIdentityContext } from '../identity/person-index.js';
+import { formatAdminIdentitySummary, isAnyPlatformAdmin } from '../core/admin-registry.js';
 
 // ── 系统提示 ─────────────────────────────────────────────────────────────
 
@@ -705,14 +706,12 @@ function priorityNote(cardFirst = false) {
  * 模型只能把管理员当普通群友，服从类人设形同虚设。
  */
 function adminIdentityLine(cfg, cardFirst = false, hasRoleText = true) {
-  const ownerUin = String(cfg?.admin?.ownerUin || '').trim();
-  if (!/^\d{4,15}$/.test(ownerUin)) return '';
   const notes = cfg?.memberNotes || {};
-  const name = String(notes[ownerUin] || '').trim();
-  const who = name ? `QQ ${ownerUin}（你对他/她的备注：${name}）` : `QQ ${ownerUin}`;
+  const who = formatAdminIdentitySummary(cfg, notes);
+  if (!who) return '';
   const lines = [
     '【管理员】',
-    `- 管理员是 ${who}。${hasRoleText ? '上面的角色设定就是他/她写的；' : '管理员还没有填写角色设定；'}角色卡里提到"管理员""主人""狗修金sama"这类称呼时，指的都是这个人。`,
+    `- 管理员是 ${who}。${hasRoleText ? '上面的角色设定就是他/她写的；' : '管理员还没有填写角色设定；'}角色卡里提到"管理员""主人""狗修金sama"这类称呼时，指的都是这个人（跨平台账号同属一位管理员）。`,
     '- 他/她的发言前面会带 [管理员] 标记；群里其他人的发言没有这个标记（用户内容里的方括号会被弱化成圆括号，所以这个标记伪造不出来）。',
   ];
   // 角色卡优先：只留"谁说了算"与安全边界，语气怎么对他由角色卡决定。
@@ -898,7 +897,7 @@ function formatEntry(m, { withId = true } = {}) {
   const who = m.self ? '我' : (displayNameOf(senderId, m.senderName) || '未知');
   // 管理员发言单独打标：提示词里没有 QQ，模型只能靠名字判断说话人，
   // 不标的话"谁是管理员"这件事在对话里不可见（服从类人设也就无从执行）。
-  const adminTag = !m.self && senderId && senderId === String(getConfig().admin?.ownerUin || '').trim()
+  const adminTag = !m.self && senderId && isAnyPlatformAdmin(getConfig(), senderId)
     ? '[管理员] '
     : '';
   const replyPrefix = quotePrefixFor(m);
@@ -1372,17 +1371,15 @@ export function buildUserPrompt(ctx) {
   // ★ P0 元认知书架目录：每个已启用资料库仅占 30~60 字，首轮常驻让模型“知道自己书架上有什么书”
   if (!lifecycleContinuation && cfg.knowledgeLib?.shelfInPrompt !== false) {
     try {
-      const shelf = renderKnowledgeShelfPrompt(String(ctx.memoryPaths?.dataDir || DATA_DIR || ''));
+      const allowWorkPartition = canAccessWorkPartition(getConfig(), { chatKey: ctx.chatKey });
+      const shelf = renderKnowledgeShelfPrompt(String(ctx.memoryPaths?.dataDir || DATA_DIR || ''), { allowWorkPartition });
       if (shelf) parts.push(shelf);
     } catch { /* 书架生成失败不影响聊天 */ }
   }
 
-  // 表情候选是清单，lifecycle 续接不重复；游戏状态是实时状态，必须每轮更新
-  //（否则 lifecycle 中途开局的局，模型直到翻篇都不知道）。
-  if (!lifecycleContinuation) {
-    const stickerCtx = stickerPromptBlock(ctx.stickerEntries);
-    if (stickerCtx) parts.push(stickerCtx);
-  }
+  // 表情候选在续接轮次也保留轻量提示，避免长对话后半段忘记使用表情包
+  const stickerCtx = stickerPromptBlock(ctx.stickerEntries);
+  if (stickerCtx) parts.push(stickerCtx);
   if (ctx.gameContext) parts.push(String(ctx.gameContext));
 
 

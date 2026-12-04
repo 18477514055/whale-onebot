@@ -67,6 +67,30 @@ function tokenizeForSticker(text) {
   return grams;
 }
 
+/** 中文情绪/意图同义词簇：解决纯 2-gram 无法泛化（如「爆笑吐槽」命中「哈哈大笑/乐了」）。 */
+const STICKER_SYNONYM_CLUSTERS = [
+  ['笑', '哈哈', '乐', '爆笑', '笑死', '大笑', '绷不住', '草', '噗', '开心', '偷笑', '坏笑', '滑稽', '离谱搞笑'],
+  ['哭', '大哭', '难过', '伤心', '呜呜', '委屈', '破防', '泪目', '流泪', '心碎', '惨', '痛'],
+  ['怒', '生气', '气死', '发火', '暴躁', '拳头硬了', '打你', '敲打', '无语', '翻白眼', '地铁老人', '吐槽', '嫌弃', '黑线'],
+  ['惊', '震惊', '卧槽', '离谱', '啊这', '吓人', '呆住', '懵', '问号', '疑惑', '困惑', '不懂', '什么鬼'],
+  ['爱', '喜欢', '贴贴', '抱抱', '比心', '可爱', '萌', '撒娇', '蹭蹭', '亲亲', '赞', '厉害', '牛', '夸', '鼓掌', '大佬', '膜拜'],
+  ['睡', '困', '晚安', '摸鱼', '累', '摆烂', '躺平', '咸鱼', '下班', '打工人', '崩溃', '加班'],
+  ['吃瓜', '看戏', '围观', '好奇', '暗中观察', '偷看', '窥屏', '期待', '搓手'],
+  ['谢', '感谢', '谢谢', '拜托', '求求', '大佬救命', '辛苦', '加油', '冲鸭', '收到', '好的', '明白', 'ok'],
+  ['害羞', '脸红', '尴尬', '社死', '汗颜', '溜了', '跑路', '装死', '心虚', '对不起', '道歉'],
+  ['早安', '早上好', '你好', '打招呼', '挥手', '欢迎', '再见', '拜拜']
+];
+
+function expandSynonymClusters(text) {
+  const lower = String(text || '').toLowerCase();
+  const hits = new Set();
+  for (let i = 0; i < STICKER_SYNONYM_CLUSTERS.length; i++) {
+    const cluster = STICKER_SYNONYM_CLUSTERS[i];
+    if (cluster.some((w) => lower.includes(w))) hits.add(i);
+  }
+  return hits;
+}
+
 function lexicalSimilarity(queryText, candidateText) {
   const q = String(queryText || '').trim().toLowerCase();
   const c = String(candidateText || '').trim().toLowerCase();
@@ -74,14 +98,26 @@ function lexicalSimilarity(queryText, candidateText) {
   if (c.includes(q)) return Math.min(1, 0.78 + Math.min(0.22, q.length / Math.max(4, c.length)));
   const qSet = tokenizeForSticker(q);
   const cSet = tokenizeForSticker(c);
-  if (!qSet.size || !cSet.size) return 0;
-  let hit = 0;
-  for (const g of qSet) {
-    if (cSet.has(g)) hit += 1;
+  let lexScore = 0;
+  if (qSet.size && cSet.size) {
+    let hit = 0;
+    for (const g of qSet) {
+      if (cSet.has(g)) hit += 1;
+    }
+    const recall = hit / qSet.size;
+    const jaccard = hit / (qSet.size + cSet.size - hit);
+    lexScore = Math.min(1, recall * 0.72 + jaccard * 0.28);
   }
-  const recall = hit / qSet.size;
-  const jaccard = hit / (qSet.size + cSet.size - hit);
-  return Math.min(1, recall * 0.72 + jaccard * 0.28);
+  // 同义词簇兜底：情绪语义吻合但字面不重合时给出 0.48~0.68 基础语义分
+  const qClusters = expandSynonymClusters(q);
+  const cClusters = expandSynonymClusters(c);
+  let synScore = 0;
+  if (qClusters.size && cClusters.size) {
+    let overlap = 0;
+    for (const id of qClusters) if (cClusters.has(id)) overlap += 1;
+    if (overlap > 0) synScore = Math.min(0.68, 0.48 + (overlap / qClusters.size) * 0.20);
+  }
+  return Math.max(lexScore, synScore);
 }
 
 /** 计算表情包 PAD 与当前情绪 PAD 的契合度（0..1，距离越近分越高）。 */
@@ -105,7 +141,7 @@ export function padAffinity(stickerPad, currentPad) {
 export function pickStickerByIntent(entries, rawQuery, {
   currentPad = null,
   now = Date.now(),
-  minScore = 0.35,
+  minScore = 0.22,
   repeatBlockMs = 30 * 60_000,
   repeatDecayMs = 120 * 60_000,
   random = Math.random

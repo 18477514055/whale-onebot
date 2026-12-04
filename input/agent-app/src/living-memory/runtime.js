@@ -3,7 +3,8 @@ import path from 'node:path';
 import { chatCompletion } from '../llm/llm.js';
 import { safeSlice } from '../core/util.js';
 import { readLivingMemoryEmbeddingConfig } from './embedding.js';
-import { livingMemoryScopeAllowed, normalizeLivingMemoryConfig } from './config.js';
+import { livingMemoryScopeAllowed, normalizeLivingMemoryConfig, WORK_SCOPE_KEY, workPartitionEnabled } from './config.js';
+import { isAnyPlatformAdmin } from '../core/admin-registry.js';
 import { LivingMemoryService } from './service.js';
 import { evaluateSalienceGate } from './cognition.js';
 import { readCurrentPad } from '../features/pad-affect.js';
@@ -131,13 +132,46 @@ export class LivingMemoryRuntime {
 
   config() { return normalizeLivingMemoryConfig(this.getConfig()?.livingMemory); }
 
-  applies(chatKey) { return livingMemoryScopeAllowed(this.config(), chatKey); }
+  applies(chatKey) {
+    const rootCfg = this.getConfig() || {};
+    return livingMemoryScopeAllowed(this.config(), chatKey, rootCfg);
+  }
 
-  scopesFor(chatKey) {
+  /**
+   * 严格单向隔离的记忆召回作用域计算（Q16）：
+   * - 桌面工作助手网关（chatKey === 'work'）：可读工作分区 + 全部通用/群/私聊记忆；
+   * - 跨平台管理员私聊（private:<id> 且属于 admin-registry 登记的任意平台管理员）：特例允许读取工作分区；
+   * - 所有群聊 & 非管理员私聊：严格禁止读取 'work' 分区。
+   */
+  scopesFor(chatKey, { senderId = '', platform = '', includeWork = false } = {}) {
     const cfg = this.config();
+    const rootCfg = this.getConfig() || {};
     const key = String(chatKey || '');
-    if (key === 'owner-global') return ['owner-global'];
-    return cfg.allowGlobal ? [key, 'owner-global'] : [key];
+    const wpOn = workPartitionEnabled(rootCfg);
+
+    if (key === WORK_SCOPE_KEY) {
+      // 工作助手网关：可读全库（含工作分区与所有群/私聊历史记忆）
+      const svc = this.#service({ create: false });
+      const stats = svc?.stats?.();
+      const allScopes = Array.isArray(stats?.scopes) ? stats.scopes.map((s) => s.scopeKey || s).filter(Boolean) : [];
+      const set = new Set(['owner-global', ...allScopes]);
+      if (wpOn) set.add(WORK_SCOPE_KEY);
+      else set.delete(WORK_SCOPE_KEY);
+      return [...set];
+    }
+
+    const base = key === 'owner-global'
+      ? ['owner-global']
+      : (cfg.allowGlobal ? [key, 'owner-global'] : [key]);
+
+    const isPrivate = key.startsWith('private:');
+    const peerId = String(senderId || (isPrivate ? key.slice('private:'.length) : '')).trim();
+    const adminPrivateAllowed = isPrivate && wpOn && isAnyPlatformAdmin(rootCfg, peerId, platform);
+
+    if (adminPrivateAllowed || (includeWork && wpOn && isPrivate)) {
+      return [...new Set([...base, WORK_SCOPE_KEY])];
+    }
+    return base.filter((s) => s !== WORK_SCOPE_KEY);
   }
 
   #service({ create = true } = {}) {
@@ -158,20 +192,21 @@ export class LivingMemoryRuntime {
     return this.service;
   }
 
-  async recall({ chatKey, triggerEntries = [], signal = null, forceSemantic = false } = {}) {
+  async recall({ chatKey, triggerEntries = [], signal = null, forceSemantic = false, senderId = '', platform = '' } = {}) {
     const cfg = this.config();
-    if (!this.applies(chatKey)) return { text: '', entries: [], mode: 'disabled' };
+    const rootCfg = this.getConfig() || {};
+    const isWorkCall = String(chatKey || '') === WORK_SCOPE_KEY;
+    if (!isWorkCall && !this.applies(chatKey)) return { text: '', entries: [], mode: 'disabled' };
     if (signal?.aborted) return { text: '', entries: [], mode: 'aborted' };
     const service = this.#service({ create: false });
     if (!service) return { text: '', entries: [], mode: 'not-initialized' };
     const query = (triggerEntries || []).map((entry) => cleanText(entry?.text, 600)).filter(Boolean).join('\n');
     if (!query) return { text: '', entries: [], mode: 'empty-query' };
     try {
-      // 影子模式默认只跑关键词：语义召回要付远程 Embedding 延迟，不能每条消息都跑。
-      // 手动“召回测试”与转正后的 active 模式才走语义（forceSemantic）。
-      const semantic = cfg.mode === 'active' || cfg.shadowSemantic === true || forceSemantic === true;
+      const semantic = cfg.mode === 'active' || cfg.shadowSemantic === true || forceSemantic === true || isWorkCall;
+      const scopeKeys = this.scopesFor(chatKey, { senderId, platform });
       const result = await service.recall({
-        scopeKeys: this.scopesFor(chatKey), query, limit: cfg.maxRecallItems,
+        scopeKeys, query, limit: cfg.maxRecallItems,
         deadlineMs: cfg.recallTimeoutMs, semantic
       });
       if (signal?.aborted) return { text: '', entries: [], mode: 'aborted' };
@@ -180,7 +215,7 @@ export class LivingMemoryRuntime {
       const view = { at: Date.now(), query: cleanText(query, 1000), entries, mode: result?.mode || 'unknown', vectorError: result?.vectorError || '' };
       this.lastRecall.set(chatKey, view);
       this.emit('living-memory-update', { chatKey, phase: 'recall', count: entries.length, mode: view.mode });
-      return { text: cfg.mode === 'active' ? context : '', entries, mode: cfg.mode, audit: view };
+      return { text: (cfg.mode === 'active' || isWorkCall) ? context : '', entries, mode: isWorkCall ? 'work-active' : cfg.mode, audit: view };
     } catch (error) {
       this.log(`[living-memory] 召回跳过：${error?.message || error}`);
       reportAgentHealthError({
@@ -201,7 +236,12 @@ export class LivingMemoryRuntime {
   async #captureTurn({ chatKey, sessionId = '', triggerEntries = [], sent = [] } = {}) {
     if (this.stopped) return;
     const cfg = this.config();
-    if (!this.applies(chatKey) || cfg.autoCapture === false) return;
+    const rootCfg = this.getConfig() || {};
+    if (String(chatKey || '') === WORK_SCOPE_KEY) {
+      if (!(rootCfg?.workPartition?.enabled === true && rootCfg?.workPartition?.memoryWriteEnabled === true)) return;
+    } else if (!this.applies(chatKey) || cfg.autoCapture === false) {
+      return;
+    }
     const lines = [
       ...(triggerEntries || []).filter((entry) => !entry?.self).map((entry) => ({ role: 'user', text: cleanText(entry?.text, 1200) })),
       ...(sent || []).map((entry) => ({ role: 'assistant', text: cleanText(entry?.text || entry?.content || '', 1200) }))
@@ -257,7 +297,7 @@ export class LivingMemoryRuntime {
         : [];
       salienceMeta = evaluateSalienceGate({
         text: userText,
-        isPrivate: String(chatKey).startsWith('private:'),
+        isPrivate: String(chatKey).startsWith('private:') || String(chatKey) === WORK_SCOPE_KEY,
         padState: curPad,
         existingTexts: recentTexts,
         noveltyThreshold: Number.isFinite(Number(memCog.groupNoveltyThreshold)) ? Number(memCog.groupNoveltyThreshold) : 0.24

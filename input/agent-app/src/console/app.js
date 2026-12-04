@@ -66,6 +66,7 @@ import { registerPriceRoutes } from './routes/prices.js';
 import { registerOnebotRoutes } from './routes/onebot.js';
 import { registerPersonaRoutes } from './routes/persona.js';
 import { registerSearchRoutes } from './routes/search.js';
+import { registerOpenAiCompatRoutes } from './routes/openai-compat.js';
 import { chatCompletion, cachedTokensOfUsage, llmRuntimeStats, addUsage, emptyUsage } from '../llm/llm.js';
 import { matchesBlacklistKeyword } from '../core/keyword-rules.js';
 import { imageGenKeyStale } from '../llm/image-gen.js';
@@ -98,7 +99,8 @@ import { DEFAULT_CONFIG, PLATFORM_INSTANCE } from '../core/config.js';
 import { fetchPluginIndexes, createIndexRevokedCache, indexResultForDisplay } from '../plugins/install.js';
 import { DEFAULT_MIRROR_PREFIXES } from '../plugins/mirrors.js';
 import { createIndexTextFetcher } from '../plugins/index-fetch.js';
-import { readOwnerUin } from '../core/notify-owner.js';
+import { readOwnerUin, readErrorReceiver, sendPlatformErrorNotice } from '../core/notify-owner.js';
+import { isAdminAccount, isAnyPlatformAdmin } from '../core/admin-registry.js';
 import { setPrimaryIncidentSink } from '../core/health-reporter.js';
 // 平台能力门控的元数据（键→标签/工具/默认取向/配额默认）：控制台不手抄第二份，防漂移
 import {
@@ -803,11 +805,14 @@ function buildApp({
           } catch {}
           if (alive) { staleNotified = false; return; }
           staleNotified = true;
-          const owner = readOwnerUin(getConfig());
+          const cfgNow = getConfig();
+          const receiver = readErrorReceiver(cfgNow, PLATFORM_INSTANCE?.platform || 'qq');
           const text = `OneBot 连接显示在线，但已经 ${Math.round(staleMs / 60_000)} 分钟无事件且真实联网探活超时，可能处于半死休眠状态。`;
           log(`[onebot-freshness] ${text}`);
-          if (/^\d{5,15}$/.test(owner || '')) {
-            await sender.sendTextBatch(`private:${owner}`, [text], {}).catch(() => {});
+          if (receiver?.platform === 'qq' && /^\d{5,15}$/.test(receiver.accountId)) {
+            await sender.sendTextBatch(`private:${receiver.accountId}`, [text], {}).catch(() => {});
+          } else if (receiver?.accountId) {
+            await sendPlatformErrorNotice({ receiver, config: cfgNow, text }).catch(() => {});
           }
         } else if (staleMs < 60_000) {
           staleNotified = false;
@@ -896,13 +901,10 @@ function buildApp({
       emit,
       log,
       notifyAvailable: () => onebot.connected === true,
-      notify: async (incident, ownerUin) => {
-        const userId = String(ownerUin || '').trim();
-        if (!onebot.connected) {
-          throw Object.assign(new Error('OneBot 未连接，告警等待发送'), {
-            beforeWrite: true
-          });
-        }
+      notify: async (incident, target) => {
+        const receiver = (target && typeof target === 'object')
+          ? target
+          : { platform: 'qq', accountId: String(target || '').trim() };
         const severity = {
           critical: '严重',
           error: '错误',
@@ -910,7 +912,7 @@ function buildApp({
           info: '信息'
         }[incident.severity] || incident.severity;
         const text = [
-          '【实验功能 · QQ Agent 异常】',
+          '【Whale OneBot 异常告警】',
           `等级：${severity}`,
           `模块：${incident.source}`,
           ...(incident.chatKey ? [`会话：${incident.chatKey}`] : []),
@@ -918,8 +920,19 @@ function buildApp({
           `次数：${incident.count}`,
           `编号：${incident.id}`,
           '',
-          '处理入口：控制台 → 异常'
+          '处理入口：控制台 → 监测中心'
         ].join('\n');
+        if (receiver.platform && receiver.platform !== 'qq') {
+          const sent = await sendPlatformErrorNotice({ receiver, config: getConfig(), text });
+          if (!sent.ok) throw new Error(sent.detail || '跨平台报错通知失败');
+          return;
+        }
+        const userId = String(receiver.accountId || '').trim();
+        if (!onebot.connected) {
+          throw Object.assign(new Error('OneBot 未连接，告警等待发送'), {
+            beforeWrite: true
+          });
+        }
         const data = await onebot.sendText('private', userId, text);
         store.appendSelf(`private:${userId}`, {
           mid: data?.message_id ?? null,
@@ -1481,6 +1494,23 @@ function buildApp({
           selfNames: [onebot.selfNickname, getConfig().persona?.botName]
         });
         if (__canned.handled) {
+          // Q13：双库落盘 —— 除 messages.sqlite 外同步写入 living-memory 记忆表，
+          // 后续聊天问及固定回复相关话题时机器人可见，且发送过程零同步模型唤醒。
+          if (__canned.sent > 0 && Array.isArray(__canned.replies) && __canned.replies.length) {
+            try {
+              const archivedReplies = __canned.maskInMemory
+                ? __canned.replies.map(() => `[已自动发出：${__canned.ruleName || __canned.ruleId}]`)
+                : __canned.replies;
+              orchestrator?.livingMemory?.captureTurn?.({
+                chatKey,
+                sessionId: `canned:${__canned.ruleId || 'rule'}:${Date.now()}`,
+                triggerEntries: [stored],
+                sent: archivedReplies.map((replyText) => ({ type: 'text', text: replyText }))
+              });
+            } catch (memErr) {
+              log('[canned] 同步写入记忆库失败（不影响消息发送）:', memErr?.message ?? memErr);
+            }
+          }
           emit('chat-update', chatKey);
           return;
         }
@@ -1777,10 +1807,12 @@ function buildApp({
   }
 
   async function handleFriendProposalAdminCommand(kind, id, text) {
-    const identity = getConfig().identityPilot || {};
+    const cfg = getConfig();
+    const identity = cfg.identityPilot || {};
     const settings = identity.friendProposal || {};
     const incoming = identity.incomingFriendRequest || {};
-    if (kind !== 'private' || String(settings.ownerUin) !== String(id)) {
+    const currentPlatform = PLATFORM_INSTANCE?.platform || 'qq';
+    if (kind !== 'private' || !isAdminAccount(cfg, currentPlatform, String(id))) {
       return false;
     }
     const incomingMatch = incoming.enabled === true
@@ -2997,6 +3029,21 @@ function buildApp({
     dataDir: DATA_DIR, configLog: moduleLog('config'), mcpLog: moduleLog('mcp'), stableJson
   });
 
+  // 固定回复规则在线试跑（dry-run，不发消息不写库，供手机端与桌面端验证触发条件）
+  router.add('POST', '/api/canned-replies/test', async (req, res) => {
+    const body = await readBody(req);
+    const result = __localCannedResponder.dryRunMatch({
+      chatKey: String(body?.chatKey || (body?.kind === 'private' ? `private:${body?.senderId || '0'}` : 'group:0')),
+      kind: body?.kind === 'private' ? 'private' : 'group',
+      senderId: String(body?.senderId || ''),
+      text: String(body?.text || ''),
+      mentionsSelf: body?.mentionsSelf !== false,
+      platform: String(body?.platform || PLATFORM_INSTANCE?.platform || 'qq'),
+      selfNames: [onebot.selfNickname, getConfig().persona?.botName]
+    });
+    return json(res, 200, { ok: true, ...result });
+  });
+
   // 群游戏结束 / 群日报 / 管理员早报 / 提醒 管理
   registerManagerRoutes(router, { json, readBody, auditWrite, getConfig, groupGame, groupDigest, adminBriefing, reminders });
 
@@ -3005,6 +3052,9 @@ function buildApp({
 
   // 数据备份/恢复（队列与维护状态都在模块内）
   registerBackupRoutes(router, { json, readBody, auditWrite });
+
+  // 桌面本地模型提供商 OpenAI 兼容路由（Q14 / Q15 / Q16）
+  registerOpenAiCompatRoutes(router, { json, readBody, getConfig, dataDir: DATA_DIR, livingMemory, memory, log });
 
   router.add('GET', '/api/group-policy', async (req, res) => {
     const cfgNow = getConfig();

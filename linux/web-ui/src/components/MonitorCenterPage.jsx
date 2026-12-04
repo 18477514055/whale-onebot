@@ -1,23 +1,46 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiJson, callPeerRpc, osBadge } from '../api.js';
+import { apiJson, callPeerConsole, callPeerRpc, osBadge } from '../api.js';
 import { parseQqHealth } from '../utils/qqHealth.js';
 
 /**
- * 侧栏第 2 项「监测中心」（原登录健康与系统保活中心，全局跨设备聚合视图，对齐 Q2-3）：
- * - 默认汇总本机 + 全部已连接远端设备的机器人与平台健康状态、保活模式、whale doctor 自检、双轨在线率与故障时间线；
- * - 顶部支持按设备 / 按平台筛选，点击「进入上线页 →」直达对应机器人的平台专属页。
+ * 侧栏第 2 项「监测中心」（跨设备全局健康 + 上游机器人完整运行看板合并视图，对齐 Q2-3 & Q4）：
+ * - 设备/平台双轨健康与保活视图（本机 + 全部已配对远端设备）
+ * - 完整接入上游机器人核心看板 API（通过 P2P console_http 或本机代理）：
+ *   1) 实时运行状态、缓存命中与预算 (/api/status + /api/metrics)
+ *   2) 异常分组聚合与一键批量确认/已解决 (/api/incidents/grouped + /api/incidents/bulk-action)
+ *   3) 近 7 天模型用量与费用明细 (/api/usage/breakdown)
+ *   4) 最近模型调用流水 (/api/sessions)
+ *   5) 一键深度健康体检 (POST /api/health/check)
  */
 export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDevice }) {
   const [filterPeerId, setFilterPeerId] = useState('all');
   const [filterPlatform, setFilterPlatform] = useState('all');
   const [rows, setRows] = useState([]); // per peer telemetry
   const [loading, setLoading] = useState(false);
+
+  // 上游机器人运行看板状态（选中某台在线设备上的机器人进行深度观测）
+  const [dashPeerId, setDashPeerId] = useState('local');
+  const [dashBotId, setDashBotId] = useState('');
+  const [dashTab, setDashTab] = useState('incidents'); // 'incidents' | 'usage' | 'sessions' | 'metrics'
+  const [dashLoading, setDashLoading] = useState(false);
+  const [dashStatus, setDashStatus] = useState(null);
+  const [dashIncidents, setDashIncidents] = useState([]);
+  const [dashUsage, setDashUsage] = useState(null);
+  const [dashSessions, setDashSessions] = useState([]);
+  const [dashMetrics, setDashMetrics] = useState(null);
+  const [dashToast, setDashToast] = useState('');
+
   const peersRef = useRef(peers);
   useEffect(() => { peersRef.current = peers; }, [peers]);
   const peersKey = useMemo(
     () => (peers || []).map((p) => `${p.peerId}:${p.connected ? 1 : 0}`).sort().join(','),
     [peers]
   );
+
+  const notify = (m) => {
+    setDashToast(m);
+    setTimeout(() => setDashToast((cur) => (cur === m ? '' : cur)), 4500);
+  };
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -71,9 +94,88 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
 
   useEffect(() => {
     loadAll();
-    const t = setInterval(loadAll, 8000);
+    const t = setInterval(loadAll, 10000);
     return () => clearInterval(t);
   }, [loadAll]);
+
+  // 自动选择一台在线设备 + 机器人用于上游核心看板
+  const onlineRows = useMemo(() => rows.filter((r) => r.connected), [rows]);
+  useEffect(() => {
+    if (!onlineRows.length) return;
+    const hit = onlineRows.find((r) => r.peer.peerId === dashPeerId) || onlineRows[0];
+    if (hit.peer.peerId !== dashPeerId) setDashPeerId(hit.peer.peerId);
+    const botHit = (hit.bots || []).find((b) => b.id === dashBotId) || hit.activeBot || hit.bots?.[0];
+    if (botHit && botHit.id !== dashBotId) setDashBotId(botHit.id);
+  }, [onlineRows, dashPeerId, dashBotId]);
+
+  const loadBotDashboard = useCallback(async () => {
+    if (!dashPeerId) return;
+    setDashLoading(true);
+    const q = dashBotId ? `?botId=${encodeURIComponent(dashBotId)}` : '';
+    const qAnd = (extra) => (q ? `${q}&${extra}` : `?${extra}`);
+    try {
+      const [stRes, incRes, usgRes, sesRes, metRes] = await Promise.allSettled([
+        callPeerConsole(dashPeerId, `api/status${q}`),
+        callPeerConsole(dashPeerId, `api/incidents/grouped${qAnd('state=open&limit=30')}`),
+        callPeerConsole(dashPeerId, `api/usage/breakdown${qAnd('days=7')}`),
+        callPeerConsole(dashPeerId, `api/sessions${qAnd('limit=20')}`),
+        callPeerConsole(dashPeerId, `api/metrics${q}`)
+      ]);
+      if (stRes.status === 'fulfilled') setDashStatus(stRes.value);
+      if (incRes.status === 'fulfilled') {
+        const g = incRes.value?.groups || incRes.value?.incidents || incRes.value?.items || [];
+        setDashIncidents(Array.isArray(g) ? g : []);
+      }
+      if (usgRes.status === 'fulfilled') setDashUsage(usgRes.value);
+      if (sesRes.status === 'fulfilled') {
+        const s = sesRes.value?.sessions || sesRes.value?.items || (Array.isArray(sesRes.value) ? sesRes.value : []);
+        setDashSessions(s);
+      }
+      if (metRes.status === 'fulfilled') setDashMetrics(metRes.value);
+    } finally {
+      setDashLoading(false);
+    }
+  }, [dashPeerId, dashBotId]);
+
+  useEffect(() => {
+    loadBotDashboard();
+  }, [loadBotDashboard]);
+
+  const bulkIncidentAction = async (group, action) => {
+    const q = dashBotId ? `?botId=${encodeURIComponent(dashBotId)}` : '';
+    try {
+      const ids = Array.isArray(group.incidentIds) ? group.incidentIds : (group.id ? [group.id] : []);
+      await callPeerConsole(dashPeerId, `api/incidents/bulk-action${q}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          action,
+          ids,
+          semanticCode: group.semanticCode || undefined,
+          state: 'open',
+          resolution: action === 'resolve' ? '监测中心批量处置' : ''
+        })
+      });
+      notify(action === 'resolve' ? '已批量标记解决' : '已批量确认');
+      await loadBotDashboard();
+    } catch (err) {
+      notify(`异常处置失败：${err.message}`);
+    }
+  };
+
+  const runDeepHealthCheck = async () => {
+    const q = dashBotId ? `?botId=${encodeURIComponent(dashBotId)}` : '';
+    try {
+      notify('正在执行机器人核心深度体检…');
+      const res = await callPeerConsole(dashPeerId, `api/health/check${q}`, {
+        method: 'POST',
+        body: '{}'
+      });
+      notify(res?.healthy ? '✅ 深度体检通过（全部检查项正常）' : `⚠️ 深度体检发现异常项（${(res?.checks || []).filter((c) => !c.ok).map((c) => c.name).join('、') || '见详情'}）`);
+      await loadBotDashboard();
+    } catch (err) {
+      notify(`深度体检失败：${err.message}`);
+    }
+  };
 
   const filtered = useMemo(() => {
     return rows.filter((r) => filterPeerId === 'all' || r.peer.peerId === filterPeerId);
@@ -117,12 +219,15 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
     return all.sort((a, b) => Number(b.at || b.tsWall || 0) - Number(a.at || a.tsWall || 0)).slice(0, 20);
   }, [filtered]);
 
+  const currentDashRow = onlineRows.find((r) => r.peer.peerId === dashPeerId);
+  const currentDashBots = currentDashRow?.bots || [];
+
   return (
     <div className="col" style={{ gap: 'var(--spacingVerticalL)' }}>
       <header className="command-bar">
         <div>
           <div className="command-breadcrumb">Whale OneBot 控制台 / 监测中心</div>
-          <h1 className="command-title">🩺 监测中心（跨设备全局健康与保活）</h1>
+          <h1 className="command-title">🩺 监测中心（跨设备保活 · 上游核心运行看板）</h1>
         </div>
         <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
           <select className="f-select" style={{ width: 'auto' }} value={filterPeerId} onChange={(e) => setFilterPeerId(e.target.value)} aria-label="按设备筛选">
@@ -138,7 +243,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             <option value="douyin">仅看抖音</option>
           </select>
           <a className="f-btn sm" href="/api/host/health-archive/export" target="_blank" rel="noreferrer">导出本机诊断包</a>
-          <button className="f-btn primary sm" disabled={loading} onClick={loadAll}>{loading ? '刷新中…' : '↻ 刷新全网'}</button>
+          <button className="f-btn primary sm" disabled={loading} onClick={() => { loadAll(); loadBotDashboard(); }}>{loading ? '刷新中…' : '↻ 刷新全网'}</button>
         </div>
       </header>
 
@@ -161,6 +266,153 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
           <div className="metric-val">{summary.avgAiUptime}% · {summary.avgKa}分</div>
         </section>
       </div>
+
+      {/* 上游机器人核心完整看板（已与监测中心深度合并，Q4） */}
+      <section className="f-card col" style={{ gap: 12 }}>
+        <div className="f-card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <h2 className="f-card-title">📊 机器人核心深度看板（异常分组 · 7 天费用 · 调用流水 · 实时指标）</h2>
+            <div className="caption">已直连上游机器人核心全套只读观测与处置接口，同时支持本机与 P2P 远端手机/服务器</div>
+          </div>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <select className="f-select" style={{ width: 'auto' }} value={dashPeerId} onChange={(e) => setDashPeerId(e.target.value)}>
+              {onlineRows.map((r) => (
+                <option key={r.peer.peerId} value={r.peer.peerId}>{osBadge(r.peer.os).icon} {r.peer.name}</option>
+              ))}
+            </select>
+            {currentDashBots.length > 0 && (
+              <select className="f-select" style={{ width: 'auto' }} value={dashBotId} onChange={(e) => setDashBotId(e.target.value)}>
+                {currentDashBots.map((b) => (
+                  <option key={b.id} value={b.id}>🤖 {b.name || b.id}</option>
+                ))}
+              </select>
+            )}
+            <button className="f-btn sm" disabled={dashLoading} onClick={runDeepHealthCheck}>🧪 立即深度体检</button>
+            <button className="f-btn sm" disabled={dashLoading} onClick={loadBotDashboard}>{dashLoading ? '读取中…' : '↻ 刷新看板'}</button>
+          </div>
+        </div>
+
+        {dashToast && <div className="f-card accent-border" style={{ padding: '8px 12px' }}>{dashToast}</div>}
+
+        {dashStatus && (
+          <div className="grid-4" style={{ gap: 10 }}>
+            <div className="f-card" style={{ padding: 10 }}>
+              <div className="caption">核心版本 / OneBot</div>
+              <div style={{ fontWeight: 700, marginTop: 4 }}>
+                v{dashStatus.version || '—'} · {dashStatus.onebot?.connected ? '🟢 在线' : '🔴 离线'}
+              </div>
+            </div>
+            <div className="f-card" style={{ padding: 10 }}>
+              <div className="caption">今日 Token / 估算费用</div>
+              <div style={{ fontWeight: 700, marginTop: 4 }}>
+                {Math.round((Number(dashStatus.usage?.todayTokens || 0)) / 1000)}k · ¥{Number(dashStatus.usage?.todayYuan || 0).toFixed(2)}
+              </div>
+            </div>
+            <div className="f-card" style={{ padding: 10 }}>
+              <div className="caption">活跃会话 / 并发</div>
+              <div style={{ fontWeight: 700, marginTop: 4 }}>
+                {dashStatus.orchestrator?.activeSessions ?? 0} / {dashStatus.orchestrator?.maxConcurrentRuns ?? '—'}
+              </div>
+            </div>
+            <div className="f-card" style={{ padding: 10 }}>
+              <div className="caption">未处置异常</div>
+              <div style={{ fontWeight: 700, marginTop: 4, color: (dashIncidents.length > 0 ? 'var(--statusErrFg)' : 'var(--statusOkFg)') }}>
+                {dashIncidents.length} 组
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="segmented" role="tablist" style={{ alignSelf: 'flex-start' }}>
+          <button role="tab" aria-selected={dashTab === 'incidents'} className={`segmented-btn ${dashTab === 'incidents' ? 'active' : ''}`} onClick={() => setDashTab('incidents')}>
+            🚨 异常分组 ({dashIncidents.length})
+          </button>
+          <button role="tab" aria-selected={dashTab === 'usage'} className={`segmented-btn ${dashTab === 'usage' ? 'active' : ''}`} onClick={() => setDashTab('usage')}>
+            💰 7 天用量与费用
+          </button>
+          <button role="tab" aria-selected={dashTab === 'sessions'} className={`segmented-btn ${dashTab === 'sessions' ? 'active' : ''}`} onClick={() => setDashTab('sessions')}>
+            🧾 调用明细 ({dashSessions.length})
+          </button>
+          <button role="tab" aria-selected={dashTab === 'metrics'} className={`segmented-btn ${dashTab === 'metrics' ? 'active' : ''}`} onClick={() => setDashTab('metrics')}>
+            📈 实时指标
+          </button>
+        </div>
+
+        {dashTab === 'incidents' && (
+          dashIncidents.length === 0 ? (
+            <div className="muted">当前机器人暂无未处置异常（异常私聊已默认静默，全部收敛于此）。</div>
+          ) : (
+            <div className="col" style={{ gap: 8 }}>
+              {dashIncidents.map((g, idx) => (
+                <div key={g.semanticCode || g.id || idx} className="f-list-row row-between" style={{ alignItems: 'flex-start' }}>
+                  <div className="col" style={{ gap: 3 }}>
+                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <span className={`f-pill ${g.severity === 'critical' || g.severity === 'error' ? 'err' : 'warn'}`}>{g.severity || 'warning'}</span>
+                      <strong>{g.title || g.semanticCode || g.source}</strong>
+                      <span className="f-pill">×{g.totalCount ?? g.count ?? 1}</span>
+                    </div>
+                    <div className="caption">{g.latestMessage || g.message || ''}</div>
+                    {g.advice && <div className="caption">建议：{g.advice}</div>}
+                  </div>
+                  <div className="row" style={{ gap: 6 }}>
+                    <button className="f-btn sm" onClick={() => bulkIncidentAction(g, 'acknowledge')}>确认</button>
+                    <button className="f-btn primary sm" onClick={() => bulkIncidentAction(g, 'resolve')}>已解决</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
+        )}
+
+        {dashTab === 'usage' && (
+          !dashUsage ? (
+            <div className="muted">暂未读取到用量统计（请确认核心正在运行）。</div>
+          ) : (
+            <div className="col" style={{ gap: 8 }}>
+              <div className="caption">
+                近 7 天总计：{Number(dashUsage.totals?.runs || dashUsage.runs || 0)} 次调用 ·
+                估算费用 ¥{Number(dashUsage.totals?.yuan || dashUsage.yuan || 0).toFixed(2)}
+              </div>
+              {(dashUsage.byModel || dashUsage.models || []).map((m, idx) => (
+                <div key={m.model || idx} className="f-list-row row-between">
+                  <strong>{m.model || m.label || '未知模型'}</strong>
+                  <span className="caption">
+                    {m.runs ?? 0} 次 · 输入 {Math.round(Number(m.promptTokens || 0) / 1000)}k · 输出 {Math.round(Number(m.completionTokens || 0) / 1000)}k · ¥{Number(m.yuan || 0).toFixed(3)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )
+        )}
+
+        {dashTab === 'sessions' && (
+          dashSessions.length === 0 ? (
+            <div className="muted">暂无最近模型调用记录。</div>
+          ) : (
+            <div className="col" style={{ gap: 6 }}>
+              {dashSessions.slice(0, 15).map((s, idx) => (
+                <div key={s.id || s.sessionId || idx} className="f-list-row row-between">
+                  <div>
+                    <strong>{s.chatKey || s.chat || '会话'}</strong> <span className="f-pill">{s.status || 'done'}</span>
+                    <div className="caption">模型：{s.model || '—'} · 耗时 {s.durationMs ? `${(s.durationMs / 1000).toFixed(1)}s` : '—'}</div>
+                  </div>
+                  <span className="caption">{s.startedAt ? new Date(s.startedAt).toLocaleTimeString() : ''}</span>
+                </div>
+              ))}
+            </div>
+          )
+        )}
+
+        {dashTab === 'metrics' && (
+          !dashMetrics ? (
+            <div className="muted">暂未读取到 /api/metrics 实时指标。</div>
+          ) : (
+            <pre style={{ margin: 0, maxHeight: 240, overflow: 'auto', fontSize: 12, padding: 10, borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+              {typeof dashMetrics === 'string' ? dashMetrics : JSON.stringify(dashMetrics, null, 2)}
+            </pre>
+          )
+        )}
+      </section>
 
       {/* 各设备与各平台账号健康明细 */}
       {filtered.map((item) => {

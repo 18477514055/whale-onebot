@@ -51,11 +51,20 @@ function normalizedRequestedAdmin(patch, current) {
     ? node.__replace__
     : null;
   const body = replaced || node;
-  const explicit = Boolean(replaced) || hasOwn(body, 'ownerUin');
-  if (!explicit) return { explicit: false, ownerUin: globalAdminUin(current) };
-  const ownerUin = String(body?.ownerUin || '').trim();
-  if (ownerUin && !/^\d{5,15}$/.test(ownerUin)) {
-    throw new Error('管理员 QQ 必须为 5 到 15 位数字');
+  const hasAccounts = body && typeof body === 'object' && hasOwn(body, 'accounts') && Array.isArray(body.accounts);
+  const explicitOwner = Boolean(replaced) || hasOwn(body, 'ownerUin');
+  if (!explicitOwner && !hasAccounts) return { explicit: false, ownerUin: globalAdminUin(current) };
+
+  let ownerUin = '';
+  if (hasOwn(body, 'ownerUin')) {
+    ownerUin = String(body?.ownerUin || '').trim();
+    if (ownerUin && !/^\d{5,15}$/.test(ownerUin)) {
+      throw new Error('管理员 QQ 必须为 5 到 15 位数字');
+    }
+  } else if (hasAccounts) {
+    const qqPrimary = body.accounts.find((a) => String(a?.platform || 'qq').toLowerCase() === 'qq' && a?.primary === true && /^\d{5,15}$/.test(String(a?.accountId || '').trim()));
+    const qqFirst = body.accounts.find((a) => String(a?.platform || 'qq').toLowerCase() === 'qq' && /^\d{5,15}$/.test(String(a?.accountId || '').trim()));
+    ownerUin = String((qqPrimary || qqFirst)?.accountId || '').trim();
   }
   return { explicit: true, ownerUin };
 }

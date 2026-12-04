@@ -46,14 +46,26 @@ export function normalizeLivingMemoryConfig(raw = {}) {
   };
 }
 
+export const WORK_SCOPE_KEY = 'work';
+
+/**
+ * 判断工作助手隔离分区是否启用（Q16：默认关闭）。
+ */
+export function workPartitionEnabled(rootConfig = {}) {
+  return rootConfig?.workPartition?.enabled === true;
+}
+
 /**
  * 一个 scope 是否在运营者声明的范围内。写接口与召回测试共用这一处判断，
  * 避免 API 只校验格式、却让手动写记忆绕过 groups/allowPrivate/allowGlobal。
  */
-export function livingMemoryScopeAllowed(config, scopeKey) {
+export function livingMemoryScopeAllowed(config, scopeKey, rootConfig = null) {
+  const text = String(scopeKey || '');
+  if (text === WORK_SCOPE_KEY) {
+    return rootConfig ? workPartitionEnabled(rootConfig) : (config?.allowWork === true);
+  }
   const cfg = normalizeLivingMemoryConfig(config);
   if (cfg.enabled !== true) return false;
-  const text = String(scopeKey || '');
   if (text === 'owner-global') return cfg.allowGlobal === true;
   if (text.startsWith('private:')) return cfg.allowPrivate === true && /^private:\d+$/.test(text);
   if (text.startsWith('group:')) {
@@ -63,6 +75,6 @@ export function livingMemoryScopeAllowed(config, scopeKey) {
   return false;
 }
 
-export function livingMemoryApplies(config, chatKey) {
-  return livingMemoryScopeAllowed(config, chatKey);
+export function livingMemoryApplies(config, chatKey, rootConfig = null) {
+  return livingMemoryScopeAllowed(config, chatKey, rootConfig);
 }

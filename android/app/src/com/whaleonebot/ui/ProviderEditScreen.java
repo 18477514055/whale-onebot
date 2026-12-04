@@ -242,8 +242,26 @@ final class ProviderEditScreen extends Screen {
     // ---------------------------------------------------------------- 基本信息
 
     private View basicCard() {
-        Card c = cardShell("基本信息", null);
+        Card c = cardShell("基本信息", isNew ? "如需强力在线向量/重排或开源大模型，可前往硅基流动官网注册获取 API Key 后手动填入" : null);
         LinearLayout holder = c.body;
+        if (isNew) {
+            TextView sfLink = Ui.button(activity, t, "🌐 前往硅基流动官网注册获取 API Key →", false);
+            sfLink.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    try {
+                        android.content.Intent it = new android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(AndroidModelLibrary.SILICONFLOW_URL));
+                        activity.startActivity(it);
+                    } catch (Throwable ignored) {
+                        ModelsScreen.W.toast(activity, "请访问 " + AndroidModelLibrary.SILICONFLOW_URL);
+                    }
+                }
+            });
+            holder.addView(sfLink, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+            holder.addView(Ui.divider(activity, t));
+        }
 
         holder.addView(ModelsScreen.W.row(activity, t, "显示名",
                 displayName.length() == 0 ? "未填（保存时按地址主机名补）" : displayName, true,
@@ -936,6 +954,11 @@ final class ProviderEditScreen extends Screen {
             return;
         }
 
+        // 双向同步到手机共享模型库真源 files/model-library.json（Q1）
+        AndroidModelLibrary.upsertFromProviderEdit(
+                activity, providerId, displayName.length() == 0 ? host : displayName,
+                base, api, models, wroteKey ? keyInput : null);
+
         data = working;
         boolean wasNew = isNew;
         keyInput = null;
@@ -982,6 +1005,7 @@ final class ProviderEditScreen extends Screen {
             ModelsScreen.W.toast(activity, "删除失败：config.json 没有写成功");
             return;
         }
+        try { AndroidModelLibrary.deleteById(activity, providerId); } catch (Throwable ignored) {}
         ModelsScreen.W.toast(activity, "已删除渠道");
         shell.handleBack();
     }

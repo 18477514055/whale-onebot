@@ -726,3 +726,77 @@ export function estimateCost(usage, opts = {}) {
     hasPeakTiers
   };
 }
+
+/**
+ * 面向桌面本地 OpenAI 兼容模型提供商网关的真实流式/非流式透传调用（Q14 / Q15）：
+ * - 完整保留外部 Agent 传入的 tools / tool_choice / response_format / stream 参数；
+ * - 支持真实 SSE 流式响应与客户端断连即时 Abort；
+ * - 不注入任何 QQ 专用工具，也不把 stream 强行改成 false。
+ */
+export async function chatCompletionGateway({
+  messages,
+  tools = null,
+  toolChoice = undefined,
+  responseFormat = undefined,
+  temperature = undefined,
+  maxTokens = undefined,
+  topP = undefined,
+  stop = undefined,
+  stream = false,
+  streamOptions = undefined,
+  signal = null,
+  overrides = null
+} = {}) {
+  const api = effectiveApi(overrides);
+  if (!api.baseUrl || !api.model) {
+    throw new Error('机器人尚未配置可用的主对话模型（api.baseUrl / api.model）');
+  }
+  const body = {
+    model: api.model,
+    messages: (Array.isArray(messages) ? messages : []).map((m) => ({
+      ...m,
+      ...(m && typeof m.content === 'string' ? { content: cleanContentForRequest(m.content) } : {})
+    })),
+    stream: Boolean(stream)
+  };
+  if (Array.isArray(tools) && tools.length > 0) {
+    body.tools = tools;
+    if (toolChoice !== undefined) body.tool_choice = toolChoice;
+  }
+  if (responseFormat !== undefined) body.response_format = responseFormat;
+  if (temperature !== undefined && Number.isFinite(Number(temperature))) body.temperature = Number(temperature);
+  if (maxTokens !== undefined && Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0) body.max_tokens = Math.round(Number(maxTokens));
+  if (topP !== undefined && Number.isFinite(Number(topP))) body.top_p = Number(topP);
+  if (stop !== undefined) body.stop = stop;
+  if (stream && streamOptions && typeof streamOptions === 'object') body.stream_options = streamOptions;
+
+  const controller = new AbortController();
+  const timeoutMs = Math.max(30000, Number(api.timeoutMs) || 300000);
+  const timer = setTimeout(() => controller.abort(new Error('Gateway LLM request timeout')), timeoutMs);
+  const onAbort = () => controller.abort(signal.reason ?? new Error('Client disconnected'));
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason ?? new Error('aborted'));
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  try {
+    const res = await fetch(joinUrl(api.baseUrl, '/chat/completions'), {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...authHeaders(api.apiKey, api.baseUrl, api.model)
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    return { res, model: api.model, cleanup };
+  } catch (err) {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+    throw err;
+  }
+}

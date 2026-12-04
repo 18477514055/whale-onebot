@@ -1,3 +1,5 @@
+import { normalizeAdminConfig } from './admin-registry.js';
+
 export const STABLE_FEATURE_POLICY = Object.freeze({
   identityPilot: true,
   incomingFriendRequest: true,
@@ -57,7 +59,8 @@ function retiredSlangKeys(config = {}) {
 }
 
 export function stableFeatureFingerprint(config = {}) {
-  const ownerUin = normalizedAdminUin(config?.admin?.ownerUin);
+  const normalizedAdmin = normalizeAdminConfig(config);
+  const ownerUin = normalizedAdmin.ownerUin;
   const access = adminAccessState(config, ownerUin);
   return JSON.stringify({
     adminPresent: Boolean(
@@ -66,6 +69,9 @@ export function stableFeatureFingerprint(config = {}) {
       && !Array.isArray(config.admin)
     ),
     adminOwnerUin: ownerUin,
+    adminAccountsCount: normalizedAdmin.accounts.length,
+    adminSendErrors: normalizedAdmin.sendErrorsToAdmin,
+    adminErrorReceiver: `${normalizedAdmin.errorReceiver.platform}:${normalizedAdmin.errorReceiver.accountId}`,
     adminAllowed: access.allowed,
     adminDenied: access.denied,
     identityOwnerUin: normalizedAdminUin(config?.identityPilot?.friendProposal?.ownerUin),
@@ -93,10 +99,12 @@ export function stableFeatureFingerprint(config = {}) {
  *   intentionally empty ownerUin;
  * - old installs without config.admin migrate the first valid historical owner
  *   in this order: Identity/Friends -> Incident -> Auto Update -> retired Slang;
- * - Identity/Incident/Auto Update keep temporary ownerUin mirrors only because
- *   legacy runtime code still reads those paths; the retired slang worker does not;
- * - a configured administrator is automatically allowed to private-message the
- *   bot and removed from the private deny list, so QQ approval commands work.
+ * - multi-platform accounts in config.admin.accounts are preserved and the
+ *   primary QQ account stays bidirectionally synced with config.admin.ownerUin;
+ * - config.admin.sendErrorsToAdmin defaults to false so technical errors never
+ *   flood private chats unless explicitly enabled or routed to errorReceiver;
+ * - configured QQ administrators are automatically allowed to private-message
+ *   the bot and removed from the private deny list, so QQ approval commands work.
  */
 export function applyStableFeaturePolicy(config = {}) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) return config;
@@ -112,17 +120,28 @@ export function applyStableFeaturePolicy(config = {}) {
     ownerUin = legacyAdminCandidates(config)
       .map(normalizedAdminUin)
       .find(Boolean) || '';
+    admin.ownerUin = ownerUin;
   }
+  const normalizedAdmin = normalizeAdminConfig(config);
+  ownerUin = normalizedAdmin.ownerUin;
   admin.ownerUin = ownerUin;
+  admin.accounts = normalizedAdmin.accounts;
+  admin.sendErrorsToAdmin = normalizedAdmin.sendErrorsToAdmin;
+  admin.errorReceiver = normalizedAdmin.errorReceiver;
 
-  if (ownerUin) {
+  const qqAdmins = [...new Set([
+    ...(ownerUin ? [ownerUin] : []),
+    ...normalizedAdmin.accounts.filter((a) => a.platform === 'qq' && /^\d{5,15}$/.test(a.accountId)).map((a) => a.accountId)
+  ])];
+  if (qqAdmins.length) {
     const allow = objectSection(config, 'allow');
     const privateAllow = Array.isArray(allow.private) ? allow.private.map(String) : [];
-    allow.private = [...new Set([...privateAllow, ownerUin])];
+    allow.private = [...new Set([...privateAllow, ...qqAdmins])];
 
     const deny = objectSection(config, 'deny');
     const privateDeny = Array.isArray(deny.private) ? deny.private.map(String) : [];
-    deny.private = privateDeny.filter((uin) => uin !== ownerUin);
+    const qqAdminSet = new Set(qqAdmins);
+    deny.private = privateDeny.filter((uin) => !qqAdminSet.has(uin));
   }
 
   const identity = objectSection(config, 'identityPilot');

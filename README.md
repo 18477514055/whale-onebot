@@ -36,9 +36,9 @@
 
 | 产物 | 当前版本 | 形态 |
 |---|---|---|
-| **协议端** `whale-onebot-protocol` | `v1.0.2` | Linux x64/arm64、Windows x64 **单可执行文件**，下载即跑，免装 Node |
-| **机器人核心** `whale-core` | `v1.2.36` | `bot-core-*.zip`，独立升级与签名校验 |
-| **外壳** Android / Linux / Windows / 桌面 | Android `v1.2.36`、PC `v1.3.2` | APK / `.tar.gz` / `.zip` / `.exe` / `.AppImage` / Docker 镜像 |
+| **协议端** `whale-onebot-protocol` | `v1.0.3` | Linux x64/arm64、Windows x64 **单可执行文件**，下载即跑，免装 Node |
+| **机器人核心** `whale-core` | `v1.2.37` | `bot-core-*.zip`（内置三平台桥接层），独立升级与签名校验 |
+| **外壳** Android / Linux / Windows / 桌面 | Android `v1.2.37`、PC `v1.3.3` | APK / `.tar.gz` / `.zip` / `.exe` / `.AppImage` / Docker 镜像 |
 
 ### 覆盖范围
 

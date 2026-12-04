@@ -641,8 +641,11 @@ export class SendQueue {
         let targetUserId = this.#replyTarget(chatKey, options);
         if (!targetUserId && kind === 'private') targetUserId = String(id);
         this.#afterSent(() => {
+          const storedText = (typeof options.archiveText === 'string' && options.archiveText.trim())
+            ? options.archiveText
+            : text;
           this.store.appendSelf(chatKey, {
-          text,
+          text: storedText,
           ts,
           mid: data?.message_id ?? null,
           targetUserId,

@@ -30,6 +30,41 @@ export default function DesktopSettingsPage({
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
   const [diagLog, setDiagLog] = useState('');
+  const [gateway, setGateway] = useState(null);
+  const [gwPort, setGwPort] = useState(41919);
+  const [gwKeyInput, setGwKeyInput] = useState('');
+  const [freshKey, setFreshKey] = useState('');
+
+  const loadGateway = async () => {
+    try {
+      const res = await apiJson('/api/llm-gateway');
+      if (res?.gateway) {
+        setGateway(res.gateway);
+        setGwPort(res.gateway.port || 41919);
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    loadGateway();
+  }, []);
+
+  const updateGateway = async (patch, label) => {
+    setBusy(true);
+    try {
+      const res = await apiJson('/api/llm-gateway', { method: 'POST', body: JSON.stringify(patch) });
+      if (res?.gateway) {
+        setGateway(res.gateway);
+        setGwPort(res.gateway.port || 41919);
+        if (res.gateway.generatedApiKey) setFreshKey(res.gateway.generatedApiKey);
+      }
+      notify(`已更新：${label}`);
+    } catch (err) {
+      notify(`网关设置失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   useEffect(() => {
     setLocalSettings(desktopSettings || {});
@@ -301,6 +336,80 @@ export default function DesktopSettingsPage({
               onChange={(e) => setLocalSettings({ ...localSettings, p2pPort: Number(e.target.value) })}
               onBlur={() => patchSetting({ p2pPort: Number(localSettings.p2pPort) }, '更新 P2P 端口')}
             />
+          </div>
+        </div>
+      </section>
+
+      {/* 3.5 桌面本地模型提供商网关（OpenAI 兼容，接入 DSH / Cursor / 外部 Agent，Q14-Q16） */}
+      <section className="f-card col">
+        <div className="f-card-header">
+          <div>
+            <h2 className="f-card-title">🤖 3.5 本地模型提供商网关（OpenAI 兼容 · 仅监听 127.0.0.1）</h2>
+            <div className="caption">将本机每个机器人映射为标准 OpenAI 模型（whale/&lt;botId&gt;），接入 DSH / Cursor / OpenWebUI 时自动享用该机器人的完整人设、知识库与记忆库</div>
+          </div>
+          <span className={`f-pill ${gateway?.running ? 'ok' : ''}`}>{gateway?.running ? `运行中 · :${gateway.port}` : '未开启'}</span>
+        </div>
+
+        <div className="f-list-row">
+          <div>
+            <strong>启用桌面本地 OpenAI 模型提供商服务</strong>
+            <div className="caption">支持真实 SSE 流式响应与外部 Agent tool_calls 透明透传；新对话写入隔离工作分区需在机器人「工作分区」页单独开启</div>
+          </div>
+          <input
+            type="checkbox"
+            disabled={busy}
+            checked={Boolean(gateway?.enabled)}
+            onChange={(e) => updateGateway({ enabled: e.target.checked, port: Number(gwPort) || 41919 }, e.target.checked ? '开启本地模型网关' : '关闭本地模型网关')}
+          />
+        </div>
+
+        <div className="grid-2" style={{ gap: 10 }}>
+          <div>
+            <label className="caption">固定监听端口（仅 127.0.0.1）</label>
+            <div className="row" style={{ gap: 6 }}>
+              <input className="f-input mono" type="number" min={1024} max={65535} value={gwPort} onChange={(e) => setGwPort(Number(e.target.value))} />
+              <button className="f-btn sm" disabled={busy} onClick={() => updateGateway({ port: Number(gwPort) || 41919 }, `切换端口为 ${gwPort}`)}>应用端口</button>
+            </div>
+          </div>
+          <div>
+            <label className="caption">自定义网关 API Key（留空免鉴权，建议生成密钥）</label>
+            <div className="row" style={{ gap: 6 }}>
+              <input className="f-input mono" type="password" placeholder={gateway?.hasApiKey ? `已配置 (${gateway.apiKeyPreview})` : '输入自定义密钥或点右侧生成'} value={gwKeyInput} onChange={(e) => setGwKeyInput(e.target.value)} />
+              <button className="f-btn sm" disabled={busy} onClick={() => { updateGateway({ apiKey: gwKeyInput }, '保存自定义网关 API Key'); setGwKeyInput(''); }}>保存</button>
+              <button className="f-btn primary sm" disabled={busy} onClick={() => updateGateway({ regenerateKey: true }, '随机生成新 API Key')}>生成</button>
+            </div>
+          </div>
+        </div>
+
+        {freshKey && (
+          <div className="f-card accent-border row-between" style={{ padding: '8px 12px' }}>
+            <span className="mono" style={{ fontSize: 12 }}>新生成的 API Key（请立即复制，刷新后不再明文显示）：{freshKey}</span>
+            <button className="f-btn sm" onClick={() => { navigator.clipboard?.writeText(freshKey); notify('已复制新 API Key'); }}>复制</button>
+          </div>
+        )}
+
+        <div className="f-card col" style={{ background: 'var(--colorNeutralBackground2)', gap: 6 }}>
+          <div className="row-between">
+            <span className="caption">OpenAI Base URL：</span>
+            <div className="row" style={{ gap: 6 }}>
+              <code className="mono" style={{ fontSize: 12 }}>{gateway?.baseUrl || `http://127.0.0.1:${gwPort}/v1`}</code>
+              <button className="f-btn sm" onClick={() => { navigator.clipboard?.writeText(gateway?.baseUrl || `http://127.0.0.1:${gwPort}/v1`); notify('已复制 Base URL'); }}>复制</button>
+            </div>
+          </div>
+          <div className="caption">可用机器人模型 ID（接入 DSH 等外部 Agent 时直接填此模型名）：</div>
+          <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+            {(gateway?.models || []).length === 0 ? (
+              <span className="caption">暂无本机机器人</span>
+            ) : (gateway.models || []).map((m) => (
+              <button
+                key={m.id}
+                className="f-btn sm"
+                title="点击复制模型 ID"
+                onClick={() => { navigator.clipboard?.writeText(m.id); notify(`已复制模型 ID：${m.id}`); }}
+              >
+                🤖 {m.id}（{m.display_name}）
+              </button>
+            ))}
           </div>
         </div>
       </section>

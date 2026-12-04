@@ -19,7 +19,7 @@ import { sanitizeUserText } from '../core/util.js';
 import { sanitizeDeep } from '../tools/tools-core.js';
 import { canonicalVersion } from './version.js';
 import { hashManifest } from './manifest-diff.js';
-import { readOwnerUin, sendOwnerText } from '../core/notify-owner.js';
+import { readOwnerUin, readErrorReceiver, sendOwnerText, sendPlatformErrorNotice } from '../core/notify-owner.js';
 import {
   checkApproval, refundApproval, consumeQuota, refundQuota,
   requestPendingApproval, listPendingApprovals, approvePendingApproval,
@@ -882,7 +882,25 @@ export class PluginRegistry {
     }
   }
 
-  /** 自动重试的结果回执（批准入口已经立刻回过一条“正在执行”）。 */
+  async #sendErrorNotice(text) {
+    const cfg = this.getConfig() || {};
+    const receiver = readErrorReceiver(cfg, 'qq');
+    if (!receiver || !receiver.accountId) return { delivered: false, silent: true, error: '报错私聊已关闭' };
+    if (receiver.platform === 'qq') {
+      const sender = this.getSender?.();
+      if (sender?.sendTextBatch) {
+        try {
+          await sender.sendTextBatch(`private:${receiver.accountId}`, [text], {});
+          return { delivered: true, error: '' };
+        } catch { /* fallback below */ }
+      }
+    }
+    const res = await sendPlatformErrorNotice({ receiver, config: cfg, text })
+      .catch((error) => ({ ok: false, detail: String(error?.message ?? error) }));
+    return { delivered: res?.ok === true, error: res?.detail || '' };
+  }
+
+  /** 自动重试的结果回执（批准入口已经立刻回过一条“正在执行”）。失败回执遵循报错分流开关（Q11）。 */
   async #notifyOwnerRetry(pending, result) {
     const text = [
       `插件「${pending.pluginName}」已批准并自动执行：${pending.label || pending.action}`
@@ -890,8 +908,10 @@ export class PluginRegistry {
       `结果：${result.ok ? '成功' : '失败'}${result.message ? `：${result.message}` : ''}`
         + (result.ok ? '（本次已执行，不需要让机器人重复调用）' : '')
     ].join('\n');
-    const sent = await this.#sendOwnerNotice(text);
-    if (!sent.delivered) this.log(`[plugins] 自动重试结果通知发送失败（${pending.id}）：${sent.error}`);
+    const sent = result.ok
+      ? await this.#sendOwnerNotice(text)
+      : await this.#sendErrorNotice(text);
+    if (!sent.delivered && !sent.silent) this.log(`[plugins] 自动重试结果通知发送失败（${pending.id}）：${sent.error}`);
   }
 
   /**

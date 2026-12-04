@@ -9,6 +9,7 @@ import zlib from 'node:zlib';
 
 import { buildLocalToolDefs } from './local-tools.js';
 import { getConfig, DATA_DIR, imageGenAvailable, imageGenMaxPerHour } from '../core/config.js';
+import { isAdminAccount, primaryAdminFor } from '../core/admin-registry.js';
 import { reportAgentHealthError } from '../core/health-reporter.js';
 import { recordSocialInteraction } from '../features/pad-affect.js';
 import { classifyTransportFailure } from '../onebot/sender.js';
@@ -448,20 +449,23 @@ function actionDone(ctx, kind) {
  * 主动唤醒/模型自己发挥时 triggerEntries 里没有管理员，一律拒绝。
  */
 function adminRequest(ctx, actionPatterns = []) {
-  const owner = String(getConfig().admin?.ownerUin || '').trim();
-  if (!/^\d{5,15}$/.test(owner)) return { ok: false, reason: '未配置全局管理员，群管理动作不可用' };
+  const cfg = getConfig();
+  const primary = primaryAdminFor(cfg, 'qq');
+  const owner = String(primary?.accountId || cfg?.admin?.ownerUin || '').trim();
+  if (!owner) return { ok: false, reason: '未配置全局管理员，群管理动作不可用' };
   // 只认批次里**最后一条**非机器人发言，且这条发言要真的在说对应的管理动作；
   // 群友先起哄、管理员随后回一句“收到”不能当成授权。
   const entries = (ctx.triggerEntries || []).filter((entry) => !entry?.self);
   const last = entries[entries.length - 1];
-  if (!last || String(last?.senderId || '') !== owner) {
+  const senderId = String(last?.senderId || '').trim();
+  if (!last || !isAdminAccount(cfg, 'qq', senderId)) {
     return { ok: false, reason: '群管理动作只能由全局管理员在群里明确要求时执行' };
   }
   const text = String(last?.text || '');
   if (actionPatterns.length && !actionPatterns.some((re) => re.test(text))) {
     return { ok: false, reason: '管理员这条消息里没有明确的管理指令' };
   }
-  return { ok: true, owner };
+  return { ok: true, owner: senderId || owner };
 }
 
 function normalizeTarget(value) {
@@ -1923,7 +1927,12 @@ export function buildToolDefs() {
               if (texts.length) break;
             } catch (error) { lastError = String(error?.message ?? error); }
           }
-          if (!texts.length) return err(lastError ? `OCR 失败：${lastError}` : '这张图里没认出文字（可能是纯画面或表情包）。');
+          if (!texts.length) {
+            if (lastError && /1404|HTTP 404|not supported|不支持/i.test(lastError)) {
+              return err('当前 QQ 协议环境暂不支持原生 OCR，请改用 get_message_images 直接看图识别文字。', { reportIncident: false });
+            }
+            return err(lastError ? `OCR 失败：${lastError}` : '这张图里没认出文字（可能是纯画面或表情包）。', { reportIncident: false });
+          }
           return ok({ text: safeSlice(sanitizeUserText(texts.join('\n')), 4000), note: '以上是图上的文字（OCR）。' });
         } catch (error) {
           return err(error?.message ?? error);
@@ -2994,7 +3003,9 @@ export function buildToolDefs() {
           ctx.store.updateByMid(ctx.chatKey, entry.mid, { text: ex.text, appendMedia: ex.media || [] });
           return ok({ messageId: entry.mid, text: ex.text, images: (ex.media || []).length });
         } catch (error) {
-          return err(`展开失败：${error?.message ?? error}`);
+          const msg = String(error?.message ?? error);
+          const expected = /1500|1502|1404|Native query rejected|过期|丢弃|empty/i.test(msg);
+          return err(`展开失败：${msg}`, expected ? { reportIncident: false } : undefined);
         }
       }
     },

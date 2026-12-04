@@ -204,6 +204,7 @@ public class AppShell {
     static final int P_PLATFORM_MONITOR = 71;
     /** 原生高级运营与自有生态工作台（skills / mcp / content-ops / living-memory）。 */
     static final int P_NATIVE_MANAGE = 65;
+    static final int P_ADMIN_CANNED = 79;
     /** 独立「模型库」：集中管理 OpenAI 兼容服务商与 API Key。 */
     static final int P_MODEL_LIBRARY = 66;
     /** 独立「联网搜索」：高质量 API 搜索引擎与独立 Key。 */
@@ -219,6 +220,7 @@ public class AppShell {
     void pushDouyinPlatform(String id, String tab) { push(P_DOUYIN_ACCOUNT, id, tab); }
     void pushDeployWizard() { push(P_DEPLOY_WIZARD, null); }
     void pushNativeManage(String mode) { push(P_NATIVE_MANAGE, mode); }
+    void pushAdminCanned(String mode) { push(P_ADMIN_CANNED, mode); }
     void pushModelLibrary() { push(P_MODEL_LIBRARY, null); }
     void pushWebSearch() { push(P_WEB_SEARCH, null); }
     void pushPersonaEdit(String personaId) { push(P_PERSONA_EDIT, personaId); }
@@ -913,6 +915,9 @@ public class AppShell {
                 case P_NATIVE_MANAGE:
                     s = new NativeManageScreen(this, arg);
                     break;
+                case P_ADMIN_CANNED:
+                    s = new AdminCannedScreen(this, (BotConfigHost) activity, arg);
+                    break;
                 case P_MODEL_LIBRARY:
                     s = new ModelLibraryScreen(this, (BotConfigHost) activity);
                     break;
@@ -937,7 +942,7 @@ public class AppShell {
             }
             s.build();
             // 不缓存写配置页与动态状态页，防止子页保存后返回父页用内存旧副本覆写丢失 API Key 或陷入 P_NEWBOT 空态死锁
-            if (e != null && kind != P_BOTLIST && kind != P_NEWBOT && kind != P_ENV && kind != P_PLATFORMBOTS && kind != P_PLATFORMBOT && kind != P_BOT && kind != P_QQ && kind != P_BILI_ACCOUNT && kind != P_DOUYIN_ACCOUNT && kind != P_DEPLOY_WIZARD && kind != P_CORE_MANAGER && kind != P_EXTERNAL_ACCOUNT && kind != P_VERSION && kind != P_MODELS && kind != P_MODELPICK && kind != P_PROVIDER && kind != P_PERGROUP && kind != P_PERSONATPL && kind != P_KB && kind != P_NATIVE_MANAGE && kind != P_MODEL_LIBRARY && kind != P_WEB_SEARCH && kind != P_PERSONA_EDIT && kind != P_LOGIN_HEALTH && kind != P_HEALTH_ARCHIVE && kind != P_PLATFORM_MONITOR) screenCache.put(e, s);
+            if (e != null && kind != P_BOTLIST && kind != P_NEWBOT && kind != P_ENV && kind != P_PLATFORMBOTS && kind != P_PLATFORMBOT && kind != P_BOT && kind != P_QQ && kind != P_BILI_ACCOUNT && kind != P_DOUYIN_ACCOUNT && kind != P_DEPLOY_WIZARD && kind != P_CORE_MANAGER && kind != P_EXTERNAL_ACCOUNT && kind != P_VERSION && kind != P_MODELS && kind != P_MODELPICK && kind != P_PROVIDER && kind != P_PERGROUP && kind != P_PERSONATPL && kind != P_KB && kind != P_NATIVE_MANAGE && kind != P_ADMIN_CANNED && kind != P_MODEL_LIBRARY && kind != P_WEB_SEARCH && kind != P_PERSONA_EDIT && kind != P_LOGIN_HEALTH && kind != P_HEALTH_ARCHIVE && kind != P_PLATFORM_MONITOR) screenCache.put(e, s);
             return s;
         } catch (Throwable t) {
             // 兜底：任何一页的构造 / 铺版失败都退成占位页，绝不把整个 App 崩掉。

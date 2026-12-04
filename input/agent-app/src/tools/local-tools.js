@@ -49,7 +49,8 @@ import {
   searchWithHyde as searchKnowledgeLibWithHyde,
   stats as knowledgeLibStats,
   loadLibraries as loadKnowledgeLibs,
-  recordKbUsage as recordKbUsageHits
+  recordKbUsage as recordKbUsageHits,
+  canAccessWorkPartition
 } from '../features/knowledge-lib.js';
 import { createKnowledgeHub } from '../features/bili-behavior/knowledge-hub.mjs';
 import { getConfig } from '../core/config.js';
@@ -444,17 +445,20 @@ export function buildLocalToolDefs() {
           }
 
           const libs = args.lib ? [String(args.lib).trim()] : null;
-          const kbCfg = getConfig().knowledgeLib || {};
+          const cfgFull = getConfig() || {};
+          const kbCfg = cfgFull.knowledgeLib || {};
+          const allowWorkPartition = canAccessWorkPartition(cfgFull, { chatKey: ctx.chatKey });
           const useHyde = kbCfg.hydeEnabled !== false && typeof ctx.memoryChat === 'function';
           const r = useHyde
             ? await searchKnowledgeLibWithHyde(dataDir, query, {
               libs,
               limit: Math.min(20, Math.max(1, Number(args.limit) || 6)),
               hydeChat: ctx.memoryChat,
-              lowConfidenceThreshold: Number(kbCfg.lowConfidenceThreshold) || 0.25
+              lowConfidenceThreshold: Number(kbCfg.lowConfidenceThreshold) || 0.25,
+              allowWorkPartition
             })
             : await searchKnowledgeLib(dataDir, query, {
-              libs, limit: Math.min(20, Math.max(1, Number(args.limit) || 6))
+              libs, limit: Math.min(20, Math.max(1, Number(args.limit) || 6)), allowWorkPartition
             });
 
           // ★ 协同联动：自动检索本群经验教训库（lesson_lookup），已核验纠偏优先于可能过时的旧资料

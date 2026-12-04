@@ -66,7 +66,7 @@ add('translate_en2zh');
 add('get_robot_uin_range');
 add('get_recent_contact');
 add('get_profile_like');
-add('fetch_custom_face');
+add('fetch_custom_face fetch_custom_face_detail');
 add('add_custom_face', {file:'string'}, true);
 add('set_online_status', {}, true);
 add('fetch_sys_faces');
@@ -365,7 +365,7 @@ export function validateParams(action, input) {
     }
     return { groups: out };
   }
-  if (action === 'fetch_custom_face') {
+  if (action === 'fetch_custom_face' || action === 'fetch_custom_face_detail') {
     const count = params.count === undefined ? 48 : params.count;
     if (Object.keys(params).some(key => key !== 'count') ||
         !['number', 'string'].includes(typeof count) ||

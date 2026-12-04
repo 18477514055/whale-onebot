@@ -17,6 +17,7 @@ import { CredentialVault } from './vault.mjs';
 import { BotSupervisor } from './bot-registry.mjs';
 import { HealthArchiveEngine } from './health-archive.mjs';
 import { ModelLibraryStore } from './model-library.mjs';
+import { LocalOpenAiGateway } from './openai-gateway.mjs';
 import {
   detectLinuxNetwork,
   runLinuxDoctor,
@@ -132,6 +133,7 @@ export class WhaleLinuxDaemon {
     this.vault = new CredentialVault(this.supervisor.paths.secretsDir, { seed: options.vaultSeed });
     this.archive = new HealthArchiveEngine(path.join(this.supervisor.paths.stateDir, 'health-archive.json'));
     this.modelLibrary = new ModelLibraryStore({ whaleHome: this.supervisor.paths.home, vault: this.vault });
+    this.llmGateway = new LocalOpenAiGateway({ stateDir: this.supervisor.paths.stateDir, supervisor: this.supervisor });
     this.peerBotCache = new Map(); // peerId -> { updatedAt, bots }（离线设备保留上次缓存摘要）
     this.daemonToken = this.vault.getOrCreateToken('daemon:token');
     this.webDistDir = options.webDistDir || path.join(this.repoRoot, 'linux', 'web-ui', 'dist');
@@ -1115,6 +1117,15 @@ export class WhaleLinuxDaemon {
       }
 
       // 9. 直连代理本机 agent-app 262 条 Headless JSON/SSE API
+      if (p === '/api/llm-gateway' && method === 'GET') {
+        return sendJson(res, 200, { ok: true, gateway: this.llmGateway.status() });
+      }
+      if (p === '/api/llm-gateway' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const status = await this.llmGateway.configure(body);
+        return sendJson(res, 200, { ok: true, gateway: status });
+      }
+
       if (p.startsWith('/api/console/')) {
         const botId = urlObj.searchParams.get('botId') || undefined;
         const bot = this.supervisor.getBot(botId);
@@ -1233,6 +1244,9 @@ export class WhaleLinuxDaemon {
     });
     const addr = this.server.address();
     if (addr && typeof addr === 'object') this.port = addr.port;
+    if (this.llmGateway?.config?.enabled) {
+      this.llmGateway.start().catch(() => {});
+    }
     return this.address();
   }
 
@@ -1246,6 +1260,7 @@ export class WhaleLinuxDaemon {
 
   async stop() {
     this._stopPeerAutoReconnect();
+    if (this.llmGateway?.stop) await this.llmGateway.stop();
     if (this.deployManager?.stopManaged) await this.deployManager.stopManaged();
     await this.supervisor.stopAll();
     if (this.controllerPool?.closeAll) this.controllerPool.closeAll();

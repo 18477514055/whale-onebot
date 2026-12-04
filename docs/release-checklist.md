@@ -37,8 +37,8 @@
 |---|---|---|---|
 | **桌面控制台** | `1.3.2` | `shell-desktop-v1.3.2` | `desktop/package.json` |
 | **Android 壳** | `1.2.36`（12037） | `v1.2.36` | `android/app/AndroidManifest.xml` |
-| **内置核心** | `1.2.36` | **`core-v1.2.36`**（独立 tag，R3） | 打包时 `--ver` |
-| **平台插件 ×3** | qq `1.1.8` / bili `1.1.8` / douyin `1.2.7` | 随核心 tag | `<core>/src/platform-modules/<p>/` |
+| **内置核心（含三平台桥接）** | `1.2.36` | **`core-v1.2.36`**（独立 tag，R3） | 打包时 `--ver`（已内化 `src/platform-bridges/{qq,bilibili,douyin}`） |
+| ~~平台插件 ×3~~（已内化进核心） | 索引冻结 `1.1.8` / `1.2.7` | 冻结只读兼容 `<= v1.2.36` 旧 APK | 不再作为独立单元发布 |
 | **平台后端 ×3** | 全部 `1.2.36` | **`backend-v1.2.36`** | `src/platforms/<p>/`、`src/bridge/` |
 | **桌面协议端** | `1.0.2` | 随 `shell-desktop-v1.3.2` | `src/` 整棵树 |
 | **协议端 SEA ×3** | `1.0.2` | `protocol-v1.0.2` | `protocol/package.json` |

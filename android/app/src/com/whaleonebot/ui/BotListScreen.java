@@ -203,7 +203,7 @@ final class BotListScreen extends Screen {
             catch (Exception ignored) { }
             for (int i = 0; i < ps.size(); i++) {
                 String plat = ps.get(i);
-                boolean ok = active != null && new java.io.File(active, "src/platform-modules/" + plat + "/.bot-module.json").isFile();
+                boolean ok = active != null && (new java.io.File(active, "src/platform-bridges/" + plat + "/index.mjs").isFile() || new java.io.File(active, "src/platform-modules/" + plat + "/.bot-module.json").isFile());
                 TextView chip = Ui.pill(activity, t,
                         BotRegistry.PLATFORM_LABEL(plat) + (ok ? " 已装" : " 待装"),
                         ok ? Ui.TONE_OK : Ui.TONE_WARN);

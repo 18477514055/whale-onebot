@@ -14,7 +14,8 @@ final class ModulePlan {
         Map<?,?> catalog=BotStore.readMetadata(new File(files,"module-downloads/catalog.json"));
         File root=new File(files,"bot-runtimes/"+bot.id+"/agent-app");StringBuilder s=new StringBuilder();
         for(String id:needs(bot)){
-            if(s.length()>0)s.append("\n");s.append(id.equals("core")?"核心":BotRegistry.PLATFORM_LABEL(id)+" 插件").append("：");
+            if(s.length()>0)s.append("\n");s.append(id.equals("core")?"核心":BotRegistry.PLATFORM_LABEL(id)+" 桥接").append("：");
+            if(!id.equals("core") && new File(root,"src/platform-bridges/"+id+"/index.mjs").isFile()){s.append("已内置于核心");continue;}
             Map<?,?> receipt=BotStore.readMetadata(new File(root,id.equals("core")?".bot-module.json":"src/platform-modules/"+id+"/.bot-module.json"));
             Map<?,?> entry=null;if(schema(catalog)&&catalog.get("artifacts") instanceof List)for(Object o:(List<?>)catalog.get("artifacts"))if(o instanceof Map&&record((Map<?,?>)o,id)){if(entry!=null){entry=null;break;}entry=(Map<?,?>)o;}
             if(record(receipt,id)){s.append("安装记录 ").append(receipt.get("version"));if(entry!=null&&!receipt.get("sha256").equals(entry.get("sha256")))s.append("，清单版本 ").append(entry.get("version"));}

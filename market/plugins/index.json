@@ -2,7 +2,68 @@
   "version": 1,
   "name": "Whale OneBot 官方插件市场",
   "repository": "https://github.com/18477514055/whale-onebot",
-  "updatedAt": "2026-11-27",
-  "note": "本索引由 Whale OneBot 独立维护，脱离上游第三方插件源；安装时严格校验 sha256 并在手机端经国内镜像加速下载。",
-  "plugins": []
+  "updatedAt": "2026-12-05",
+  "note": "本索引由 Whale OneBot 独立维护，首批收录 5 款经脱敏与 sha256 校验的通用插件（不含敏感内容），支持国内镜像加速安装。",
+  "plugins": [
+    {
+      "id": "bilibili",
+      "name": "B 站",
+      "version": "1.1.0",
+      "description": "搜索与查看 B 站视频、UP 主、热门、评论、字幕；把视频下载合流后发到群里；点赞/投币/收藏/关注/评论/发弹幕（写操作需管理员批准并按天限额）",
+      "apiVersion": 2,
+      "minVersion": "",
+      "category": "视频社区",
+      "toolsCount": 12,
+      "url": "https://github.com/18477514055/whale-onebot/releases/download/core-v1.2.37/bilibili-1.1.0.tar.gz",
+      "sha256": "0d5c0b3f6a7de6040128eee12c9219f352295e64b1f7783eeca28bd08c3f2f58"
+    },
+    {
+      "id": "gacha",
+      "name": "抽卡",
+      "version": "1.1.2",
+      "description": "有人「抽一张卡」「来张卡」时抽一张卡给他：等级、星级、概率由插件固定掷出（N/R/SR/SSR/UR/???），卡名与词条按设置交给模型自创或用内置素材；支持十连、自创卡回执与按人记录的抽卡图鉴。零依赖、不联网、不发图。",
+      "apiVersion": 2,
+      "minVersion": "",
+      "category": "娱乐互动",
+      "toolsCount": 3,
+      "url": "https://github.com/18477514055/whale-onebot/releases/download/core-v1.2.37/gacha-1.1.2.tar.gz",
+      "sha256": "0f115364acf692f3eda124d28b96a766d60df4a5607ac82a3c9705f4750dcbdc"
+    },
+    {
+      "id": "meme-finder",
+      "name": "表情包搜发",
+      "version": "1.0.10",
+      "description": "群聊里按情绪搜一张表情包、以群文件发出：来源默认「梗鲸 + Giphy」都查，梗鲸用中文、Giphy 用英文（常见情绪词自动映射）。只发群聊（私聊不支持）；Giphy 未配 Key 时抓网页（无分级过滤）并默认先发 200px 小档保证慢网也发得出。插件不自带代理：国内网络到 api.giphy.com 常被 DNS 污染或 IP 阻断，会自动改抓网页；要用官方 API 需自行给宿主配代理。",
+      "apiVersion": 2,
+      "minVersion": "",
+      "category": "表情与梗",
+      "toolsCount": 3,
+      "url": "https://github.com/18477514055/whale-onebot/releases/download/core-v1.2.37/meme-finder-1.0.10.tar.gz",
+      "sha256": "d738256037e97cf1e289e664c7acf0748c56bebf953e8bdd9daa63a3dd7314ce"
+    },
+    {
+      "id": "pixiv-illust",
+      "name": "Pixiv 来张图",
+      "version": "2.0.2",
+      "description": "按角色/关键词搜 Pixiv 插画，群里直接把图发出来；私聊给图链。带 PID 去重、分级过滤、取不到图自动换下一张；分级可按会话设置，只有主人能改。不需要代理、不需要 Key。",
+      "apiVersion": 2,
+      "minVersion": "",
+      "category": "插画搜图",
+      "toolsCount": 2,
+      "url": "https://github.com/18477514055/whale-onebot/releases/download/core-v1.2.37/pixiv-illust-2.0.2.tar.gz",
+      "sha256": "e43be8aaaa5a244cc5ffe4ced6a5c929ab2d31efdb1346a3166ec27a4c6d1060"
+    },
+    {
+      "id": "suan-gua",
+      "name": "算卦",
+      "version": "2.0.1",
+      "description": "有人「算一卦」时真摇六爻起卦——本卦 + 动爻 + 变卦 + 吉凶评级由插件掷出，四段断语（卦象 / 不宜 / 三道符 / 补充）由模型按对方具体那件事写；支持按人记卦史。零依赖、不联网、不写文件。",
+      "apiVersion": 2,
+      "minVersion": "",
+      "category": "娱乐互动",
+      "toolsCount": 2,
+      "url": "https://github.com/18477514055/whale-onebot/releases/download/core-v1.2.37/suan-gua-2.0.1.tar.gz",
+      "sha256": "2b1122bb9e1f89328d080256d8094a6338d123889d6598518b05a7816d8d0103"
+    }
+  ]
 }

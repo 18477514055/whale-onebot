@@ -61,34 +61,26 @@ function commitDate(rev) {
  * 且必须写明核验方式与日期（P14 §三.3 要求结论可审计，不许「凭感觉跳过」）。
  * 登记后该单元仍会出现在表里，但结论改为「已核验·无需发布」，并显示核验依据。
  */
-const VERIFIED_NO_RELEASE = {
-  plugin: {
-    date: '2026-12-04',
-    how: '下载已发布的 bot-qq-1.1.8 / bot-bilibili-1.1.8 / bot-douyin-1.2.7，解包后逐文件与 input/agent-app/src/platform-modules 比对：内容全等（diff=0）',
-    note: '源码自 2026-11-20 起未实质变化；索引版本号停 1.1.8 / 1.2.7 属记账口径，不是产物过期',
-  },
-};
+const VERIFIED_NO_RELEASE = {};
 
 /**
- * 11 个单元（P14 §一）。`base` 是它最近一次独立发布的 tag；
- * 空字符串表示「从未独立发布过」—— 这种一律判为需发（R3 的缺口）。
+ * 10 个单元（P14 修订：原第 4 单元「平台插件 ×3」已通过 src/platform-bridges/ 零破坏内化进内置核心 bot-core）。
+ * `base` 是它最近一次独立发布的 tag；
  *
  * ★ 发版后必须回来更新这里的 base，否则下次遍历会把「刚发过的那批提交」
  *   又算成需发（假阳性），脚本就失去闸门意义。
- *   当前基准对应 2026-12-04 那批发布。
  */
 const UNITS = [
   { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.36',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
-  { id: 3,  key: 'core',               name: '内置核心 bot-core',        base: 'core-v1.2.36',               paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
-  { id: 4,  key: 'plugin',             name: '平台插件 ×3',              base: 'v1.2.7',                     paths: ['input/agent-app/src/platform-modules'] },
-  { id: 5,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.36',            paths: ['src/platforms', 'src/bridge'] },
-  { id: 6,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'shell-desktop-v1.3.2',       paths: ['src'] },
-  { id: 7,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.2',            paths: ['src', 'protocol'] },
-  { id: 8,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.2',         paths: ['linux', 'package.json'] },
-  { id: 9,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.2',       paths: ['windows', 'package.json'] },
-  { id: 10, key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.2',       paths: ['desktop'] },
-  { id: 11, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.2',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
+  { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.2.36',        paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
+  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.36',            paths: ['src/platforms', 'src/bridge'] },
+  { id: 5,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'shell-desktop-v1.3.2',       paths: ['src'] },
+  { id: 6,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.2',            paths: ['src', 'protocol'] },
+  { id: 7,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.2',         paths: ['linux', 'package.json'] },
+  { id: 8,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.2',       paths: ['windows', 'package.json'] },
+  { id: 9,  key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.2',       paths: ['desktop'] },
+  { id: 10, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.2',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
 ];
 
 function commitsSince(rev, paths) {
@@ -156,7 +148,7 @@ const rows = UNITS.map((u) => {
 if (asJson) {
   console.log(JSON.stringify({ generatedAt: new Date().toISOString(), rows }, null, 2));
 } else {
-  console.log('P14 · 11 个可发布单元遍历（判据：该单元源码在基准之后是否有改动）\n');
+  console.log('P14 · 10 个可发布单元遍历（判据：该单元源码在基准之后是否有改动）\n');
   const pad = (s, n) => String(s).padEnd(n);
   console.log(`${pad('#', 3)}${pad('单元', 30)}${pad('基准', 24)}${pad('结论', 10)}提交`);
   console.log('-'.repeat(84));

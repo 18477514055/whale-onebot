@@ -2405,6 +2405,20 @@ async function startBot() {
 
   let imagePlacement;
   try {
+    // 清理旧暂存 .asset（仅保留最新 80 份），防止 ImageStore 长期发送表情/图片后触顶 256 限制死锁
+    try {
+      const mediaDir = path.join(PROJECT, 'runtime', 'media');
+      if (fs.existsSync(mediaDir)) {
+        const assets = fs.readdirSync(mediaDir)
+          .filter((n) => n.endsWith('.asset'))
+          .map((n) => { const p = path.join(mediaDir, n); try { return { p, mt: fs.statSync(p).mtimeMs }; } catch { return null; } })
+          .filter(Boolean)
+          .sort((a, b) => b.mt - a.mt);
+        for (let i = 80; i < assets.length; i++) {
+          try { fs.unlinkSync(assets[i].p); } catch {}
+        }
+      }
+    } catch {}
     const { ImageStore } = await import(pathToFileURL(path.join(PROJECT, 'src/media/image-store.mjs')).href);
     const { createNativeImagePlacement } = await import(pathToFileURL(path.join(PROJECT, 'src/media/native-image-placement.mjs')).href);
     const binding = w.NodeQQNTWrapperUtil;

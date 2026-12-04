@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { normalizeUpdateNetworkSettings } from './update-network.js';
 import { isContainerRuntime, containerUpdateHint } from './core/runtime.js';
 import { idList } from './core/list.js';
+import { resolveErrorReceiver } from './core/admin-registry.js';
 
 const STATE_FILE = 'auto-update.json';
 const REQUEST_FILE = 'auto-update-request.json';
@@ -642,14 +643,22 @@ export class AutoUpdateManager {
   async #notifyPending() {
     const state = readAutoUpdateState(this.dataDir);
     if (!state.notification?.pending || !this.notify || !this.notifyAvailable()) return state;
-    const ownerUin = String(
-      state.notification.ownerUin || autoUpdateOwner(this.config())
-    ).trim();
-    if (!/^\d{5,15}$/.test(ownerUin)) {
+    const receiver = resolveErrorReceiver(this.config(), 'qq');
+    if (!receiver || !receiver.accountId) {
       return writeAutoUpdateState(this.dataDir, {
         notification: {
           ...state.notification,
-          error: '未配置有效的全局管理员 QQ'
+          pending: false,
+          error: '报错私聊已关闭（仅监测中心记录）'
+        }
+      });
+    }
+    const ownerUin = String(receiver.accountId).trim();
+    if (receiver.platform === 'qq' && !/^\d{5,15}$/.test(ownerUin)) {
+      return writeAutoUpdateState(this.dataDir, {
+        notification: {
+          ...state.notification,
+          error: '未配置有效的报错接收 QQ'
         }
       });
     }

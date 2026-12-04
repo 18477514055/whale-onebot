@@ -27,7 +27,7 @@ import { openDatabase } from './core/sqlite.js';
 import { runHealthCheck } from './core/health-check.js';
 import { readTextBounded } from './core/http-body.js';
 import { SNOWLUMA_BASELINE_IMAGE, createSnowlumaUpdater } from './core/snowluma-update.js';
-import { readOwnerUin, sendOwnerText } from './core/notify-owner.js';
+import { readOwnerUin, readErrorReceiver, sendOwnerText, sendPlatformErrorNotice } from './core/notify-owner.js';
 import { isContainerRuntime, containerUpdateHint } from './core/runtime.js';
 import { idList } from './core/list.js';
 import { listSessionFiles, readSessionFile } from './core/session-files.js';
@@ -2535,6 +2535,7 @@ function healthCheckContext(cfgBase, dataDir) {
     onebotHttpPort,
     onebotHttpUrl,
     ownerUin: readOwnerUin(cfg),
+    errorReceiver: readErrorReceiver(cfg, 'qq'),
     options: {
       dataDir,
       mode: String(cfg.runtime?.mode || 'active'),
@@ -2560,9 +2561,16 @@ async function cmdHealthCheck(args) {
   const ctx = healthCheckContext(cfgBase, dataDir);
   const result = await runHealthCheck({
     ...ctx.options,
-    // 破坏性操作显式确认的同一口径：--confirm 才允许真的发 QQ 通知，--print/无参只巡检
-    notify: hasFlag(args, '--confirm') && ctx.ownerUin
-      ? (text) => sendOwnerText({ httpPort: ctx.onebotHttpPort, httpUrl: ctx.onebotHttpUrl, token: ctx.onebotToken, ownerUin: ctx.ownerUin, text })
+    // 破坏性操作显式确认的同一口径：--confirm 才允许发通知，且严格遵循 admin.sendErrorsToAdmin 与 errorReceiver 分流（Q11）
+    notify: hasFlag(args, '--confirm') && ctx.errorReceiver?.accountId
+      ? (text) => sendPlatformErrorNotice({
+        receiver: ctx.errorReceiver,
+        config: ctx.cfg,
+        httpPort: ctx.onebotHttpPort,
+        httpUrl: ctx.onebotHttpUrl,
+        token: ctx.onebotToken,
+        text
+      })
       : null
   });
   say(JSON.stringify({ healthy: result.healthy, notified: result.notified, checks: result.checks }, null, 2));
