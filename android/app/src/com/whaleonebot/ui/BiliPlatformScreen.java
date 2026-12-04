@@ -241,13 +241,6 @@ final class BiliPlatformScreen extends Screen {
             button(col, "管理账号绑定", false, () -> shell.pushBot(bot.id));
         }
 
-        if (config && RuntimeSurfaces.builtin(bot)) {
-            CoreInventory.Instance c = BotRegistry.coreForBot(bot.id);
-            if (c != null && CoreManagerScreen.managed(c)) {
-                button(col, "平台插件", false, () -> shell.corePage("plugins", c.id));
-            }
-        }
-
         refresh();
     }
 

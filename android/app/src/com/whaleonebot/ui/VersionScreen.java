@@ -173,7 +173,7 @@ final class VersionScreen extends Screen {
 
         summaryCard.addView(Ui.divider(activity, t));
         oneTapSummaryText = Ui.text(activity,
-                "一键扫描 App、全部内置核心、平台插件与内置部件，按需合并下载并自动准备更新（不影响当前记忆与登录态）。",
+                "一键扫描 App、全部内置核心（含内置三平台桥接）与内置部件，按需合并下载并自动准备更新（不影响当前记忆与登录态）。",
                 Theme.T_CAP, t.textSecondary);
         summaryCard.addView(oneTapSummaryText, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
         oneTapProgressBar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
@@ -223,17 +223,7 @@ final class VersionScreen extends Screen {
         coreVersionsBox = Ui.column(activity);
         coreCard.addView(coreVersionsBox, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
-        TextView downloadCore = Ui.button(activity, t, "下载并创建新核心", true);
-        downloadCore.setOnClickListener(v -> shell.corePage("download", null));
-        coreCard.addView(downloadCore, topMargin(dp(Theme.S3)));
-
-        // ---------------- C. 平台插件版本 ----------------
-        col.addView(sectionLabel("平台插件版本"));
-        LinearLayout pluginCard = Ui.addCard(col, activity, t, Theme.S1);
-        pluginListBox = Ui.column(activity);
-        pluginCard.addView(pluginListBox, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-
-        // ---------------- D. 内置部件（P14：各自独立版本号） ----------------
+        // ---------------- C. 内置部件（P14：10 单元各自独立版本号；原独立平台插件已零破坏内化进核心） ----------------
         col.addView(sectionLabel("内置部件（各自独立版本）"));
         LinearLayout componentCard = Ui.addCard(col, activity, t, Theme.S1);
         componentBox = Ui.column(activity);
@@ -241,7 +231,6 @@ final class VersionScreen extends Screen {
 
         loadAppReleases();
         loadCoreVersions();
-        loadPluginVersions();
         loadComponents();
         refresh();
     }

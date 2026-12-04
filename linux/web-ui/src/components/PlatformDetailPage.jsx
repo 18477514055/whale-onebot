@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiJson, callPeerConsole, callPeerRpc } from '../api.js';
 import ConfigEditor from './ConfigEditor.jsx';
 import QrCodeBlock from './QrCodeBlock.jsx';
+import BotDashboardPanel from './BotDashboardPanel.jsx';
 import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
 
@@ -102,6 +103,11 @@ export default function PlatformDetailPage({
           const bLog = await callPeerRpc(peerId, 'bili.blackbox', { botId, lines: 80 });
           setLogs(bLog?.log ? String(bLog.log).split('\n').filter(Boolean) : []);
         } catch { setLogs([]); }
+      } else if (logRole === 'douyin') {
+        try {
+          const dLog = await callPeerRpc(peerId, 'douyin.blackbox', { botId, lines: 80 });
+          setLogs(dLog?.log ? String(dLog.log).split('\n').filter(Boolean) : []);
+        } catch { setLogs([]); }
       }
     } catch (err) {
       notify(`刷新失败：${err.message}`);
@@ -167,7 +173,8 @@ export default function PlatformDetailPage({
   const qrImgB64 = snapshot?.qrPngB64 || '';
   const qrUrl = snapshot?.qrUrl || '';
   const qrRemainSec = (() => {
-    if (Number(snapshot?.qrLeftSec) > 0) return Number(snapshot.qrLeftSec);
+    const srvSec = Number(snapshot?.qrLeftSeconds ?? snapshot?.qrLeftSec ?? 0);
+    if (srvSec > 0) return srvSec;
     if (qqHealth.qrAt > 0 && (qrImgB64 || qrUrl)) {
       return Math.max(0, Math.round((120_000 - (qrNow - qqHealth.qrAt)) / 1000));
     }
@@ -371,26 +378,24 @@ export default function PlatformDetailPage({
         />
       )}
 
-      {/* 子栏 3：看板与日志 */}
+      {/* 子栏 3：运行看板（1:1 完整复现手机端 8 项运行看板）与实时日志 */}
       {subTab === 'dashboard' && (
         <>
-          <section className="f-card">
+          <section className="f-card col" style={{ gap: 10 }}>
             <div className="f-card-header">
-              <h2 className="f-card-title">📊 {plMeta.label} 运行看板与 Agent 状态</h2>
-              <button className="f-btn sm" onClick={() => refresh(false)}>↻ 重新拉取</button>
+              <div>
+                <h2 className="f-card-title">📊 {plMeta.label} 运行看板（完整 8 项观测与关系面板）</h2>
+                <div className="caption">与手机端「运行看板」1:1 完整对齐：总览与体检 · 会话监控 · 调用明细 · 待对账 · 异常与主机 · 运行控制 · 亲密度与心情 · 好友申请</div>
+              </div>
             </div>
-            {consoleStatus ? (
-              <pre className="f-log-box">{JSON.stringify(consoleStatus, null, 2)}</pre>
-            ) : (
-              <div className="muted">Agent 核心尚未启动（请切到「启动与上线」启动核心后观测）。</div>
-            )}
+            <BotDashboardPanel peerId={peerId} botId={botId} botName={botName} />
           </section>
 
           <section className="f-card">
             <div className="f-card-header">
               <h2 className="f-card-title">实时日志流</h2>
               <div className="segmented" role="tablist">
-                {['qq', 'agent', 'bili'].map((r) => (
+                {['qq', 'agent', 'bili', 'douyin'].map((r) => (
                   <button key={r} role="tab" aria-selected={logRole === r} className={`segmented-btn ${logRole === r ? 'active' : ''}`} onClick={() => setLogRole(r)}>
                     {r.toUpperCase()}
                   </button>

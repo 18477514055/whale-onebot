@@ -19,6 +19,7 @@ export default function DesktopSettingsPage({
   onChangeTheme,
   desktopSettings,
   onUpdateDesktopSettings,
+  onOpenLlmGateway,
   tabId
 }) {
   const isElectron = Boolean(window.whaleDesktop?.isElectron);
@@ -30,41 +31,13 @@ export default function DesktopSettingsPage({
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
   const [diagLog, setDiagLog] = useState('');
-  const [gateway, setGateway] = useState(null);
-  const [gwPort, setGwPort] = useState(41919);
-  const [gwKeyInput, setGwKeyInput] = useState('');
-  const [freshKey, setFreshKey] = useState('');
-
-  const loadGateway = async () => {
-    try {
-      const res = await apiJson('/api/llm-gateway');
-      if (res?.gateway) {
-        setGateway(res.gateway);
-        setGwPort(res.gateway.port || 41919);
-      }
-    } catch {}
-  };
+  const [gatewaySummary, setGatewaySummary] = useState(null);
 
   useEffect(() => {
-    loadGateway();
+    apiJson('/api/llm-gateway').then((res) => {
+      if (res?.gateway) setGatewaySummary(res.gateway);
+    }).catch(() => {});
   }, []);
-
-  const updateGateway = async (patch, label) => {
-    setBusy(true);
-    try {
-      const res = await apiJson('/api/llm-gateway', { method: 'POST', body: JSON.stringify(patch) });
-      if (res?.gateway) {
-        setGateway(res.gateway);
-        setGwPort(res.gateway.port || 41919);
-        if (res.gateway.generatedApiKey) setFreshKey(res.gateway.generatedApiKey);
-      }
-      notify(`已更新：${label}`);
-    } catch (err) {
-      notify(`网关设置失败：${err.message}`);
-    } finally {
-      setBusy(false);
-    }
-  };
 
   useEffect(() => {
     setLocalSettings(desktopSettings || {});
@@ -75,7 +48,7 @@ export default function DesktopSettingsPage({
       window.whaleDesktop.getDesktopInfo().then(setDesktopInfo).catch(() => {});
     } else {
       apiJson('/api/host/info').then((info) => setDesktopInfo({
-        version: info.version || '1.3.0',
+        version: info.version || '—',
         platform: info.platform || 'linux',
         arch: info.arch || 'x64',
         whaleHome: info.whaleHome || '',
@@ -236,47 +209,48 @@ export default function DesktopSettingsPage({
         </div>
       </section>
 
-      {/* 2. 窗口与托盘 */}
-      <section className="f-card col">
-        <div className="f-card-header">
-          <h2 className="f-card-title">🪟 2. 窗口与系统托盘</h2>
-          <span className="f-pill">{isElectron ? 'Electron 桌面模式' : '浏览器模式'}</span>
-        </div>
-        <div className="f-list-row">
-          <div>
-            <strong>点击关闭按钮时最小化到系统托盘</strong>
-            <div className="caption">开启后关闭主窗口不中断机器人与 P2P 服务；关闭则直接退出应用</div>
+      {/* 2. 窗口与托盘（仅 Electron 桌面端展示，浏览器无头模式自动隐藏 D11） */}
+      {isElectron && (
+        <section className="f-card col">
+          <div className="f-card-header">
+            <h2 className="f-card-title">🪟 2. 窗口与系统托盘</h2>
+            <span className="f-pill">Electron 桌面模式</span>
           </div>
-          <input
-            type="checkbox"
-            checked={localSettings.closeToTray !== false}
-            onChange={(e) => patchSetting({ closeToTray: e.target.checked }, '托盘关闭行为')}
-          />
-        </div>
-        <div className="f-list-row">
-          <div>
-            <strong>开机自动启动 Whale OneBot</strong>
-            <div className="caption">仅对已安装打包版桌面端生效</div>
+          <div className="f-list-row">
+            <div>
+              <strong>点击关闭按钮时最小化到系统托盘</strong>
+              <div className="caption">开启后关闭主窗口不中断机器人与 P2P 服务；关闭则直接退出应用</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={localSettings.closeToTray !== false}
+              onChange={(e) => patchSetting({ closeToTray: e.target.checked }, '托盘关闭行为')}
+            />
           </div>
-          <input
-            type="checkbox"
-            disabled={!isElectron}
-            checked={Boolean(localSettings.autoLaunch)}
-            onChange={(e) => patchSetting({ autoLaunch: e.target.checked }, '开机自启')}
-          />
-        </div>
-        <div className="f-list-row">
-          <div>
-            <strong>后台掉线 / 哑火 / 安全滑块桌面系统通知</strong>
-            <div className="caption">覆盖本机与全部已连接远端设备，异常时第一时间弹窗提醒</div>
+          <div className="f-list-row">
+            <div>
+              <strong>开机自动启动 Whale OneBot</strong>
+              <div className="caption">仅对已安装打包版桌面端生效</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(localSettings.autoLaunch)}
+              onChange={(e) => patchSetting({ autoLaunch: e.target.checked }, '开机自启')}
+            />
           </div>
-          <input
-            type="checkbox"
-            checked={localSettings.desktopNotifications !== false}
-            onChange={(e) => patchSetting({ desktopNotifications: e.target.checked }, '桌面告警通知')}
-          />
-        </div>
-      </section>
+          <div className="f-list-row">
+            <div>
+              <strong>后台掉线 / 哑火桌面系统通知</strong>
+              <div className="caption">覆盖本机与全部已连接远端设备，异常时第一时间弹窗提醒</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={localSettings.desktopNotifications !== false}
+              onChange={(e) => patchSetting({ desktopNotifications: e.target.checked }, '桌面告警通知')}
+            />
+          </div>
+        </section>
+      )}
 
       {/* 3. 网络与下载镜像 */}
       <section className="f-card col">
@@ -340,78 +314,17 @@ export default function DesktopSettingsPage({
         </div>
       </section>
 
-      {/* 3.5 桌面本地模型提供商网关（OpenAI 兼容，接入 DSH / Cursor / 外部 Agent，Q14-Q16） */}
-      <section className="f-card col">
-        <div className="f-card-header">
-          <div>
-            <h2 className="f-card-title">🤖 3.5 本地模型提供商网关（OpenAI 兼容 · 仅监听 127.0.0.1）</h2>
-            <div className="caption">将本机每个机器人映射为标准 OpenAI 模型（whale/&lt;botId&gt;），接入 DSH / Cursor / OpenWebUI 时自动享用该机器人的完整人设、知识库与记忆库</div>
-          </div>
-          <span className={`f-pill ${gateway?.running ? 'ok' : ''}`}>{gateway?.running ? `运行中 · :${gateway.port}` : '未开启'}</span>
-        </div>
-
-        <div className="f-list-row">
-          <div>
-            <strong>启用桌面本地 OpenAI 模型提供商服务</strong>
-            <div className="caption">支持真实 SSE 流式响应与外部 Agent tool_calls 透明透传；新对话写入隔离工作分区需在机器人「工作分区」页单独开启</div>
-          </div>
-          <input
-            type="checkbox"
-            disabled={busy}
-            checked={Boolean(gateway?.enabled)}
-            onChange={(e) => updateGateway({ enabled: e.target.checked, port: Number(gwPort) || 41919 }, e.target.checked ? '开启本地模型网关' : '关闭本地模型网关')}
-          />
-        </div>
-
-        <div className="grid-2" style={{ gap: 10 }}>
-          <div>
-            <label className="caption">固定监听端口（仅 127.0.0.1）</label>
-            <div className="row" style={{ gap: 6 }}>
-              <input className="f-input mono" type="number" min={1024} max={65535} value={gwPort} onChange={(e) => setGwPort(Number(e.target.value))} />
-              <button className="f-btn sm" disabled={busy} onClick={() => updateGateway({ port: Number(gwPort) || 41919 }, `切换端口为 ${gwPort}`)}>应用端口</button>
-            </div>
-          </div>
-          <div>
-            <label className="caption">自定义网关 API Key（留空免鉴权，建议生成密钥）</label>
-            <div className="row" style={{ gap: 6 }}>
-              <input className="f-input mono" type="password" placeholder={gateway?.hasApiKey ? `已配置 (${gateway.apiKeyPreview})` : '输入自定义密钥或点右侧生成'} value={gwKeyInput} onChange={(e) => setGwKeyInput(e.target.value)} />
-              <button className="f-btn sm" disabled={busy} onClick={() => { updateGateway({ apiKey: gwKeyInput }, '保存自定义网关 API Key'); setGwKeyInput(''); }}>保存</button>
-              <button className="f-btn primary sm" disabled={busy} onClick={() => updateGateway({ regenerateKey: true }, '随机生成新 API Key')}>生成</button>
-            </div>
+      {/* 3.5 本地模型网关已升级为左侧独立导航项，此处仅留一行快捷跳转 */}
+      <section className="f-card row-between" style={{ alignItems: 'center', gap: 12 }}>
+        <div>
+          <strong>🔌 本地模型网关（OpenAI 兼容 Provider）已升级为左侧独立栏目</strong>
+          <div className="caption">
+            支持全局与按已连接机器人（含远端手机/电脑）独立管理 BaseURL、API Key 与真 SSE 流式转发 · 当前状态：{gatewaySummary?.running ? `监听中 :${gatewaySummary.port}` : '未开启'}
           </div>
         </div>
-
-        {freshKey && (
-          <div className="f-card accent-border row-between" style={{ padding: '8px 12px' }}>
-            <span className="mono" style={{ fontSize: 12 }}>新生成的 API Key（请立即复制，刷新后不再明文显示）：{freshKey}</span>
-            <button className="f-btn sm" onClick={() => { navigator.clipboard?.writeText(freshKey); notify('已复制新 API Key'); }}>复制</button>
-          </div>
+        {onOpenLlmGateway && (
+          <button className="f-btn primary sm" onClick={onOpenLlmGateway}>前往本地模型网关 →</button>
         )}
-
-        <div className="f-card col" style={{ background: 'var(--colorNeutralBackground2)', gap: 6 }}>
-          <div className="row-between">
-            <span className="caption">OpenAI Base URL：</span>
-            <div className="row" style={{ gap: 6 }}>
-              <code className="mono" style={{ fontSize: 12 }}>{gateway?.baseUrl || `http://127.0.0.1:${gwPort}/v1`}</code>
-              <button className="f-btn sm" onClick={() => { navigator.clipboard?.writeText(gateway?.baseUrl || `http://127.0.0.1:${gwPort}/v1`); notify('已复制 Base URL'); }}>复制</button>
-            </div>
-          </div>
-          <div className="caption">可用机器人模型 ID（接入 DSH 等外部 Agent 时直接填此模型名）：</div>
-          <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-            {(gateway?.models || []).length === 0 ? (
-              <span className="caption">暂无本机机器人</span>
-            ) : (gateway.models || []).map((m) => (
-              <button
-                key={m.id}
-                className="f-btn sm"
-                title="点击复制模型 ID"
-                onClick={() => { navigator.clipboard?.writeText(m.id); notify(`已复制模型 ID：${m.id}`); }}
-              >
-                🤖 {m.id}（{m.display_name}）
-              </button>
-            ))}
-          </div>
-        </div>
       </section>
 
       {/* 4. 备份与迁移（Q2-6 归入齿轮设置页） */}
@@ -494,7 +407,7 @@ export default function DesktopSettingsPage({
             <span className="caption"><span className="kbd-chip">Ctrl+W</span> 关闭当前标签页</span>
             <span className="caption"><span className="kbd-chip">Ctrl+K</span> 快捷命令面板</span>
             <span className="caption"><span className="kbd-chip">Ctrl+B</span> 折叠/展开侧栏</span>
-            <span className="caption"><span className="kbd-chip">Ctrl+1..5</span> 切换侧栏主栏目</span>
+            <span className="caption"><span className="kbd-chip">Ctrl+1..6</span> 切换侧栏主栏目</span>
             <span className="caption"><span className="kbd-chip">Ctrl+S</span> 保存当前配置</span>
           </div>
         </div>
@@ -503,7 +416,7 @@ export default function DesktopSettingsPage({
           <div>
             <strong>关于 Whale OneBot</strong>
             <div className="caption">
-              版本：v{desktopInfo?.version || '1.3.0'} · 开源许可：GNU AGPL-3.0-only（内置上游 MIT 衍生部分保留原声明）· 零腾讯二进制分发原则
+              版本：{desktopInfo?.version && desktopInfo.version !== '—' ? `v${desktopInfo.version}` : '—'} · 开源许可：GNU AGPL-3.0-only（内置上游 MIT 衍生部分保留原声明）· 零腾讯二进制分发原则
             </div>
           </div>
           <a className="f-btn sm" href="https://github.com/18477514055/whale-onebot" target="_blank" rel="noreferrer">GitHub 开源仓库 ↗</a>

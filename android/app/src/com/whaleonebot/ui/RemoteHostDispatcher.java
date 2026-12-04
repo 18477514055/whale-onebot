@@ -444,6 +444,49 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
     public void onDownloadStream(String streamId, String metaJson, OutputStream out, RemoteTransport.Session session) throws Exception {
         JSONObject meta = new JSONObject(metaJson == null || metaJson.isEmpty() ? "{}" : metaJson);
         String kind = meta.optString("kind", "");
+        if ("openai_chat_stream".equals(kind)) {
+            String botId = meta.optString("botId", "");
+            String bodyStr = meta.optString("body", "{}");
+            int port = resolveBotConsolePort(botId);
+            java.net.HttpURLConnection conn = null;
+            try {
+                java.net.URL u = new java.net.URL("http://127.0.0.1:" + port + "/api/openai/v1/chat/completions");
+                conn = (java.net.HttpURLConnection) u.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(0); // 流式推理无限等待，随客户端或远端结束
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                conn.setRequestProperty("Accept", "text/event-stream, application/json");
+                byte[] reqBytes = bodyStr.getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(reqBytes.length);
+                try (OutputStream reqOut = conn.getOutputStream()) {
+                    reqOut.write(reqBytes);
+                }
+                int code = conn.getResponseCode();
+                String ct = conn.getContentType();
+                if (ct == null || ct.isEmpty()) ct = "application/json; charset=utf-8";
+                JSONObject hdr = new JSONObject();
+                hdr.put("status", code);
+                hdr.put("contentType", ct);
+                out.write((hdr.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+                java.io.InputStream in = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+                if (in != null) {
+                    try {
+                        byte[] buf = new byte[4096];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                        }
+                    } finally {
+                        try { in.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            } finally {
+                if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
+            return;
+        }
         if ("backup_export".equals(kind)) {
             String botId = meta.optString("botId", "");
             String coreId = resolveBackupCoreId(meta.optString("coreId", ""), botId);
@@ -496,6 +539,10 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         QqAuthState auth = QqAuthState.parseBotJson(botStateJson);
         String uin = auth.isOnline() ? auth.uin : "";
         o.put("loginUin", uin);
+        o.put("qqOnline", auth.isOnline());
+        o.put("qqPhase", auth.phase == null ? "" : auth.phase);
+        BotRegistry.Bot primaryBot = BotRegistry.primary();
+        o.put("activeBotId", primaryBot != null && primaryBot.id != null ? primaryBot.id : "");
         o.put("botStateJson", botStateJson);
         com.whaleonebot.QqCredentialVault.Summary cred = com.whaleonebot.QqCredentialVault.summary(ctx);
         o.put("hasSavedCred", cred.hasSaved);
@@ -767,18 +814,35 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         return new JSONObject().put("ok", true).put("bot", botOut).toString();
     }
 
+    /** 解析指定机器人的运行端控制台端口（优先匹配对应机器人配置，默认回落主活配置端口）。 */
+    private int resolveBotConsolePort(String botId) {
+        if (botId != null && !botId.trim().isEmpty()) {
+            try {
+                File f = new File(ctx.getFilesDir(), "rootfs/agent/data/bots/" + botId.trim() + "/config.json");
+                if (f.isFile()) {
+                    String raw = new String(readBytes(f), StandardCharsets.UTF_8);
+                    JSONObject o = new JSONObject(raw);
+                    JSONObject srv = o.optJSONObject("server");
+                    int pt = srv == null ? 0 : srv.optInt("port", 0);
+                    if (pt >= 1024 && pt <= 65535) return pt;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return DashApi.localPort(ctx);
+    }
+
     private String handleConsoleHttp(JSONObject p) throws Exception {
         String method = p.optString("method", "GET").toUpperCase(java.util.Locale.ROOT);
         String reqPath = p.optString("path", "/api/status");
         if (!reqPath.startsWith("/")) reqPath = "/" + reqPath;
         String body = p.isNull("body") ? null : p.optString("body", null);
-        int port = DashApi.localPort(ctx);
+        int port = resolveBotConsolePort(p.optString("botId", ""));
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + reqPath).openConnection();
             conn.setRequestMethod(method);
             conn.setConnectTimeout(4000);
-            conn.setReadTimeout(15000);
+            conn.setReadTimeout(reqPath.startsWith("/api/openai/") ? 180000 : 15000);
             conn.setRequestProperty("Host", "127.0.0.1:" + port);
             conn.setRequestProperty("Accept", "application/json");
             if (body != null && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method))) {

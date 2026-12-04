@@ -143,7 +143,7 @@ final class BotListScreen extends Screen {
                 coreCard.addView(coreRow(cores.get(i)), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
             }
         } else {
-            coreCard.addView(Ui.text(activity, "已折叠核心明细，点击下方按钮可查看每份核心及各平台插件状态。",
+            coreCard.addView(Ui.text(activity, "已折叠核心明细，点击下方按钮可查看每份核心及已内置平台能力。",
                     Theme.T_CAP, t.textSecondary), marginTop(Theme.S1));
         }
         coreCard.addView(Ui.divider(activity, t));
@@ -177,9 +177,7 @@ final class BotListScreen extends Screen {
         col.addView(note, tlp);
     }
 
-    private void control(LinearLayout col,String label,boolean primary,Runnable run){TextView b=Ui.button(activity,t,label,primary);b.setMinimumHeight(dp(Theme.TOUCH));b.setOnClickListener(v->run.run());col.addView(b,marginTop(Theme.S2));}
-
-    /** 本机核心列表行：主标题=归属机器人名或「空闲核心」，次行=类型·版本·短ID，下方直出平台插件状态胶囊。 */
+    /** 本机核心列表行：主标题=归属机器人名或「空闲核心」，次行=类型·版本·短ID，下方展示只读「已内置平台」胶囊。 */
     private View coreRow(final CoreInventory.Instance c) {
         boolean isFree = c.ownerId == null || c.ownerId.isEmpty();
         LinearLayout row = Ui.row(activity);
@@ -196,17 +194,13 @@ final class BotListScreen extends Screen {
         left.addView(Ui.text(activity, Ui.coreMetaLine(c), Theme.T_CAP, t.textSecondary), marginTop(4));
 
         List<String> ps = CoreManagerScreen.platforms(c);
-        if (!ps.isEmpty() && CoreManagerScreen.managed(c) && !RemoteBridge.isRemote()) {
+        if (!ps.isEmpty()) {
             LinearLayout chips = Ui.row(activity);
-            java.io.File active = null;
-            try { active = com.whaleonebot.install.CoreInstaller.active(activity.getFilesDir(), c.id); }
-            catch (Exception ignored) { }
             for (int i = 0; i < ps.size(); i++) {
                 String plat = ps.get(i);
-                boolean ok = active != null && (new java.io.File(active, "src/platform-bridges/" + plat + "/index.mjs").isFile() || new java.io.File(active, "src/platform-modules/" + plat + "/.bot-module.json").isFile());
                 TextView chip = Ui.pill(activity, t,
-                        BotRegistry.PLATFORM_LABEL(plat) + (ok ? " 已装" : " 待装"),
-                        ok ? Ui.TONE_OK : Ui.TONE_WARN);
+                        "内置 " + BotRegistry.PLATFORM_LABEL(plat),
+                        Ui.TONE_NEUTRAL);
                 LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
                 if (i > 0) clp.leftMargin = dp(6);
                 chips.addView(chip, clp);
@@ -250,9 +244,27 @@ final class BotListScreen extends Screen {
         blp.leftMargin = dp(Theme.S3);
         blp.rightMargin = dp(Theme.S2);
         box.addView(nameLine(b), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        QqAuthState qqAuth = host().qqAuthState();
+        DouyinSettings.SessionSummary dySum = null;
         for (BotRegistry.Binding binding : b.bindings) {
-            box.addView(Ui.strong(activity, binding.label(), Theme.T_BODY, t.textPrimary), marginTop(Theme.S2));
-            box.addView(Ui.text(activity, binding.detail(), Theme.T_BODY, t.textSecondary));
+            if (BotRegistry.P_QQ.equals(binding.platform) && qqAuth != null) {
+                String title = qqAuth.isOnline()
+                        ? ("QQ · 在线" + (qqAuth.uin != null && !qqAuth.uin.isEmpty() ? (" (" + qqAuth.uin + ")") : ""))
+                        : ("QQ · " + qqAuth.shortBadge(host().containerRunning()));
+                box.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary), marginTop(Theme.S2));
+                box.addView(Ui.text(activity, qqAuth.isOnline() ? "本机协议端已登录运行" : binding.detail(), Theme.T_BODY, t.textSecondary));
+            } else if (BotRegistry.P_DOUYIN.equals(binding.platform)) {
+                if (dySum == null) dySum = RemoteBridge.douyinSummary(activity, b.id);
+                String title = (dySum != null && dySum.saved)
+                        ? ("抖音 · " + (dySum.verified ? "已登录" : "已保存")
+                                + (dySum.nickname != null && !dySum.nickname.isEmpty() ? (" (" + dySum.nickname + ")") : ""))
+                        : "抖音 · 待登录";
+                box.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary), marginTop(Theme.S2));
+                box.addView(Ui.text(activity, (dySum != null && dySum.saved) ? "会话已就绪 · 点击配置" : binding.detail(), Theme.T_BODY, t.textSecondary));
+            } else {
+                box.addView(Ui.strong(activity, binding.label(), Theme.T_BODY, t.textPrimary), marginTop(Theme.S2));
+                box.addView(Ui.text(activity, binding.detail(), Theme.T_BODY, t.textSecondary));
+            }
         }
         row.addView(box, blp);
 
@@ -311,34 +323,6 @@ final class BotListScreen extends Screen {
         return pill;
     }
 
-    /** 第二行：平台徽标（名字取自注册表的 PLATFORM_LABEL；多平台时横向可滚）。 */
-    private View platformLine(BotRegistry.Bot b) {
-        List<String> platforms = b == null ? null : b.platforms;
-        if (platforms == null || platforms.isEmpty()) {
-            return Ui.text(activity, "未绑定平台", Theme.T_CAP, t.textTertiary);
-        }
-
-        HorizontalScrollView hs = new HorizontalScrollView(activity);
-        hs.setHorizontalScrollBarEnabled(false);
-        hs.setClipToPadding(false);
-
-        LinearLayout chips = Ui.row(activity);
-        for (int i = 0; i < platforms.size(); i++) {
-            String id = platforms.get(i);
-            if (id == null || id.length() == 0) continue;
-            TextView chip = Ui.text(activity, BotRegistry.PLATFORM_LABEL(id), Theme.T_CAP, t.onAccent);
-            chip.setTypeface(Typeface.DEFAULT_BOLD);
-            chip.setPadding(dp(10), dp(4), dp(10), dp(4));
-            chip.setGravity(Gravity.CENTER);
-            chip.setBackground(Drawables.round(t.accent, 0, 0, dp(Theme.R_PILL)));
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
-            if (chips.getChildCount() > 0) clp.leftMargin = dp(6);
-            chips.addView(chip, clp);
-        }
-        hs.addView(chips, new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
-        return hs;
-    }
-
     // ------------------------------------------------------------------ 空态
 
     private View emptyCard() {
@@ -350,7 +334,7 @@ final class BotListScreen extends Screen {
         FrameLayout tile = new FrameLayout(activity);
         tile.setBackground(Drawables.round(Ui.alpha(t.accent, 0.16f), 0, 0, dp(Theme.R_TILE)));
         tile.addView(new IconView(activity, IconView.CHAT, t.accent),
-                new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
+                new LinearLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
         box.addView(tile, Ui.llp(dp(52), dp(52)));
 
         TextView title = Ui.strong(activity, "还没有机器人", Theme.T_CARD, t.textPrimary);
@@ -360,7 +344,7 @@ final class BotListScreen extends Screen {
         box.addView(title, tlp);
 
         TextView sub = Ui.text(activity,
-                "点击上方「新建机器人」开始。",
+                "点击下方「新建机器人」开始。",
                 Theme.T_CAP, t.textSecondary);
         sub.setGravity(Gravity.CENTER);
         sub.setLineSpacing(dp(3), 1f);

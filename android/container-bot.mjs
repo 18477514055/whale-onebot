@@ -74,7 +74,17 @@ const AGENT_APP_DIR = process.env.WHALE_AGENT_APP_DIR ? path.resolve(process.env
 const AGENT_DATA_DIR = process.env.WHALE_AGENT_DATA_DIR ? path.resolve(process.env.WHALE_AGENT_DATA_DIR) : (WHALE_HOME ? path.join(WHALE_HOME, 'agent-data') : '/agent/data');
 const AGENT_HOME_DIR = process.env.WHALE_AGENT_HOME_DIR ? path.resolve(process.env.WHALE_AGENT_HOME_DIR) : (WHALE_HOME ? path.join(WHALE_HOME, 'agent-home') : '/agent/home');
 const HEALTH_WRITER_SCRIPT = process.env.WHALE_HEALTH_WRITER ? path.resolve(process.env.WHALE_HEALTH_WRITER) : '/opt/whale/container-health-writer.mjs';
-const CHILD_PATH_ENV = process.env.WHALE_CHILD_PATH || (IS_LINUX_NATIVE ? (process.env.PATH || '/usr/local/bin:/usr/bin:/bin') : '/bin');
+const CHILD_PATH_ENV = (() => {
+  const base = process.env.WHALE_CHILD_PATH || process.env.PATH || '/usr/local/bin:/usr/bin:/bin';
+  if (process.platform === 'win32') return base;
+  // Android proot 内置 node/npm/npx/uv/uvx 在 /usr/local/bin，python3/git 在 /usr/bin；
+  // 此前硬写 '/bin' 导致手机端所有 stdio MCP 必报 ENOENT，这里保证标准 POSIX 路径完整可用。
+  const parts = String(base).split(':').filter(Boolean);
+  for (const p of ['/usr/local/bin', '/usr/bin', '/bin']) {
+    if (!parts.includes(p)) parts.push(p);
+  }
+  return parts.join(':');
+})();
 const INSTANCE_LOCK_ONLY = process.env.WHALE_INSTANCE_LOCK_ONLY === '1' || IS_LINUX_NATIVE;
 
 const IS_WIN = process.platform === 'win32';
@@ -1547,6 +1557,15 @@ function onAuthenticatedCommon(value, source) {
   state.verifyUrl = '';
   state.verifyAt = 0;
   state.lastHealthyAt = Date.now();
+  // 进程内重新扫码登录成功后，必须同步清空上一会话遗留的故障态（票据风暴/MSF 报错/保守异常/断连计时），
+  // 否则心跳会在收到首条入站消息前立刻把刚登录好的会话再次判为 degraded / 未登录。
+  state.msfStatus = 'online';
+  state.lastMsfError = '';
+  state.lastMsfErrorAt = 0;
+  msfDisconnectedSince = 0;
+  try { ssoStorm.noteHealthy(Date.now()); } catch {}
+  try { healthAnomaly.noteForceRelogin(); } catch {}
+  try { originalChat?.setProbeDegraded?.(false); } catch {}
   if (wasPwdLogin) {
     updatePwdLoginStatus('succeeded', { requestId: pwdReqId, uin: ver.uin, code: '0', message: '账密登录成功（' + ver.uin + '），正在接入 QQ 会话…' });
   }
@@ -2426,7 +2445,9 @@ async function startBot() {
     if (typeof util?.copyFile === 'function') {
       imagePlacement = createNativeImagePlacement({
         store: new ImageStore({ projectRoot: PROJECT }),
-        root: path.join(RUNTIME, 'global'),
+        // NTQQ 初始化时 desktopGlobalPath / account_path 均指向 GLOBAL（如 /opt/whale/qq-state/global），
+        // 富媒体目标路径由 SDK 在 GLOBAL 下生成；此前误传 path.join(RUNTIME, 'global') 导致每次发图/表情均越界失败。
+        root: GLOBAL,
         copy: (source, destination) => util.copyFile(source, destination),
       });
       log('image placement ready');
@@ -3083,6 +3104,13 @@ async function startAgent(child) {
     WHALE_HEALTH_DIR: HEALTH_DIR,
     WHALE_ONEBOT_TEXT_TIMEOUT_MS: String(textTimeoutMs),
   };
+  for (const k of [
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+    'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'NPM_CONFIG_REGISTRY', 'UV_INDEX_URL'
+  ]) {
+    if (process.env[k]) agentEnv[k] = process.env[k];
+  }
   if (process.env.QQ_SQLITE_VEC_PATH) agentEnv.QQ_SQLITE_VEC_PATH = process.env.QQ_SQLITE_VEC_PATH;
   if (child && child.port && child.wsPort && onebotToken) {
     agentEnv.WHALE_ONEBOT_TOKEN = onebotToken;

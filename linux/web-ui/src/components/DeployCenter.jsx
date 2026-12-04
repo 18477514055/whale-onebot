@@ -271,49 +271,12 @@ export default function DeployCenter({ peers = [], focusPeerId = '', onDeployed,
 
       <section className="f-card">
         <div className="f-card-header">
-          <h2 className="f-card-title">📱 已配对远端设备（手机 App / 远端主机）环境补齐</h2>
+          <h2 className="f-card-title">📱 接入新的手机 App 或远端主机（P2P 加密配对）</h2>
           <button className="f-btn sm primary" onClick={onOpenPairModal}>+ 扫码 / 贴口令配对新设备</button>
         </div>
-        {!remotePeers.length ? (
-          <div className="muted">
-            尚未配对远端设备。点击右上角配对后，可在此一键为远端手机铺开内置环境、下载核心与安装 QQ。
-          </div>
-        ) : (
-          <div>
-            {remotePeers.map((rp) => {
-              const b = osBadge(rp.os);
-              const isPhone = (rp.os || '').toLowerCase() === 'android';
-              return (
-                <div key={rp.peerId} className="f-list-row" style={{ flexWrap: 'wrap', gap: 10 }}>
-                  <div>
-                    <div style={{ fontWeight: 600 }}>{b.icon} {rp.name}</div>
-                    <div className="caption">
-                      {rp.connected ? `已加密直连 · ${rp.rttMs ?? 0}ms` : '当前离线 · 请确保目标端常驻服务已打开'}
-                    </div>
-                  </div>
-                  <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-                    {isPhone && (
-                      <>
-                        <button className="f-btn sm" disabled={busy || !rp.connected} onClick={() => handleRemoteDeployAction(rp, 'env.ensureBundled', {}, '铺开内置环境')}>
-                          铺开环境
-                        </button>
-                        <button className="f-btn sm" disabled={busy || !rp.connected} onClick={() => handleRemoteDeployAction(rp, 'cores.download', { version: '', count: 1 }, '下载最新核心')}>
-                          下载核心
-                        </button>
-                      </>
-                    )}
-                    <button className="f-btn sm" disabled={busy || !rp.connected} onClick={() => handleRemoteDeployAction(rp, 'env.downloadQqOfficial', {}, '安装官方 QQ')}>
-                      安装 QQ
-                    </button>
-                    <button className="f-btn sm primary" disabled={busy || !rp.connected} onClick={() => onOpenNewBot && onOpenNewBot(rp.peerId)}>
-                      ✨ 在此建机器人
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+        <div className="muted">
+          已接入设备（当前共 {remotePeers.length} 台）的环境补齐、核心下载与安装 QQ 已统一收敛到首页对应的「机器详情页」管理，本页专注新设备首次接入与部署。
+        </div>
       </section>
     </div>
   );

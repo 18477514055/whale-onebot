@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiJson, callPeerRpc, osBadge } from '../api.js';
-import { parseQqHealth } from '../utils/qqHealth.js';
+import { parseQqHealth, parseBotQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved } from '../utils/tabSync.js';
 
 function normPlatform(p) {
@@ -133,8 +133,9 @@ export default function DeviceDetailPage({
           <div className="grid-2 f-stagger">
             {bots.map((b) => {
               const plats = [...new Set([...(b.platforms || []), ...(b.bindings || []).map((x) => x.platform)].map(normPlatform))];
-              const isActive = b.id === snapshot?.activeBotId;
-              const qqOnline = isActive ? qqHealth.online : Boolean(b.runtime?.qq?.loggedIn);
+              const activeId = snapshot?.activeBotId || bots[0]?.id || '';
+              const isActive = b.id === activeId;
+              const botQq = parseBotQqHealth(b, snapshot);
               return (
                 <button
                   key={b.id}
@@ -152,7 +153,8 @@ export default function DeviceDetailPage({
                   <div className="row" style={{ flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
                     {plats.map((pl) => {
                       if (pl === 'qq') {
-                        return <span key={pl} className={`f-pill ${qqOnline ? 'ok' : 'warn'}`}>💬 QQ：{qqOnline ? '在线' : '未登录'}</span>;
+                        const tone = botQq.online ? 'ok' : (botQq.tone === 'err' ? 'err' : 'warn');
+                        return <span key={pl} className={`f-pill ${tone}`}>💬 QQ：{botQq.shortBadge}</span>;
                       }
                       if (pl === 'bilibili') {
                         const on = Boolean(b.runtime?.bili?.running);
@@ -214,7 +216,7 @@ export default function DeviceDetailPage({
                 <div key={c.id} className="f-list-row">
                   <div>
                     <strong>{c.id}</strong>
-                    <div className="caption">版本：{c.version || '1.2.34'} · 归属：{c.ownerId || '空闲可分配'}</div>
+                    <div className="caption">版本：{c.version || '—'} · 归属：{c.ownerId || '空闲可分配'}</div>
                   </div>
                   <span className={`f-pill ${c.ownerId ? '' : 'ok'}`}>{c.ownerId ? '已占用' : '空闲'}</span>
                 </div>
@@ -230,7 +232,7 @@ export default function DeviceDetailPage({
             {onOpenUpdates && <button className="f-btn sm" onClick={onOpenUpdates}>版本更新中心 →</button>}
           </div>
           <div className="caption">
-            当前核心版本：<strong>{updateInfo?.currentVersion || snapshot?.appVersionName || '1.2.34'}</strong>
+            当前核心版本：<strong>{updateInfo?.currentVersion || snapshot?.appVersionName || '—'}</strong>
             {updateInfo?.coreUpdateAvailable ? `（发现新版 ${updateInfo.latestCoreVersion}）` : ' · 已是最新'}
           </div>
           <div>

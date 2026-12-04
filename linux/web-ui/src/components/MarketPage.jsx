@@ -27,6 +27,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
   const [registryQuery, setRegistryQuery] = useState('');
   const [registryResults, setRegistryResults] = useState([]);
   const [searchingRegistry, setSearchingRegistry] = useState(false);
+  const [editingMcp, setEditingMcp] = useState(null); // { id, transport, url, command, argsText, authHeader, envText, enabled }
 
   const notify = (m) => {
     setToast(m);
@@ -45,7 +46,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
       if (tab === 'plugins') {
         const [pRes, cRes, pendRes] = await Promise.allSettled([
           callPeerConsole(peerId, `api/plugins${q}`),
-          callPeerConsole(peerId, `api/plugins/catalog${q}`),
+          callPeerConsole(peerId, `api/plugins/index${q}`),
           callPeerConsole(peerId, `api/plugins/pending${q}`)
         ]);
         if (pRes.status === 'fulfilled') setPluginsData(pRes.value);
@@ -124,16 +125,142 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
       const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
       const curMcp = cfgRes?.mcp || { enabled: true, servers: [] };
       const list = Array.isArray(curMcp.servers) ? curMcp.servers.filter((s) => s.id !== srv.id) : [];
-      list.push(srv);
+      list.push({ ...srv, enabled: true });
       await callPeerConsole(peerId, `api/config${q}`, {
         method: 'POST',
         body: JSON.stringify({ mcp: { ...curMcp, enabled: true, servers: list } })
       });
-      await callPeerConsole(peerId, `api/mcp/reload${q}`, { method: 'POST', body: '{}' }).catch(() => {});
-      notify(`已部署 MCP「${title || srv.id}」`);
+      notify(`已部署并启用 MCP「${title || srv.id}」`);
       await loadAll();
     } catch (err) {
       notify(`部署 MCP 失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleMcpGlobal = async (enabled) => {
+    setBusy(true);
+    try {
+      const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
+      const curMcp = cfgRes?.mcp || { enabled: false, servers: [] };
+      await callPeerConsole(peerId, `api/config${q}`, {
+        method: 'POST',
+        body: JSON.stringify({ mcp: { ...curMcp, enabled } })
+      });
+      notify(enabled ? '已开启 MCP 外部工具' : '已关闭 MCP 外部工具');
+      await loadAll();
+    } catch (err) {
+      notify(`切换 MCP 总开关失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleMcpServer = async (id, enabled) => {
+    setBusy(true);
+    try {
+      const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
+      const curMcp = cfgRes?.mcp || { enabled: true, servers: [] };
+      const list = (Array.isArray(curMcp.servers) ? curMcp.servers : []).map((s) =>
+        s.id === id ? { ...s, enabled } : s
+      );
+      await callPeerConsole(peerId, `api/config${q}`, {
+        method: 'POST',
+        body: JSON.stringify({ mcp: { ...curMcp, enabled: enabled ? true : curMcp.enabled, servers: list } })
+      });
+      notify(`${enabled ? '已启用' : '已停用'} MCP「${id}」`);
+      await loadAll();
+    } catch (err) {
+      notify(`切换 MCP 失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openEditMcp = async (id) => {
+    try {
+      const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
+      const found = (cfgRes?.mcp?.servers || []).find((s) => s.id === id);
+      if (!found) { notify('未找到该 MCP 配置'); return; }
+      const isRemote = found.transport === 'http' || found.transport === 'sse' || (!found.command && found.url);
+      const envLines = Object.entries(found.env || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+      const headerLines = Object.entries(found.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+      setEditingMcp({
+        id: found.id,
+        transport: isRemote ? (found.transport === 'sse' ? 'sse' : 'http') : 'stdio',
+        url: found.url || '',
+        command: found.command || '',
+        argsText: Array.isArray(found.args) ? found.args.join(' ') : '',
+        headersText: headerLines,
+        envText: envLines,
+        enabled: found.enabled !== false,
+      });
+    } catch (err) {
+      notify(`读取 MCP 配置失败：${err.message}`);
+    }
+  };
+
+  const saveEditingMcp = async () => {
+    if (!editingMcp) return;
+    setBusy(true);
+    try {
+      const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
+      const curMcp = cfgRes?.mcp || { enabled: true, servers: [] };
+      const headers = {};
+      for (const line of String(editingMcp.headersText || '').split(/\r?\n/)) {
+        const idx = line.indexOf(':');
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim();
+          const v = line.slice(idx + 1).trim();
+          if (k && v) headers[k] = v;
+        }
+      }
+      const env = {};
+      for (const line of String(editingMcp.envText || '').split(/\r?\n/)) {
+        const idx = line.indexOf('=');
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim();
+          const v = line.slice(idx + 1).trim();
+          if (k) env[k] = v;
+        }
+      }
+      const args = String(editingMcp.argsText || '').trim() ? String(editingMcp.argsText).trim().split(/\s+/) : [];
+      const list = (Array.isArray(curMcp.servers) ? curMcp.servers : []).map((s) => {
+        if (s.id !== editingMcp.id) return s;
+        if (editingMcp.transport === 'stdio') {
+          return { ...s, transport: 'stdio', command: editingMcp.command.trim(), args, env, enabled: editingMcp.enabled };
+        }
+        return { ...s, transport: editingMcp.transport, url: editingMcp.url.trim(), headers, enabled: editingMcp.enabled };
+      });
+      await callPeerConsole(peerId, `api/config${q}`, {
+        method: 'POST',
+        body: JSON.stringify({ mcp: { ...curMcp, enabled: editingMcp.enabled ? true : curMcp.enabled, servers: list } })
+      });
+      setEditingMcp(null);
+      notify(`已保存 MCP「${editingMcp.id}」并重载`);
+      await loadAll();
+    } catch (err) {
+      notify(`保存 MCP 失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const testMcpServer = async (id) => {
+    setBusy(true);
+    try {
+      const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
+      const found = (cfgRes?.mcp?.servers || []).find((s) => s.id === id);
+      if (!found) throw new Error('未找到该 MCP 配置');
+      const res = await callPeerConsole(peerId, `api/mcp/test${q}`, {
+        method: 'POST',
+        body: JSON.stringify({ server: found })
+      });
+      if (res?.ok) notify(`MCP「${id}」连通正常（${(res.tools || []).length} 个工具）`);
+      else notify(`MCP「${id}」测通失败：${res?.error || '连接异常'}`);
+    } catch (err) {
+      notify(`测通失败：${err.message}`);
     } finally {
       setBusy(false);
     }
@@ -149,7 +276,6 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
         method: 'POST',
         body: JSON.stringify({ mcp: { ...curMcp, servers: list } })
       });
-      await callPeerConsole(peerId, `api/mcp/reload${q}`, { method: 'POST', body: '{}' }).catch(() => {});
       notify(`已移除 MCP「${id}」`);
       await loadAll();
     } catch (err) {
@@ -273,7 +399,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
                   <strong>{sk.title || sk.name || sk.id}</strong>
                   <div className="caption">{sk.description}</div>
                 </div>
-                <button className="f-btn danger sm" disabled={busy} onClick={() => act('卸载技能', `api/skills/uninstall${q}`, { id: sk.id || sk.name })}>卸载</button>
+                <button className="f-btn danger sm" disabled={busy} onClick={() => act('卸载技能', `api/skills/market/uninstall${q}`, { id: sk.id || sk.name })}>卸载</button>
               </div>
             ))}
           </section>
@@ -288,7 +414,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
                   <div key={sk.id || sk.name} className="f-card col" style={{ gap: 6 }}>
                     <strong>{sk.title || sk.name || sk.id}</strong>
                     <div className="caption">{sk.description}</div>
-                    <button className="f-btn primary sm" style={{ alignSelf: 'flex-end' }} disabled={busy} onClick={() => act(`安装技能 ${sk.title || sk.id}`, `api/skills/install${q}`, { id: sk.id || sk.name, url: sk.url })}>
+                    <button className="f-btn primary sm" style={{ alignSelf: 'flex-end' }} disabled={busy} onClick={() => act(`安装技能 ${sk.title || sk.id}`, `api/skills/market/install${q}`, { id: sk.id || sk.name, url: sk.url })}>
                       安装
                     </button>
                   </div>
@@ -304,22 +430,115 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
         <div className="col" style={{ gap: 14 }}>
           <section className="f-card col">
             <div className="f-card-header">
-              <h3 className="f-card-title">🧰 已配置 MCP 服务（{installedMcp.length}）</h3>
-              <button className="f-btn sm" disabled={busy} onClick={() => act('热重载 MCP', `api/mcp/reload${q}`, {})}>热重载</button>
+              <div>
+                <h3 className="f-card-title">🧰 已配置 MCP 服务（{installedMcp.length}）</h3>
+                <div className="caption">远程 HTTP/SSE 推荐优先使用（手机/桌面均免装依赖即连）；本机 stdio（npx/uvx/node）首次运行需联网下载依赖</div>
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                <button
+                  className={`f-btn sm ${mcpData?.enabled ? '' : 'primary'}`}
+                  disabled={busy}
+                  onClick={() => toggleMcpGlobal(!mcpData?.enabled)}
+                >
+                  {mcpData?.enabled ? '停用总开关' : '开启总开关'}
+                </button>
+                <button className="f-btn sm" disabled={busy} onClick={() => act('热重载 MCP', `api/mcp/reload${q}`, {})}>热重载</button>
+              </div>
             </div>
             {installedMcp.length === 0 ? (
               <div className="caption">当前机器人尚未配置 MCP，可从下方精选目录或官方 Registry 一键部署。</div>
-            ) : installedMcp.map((srv) => (
-              <div key={srv.id} className="f-list-row row-between">
-                <div>
-                  <strong>{srv.id}</strong>{' '}
-                  <span className="f-pill">{srv.transport === 'http' ? '远程 HTTP' : '本机 stdio'}</span>{' '}
-                  <span className={`f-pill ${srv.ready ? 'ok' : 'warn'}`}>{srv.ready ? `就绪 · ${(srv.tools || []).length} 工具` : '未就绪'}</span>
-                  <div className="caption">{srv.url || srv.command || ''}{srv.error ? ` · 错误：${srv.error}` : ''}</div>
+            ) : installedMcp.map((srv) => {
+              const srvOn = srv.serverEnabled !== undefined ? srv.serverEnabled : srv.enabled;
+              return (
+                <div key={srv.id} className="f-list-row row-between" style={{ gap: 10 }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <strong>{srv.id}</strong>{' '}
+                    <span className="f-pill">{srv.transport === 'sse' ? '远程 SSE' : (srv.transport === 'http' ? '远程 HTTP' : '本机 stdio')}</span>{' '}
+                    <span className={`f-pill ${srv.ready ? 'ok' : (srvOn ? 'warn' : '')}`}>
+                      {srv.ready ? `就绪 · ${(srv.tools || []).length} 工具` : (srvOn ? '未就绪' : '已停用')}
+                    </span>
+                    <div className="caption">{srv.url || srv.command || ''}{srv.error ? ` · ${srv.error}` : ''}</div>
+                  </div>
+                  <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                    <button className={`f-btn sm ${srvOn ? '' : 'primary'}`} disabled={busy} onClick={() => toggleMcpServer(srv.id, !srvOn)}>
+                      {srvOn ? '停用' : '启用'}
+                    </button>
+                    <button className="f-btn sm" disabled={busy} onClick={() => openEditMcp(srv.id)}>编辑</button>
+                    <button className="f-btn sm" disabled={busy} onClick={() => testMcpServer(srv.id)}>测通</button>
+                    <button className="f-btn danger sm" disabled={busy} onClick={() => removeMcpServer(srv.id)}>移除</button>
+                  </div>
                 </div>
-                <button className="f-btn danger sm" disabled={busy} onClick={() => removeMcpServer(srv.id)}>移除</button>
+              );
+            })}
+            {editingMcp && (
+              <div className="f-card col" style={{ gap: 10, marginTop: 10, borderColor: 'var(--accent)' }}>
+                <div className="row-between">
+                  <strong>✏️ 编辑 MCP「{editingMcp.id}」</strong>
+                  <button className="f-btn sm" onClick={() => setEditingMcp(null)}>关闭</button>
+                </div>
+                {editingMcp.transport !== 'stdio' ? (
+                  <>
+                    <div className="row" style={{ gap: 8 }}>
+                      <select
+                        className="f-input"
+                        style={{ width: 150 }}
+                        value={editingMcp.transport}
+                        onChange={(e) => setEditingMcp({ ...editingMcp, transport: e.target.value })}
+                      >
+                        <option value="http">Streamable HTTP</option>
+                        <option value="sse">标准 SSE</option>
+                      </select>
+                      <input
+                        className="f-input"
+                        style={{ flex: 1 }}
+                        placeholder="https://..."
+                        value={editingMcp.url}
+                        onChange={(e) => setEditingMcp({ ...editingMcp, url: e.target.value })}
+                      />
+                    </div>
+                    <label className="caption">请求头（每行一项 `Header-Name: Value`，原有密钥保持 `******` 不变）</label>
+                    <textarea
+                      className="f-input"
+                      rows={3}
+                      placeholder={'Authorization: Bearer sk-...\nx-api-key: ...'}
+                      value={editingMcp.headersText}
+                      onChange={(e) => setEditingMcp({ ...editingMcp, headersText: e.target.value })}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <div className="row" style={{ gap: 8 }}>
+                      <input
+                        className="f-input"
+                        style={{ width: 160 }}
+                        placeholder="npx / uvx / node"
+                        value={editingMcp.command}
+                        onChange={(e) => setEditingMcp({ ...editingMcp, command: e.target.value })}
+                      />
+                      <input
+                        className="f-input"
+                        style={{ flex: 1 }}
+                        placeholder="参数（空格分隔）"
+                        value={editingMcp.argsText}
+                        onChange={(e) => setEditingMcp({ ...editingMcp, argsText: e.target.value })}
+                      />
+                    </div>
+                    <label className="caption">环境变量（每行 `KEY=VALUE`，原有密钥保持 `******` 不变）</label>
+                    <textarea
+                      className="f-input"
+                      rows={3}
+                      placeholder="API_KEY=..."
+                      value={editingMcp.envText}
+                      onChange={(e) => setEditingMcp({ ...editingMcp, envText: e.target.value })}
+                    />
+                  </>
+                )}
+                <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                  <button className="f-btn sm" onClick={() => setEditingMcp(null)}>取消</button>
+                  <button className="f-btn primary sm" disabled={busy} onClick={saveEditingMcp}>保存并重载</button>
+                </div>
               </div>
-            ))}
+            )}
           </section>
 
           <section className="f-card col">

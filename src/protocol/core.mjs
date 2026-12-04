@@ -418,6 +418,9 @@ export class OneBotCore extends EventEmitter {
     const epoch=this.#epoch;
     const probeSequence=++this.#probeSequence;
     let verifying=true;
+    const hasMediaSegment = Array.isArray(params?.message) &&
+      params.message.some(seg => seg && ['image', 'record', 'video'].includes(seg.type));
+    let mediaSubmittedToNative = false;
     try {
       const operation=async()=>{
         const identity=await this.#verify(controller.signal,probeSequence);
@@ -445,11 +448,13 @@ export class OneBotCore extends EventEmitter {
         //   只打点：不新增 await、不改超时、不改重试。
         if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_ATTEMPT', { action, mutation, latching, submitted, epoch });
         const data=await this.#bridge.call(action,params,{signal:controller.signal,
+          ...(hasMediaSegment?{onBeforeSubmit:()=>{mediaSubmittedToNative=true;}}:{}),
           ...(quickGuard?{shouldSubmit:()=>this.#quickValid(quickGuard)}:{})});
         if(controller.signal.aborted || epoch!==this.#epoch) throw new Error('Session changed');
         return data;
       };
-      const operationTimeout=quickGuard?Math.max(1,Math.min(this.timeoutMs,quickGuard.deadline-this.clock())):this.timeoutMs;
+      const baseTimeout = hasMediaSegment ? Math.max(this.timeoutMs, 35000) : this.timeoutMs;
+      const operationTimeout=quickGuard?Math.max(1,Math.min(baseTimeout,quickGuard.deadline-this.clock())):baseTimeout;
       operationPromise=operation();
       const data=await Promise.race([operationPromise,new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;controller.abort();reject(new Error('Deadline'));},operationTimeout);})]);
       if (data === capabilityWithdrawn) return unavailableAction();
@@ -481,6 +486,15 @@ export class OneBotCore extends EventEmitter {
           error instanceof BridgeError && ['not_started','rejected'].includes(error.outcome)) {
         const wording=READ_FAILURES.get(error.retcode);
         if(wording)return result(error.retcode,null,wording);
+      }
+      // 严守 P4：含图片/表情/语音/视频的发送若在准备阶段（尚未真正调用 sendMsg）即失败或超时，
+      // 绝不走 ACCEPT_WITHOUT_RECEIPT 伪造 retcode=0 假成功，必须把真实失败返回给调用方。
+      if (hasMediaSegment && !mediaSubmittedToNative) {
+        if (latching) { try { this.outcomeStore?.confirmed(); } catch {} }
+        const code = error instanceof BridgeError && [1400, 1403, 1404, 1500, 1502, 1503].includes(error.retcode)
+          ? error.retcode
+          : (timedOut ? 1502 : 1400);
+        return result(code, null, timedOut ? 'Media preparation timed out before submission' : 'Media preparation failed before submission');
       }
       if(submitted && !timedOut && error instanceof BridgeError && ['not_started','rejected'].includes(error.outcome)) {
         if (latching) {

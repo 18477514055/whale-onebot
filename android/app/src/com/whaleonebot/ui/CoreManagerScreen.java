@@ -69,10 +69,8 @@ final class CoreManagerScreen extends Screen {
         sv.addView(col, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
 
         String pageTitle = "download".equals(mode) ? "下载内置核心"
-                : "versions".equals(mode) ? "内置核心列表"
                 : "backups".equals(mode) ? "备份中心"
                 : "custom".equals(mode) ? "接入自定义核心"
-                : "plugins".equals(mode) ? "平台插件"
                 : "核心维护";
         col.addView(header(pageTitle), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
@@ -88,8 +86,6 @@ final class CoreManagerScreen extends Screen {
 
         if ("download".equals(mode)) {
             buildDownloadMode();
-        } else if ("versions".equals(mode)) {
-            buildVersionsMode();
         } else if ("custom".equals(mode)) {
             buildCustomMode();
         } else if ("backups".equals(mode)) {
@@ -301,46 +297,24 @@ final class CoreManagerScreen extends Screen {
             return;
         }
 
-        // 卡 2：平台插件卡
+        // 卡 2：已内置平台能力（只读胶囊 · 平台桥接已零破坏内化进核心，不再单独安装/升级平台插件）
         List<String> ps = platforms(c);
-        col.addView(sectionLabel("平台插件"));
+        col.addView(sectionLabel("已内置平台桥接"));
         LinearLayout pluginCard = Ui.addCard(col, activity, t, Theme.S1);
         if (ps.isEmpty()) {
-            pluginCard.addView(Ui.text(activity, "当前核心尚未绑定平台（分配给机器人并勾选平台后会自动列出）。",
+            pluginCard.addView(Ui.text(activity, "内置核心已自带 QQ / bilibili / 抖音桥接层，绑定给机器人后即可启用。",
                     Theme.T_BODY, t.textSecondary));
         } else {
-            int missingCount = 0;
+            LinearLayout chips = Ui.row(activity);
             for (int i = 0; i < ps.size(); i++) {
-                if (i > 0) pluginCard.addView(Ui.divider(activity, t));
-                final String plat = ps.get(i);
-                String stateText = pluginVersionOrState(c, plat);
-                boolean installed = !"待安装".equals(stateText);
-                if (!installed) missingCount++;
-
-                LinearLayout prow = Ui.row(activity);
-                prow.setPadding(0, dp(Theme.S1), 0, dp(Theme.S1));
-                prow.setMinimumHeight(dp(Theme.TOUCH));
-                prow.addView(Ui.strong(activity, BotRegistry.PLATFORM_LABEL(plat), Theme.T_BODY, t.textPrimary),
-                        new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
-                slp.rightMargin = dp(Theme.S1);
-                prow.addView(Ui.pill(activity, t, installed ? ("已装 " + stateText) : "待安装",
-                        installed ? Ui.TONE_OK : Ui.TONE_WARN), slp);
-                prow.addView(new IconView(activity, IconView.CHEV_R, t.textTertiary), Ui.llp(dp(18), dp(18)));
-                prow.setClickable(true);
-                prow.setFocusable(true);
-                Ui.press(prow, 0.985f);
-                prow.setOnClickListener(v -> { if (!busy) pluginVersions(c, plat, true); });
-                pluginCard.addView(prow, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+                TextView chip = Ui.pill(activity, t, "已内置 · " + BotRegistry.PLATFORM_LABEL(ps.get(i)), Ui.TONE_OK);
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+                if (i > 0) clp.leftMargin = dp(6);
+                chips.addView(chip, clp);
             }
-            if ("plugins".equals(mode) || missingCount > 0) {
-                cardButton(pluginCard, missingCount > 0 ? ("一键安装缺失插件（" + missingCount + "）") : "重新校验 / 重试所需插件",
-                        true, () -> estimate(c.version, 1, c, false));
-            }
-        }
-
-        if ("plugins".equals(mode)) {
-            return;
+            pluginCard.addView(chips, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+            pluginCard.addView(Ui.text(activity, "平台桥接随内置核心同步升级，无需再单独维护平台插件。",
+                    Theme.T_CAP, t.textSecondary), topMargin(dp(Theme.S1)));
         }
 
         // 卡 3：版本维护与危险操作卡

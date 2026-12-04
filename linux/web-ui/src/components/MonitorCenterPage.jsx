@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiJson, callPeerConsole, callPeerRpc, osBadge } from '../api.js';
 import { parseQqHealth } from '../utils/qqHealth.js';
+import BotDashboardPanel from './BotDashboardPanel.jsx';
 
 /**
  * 侧栏第 2 项「监测中心」（跨设备全局健康 + 上游机器人完整运行看板合并视图，对齐 Q2-3 & Q4）：
@@ -21,7 +22,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
   // 上游机器人运行看板状态（选中某台在线设备上的机器人进行深度观测）
   const [dashPeerId, setDashPeerId] = useState('local');
   const [dashBotId, setDashBotId] = useState('');
-  const [dashTab, setDashTab] = useState('incidents'); // 'incidents' | 'usage' | 'sessions' | 'metrics'
+  const [dashTab, setDashTab] = useState('full'); // 'full' | 'incidents' | 'usage' | 'sessions' | 'metrics'
   const [dashLoading, setDashLoading] = useState(false);
   const [dashStatus, setDashStatus] = useState(null);
   const [dashIncidents, setDashIncidents] = useState([]);
@@ -145,14 +146,14 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
     const q = dashBotId ? `?botId=${encodeURIComponent(dashBotId)}` : '';
     try {
       const ids = Array.isArray(group.incidentIds) ? group.incidentIds : (group.id ? [group.id] : []);
-      await callPeerConsole(dashPeerId, `api/incidents/bulk-action${q}`, {
+      await callPeerConsole(dashPeerId, `api/incidents/bulk-transition${q}`, {
         method: 'POST',
         body: JSON.stringify({
           action,
           ids,
           semanticCode: group.semanticCode || undefined,
-          state: 'open',
-          resolution: action === 'resolve' ? '监测中心批量处置' : ''
+          fromState: 'open',
+          resolution: action === 'resolve' ? '监测中心批量处置' : '监测中心确认归档'
         })
       });
       notify(action === 'resolve' ? '已批量标记解决' : '已批量确认');
@@ -324,6 +325,9 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
         )}
 
         <div className="segmented" role="tablist" style={{ alignSelf: 'flex-start' }}>
+          <button role="tab" aria-selected={dashTab === 'full'} className={`segmented-btn ${dashTab === 'full' ? 'active' : ''}`} onClick={() => setDashTab('full')}>
+            🧭 完整 8 项运行看板
+          </button>
           <button role="tab" aria-selected={dashTab === 'incidents'} className={`segmented-btn ${dashTab === 'incidents' ? 'active' : ''}`} onClick={() => setDashTab('incidents')}>
             🚨 异常分组 ({dashIncidents.length})
           </button>
@@ -337,6 +341,10 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             📈 实时指标
           </button>
         </div>
+
+        {dashTab === 'full' && (
+          <BotDashboardPanel peerId={dashPeerId} botId={dashBotId} />
+        )}
 
         {dashTab === 'incidents' && (
           dashIncidents.length === 0 ? (

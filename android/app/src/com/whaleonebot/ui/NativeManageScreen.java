@@ -245,14 +245,16 @@ final class NativeManageScreen extends Screen {
         Map<String, Object> st = BotConfigJson.asObject(primaryData);
         List<Object> statusRows = st == null ? null : BotConfigJson.asArray(st.get("status"));
         boolean globalEnabled = false;
-        if (statusRows != null && !statusRows.isEmpty()) {
+        if (st != null && st.get("enabled") instanceof Boolean) {
+            globalEnabled = Boolean.TRUE.equals(st.get("enabled"));
+        } else if (statusRows != null && !statusRows.isEmpty()) {
             Map<String, Object> first = BotConfigJson.asObject(statusRows.get(0));
             globalEnabled = first != null && Boolean.TRUE.equals(first.get("globalEnabled"));
         }
 
         LinearLayout top = Ui.addCard(content, activity, t, Theme.S3);
         top.addView(Ui.strong(activity, "手机端适配 MCP 管理器", Theme.T_CARD, t.textPrimary));
-        top.addView(Ui.text(activity, "优先推荐接入「远程 HTTP/SSE MCP」或容器内 Node 脚本，避免手机上折腾 npx/uvx 失败。",
+        top.addView(Ui.text(activity, "推荐接入远程 HTTP/SSE MCP（免下载即连）；本机 stdio（npx/uvx/node/python）已恢复完整容器 PATH，首次运行需联网下载依赖。",
                 Theme.T_CAP, t.textSecondary), mt(dp(4)));
         top.addView(ModelsScreen.W.switchRow(activity, t, "启用 MCP 外部工具", globalEnabled ? "已开启" : "已关闭", globalEnabled,
                 on -> updateMcpConfig(cfg -> cfg.put("enabled", on), on ? "已启用 MCP" : "已关闭 MCP")),
@@ -285,28 +287,52 @@ final class NativeManageScreen extends Screen {
                 if (item == null) continue;
                 curCard.addView(Ui.divider(activity, t));
                 final String id = DashApi.str(item, "id", "");
-                String transport = DashApi.str(item, "transport", "stdio");
+                final String transport = DashApi.str(item, "transport", "stdio");
+                final boolean isRemote = "http".equals(transport) || "sse".equals(transport);
+                final boolean srvEnabled = item.get("serverEnabled") instanceof Boolean
+                        ? Boolean.TRUE.equals(item.get("serverEnabled"))
+                        : !Boolean.FALSE.equals(item.get("enabled"));
                 boolean ready = Boolean.TRUE.equals(item.get("ready"));
                 String err = DashApi.str(item, "error", "");
                 List<Object> tools = BotConfigJson.asArray(item.get("tools"));
                 int toolCount = tools == null ? 0 : tools.size();
-                String endpoint = "http".equals(transport) ? DashApi.str(item, "url", "") : DashApi.str(item, "command", "");
+                String endpoint = isRemote ? DashApi.str(item, "url", "") : DashApi.str(item, "command", "");
 
                 LinearLayout head = Ui.row(activity);
-                head.addView(Ui.strong(activity, id + " (" + ("http".equals(transport) ? "远程 HTTP" : "本机") + ")", Theme.T_BODY, t.textPrimary),
+                String trLabel = "sse".equals(transport) ? "远程 SSE" : ("http".equals(transport) ? "远程 HTTP" : "本机 stdio");
+                head.addView(Ui.strong(activity, id + " (" + trLabel + ")", Theme.T_BODY, t.textPrimary),
                         new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-                head.addView(Ui.pill(activity, t, ready ? ("就绪 · " + toolCount + " 工具") : "未就绪",
+                String pillText = ready ? ("就绪 · " + toolCount + " 工具") : (srvEnabled ? "未就绪" : "已停用");
+                head.addView(Ui.pill(activity, t, pillText,
                         ready ? Ui.TONE_OK : Ui.TONE_NEUTRAL));
                 curCard.addView(head, mt(dp(Theme.S1)));
                 if (!endpoint.isEmpty()) curCard.addView(Ui.text(activity, endpoint, Theme.T_CAP, t.textSecondary), mt(dp(2)));
-                if (!err.isEmpty()) curCard.addView(Ui.text(activity, "异常：" + err, Theme.T_CAP, t.toneStrong), mt(dp(2)));
+                if (!err.isEmpty()) curCard.addView(Ui.text(activity, "状态：" + err, Theme.T_CAP, t.toneStrong), mt(dp(2)));
 
                 LinearLayout ops = Ui.row(activity);
+                TextView togBtn = Ui.button(activity, t, srvEnabled ? "停用" : "启用", !srvEnabled);
+                togBtn.setOnClickListener(v -> toggleMcpServer(id, !srvEnabled));
+                ops.addView(togBtn, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+
+                TextView editBtn = Ui.button(activity, t, "编辑", false);
+                editBtn.setOnClickListener(v -> showEditMcpServerDialog(id, isRemote));
+                LinearLayout.LayoutParams elp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
+                elp.leftMargin = dp(Theme.S1);
+                ops.addView(editBtn, elp);
+
+                TextView testBtn = Ui.button(activity, t, "测通", false);
+                testBtn.setOnClickListener(v -> testExistingMcpServer(id));
+                LinearLayout.LayoutParams tlp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
+                tlp.leftMargin = dp(Theme.S1);
+                ops.addView(testBtn, tlp);
+
                 TextView delBtn = Ui.button(activity, t, "移除", false);
                 delBtn.setOnClickListener(v -> PromptSheet.confirm(activity, t, "移除 MCP「" + id + "」？",
                         "将从配置中移除并重载 MCP。", "移除", true,
                         () -> removeMcpServer(id)));
-                ops.addView(delBtn, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+                LinearLayout.LayoutParams dlp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
+                dlp.leftMargin = dp(Theme.S1);
+                ops.addView(delBtn, dlp);
                 curCard.addView(ops, mt(dp(Theme.S1)));
             }
         }
@@ -446,13 +472,137 @@ final class NativeManageScreen extends Screen {
                 list = new ArrayList<Object>();
                 mcpObj.put("servers", list);
             }
-            String id = String.valueOf(srv.get("id"));
+            Map<String, Object> copy = new LinkedHashMap<String, Object>(srv);
+            // 无论来源是官方 Registry 还是精选目录，用户点击导入即默认启用
+            copy.put("enabled", Boolean.TRUE);
+            String id = String.valueOf(copy.get("id"));
             for (int i = list.size() - 1; i >= 0; i--) {
                 Map<String, Object> old = BotConfigJson.asObject(list.get(i));
                 if (old != null && id.equals(String.valueOf(old.get("id")))) list.remove(i);
             }
-            list.add(srv);
-        }, "已保存 " + label + " 并热重载");
+            list.add(copy);
+        }, "已启用并保存 " + label);
+    }
+
+    private void toggleMcpServer(final String id, final boolean enable) {
+        updateMcpConfig(mcpObj -> {
+            if (enable) mcpObj.put("enabled", Boolean.TRUE);
+            List<Object> list = BotConfigJson.asArray(mcpObj.get("servers"));
+            if (list == null) return;
+            for (int i = 0; i < list.size(); i++) {
+                Map<String, Object> old = BotConfigJson.asObject(list.get(i));
+                if (old != null && id.equals(String.valueOf(old.get("id")))) {
+                    old.put("enabled", enable);
+                }
+            }
+        }, (enable ? "已启用 MCP " : "已停用 MCP ") + id);
+    }
+
+    private void showEditMcpServerDialog(final String id, final boolean isRemote) {
+        new Thread(() -> {
+            DashApi.Result cfgRes = DashApi.get(activity, "/api/config", 10000);
+            Map<String, Object> cfg = BotConfigJson.asObject(cfgRes.data);
+            Map<String, Object> mcpObj = cfg == null ? null : BotConfigJson.asObject(cfg.get("mcp"));
+            List<Object> servers = mcpObj == null ? null : BotConfigJson.asArray(mcpObj.get("servers"));
+            Map<String, Object> found = null;
+            if (servers != null) {
+                for (Object o : servers) {
+                    Map<String, Object> m = BotConfigJson.asObject(o);
+                    if (m != null && id.equals(String.valueOf(m.get("id")))) { found = m; break; }
+                }
+            }
+            final Map<String, Object> cur = found;
+            activity.runOnUiThread(() -> {
+                if (cur == null) { host().toast("未找到该 MCP 配置"); return; }
+                if (isRemote) {
+                    String curUrl = DashApi.str(cur, "url", "");
+                    ModelsScreen.W.textDialog(activity, t, "编辑远程 MCP 地址（" + id + "）",
+                            "支持 Streamable HTTP 或 SSE 地址（以 http:// 或 https:// 开头）",
+                            curUrl, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, false,
+                            text -> (text == null || !text.trim().startsWith("http")) ? "必须以 http:// 或 https:// 开头" : null,
+                            newUrl -> {
+                                ModelsScreen.W.textDialog(activity, t, "编辑认证令牌 / API Key（留空保持原值）",
+                                        "将写入 Authorization 头（未填 Bearer 前缀时自动补全）；填 CLEAR 可清空原令牌",
+                                        "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, false,
+                                        null, token -> updateMcpConfig(m -> {
+                                            List<Object> list = BotConfigJson.asArray(m.get("servers"));
+                                            if (list == null) return;
+                                            for (Object o : list) {
+                                                Map<String, Object> s = BotConfigJson.asObject(o);
+                                                if (s == null || !id.equals(String.valueOf(s.get("id")))) continue;
+                                                s.put("url", newUrl.trim());
+                                                String tk = token == null ? "" : token.trim();
+                                                if ("CLEAR".equalsIgnoreCase(tk)) {
+                                                    s.put("headers", new LinkedHashMap<String, Object>());
+                                                } else if (!tk.isEmpty()) {
+                                                    Map<String, Object> hdrs = BotConfigJson.asObject(s.get("headers"));
+                                                    if (hdrs == null) { hdrs = new LinkedHashMap<String, Object>(); s.put("headers", hdrs); }
+                                                    hdrs.put("Authorization", tk.startsWith("Bearer ") ? tk : ("Bearer " + tk));
+                                                }
+                                            }
+                                        }, "已更新远程 MCP " + id));
+                            });
+                } else {
+                    String curCmd = DashApi.str(cur, "command", "");
+                    ModelsScreen.W.textDialog(activity, t, "编辑 stdio 命令（" + id + "）",
+                            "可执行程序名（如 npx / uvx / node / python3）",
+                            curCmd, InputType.TYPE_CLASS_TEXT, false,
+                            text -> (text == null || text.trim().isEmpty()) ? "命令不能为空" : null,
+                            newCmd -> {
+                                ModelsScreen.W.textDialog(activity, t, "可选：新增/覆盖环境变量（KEY=VALUE）",
+                                        "例如 GITHUB_PERSONAL_ACCESS_TOKEN=ghp_xxx；留空则保持原有环境变量不变",
+                                        "", InputType.TYPE_CLASS_TEXT, false, null, kv -> updateMcpConfig(m -> {
+                                            List<Object> list = BotConfigJson.asArray(m.get("servers"));
+                                            if (list == null) return;
+                                            for (Object o : list) {
+                                                Map<String, Object> s = BotConfigJson.asObject(o);
+                                                if (s == null || !id.equals(String.valueOf(s.get("id")))) continue;
+                                                s.put("command", newCmd.trim());
+                                                String line = kv == null ? "" : kv.trim();
+                                                int eq = line.indexOf('=');
+                                                if (eq > 0) {
+                                                    String ek = line.substring(0, eq).trim();
+                                                    String ev = line.substring(eq + 1).trim();
+                                                    Map<String, Object> env = BotConfigJson.asObject(s.get("env"));
+                                                    if (env == null) { env = new LinkedHashMap<String, Object>(); s.put("env", env); }
+                                                    env.put(ek, ev);
+                                                }
+                                            }
+                                        }, "已更新本机 MCP " + id));
+                            });
+                }
+            });
+        }, "mcp-edit-load").start();
+    }
+
+    private void testExistingMcpServer(final String id) {
+        host().toast("正在测试 MCP「" + id + "」连通性…");
+        new Thread(() -> {
+            DashApi.Result cfgRes = DashApi.get(activity, "/api/config", 10000);
+            Map<String, Object> cfg = BotConfigJson.asObject(cfgRes.data);
+            Map<String, Object> mcpObj = cfg == null ? null : BotConfigJson.asObject(cfg.get("mcp"));
+            List<Object> servers = mcpObj == null ? null : BotConfigJson.asArray(mcpObj.get("servers"));
+            Map<String, Object> found = null;
+            if (servers != null) {
+                for (Object o : servers) {
+                    Map<String, Object> m = BotConfigJson.asObject(o);
+                    if (m != null && id.equals(String.valueOf(m.get("id")))) { found = m; break; }
+                }
+            }
+            if (found == null) {
+                activity.runOnUiThread(() -> host().toast("未找到该 MCP 配置"));
+                return;
+            }
+            DashApi.Result r = DashApi.post(activity, "/api/mcp/test", "{\"server\":" + BotConfigJson.write(found) + "}", 20000);
+            Map<String, Object> resObj = BotConfigJson.asObject(r.data);
+            boolean ok = r.ok && resObj != null && Boolean.TRUE.equals(resObj.get("ok"));
+            List<Object> tools = resObj == null ? null : BotConfigJson.asArray(resObj.get("tools"));
+            int count = tools == null ? 0 : tools.size();
+            String err = resObj != null ? DashApi.str(resObj, "error", r.error == null ? "" : r.error) : (r.error == null ? "" : r.error);
+            activity.runOnUiThread(() -> host().toast(ok
+                    ? ("MCP「" + id + "」连通正常（" + count + " 个工具）")
+                    : ("MCP「" + id + "」测试失败：" + (err.isEmpty() ? "连接超时" : err))));
+        }, "mcp-test-one").start();
     }
 
     private void removeMcpServer(final String id) {
@@ -470,25 +620,51 @@ final class NativeManageScreen extends Screen {
 
     @SuppressWarnings("unchecked")
     private void updateMcpConfig(final MapMutator mutator, final String okMsg) {
-        try {
-            BotConfigHost cfgHost = (activity instanceof BotConfigHost) ? (BotConfigHost) activity : null;
-            if (cfgHost == null) return;
-            String raw = cfgHost.loadConfigJson();
-            Object doc = (raw != null && !raw.trim().isEmpty()) ? BotConfigJson.parse(raw) : new LinkedHashMap<String, Object>();
-            Map<String, Object> mcpObj = BotConfigJson.asObject(BotConfigJson.get(doc, "mcp"));
-            if (mcpObj == null) {
-                mcpObj = new LinkedHashMap<String, Object>();
-                BotConfigJson.set(doc, "mcp", mcpObj);
-            }
-            mutator.apply(mcpObj);
-            if (cfgHost.saveConfigJson(BotConfigJson.write(doc))) {
-                postJsonAndReload("/api/mcp/reload", "{}", okMsg);
-            } else {
-                host().toast("写入 config.json 失败");
-            }
-        } catch (Throwable ex) {
-            host().toast("更新 MCP 失败：" + ex.getMessage());
-        }
+        // 优先走在线机器人控制台 /api/config 原子写入（单次请求内同步落盘 + 重载配置 + 重载 MCP，
+        // 彻底消除写文件后立刻并发打 /api/mcp/reload 抢读旧内存的竞态，且对非 legacy 机器人同样生效）；
+        // 仅在控制台离线时回退本地文件写入。
+        new Thread(() -> {
+            try {
+                DashApi.Result getRes = DashApi.get(activity, "/api/config", 10000);
+                if (getRes.ok && getRes.data != null) {
+                    Map<String, Object> cfg = BotConfigJson.asObject(getRes.data);
+                    Map<String, Object> mcpObj = cfg == null ? null : BotConfigJson.asObject(cfg.get("mcp"));
+                    if (mcpObj == null) mcpObj = new LinkedHashMap<String, Object>();
+                    mutator.apply(mcpObj);
+                    Map<String, Object> patch = new LinkedHashMap<String, Object>();
+                    patch.put("mcp", mcpObj);
+                    DashApi.Result postRes = DashApi.post(activity, "/api/config", BotConfigJson.write(patch), 25000);
+                    if (postRes.ok) {
+                        activity.runOnUiThread(() -> {
+                            host().toast(okMsg);
+                            reload();
+                        });
+                        return;
+                    }
+                }
+            } catch (Throwable ignore) {}
+            activity.runOnUiThread(() -> {
+                try {
+                    BotConfigHost cfgHost = (activity instanceof BotConfigHost) ? (BotConfigHost) activity : null;
+                    if (cfgHost == null) { host().toast("当前无法写入 MCP 配置"); return; }
+                    String raw = cfgHost.loadConfigJson();
+                    Object doc = (raw != null && !raw.trim().isEmpty()) ? BotConfigJson.parse(raw) : new LinkedHashMap<String, Object>();
+                    Map<String, Object> mcpObj = BotConfigJson.asObject(BotConfigJson.get(doc, "mcp"));
+                    if (mcpObj == null) {
+                        mcpObj = new LinkedHashMap<String, Object>();
+                        BotConfigJson.set(doc, "mcp", mcpObj);
+                    }
+                    mutator.apply(mcpObj);
+                    if (cfgHost.saveConfigJson(BotConfigJson.write(doc))) {
+                        postJsonAndReload("/api/mcp/reload", "{}", okMsg);
+                    } else {
+                        host().toast("写入 config.json 失败");
+                    }
+                } catch (Throwable ex) {
+                    host().toast("更新 MCP 失败：" + ex.getMessage());
+                }
+            });
+        }, "mcp-update").start();
     }
 
     // ================================================================ 3. 群梗 / 表情包 / 动态草稿

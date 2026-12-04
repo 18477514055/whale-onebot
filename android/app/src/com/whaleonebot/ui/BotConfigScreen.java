@@ -812,28 +812,7 @@ public final class BotConfigScreen extends Screen {
         LinearLayout col = Ui.column(activity);
 
         col.addView(pageHeader(g.title, true), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-
-
-        // 「模型与接口」组顶部一张入口卡：真正的「按用途选模型 / 塞 Key / 调思考强度」在
-        // 专门的「模型与 Key」页里（{@link ModelsScreen}）。为什么不塞进这张表：
-        // ① 密钥在本页只会被当成字符串显示，而密钥*永远不能回显*；
-        // ② 一个用途要同时选渠道 + 模型 + 档位，表单控件表达不了。
-        if (g.title != null && g.title.startsWith("模型与接口")) {
-            col.addView(modelsEntryCard(), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
-        }
-        // 白名单组顶部：「按群设置」入口（逐群模式 + 每群回复概率，群清单取自白名单本身）。
-        if (g.title != null && g.title.startsWith("白名单")) {
-            col.addView(perGroupEntryCard(), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
-        }
-        // 人格组顶部：「人格模板」入口（多条模板随时切换）。
-        if (g.title != null && g.title.startsWith("人格")) {
-            col.addView(personaEntryCard(), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
-        }
-        // 知识库组顶部：进我们自己的「知识库」页（资料库清单 + 向量模型）。
-        if (g.title != null && g.title.startsWith("知识库")) {
-            col.addView(kbEntryCard(), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
-        }
-
+        // 一级「核心配置」页已统一提供「模型分配 / 按群设置 / 人设管理 / 知识库」入口，分组内不再重复堆叠跳转卡（A25）
 
         for (int i = 0; i < g.sections.length; i++) {
             BotConfigSchema.Section sec = g.sections[i];

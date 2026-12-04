@@ -644,7 +644,7 @@ final class DeployWizardScreen extends Screen {
             String desc;
             String btnText;
             if (BotRegistry.P_QQ.equals(pid)) {
-                desc = "进入 QQ 启动页启动容器并一键拉起 QQ / 扫码登录；若缺少 QQ 插件也可点下方检查补装。";
+                desc = "进入 QQ 启动页启动容器并一键拉起 QQ / 扫码登录（QQ 桥接已内置于核心）。";
                 btnText = "去 QQ 启动与上线";
             } else if (BotRegistry.P_BILIBILI.equals(pid)) {
                 desc = "进入 B 站平台页打开官方网页登录（安全默认仅浏览，写操作需你手动开启）。";
@@ -667,17 +667,6 @@ final class DeployWizardScreen extends Screen {
             });
             row.addView(go, topMargin(dp(Theme.S2)));
             card.addView(row, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-        }
-
-        // 若所选核心缺少平台插件，给一个显式一键补装入口
-        if (bot != null) {
-            final CoreInventory.Instance coreInst = BotRegistry.coreForBot(bot.id);
-            if (coreInst != null && BotRegistry.KIND_BUILTIN.equals(coreInst.kind)) {
-                card.addView(Ui.divider(activity, t));
-                TextView pluginBtn = Ui.button(activity, t, "检查并一键补装缺失平台插件", false);
-                pluginBtn.setOnClickListener(v -> shell.corePage("plugins", coreInst.id));
-                card.addView(pluginBtn, topMargin(dp(Theme.S2)));
-            }
         }
 
         // ★ 新手临门一脚：配置首批白名单群 + 回复积极度安全档 + 自动切 active（解决装完不说话 & 解锁烧钱两大痛点）

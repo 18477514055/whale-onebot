@@ -26,7 +26,7 @@ final class CoreBindingOps {
         PromptSheet.confirm(
                 s.activity, s.t,
                 "移除「" + b.label() + "」？",
-                (uninstall ? "这是本实例最后一个该平台账号，将一并卸载平台插件。" : "将解除此账号绑定。")
+                (uninstall ? "这是本实例最后一个该平台账号，将解除绑定并停用该平台开关。" : "将解除此账号绑定。")
                         + "协议端登录、共享记忆及知识库保留。",
                 "移除", () -> new Thread(() -> {
                     try {

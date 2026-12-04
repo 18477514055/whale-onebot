@@ -60,6 +60,8 @@ const MAX_FACE_INDEX = 100000;
  *   等不到是常态 ⇒ 到点按「原生已接受」回成功（见 sendElements 的兜底）。
  */
 const SEND_ACCEPT_WAIT_MS = 5000;
+/** 含图片/表情/语音/视频的富媒体发送需经 NTQQ 上传富媒体后才回执，放宽等待窗口至 30s，避免上传途中误判。 */
+const SEND_MEDIA_ACCEPT_WAIT_MS = 30000;
 
 /**
  * 元素级诊断开关（默认关）。
@@ -1336,9 +1338,12 @@ export class NativeBridge extends EventEmitter {
             chars: typeof d.file === 'string' ? d.file.length : null,
           };
           if (error instanceof BridgeError) throw error;
-          if (mediaDiagnostics.lastPrepareFailure.mapped)
-            throw new BridgeError('IMAGE_PREPARE_FAILED', error?.message ?? 'Image preparation failed', { retcode: 1400 });
-          throw error;
+          // 严守 P4：媒体准备阶段（placement / 下载 / 解码）尚未调用 sendMsg，
+          // 任何异常都必须封装为 outcome='not_started' 的 BridgeError 返回真实失败，绝不裸抛被上层吞成 retcode=0 假成功。
+          throw new BridgeError('IMAGE_PREPARE_FAILED', error?.message ?? 'Image preparation failed', {
+            retcode: 1400,
+            outcome: 'not_started',
+          });
         }
       }
       if (segment.type === 'at') {
@@ -2060,13 +2065,16 @@ export class NativeBridge extends EventEmitter {
     if (this.sendIds.has(sendKey)) throw new BridgeError('DUPLICATE_NATIVE_ID', 'Native message ID was already used in this session', { retcode: 1503 });
     this.sendIds.add(sendKey);
     let reducedReceipt = false;
+    const hasRichMedia = Array.isArray(elements) && elements.some(e => e && e.elementType !== 1);
+    const waitMs = hasRichMedia ? SEND_MEDIA_ACCEPT_WAIT_MS : SEND_ACCEPT_WAIT_MS;
     const submittedAt = Date.now();
     let raw;
     try {
       raw = await this.wait(`sent:${sendKey}`, () => {
         if (!this.attached || generation !== this.generation) throw new Error('stale');
+        options?.onBeforeSubmit?.();
         return this.msg.sendMsg('0', { ...peer, guildId: requestId }, elements, new Map());
-      }, { ...options, sideEffect: true, timeoutMs: SEND_ACCEPT_WAIT_MS, snapshotReceipt: receipt => {
+      }, { ...options, sideEffect: true, timeoutMs: waitMs, snapshotReceipt: receipt => {
       try {
         boundForwardResponse(receipt);
         const snapshot = structuredClone(receipt);
@@ -2107,8 +2115,16 @@ export class NativeBridge extends EventEmitter {
           this.stats.sendReceiptsReconciled++;
           return { message_id: reconciled };
         }
+        if (hasRichMedia) {
+          // 富媒体（表情/图片/语音/视频）在 30s 内既无回执又对账不到，绝不能伪造成功让机器人误以为发出去了（P4）。
+          console.warn('[send] 富媒体发送在 ' + waitMs + 'ms 内未收到回执且对账失败，按失败上报: ' + peerKey(peer));
+          throw new BridgeError('MEDIA_SEND_UNCONFIRMED', 'Media upload receipt timed out', {
+            retcode: 1504,
+            outcome: 'rejected',
+          });
+        }
         this.stats.sendProvisionalAcks++;
-        console.warn('[send] 回执未在 ' + SEND_ACCEPT_WAIT_MS + 'ms 内返回，按已接受处理'
+        console.warn('[send] 回执未在 ' + waitMs + 'ms 内返回，按已接受处理'
           + '（对账没认出 message_id；不重发，交由上层记账）: ' + peerKey(peer));
         return { message_id: null };
       }

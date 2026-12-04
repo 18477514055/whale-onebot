@@ -7,11 +7,11 @@ import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
 
 const CROSS_PLATFORM_GROUPS = [
   'group-1', 'group-6', 'group-7', 'group-8', 'group-9',
-  'group-11', 'group-12', 'group-15', 'group-16', 'group-18', 'group-19', 'group-20'
+  'group-11', 'group-12', 'group-15', 'group-16', 'group-18', 'group-19'
 ];
 
 const ALL_PLATFORMS = [
-  { id: 'qq', label: 'QQ', icon: '💬', desc: '原生 NTQQ 协议与扫码/账密多通道上线', soon: false },
+  { id: 'qq', label: 'QQ', icon: '💬', desc: '原生 NTQQ 协议与扫码 / 本机免扫码快登', soon: false },
   { id: 'bilibili', label: 'bilibili', icon: '📺', desc: 'B 站私信、推送与视频互动', soon: false },
   { id: 'douyin', label: '抖音', icon: '🎵', desc: '短视频互动工作台（测试版）', soon: false },
   { id: 'xiaoheihe', label: '小黑盒', icon: '📦', desc: '游戏社区与战绩（敬请期待）', soon: true }

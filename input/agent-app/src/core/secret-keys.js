@@ -113,6 +113,13 @@ export function sanitizeConfigSecrets(cfg) {
         // id+key 的 '******' 回填原值（routes/config.js 已处理）。
         env[key] = String(value ?? '').trim() ? '******' : value;
       }
+      // 同步保护远程 HTTP/SSE MCP 的认证 headers（如 Authorization / x-api-key）：
+      // walk 会把命中 SECRET_KEY_PATTERN 的 header 删掉，导致经 /api/config 往返保存后永久丢失，
+      // 这里同样用 ****** 掩码，保存时由 routes/config.js 按 id + header 名回填原值。
+      const headers = {};
+      for (const [key, value] of Object.entries(original.headers || {})) {
+        headers[key] = String(value ?? '').trim() ? '******' : value;
+      }
       // args 除了 --token=xxx 的内联形态，还要掩“敏感 flag 的下一个参数”：
       // ["--api-key", "sk-live"] 这种分参数写法原先会原样下发。
       const flag = /^--?(?:.*[-_])?(?:key|token|secret|pass(word|wd)?|auth|authorization|header|cookie)/i;
@@ -126,7 +133,7 @@ export function sanitizeConfigSecrets(cfg) {
           i += 1;
         }
       }
-      return { ...server, env, args };
+      return { ...server, env, headers, args };
     });
   }
 

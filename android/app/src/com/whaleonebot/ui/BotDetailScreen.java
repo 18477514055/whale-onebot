@@ -115,7 +115,7 @@ final class BotDetailScreen extends Screen {
                         offerPlatform(ctrlCard, core, platform);
                     }
                 }
-                cardButton(ctrlCard, "核心与平台插件维护", false, v -> shell.corePage("instance", core.id));
+                cardButton(ctrlCard, "核心维护", false, v -> shell.corePage("instance", core.id));
             }
         }
     }
@@ -123,51 +123,12 @@ final class BotDetailScreen extends Screen {
     private void offerPlatform(LinearLayout box, CoreInventory.Instance core, String platform) {
         final String label = BotRegistry.PLATFORM_LABEL(platform);
         cardButton(box, "添加 " + label + " 平台", false, v -> {
-            TextView action = (TextView) v;
-            Ui.enabled(action, false);
-            action.setText("正在计算下载量…");
-            new Thread(() -> {
-                try {
-                    com.whaleonebot.install.CoreInstaller ci = com.whaleonebot.install.CoreInstaller.open(activity);
-                    String version = com.whaleonebot.install.CoreInstaller.release(activity.getFilesDir(), core.id);
-                    long bytes = ci.addPlatformBytes(core.id, version, platform);
-                    activity.runOnUiThread(() -> {
-                        action.setText("保存并安装 " + label + " · " + Ui.formatBytes(bytes));
-                        Ui.enabled(action, true);
-                        action.setOnClickListener(w -> {
-                            if (!BotRegistry.addPlatform(bot.id, core.id, platform)) {
-                                host().toast("平台配置已变化，请返回重试");
-                                return;
-                            }
-                            Ui.enabled(action, false);
-                            action.setText("正在安装 " + label + "…");
-                            new Thread(() -> {
-                                boolean ok = false;
-                                String err = "";
-                                try {
-                                    ok = ci.installAttachedPlatform(core.id, bot.id, version, platform, null);
-                                } catch (Exception ex) {
-                                    android.util.Log.w("WhaleEnv", "安装平台插件失败: " + platform, ex);
-                                    err = CoreManagerScreen.safe(ex);
-                                }
-                                final boolean installed = ok;
-                                final String reason = err;
-                                activity.runOnUiThread(() -> {
-                                    host().toast(installed ? "已安装 " + label
-                                            : ("平台已保存，插件待重试：" + (reason.isEmpty() ? "请在平台插件中重试" : reason)));
-                                    build();
-                                });
-                            }, "install-attached-platform").start();
-                        });
-                    });
-                } catch (Exception e) {
-                    activity.runOnUiThread(() -> {
-                        action.setText("添加 " + label + " 平台");
-                        Ui.enabled(action, true);
-                        host().toast(CoreManagerScreen.safe(e));
-                    });
-                }
-            }, "quote-platform").start();
+            if (!BotRegistry.addPlatform(bot.id, core.id, platform)) {
+                host().toast("平台配置已变化，请返回重试");
+                return;
+            }
+            host().toast("已为机器人启用 " + label + " 平台（桥接已内置于核心）");
+            build();
         });
     }
 

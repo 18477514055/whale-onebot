@@ -133,8 +133,14 @@ export class WhaleLinuxDaemon {
     this.vault = new CredentialVault(this.supervisor.paths.secretsDir, { seed: options.vaultSeed });
     this.archive = new HealthArchiveEngine(path.join(this.supervisor.paths.stateDir, 'health-archive.json'));
     this.modelLibrary = new ModelLibraryStore({ whaleHome: this.supervisor.paths.home, vault: this.vault });
-    this.llmGateway = new LocalOpenAiGateway({ stateDir: this.supervisor.paths.stateDir, supervisor: this.supervisor });
     this.peerBotCache = new Map(); // peerId -> { updatedAt, bots }（离线设备保留上次缓存摘要）
+    this.llmGateway = new LocalOpenAiGateway({
+      stateDir: this.supervisor.paths.stateDir,
+      supervisor: this.supervisor,
+      controllerPool: options.controllerPool || null,
+      deployManager: options.deployManager || null,
+      peerBotCache: this.peerBotCache
+    });
     this.daemonToken = this.vault.getOrCreateToken('daemon:token');
     this.webDistDir = options.webDistDir || path.join(this.repoRoot, 'linux', 'web-ui', 'dist');
     this.p2pHost = options.p2pHost || null;
@@ -150,6 +156,7 @@ export class WhaleLinuxDaemon {
     if (p2pHost) this.p2pHost = p2pHost;
     if (controllerPool) {
       this.controllerPool = controllerPool;
+      this.llmGateway?.attachRuntime?.({ controllerPool, deployManager: this.deployManager, peerBotCache: this.peerBotCache });
       this._startPeerAutoReconnect();
     }
   }
@@ -1033,8 +1040,43 @@ export class WhaleLinuxDaemon {
             const botsList = Array.isArray(snap?.bots) && snap.bots.length
               ? snap.bots
               : (() => { try { return JSON.parse(snap?.botsJson || '{}')?.bots || []; } catch { return []; } })();
+            let snapRaw = {};
+            try { if (snap?.botStateJson) snapRaw = JSON.parse(snap.botStateJson); } catch {}
+            const activeId = snap?.activeBotId || botsList[0]?.id || '';
+            const evalQq = (botObj, isActive) => {
+              const raw = botObj?.runtime?.qq?.raw || (isActive ? snapRaw : null) || botObj?.runtime?.qq || {};
+              const phase = String(raw.phase || raw.state || (isActive ? (snap?.qqPhase || snap?.phase || '') : '') || '').trim();
+              const uin = String(raw.uin || botObj?.runtime?.qq?.uin || (isActive ? (snap?.loginUin || snap?.uin || '') : '') || '').trim();
+              const msfLow = String(raw.msfStatus ?? '').trim().toLowerCase();
+              const msfDown = ['2', 'disconnected', 'kdisconnected', 'login-disconnected'].includes(msfLow);
+              const ssoCnt = Number(raw.health?.sso?.ticketErrorCount || 0);
+              const lastMsfErr = String(raw.lastMsfError || '').trim();
+              const ssoBad = ssoCnt >= 3 || (ssoCnt === 0 && lastMsfErr === '-10003') || Boolean(botObj?.runtime?.qq?.ssoTicketInvalid);
+              const anom = raw.health?.anomaly || {};
+              const offReason = String(raw.offlineReason || '').trim();
+              const anomBad = Boolean(
+                anom.postWakeSilentSuspected || Number(anom.outboundFailCount || 0) >= 2 || Number(anom.msfZeroHeldMs || 0) >= 60_000
+                || offReason.startsWith('post_wake_') || offReason.startsWith('outbound_fail_') || offReason.startsWith('msf_zero_')
+                || botObj?.runtime?.qq?.anomalyDegraded
+              );
+              const onlinePhases = new Set(['onebot-ready', 'agent-started', 'agent-running']);
+              const initPhases = new Set(['starting', 'authenticated', 'initializing-session', 'starting-session', 'waiting-session-ready', 'session-ready']);
+              const online = Boolean(uin) && onlinePhases.has(phase) && !msfDown && !ssoBad && !anomBad;
+              let badge = '未启动';
+              let tone = 'warn';
+              if (online) { badge = `在线 (${uin})`; tone = 'ok'; }
+              else if (initPhases.has(phase)) { badge = '初始化中'; tone = 'warn'; }
+              else if (phase === 'qr-ready' || phase === 'scanned') { badge = phase === 'scanned' ? '已扫码待确认' : '待扫码'; tone = 'warn'; }
+              else if (['kicked-offline', 'token-expired', 'waiting-manual-login'].includes(phase)) { badge = '已掉线'; tone = 'err'; }
+              else if (msfDown || ssoBad || anomBad || phase === 'degraded') { badge = '已掉线'; tone = 'err'; }
+              else if (isActive && (snap?.botRunning || snap?.containerRunning) && !phase) { badge = '初始化中'; tone = 'warn'; }
+              return { qqOnline: online, qqPhase: phase, qqUin: uin, qqBadge: badge, qqTone: tone };
+            };
             this.peerBotCache.set(peer.peerId, { updatedAt: Date.now(), bots: botsList });
             for (const b of botsList) {
+              const isActive = b.id === activeId;
+              const qInfo = evalQq(b, isActive);
+              const agentRunning = Boolean(b?.runtime?.agent?.running || (isActive && snap?.botRunning));
               aggregated.push({
                 ...b,
                 peerId: peer.peerId,
@@ -1042,9 +1084,8 @@ export class WhaleLinuxDaemon {
                 peerOs: peer.os,
                 peerConnected: true,
                 peerControlMode: peer.controlMode,
-                qqPhase: snap?.phase || b?.runtime?.qq?.phase || '',
-                qqOnline: Boolean(snap?.loggedIn || b?.runtime?.qq?.loggedIn),
-                qqUin: snap?.uin || b?.runtime?.qq?.uin || '',
+                agentRunning,
+                ...qInfo,
                 keepAliveScore: snap?.keepAliveScore ?? 100
               });
             }
@@ -1117,6 +1158,22 @@ export class WhaleLinuxDaemon {
       }
 
       // 9. 直连代理本机 agent-app 262 条 Headless JSON/SSE API
+      if (p === '/api/desktop/settings' && method === 'GET') {
+        const cfgFile = path.join(this.supervisor.paths.stateDir, 'desktop-settings.json');
+        let cur = {};
+        try { if (fs.existsSync(cfgFile)) cur = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) || {}; } catch {}
+        return sendJson(res, 200, { ok: true, settings: cur });
+      }
+      if (p === '/api/desktop/settings' && method === 'POST') {
+        const patch = await readJsonBody(req);
+        const cfgFile = path.join(this.supervisor.paths.stateDir, 'desktop-settings.json');
+        let cur = {};
+        try { if (fs.existsSync(cfgFile)) cur = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) || {}; } catch {}
+        const next = { ...cur, ...(patch && typeof patch === 'object' ? patch : {}) };
+        fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
+        fs.writeFileSync(cfgFile, JSON.stringify(next, null, 2) + '\n', 'utf8');
+        return sendJson(res, 200, { ok: true, settings: next });
+      }
       if (p === '/api/llm-gateway' && method === 'GET') {
         return sendJson(res, 200, { ok: true, gateway: this.llmGateway.status() });
       }
@@ -1244,7 +1301,7 @@ export class WhaleLinuxDaemon {
     });
     const addr = this.server.address();
     if (addr && typeof addr === 'object') this.port = addr.port;
-    if (this.llmGateway?.config?.enabled) {
+    if (this.llmGateway?.shouldListen?.()) {
       this.llmGateway.start().catch(() => {});
     }
     return this.address();

@@ -125,19 +125,35 @@ final class PlatformBotsScreen extends Screen {
         blp.leftMargin = dp(Theme.S3);
         blp.rightMargin = dp(Theme.S2);
         box.addView(nameLine(b), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-        CoreInventory.Instance core=BotRegistry.coreForBot(b.id);
-        if(core!=null && CoreManagerScreen.managed(core)){
-            boolean ready=false;try{java.io.File app=com.whaleonebot.install.CoreInstaller.active(activity.getFilesDir(),core.id);ready=app!=null && (new java.io.File(app,"src/platform-bridges/"+platformId+"/index.mjs").isFile() || new java.io.File(app,"src/platform-modules/"+platformId+"/.bot-module.json").isFile());}catch(Exception ignored){}
-            box.addView(Ui.text(activity,ready?"平台插件已安装":"平台插件待安装 · 设置 → 机器人",Theme.T_BODY,t.textSecondary));
-        }
-        // 只显示本平台（多平台混排会让人以为进了错页）
+        // 平台桥接已零破坏内化进核心，不再显示旧版独立平台插件安装状态行；改为展示实时平台登录态
+        QqAuthState qqAuth = BotRegistry.P_QQ.equals(platformId) ? host().qqAuthState() : null;
+        DouyinSettings.SessionSummary dySum = BotRegistry.P_DOUYIN.equals(platformId)
+                ? RemoteBridge.douyinSummary(activity, b.id) : null;
         for (BotRegistry.Binding binding : b.bindings) {
             if (platformId.equals(binding.platform)) {
-                String bindingTitle = BotRegistry.P_QQ.equals(platformId) && binding.localQQ()
-                        ? binding.label()
-                        : BotRegistry.PLATFORM_LABEL(platformId) + "  "
-                        + (binding.accountId == null || binding.accountId.isEmpty() ? "待登录" : binding.accountId);
-                box.addView(Ui.text(activity, bindingTitle + "\n" + binding.detail(), Theme.T_BODY, t.textSecondary), marginTop(Theme.S1));
+                String bindingTitle;
+                String bindingSub = binding.detail();
+                if (BotRegistry.P_QQ.equals(platformId) && qqAuth != null) {
+                    if (qqAuth.isOnline()) {
+                        bindingTitle = "QQ  在线" + (qqAuth.uin != null && !qqAuth.uin.isEmpty() ? (" · " + qqAuth.uin) : "");
+                        bindingSub = "本机协议端运行中 · 已登录";
+                    } else {
+                        String stLabel = qqAuth.shortBadge(host().containerRunning());
+                        bindingTitle = "QQ  " + (stLabel == null || stLabel.isEmpty() ? "未启动" : stLabel);
+                        if (qqAuth.uin != null && !qqAuth.uin.isEmpty()) {
+                            bindingSub = "账号 " + qqAuth.uin + " · 点击进入启动与扫码页";
+                        }
+                    }
+                } else if (BotRegistry.P_DOUYIN.equals(platformId) && dySum != null && dySum.saved) {
+                    String who = (dySum.nickname != null && !dySum.nickname.isEmpty()) ? dySum.nickname
+                            : (dySum.uid != null && !dySum.uid.isEmpty() ? dySum.uid : "已保存登录态");
+                    bindingTitle = "抖音  " + (dySum.verified ? "已登录 · " : "已保存 · ") + who;
+                    bindingSub = dySum.verified ? "登录态有效 · 点击管理抖音页" : "已保存会话 · 点击进入验证";
+                } else {
+                    bindingTitle = BotRegistry.PLATFORM_LABEL(platformId) + "  "
+                            + (binding.accountId == null || binding.accountId.isEmpty() ? "待登录" : binding.accountId);
+                }
+                box.addView(Ui.text(activity, bindingTitle + "\n" + bindingSub, Theme.T_BODY, t.textSecondary), marginTop(Theme.S1));
             }
         }
         row.addView(box, blp);

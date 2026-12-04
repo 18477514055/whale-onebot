@@ -104,7 +104,7 @@ export default function VersionCenterPage({ onOpenDesktopSettings }) {
               <div>
                 <strong>桌面控制台壳（Whale OneBot Desktop）</strong>
                 <div className="caption">
-                  当前版本：v{desktopVersion || localItem.desktopVersion || '1.3.2'} · 渠道平台视图：<span className="mono">{localItem.indexPlatform || 'desktop'}</span>
+                  当前版本：{desktopVersion || localItem.desktopVersion ? `v${desktopVersion || localItem.desktopVersion}` : '—'} · 渠道平台视图：<span className="mono">{localItem.indexPlatform || 'desktop'}</span>
                   {localItem.sequence ? ` · 签名序号 seq=${localItem.sequence}` : ''}
                 </div>
               </div>
@@ -116,7 +116,7 @@ export default function VersionCenterPage({ onOpenDesktopSettings }) {
               <div>
                 <strong>本机内置机器人核心（bot-core）</strong>
                 <div className="caption">
-                  当前：v{localItem.currentVersion || '1.2.31'}
+                  当前：{localItem.currentVersion ? `v${localItem.currentVersion}` : '—'}
                   {localItem.latestCoreVersion ? ` · 渠道最新：v${localItem.latestCoreVersion}` : ''}
                   {localItem.channelPublicKeyFingerprint ? ` · 信任公钥：${localItem.channelPublicKeyFingerprint}` : ''}
                 </div>
@@ -129,7 +129,7 @@ export default function VersionCenterPage({ onOpenDesktopSettings }) {
               <div className="f-list-row">
                 <div>
                   <strong>独立 OneBot 11 协议端（desktopProtocol）</strong>
-                  <div className="caption">最新独立发版：v{localItem.desktopProtocol.version || '1.0.0'}</div>
+                  <div className="caption">最新独立发版：{localItem.desktopProtocol.version ? `v${localItem.desktopProtocol.version}` : '—'}</div>
                 </div>
                 <span className="f-pill">独立产物</span>
               </div>

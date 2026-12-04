@@ -91,8 +91,8 @@ export default function AllBotsPage({ peers = [], allBots = [], onRefresh, onOpe
                       </span>
                     </div>
                   </div>
-                  <span className={`f-pill ${offline ? '' : (bot.qqOnline || bot.runtime?.agent?.running ? 'ok' : 'warn')}`}>
-                    {offline ? '缓存' : (bot.qqOnline || bot.runtime?.agent?.running ? '运行中' : '待启动')}
+                  <span className={`f-pill ${offline ? '' : (bot.qqOnline || bot.agentRunning || bot.runtime?.agent?.running ? 'ok' : (bot.qqTone === 'err' ? 'err' : 'warn'))}`}>
+                    {offline ? '缓存' : (bot.qqOnline || bot.agentRunning || bot.runtime?.agent?.running ? '运行中' : (bot.qqBadge || '未启动'))}
                   </span>
                 </div>
 
@@ -101,9 +101,11 @@ export default function AllBotsPage({ peers = [], allBots = [], onRefresh, onOpe
                   {plats.map((pl) => {
                     if (pl === 'qq') {
                       const online = Boolean(bot.qqOnline);
+                      const tone = offline ? '' : (online ? 'ok' : (bot.qqTone === 'err' ? 'err' : 'warn'));
+                      const label = bot.qqBadge || (online ? `在线${bot.qqUin ? ` (${bot.qqUin})` : ''}` : '未启动');
                       return (
-                        <span key={pl} className={`f-pill ${offline ? '' : (online ? 'ok' : 'warn')}`}>
-                          💬 QQ：{online ? `在线${bot.qqUin ? ` (${bot.qqUin})` : ''}` : (bot.qqPhase || '未登录')}
+                        <span key={pl} className={`f-pill ${tone}`}>
+                          💬 QQ：{label}
                         </span>
                       );
                     }

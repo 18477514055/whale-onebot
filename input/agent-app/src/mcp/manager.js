@@ -62,6 +62,7 @@ function createMcpClient(server, logger) {
     return new McpHttpClient({
       id,
       url: server.url,
+      transport: server.transport || 'http',
       headers: server.headers,
       timeoutMs: server.timeoutMs,
       log: logger
@@ -275,19 +276,24 @@ export class McpManager {
   }
 
   status() {
+    const globalEnabled = getConfig().mcp?.enabled === true;
     const rows = [...this.clients.entries()].map(([id, entry]) => ({
       id,
       ready: Boolean(entry.client.running && entry.client.ready),
       starting: entry.starting === true,
-      enabled: entry.config.enabled !== false && getConfig().mcp?.enabled === true,
-      globalEnabled: getConfig().mcp?.enabled === true,
+      enabled: entry.config.enabled !== false && globalEnabled,
+      serverEnabled: entry.config.enabled !== false,
+      globalEnabled,
       error: redactText(entry.error || entry.client.lastError || '', 400),
       stderr: redactText(entry.client.stderrTail || '', 400),
       tools: entry.tools.map((tool) => String(tool.name || '')).filter(Boolean),
-      transport: isRemoteTransport(entry.config) ? 'http' : 'stdio',
+      transport: isRemoteTransport(entry.config) ? (String(entry.config.transport || 'http').toLowerCase() === 'sse' ? 'sse' : 'http') : 'stdio',
       url: redactText(entry.config.url || '', 160),
       command: redactText(entry.config.command || '', 120),
-      argsCount: Array.isArray(entry.config.args) ? entry.config.args.length : 0
+      argsCount: Array.isArray(entry.config.args) ? entry.config.args.length : 0,
+      hasHeaders: Boolean(entry.config.headers && Object.keys(entry.config.headers).length > 0),
+      headerKeys: Object.keys(entry.config.headers || {}),
+      envKeys: Object.keys(entry.config.env || {})
     }));
     const seen = new Set(rows.map((row) => row.id));
     for (const server of Array.isArray(getConfig().mcp?.servers) ? getConfig().mcp.servers : []) {
@@ -297,15 +303,19 @@ export class McpManager {
         id,
         ready: false,
         starting: false,
-        enabled: server.enabled !== false && getConfig().mcp?.enabled === true,
-        globalEnabled: getConfig().mcp?.enabled === true,
-        error: '',
+        enabled: server.enabled !== false && globalEnabled,
+        serverEnabled: server.enabled !== false,
+        globalEnabled,
+        error: server.enabled === false ? '该服务已单独停用' : (!globalEnabled ? 'MCP 总开关未开启' : ''),
         stderr: '',
         tools: [],
-        transport: isRemoteTransport(server) ? 'http' : 'stdio',
+        transport: isRemoteTransport(server) ? (String(server.transport || 'http').toLowerCase() === 'sse' ? 'sse' : 'http') : 'stdio',
         url: redactText(server.url || '', 160),
         command: redactText(server.command || '', 120),
-        argsCount: Array.isArray(server.args) ? server.args.length : 0
+        argsCount: Array.isArray(server.args) ? server.args.length : 0,
+        hasHeaders: Boolean(server.headers && Object.keys(server.headers).length > 0),
+        headerKeys: Object.keys(server.headers || {}),
+        envKeys: Object.keys(server.env || {})
       });
     }
     return rows;

@@ -584,15 +584,36 @@ export class BotSupervisor {
       }
     } catch {}
 
+    const qqPhase = String(qqState.phase || qqState.state || (qqRunning ? 'starting' : 'stopped')).trim();
+    const qqUin = String(qqState.uin || '').trim();
+    const msfLow = String(qqState.msfStatus ?? '').trim().toLowerCase();
+    const msfDisconnected = ['2', 'disconnected', 'kdisconnected', 'login-disconnected'].includes(msfLow);
+    const ssoTicketInvalid = Boolean(
+      Number(qqState.health?.sso?.ticketErrorCount || 0) >= 3
+      || qqState.ssoTicketInvalid
+      || (Number(qqState.health?.sso?.ticketErrorCount || 0) === 0 && String(qqState.lastMsfError || '').trim() === '-10003')
+    );
+    const anomalyDegraded = Boolean(
+      qqState.health?.anomaly?.postWakeSilentSuspected
+      || Number(qqState.health?.anomaly?.outboundFailCount || 0) >= 2
+      || Number(qqState.health?.anomaly?.msfZeroHeldMs || 0) >= 60_000
+      || String(qqState.offlineReason || '').startsWith('post_wake_')
+      || String(qqState.offlineReason || '').startsWith('outbound_fail_')
+      || String(qqState.offlineReason || '').startsWith('msf_zero_')
+    );
+    const qqOnlinePhases = new Set(['onebot-ready', 'agent-started', 'agent-running']);
+    const qqLoggedIn = Boolean(qqUin) && qqOnlinePhases.has(qqPhase) && !msfDisconnected && !ssoTicketInvalid && !anomalyDegraded;
+
     return {
       ...bot,
       runtime: {
         qq: {
           running: qqRunning,
           pid: qqRunning ? this.procs.get(this._procKey(bot.id, 'qq'))?.pid : null,
-          state: qqState.phase || qqState.state || (qqRunning ? 'starting' : 'stopped'),
-          phase: qqState.phase || qqState.state || (qqRunning ? 'starting' : 'stopped'),
-          uin: qqState.uin || '',
+          state: qqPhase,
+          phase: qqPhase,
+          loggedIn: qqLoggedIn,
+          uin: qqUin,
           nick: qqState.nick || '',
           qrUrl,
           qrBase64,
@@ -602,12 +623,8 @@ export class BotSupervisor {
           offlineReason: qqState.offlineReason || '',
           offlineMessage: qqState.offlineMessage || '',
           msfStatus: String(qqState.msfStatus ?? ''),
-          ssoTicketInvalid: Boolean(Number(qqState.health?.sso?.ticketErrorCount || 0) >= 3 || qqState.ssoTicketInvalid),
-          anomalyDegraded: Boolean(
-            qqState.health?.anomaly?.postWakeSilentSuspected
-            || Number(qqState.health?.anomaly?.outboundFailCount || 0) >= 2
-            || Number(qqState.health?.anomaly?.msfZeroHeldMs || 0) >= 60_000
-          ),
+          ssoTicketInvalid,
+          anomalyDegraded,
           pwdLoginStatus: qqState.pwdLoginStatus || null,
           port: bot.botPort,
           raw: qqState

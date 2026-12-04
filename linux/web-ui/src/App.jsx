@@ -7,6 +7,7 @@ import AllBotsPage from './components/AllBotsPage.jsx';
 import BotDetailPage from './components/BotDetailPage.jsx';
 import PlatformDetailPage from './components/PlatformDetailPage.jsx';
 import ModelLibraryPage from './components/ModelLibraryPage.jsx';
+import LlmGatewayPage from './components/LlmGatewayPage.jsx';
 import VersionCenterPage from './components/VersionCenterPage.jsx';
 import DesktopSettingsPage from './components/DesktopSettingsPage.jsx';
 import DeployCenter from './components/DeployCenter.jsx';
@@ -22,12 +23,13 @@ import {
   subscribeSettingSaved
 } from './utils/tabSync.js';
 
-// 5 大主栏目（严格对齐 2026-12-03 24 题拍板：首页设备管理 / 监测中心 / 全部机器人 / 模型库 / 版本更新中心 + 左下角齿轮桌面设置）
+// 6 大主栏目（首页设备管理 / 监测中心 / 全部机器人 / 模型库 / 本地模型网关 / 版本更新中心 + 左下角齿轮桌面设置）
 const SIDEBAR_ITEMS = [
   { id: 'home', label: '首页 · 设备管理', icon: '🏠' },
   { id: 'monitor', label: '监测中心', icon: '🩺' },
   { id: 'bots', label: '全部机器人', icon: '🤖' },
   { id: 'models', label: '模型库', icon: '🧩' },
+  { id: 'llm-gateway', label: '本地模型网关', icon: '🔌' },
   { id: 'updates', label: '版本更新中心', icon: '⬆️' }
 ];
 
@@ -45,6 +47,7 @@ function sidebarKeyOfRoute(route) {
   if (p === 'bots' || p === 'new-bot') return 'bots';
   if (p === 'bot-detail' || p === 'platform-detail') return route?.origin === 'device' ? 'home' : 'bots';
   if (p === 'models') return 'models';
+  if (p === 'llm-gateway') return 'llm-gateway';
   if (p === 'updates') return 'updates';
   if (p === 'desktop-settings') return 'desktop-settings';
   return 'home';
@@ -264,12 +267,16 @@ export default function App() {
     if (window.whaleDesktop?.setDesktopSettings) {
       const updated = await window.whaleDesktop.setDesktopSettings(patch);
       if (updated) setDesktopSettings(updated);
-    } else if (patch.uiScale) {
-      document.documentElement.style.zoom = `${patch.uiScale}%`;
+    } else {
+      if (patch.uiScale) document.documentElement.style.zoom = `${patch.uiScale}%`;
+      try {
+        const res = await apiJson('/api/desktop/settings', { method: 'POST', body: JSON.stringify(patch) });
+        if (res?.settings) setDesktopSettings((cur) => ({ ...cur, ...res.settings }));
+      } catch {}
     }
   }, []);
 
-  // 全局键盘快捷键（Ctrl+T / Ctrl+W / Ctrl+K / Ctrl+B / Ctrl+1..5 / Esc）
+  // 全局键盘快捷键（Ctrl+T / Ctrl+W / Ctrl+K / Ctrl+B / Ctrl+1..6 / Esc）
   useEffect(() => {
     const onKeyDown = (e) => {
       const mod = e.ctrlKey || e.metaKey;
@@ -286,7 +293,7 @@ export default function App() {
       } else if (mod && k === 'b') {
         e.preventDefault();
         setRailCollapsed((v) => !v);
-      } else if (mod && ['1', '2', '3', '4', '5'].includes(e.key)) {
+      } else if (mod && ['1', '2', '3', '4', '5', '6'].includes(e.key)) {
         e.preventDefault();
         const item = SIDEBAR_ITEMS[Number(e.key) - 1];
         if (item) navigateActiveTab({ page: item.id });
@@ -525,6 +532,15 @@ export default function App() {
             tabId={tab.id}
           />
         );
+      case 'llm-gateway':
+        return (
+          <LlmGatewayPage
+            peers={peers}
+            allBots={allBots}
+            tabId={tab.id}
+            onRefreshAllBots={loadPeersAndBots}
+          />
+        );
       case 'updates':
         return (
           <VersionCenterPage
@@ -541,6 +557,7 @@ export default function App() {
             onChangeTheme={changeTheme}
             desktopSettings={desktopSettings}
             onUpdateDesktopSettings={updateDesktopSettings}
+            onOpenLlmGateway={() => navigateActiveTab({ page: 'llm-gateway' })}
             tabId={tab.id}
           />
         );

@@ -166,10 +166,9 @@ final class ControlScreen extends Screen {
         Thread th = new Thread(new Runnable() {
             @Override
             public void run() {
-                // 六个接口在**同一个**后台线程里顺次取：不并发轰控制台，回来也只重建一次页面。
+                // 五个接口在**同一个**后台线程里顺次取：不并发轰控制台，回来也只重建一次页面（已按 P6 移除上游 auto-update）。
                 final Object st = DashApi.json(activity, "api/status", T_STATUS);
                 final Object ho = DashApi.json(activity, "api/host", T_PLAIN);
-                final Object au = DashApi.json(activity, "api/auto-update/status", T_PLAIN);
                 final Object tc = DashApi.json(activity, "api/time-control/status", T_PLAIN);
                 final Object hu = DashApi.json(activity, "api/humanize/state", T_PLAIN);
                 final Object he = DashApi.json(activity, "api/health", T_PLAIN);
@@ -184,7 +183,6 @@ final class ControlScreen extends Screen {
                             fetchedAt = System.currentTimeMillis();
                         }
                         if (ho != null) hostTree = ho;
-                        if (au != null) updateTree = au;
                         if (tc != null) timeTree = tc;
                         if (hu != null) humanizeTree = hu;
                         if (he != null) healthTree = he;
@@ -264,8 +262,6 @@ final class ControlScreen extends Screen {
 
         col.addView(statusCard(), mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
         col.addView(scalarCard("主机", hostTree, hostRight(), null),
-                mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(scalarCard("自更新", updateTree, null, null),
                 mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
         col.addView(scalarCard("时间控制", timeTree, timeRight(), "global"),
                 mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));

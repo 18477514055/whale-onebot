@@ -63,7 +63,8 @@ export default function ModelLibraryPage({ peers = [], initialPeerId = 'local', 
     setSyncSourceLoading(true);
     try {
       const data = await apiJson(`/api/model-library?peerId=${encodeURIComponent(peerId)}`);
-      const list = (data?.channels || []).filter((c) => c.protocol !== 'local-onnx');
+      const rawChannels = data?.library?.channels || data?.channels || [];
+      const list = rawChannels.filter((c) => c.protocol !== 'local-onnx');
       setSyncSourceChannels(list);
       setSyncForm((cur) => cur.fromPeerId === peerId ? { ...cur, selectedChannelIds: list.map((c) => c.id) } : cur);
     } catch {

@@ -569,6 +569,69 @@ export class P2pSession {
     return { sha256: sha, bytes: sent };
   }
 
+  /** 向对端发起下载流请求并逐块回调（用于远端大模型 SSE 实时流式透传等场景）。 */
+  async openDownloadStream(metaObjOrJson, { onChunk, onEnd, onErr, timeoutMs = 0 } = {}) {
+    const streamId = `d${this._nextReqId++}`;
+    const idBytes = Buffer.from(streamId, 'utf8');
+    const metaStr = typeof metaObjOrJson === 'string' ? metaObjOrJson : JSON.stringify(metaObjOrJson ?? {});
+    const metaBytes = Buffer.from(metaStr, 'utf8');
+
+    const hash = crypto.createHash('sha256');
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      this._incomingStreams.delete(streamId);
+    };
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { onErr?.('流式下载超时'); } catch {}
+      }, timeoutMs);
+    }
+    this._incomingStreams.set(streamId, {
+      onChunk: (data) => {
+        if (settled) return;
+        hash.update(data);
+        try { onChunk?.(data); } catch {}
+      },
+      onEnd: (expectedSha) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const actualSha = hash.digest('hex');
+        if (expectedSha && expectedSha.toLowerCase() !== actualSha.toLowerCase()) {
+          try { onErr?.('流完整性校验失败（SHA-256 不一致）'); } catch {}
+          return;
+        }
+        try { onEnd?.(actualSha); } catch {}
+      },
+      onErr: (errMsg) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { onErr?.(errMsg || '远端流式传输失败'); } catch {}
+      }
+    });
+
+    const open = Buffer.alloc(3 + idBytes.length + metaBytes.length);
+    open[0] = 2; // dir=2 download
+    open.writeUInt16BE(idBytes.length, 1);
+    idBytes.copy(open, 3);
+    metaBytes.copy(open, 3 + idBytes.length);
+    await this.sendEncrypted(T_STREAM_OPEN, open);
+    return {
+      streamId,
+      cancel: () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+      }
+    };
+  }
+
   /** 向对端发起下载流请求并校验 SHA-256，返回完整 Buffer 与摘要。 */
   async downloadStream(metaObjOrJson, timeoutMs = 60000) {
     const streamId = `d${this._nextReqId++}`;
@@ -764,16 +827,36 @@ export class P2pSession {
     } else if (dir === 2 && typeof this._streamReceiver.onDownloadStream === 'function') {
       (async () => {
         try {
-          const buf = Buffer.from(await this._streamReceiver.onDownloadStream(streamId, metaJson, this));
           const hash = crypto.createHash('sha256');
-          for (let off = 0; off < buf.length; off += STREAM_CHUNK_SIZE) {
-            const part = buf.subarray(off, Math.min(buf.length, off + STREAM_CHUNK_SIZE));
-            hash.update(part);
-            const ch = Buffer.alloc(2 + idBytes.length + part.length);
-            ch.writeUInt16BE(idBytes.length, 0);
-            idBytes.copy(ch, 2);
-            part.copy(ch, 2 + idBytes.length);
-            await this.sendEncrypted(T_STREAM_CHUNK, ch);
+          let wroteViaStream = false;
+          const writer = {
+            write: async (chunk) => {
+              const partBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              if (!partBuf.length) return;
+              wroteViaStream = true;
+              for (let off = 0; off < partBuf.length; off += STREAM_CHUNK_SIZE) {
+                const part = partBuf.subarray(off, Math.min(partBuf.length, off + STREAM_CHUNK_SIZE));
+                hash.update(part);
+                const ch = Buffer.alloc(2 + idBytes.length + part.length);
+                ch.writeUInt16BE(idBytes.length, 0);
+                idBytes.copy(ch, 2);
+                part.copy(ch, 2 + idBytes.length);
+                await this.sendEncrypted(T_STREAM_CHUNK, ch);
+              }
+            }
+          };
+          const ret = await this._streamReceiver.onDownloadStream(streamId, metaJson, this, writer);
+          if (!wroteViaStream && ret != null) {
+            const buf = Buffer.from(ret);
+            for (let off = 0; off < buf.length; off += STREAM_CHUNK_SIZE) {
+              const part = buf.subarray(off, Math.min(buf.length, off + STREAM_CHUNK_SIZE));
+              hash.update(part);
+              const ch = Buffer.alloc(2 + idBytes.length + part.length);
+              ch.writeUInt16BE(idBytes.length, 0);
+              idBytes.copy(ch, 2);
+              part.copy(ch, 2 + idBytes.length);
+              await this.sendEncrypted(T_STREAM_CHUNK, ch);
+            }
           }
           const shaBytes = Buffer.from(hash.digest('hex'), 'utf8');
           const end = Buffer.alloc(2 + idBytes.length + shaBytes.length);

@@ -543,10 +543,14 @@ export function registerConfigRoutes(router, deps = {}) {
           for (const [key, value] of Object.entries(env)) {
             if (String(value) === '******' && prev.env?.[key]) env[key] = prev.env[key];
           }
+          const headers = { ...(server.headers || {}) };
+          for (const [key, value] of Object.entries(headers)) {
+            if (String(value) === '******' && prev.headers?.[key]) headers[key] = prev.headers[key];
+          }
           const args = Array.isArray(server.args)
             ? server.args.map((arg, index) => (arg === '******' && prev.args?.[index] ? prev.args[index] : arg))
             : server.args;
-          return { ...server, env, args };
+          return { ...server, env, headers, args };
         });
       }
     }

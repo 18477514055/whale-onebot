@@ -1,6 +1,6 @@
 {
   "name": "whale-onebot-desktop",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "description": "Whale OneBot 跨端桌面控制台（支持 Windows / Linux / WSL2 免配对本机直控、单窗口多标签页、多设备模型库与全端 P2P 操控）",
   "private": true,
   "license": "AGPL-3.0-only",

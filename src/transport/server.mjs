@@ -81,7 +81,7 @@ export function formatAgentPlusActions(dispatch) {
 
 export async function createTransport({ dispatch, events, status = () => ({ online: false, good: false }), token,
   host = '127.0.0.1', port = 0, selfId, platform, heartbeatMs = 15000,
-  maxBodyBytes = 8 * 1024 * 1024, maxBufferedBytes = 16 * 1024 * 1024, maxInflight = 16,
+  maxBodyBytes = 16 * 1024 * 1024, maxBufferedBytes = 32 * 1024 * 1024, maxInflight = 16,
   maxConnections = 128, closeWsOnUnknownOutcome = false, agentPlusCompatibility = false, wsPath = '/', wsPort } = {}) {
   checkOptions({ dispatch, events, token, host });
   if (wsPort !== undefined && (!Number.isInteger(wsPort) || wsPort < 0 || wsPort > 65535))
@@ -101,7 +101,7 @@ export async function createTransport({ dispatch, events, status = () => ({ onli
     try { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); }
     catch { res.destroy(); }
   };
-  const serverOptions = { requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 16384 };
+  const serverOptions = { requestTimeout: 60000, headersTimeout: 10000, maxHeaderSize: 16384 };
   const server = http.createServer(serverOptions, async (req, res) => {
     let url;
     try { url = new URL(req.url, 'http://localhost'); } catch { reply(res, 400, failed(1400, 'Invalid URL')); return; }

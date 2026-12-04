@@ -70,20 +70,9 @@ public class AppShell {
 
         void toast(String msg);
 
-        // ---- 2026-11-27 统一 QQ 上下线与多通道登录扩展（带默认实现，保持向后兼容） ----
+        // ---- 2026-11-27 统一 QQ 上下线扩展（已移除账密与安全滑块接口，纯扫码 + 快登） ----
         default QqAuthState qqAuthState() { return QqAuthState.empty(); }
         default String qrUrl() { return ""; }
-        default com.whaleonebot.QqCredentialVault.Summary savedCredSummary() {
-            return new com.whaleonebot.QqCredentialVault.Summary(false, "", 0L);
-        }
-        default void passwordLogin(String uin, String password, boolean remember) {}
-        default void quickSavedPasswordLogin() {}
-        default void forgetSavedPassword() {}
-        default void submitCaptcha(String ticket, String randStr, String sid) {}
-        default void submitCaptcha(String ticket, String randStr, String sid,
-                                   String newDeviceLoginSig, String unusualDeviceCheckSig) {
-            submitCaptcha(ticket, randStr, sid);
-        }
         default void qqSessionAction(String action, boolean clearSavedCred, String mode) {}
         default void wakeQqSession() {}
         default void openMobileQqAuth(String qrUrl) {}
@@ -146,8 +135,6 @@ public class AppShell {
     static final int P_BOTLIST = 6;
     /** 新建机器人向导。页面由 T2 交付（NewBotScreen）。 */
     static final int P_NEWBOT = 7;
-    /** 内置运行端下载页（带进度条）。页面由 T3 交付（RuntimeDownloadScreen）。 */
-    static final int P_RUNTIMEDL = 8;
     /**
      * 平台页第一层：<b>这个平台上挂了哪些机器人</b>（arg = 平台 id）。
      * ★ 用户 2026-11-18 定的层级：点平台先进机器人选择，再进「启动 / 配置」。
@@ -488,13 +475,6 @@ public class AppShell {
         push(P_BOTCONFIG, use);
     }
 
-    /** 进内置运行端下载页（带进度条），T3 交付 RuntimeDownloadScreen。 */
-    void pushRuntimeDownload(String botId) {
-        String use = resolveBotId(botId);
-        if (use.length() > 0) this.botId = use;
-        push(P_RUNTIMEDL, use);
-    }
-
     /**
      * 首页点平台 → 这个平台的机器人选择页（用户 2026-11-18 定的层级）。
      *
@@ -723,7 +703,7 @@ public class AppShell {
     public String currentBotId() {
         for (int i=stack.size()-1;i>=0;i--) {
             Entry entry=stack.get(i);
-            if (entry.arg!=null && (entry.kind==P_BOT || entry.kind==P_PLATFORMBOT || entry.kind==P_BILI_ACCOUNT || entry.kind==P_DOUYIN_ACCOUNT || entry.kind==P_QQ || entry.kind==P_BOTCONFIG || entry.kind==P_RUNTIMEDL)) return entry.arg;
+            if (entry.arg!=null && (entry.kind==P_BOT || entry.kind==P_PLATFORMBOT || entry.kind==P_BILI_ACCOUNT || entry.kind==P_DOUYIN_ACCOUNT || entry.kind==P_QQ || entry.kind==P_BOTCONFIG)) return entry.arg;
         }
         if (botId != null && botId.length() > 0) return botId;
         BotRegistry.Bot b = BotRegistry.primary();
@@ -908,9 +888,6 @@ public class AppShell {
                     break;
                 case P_CORE_MANAGER:
                     s = new CoreManagerScreen(this,arg,arg2);
-                    break;
-                case P_RUNTIMEDL:
-                    s = new CoreManagerScreen(this,"download",""); // Old persisted navigation routes go to the signed installer only.
                     break;
                 case P_NATIVE_MANAGE:
                     s = new NativeManageScreen(this, arg);

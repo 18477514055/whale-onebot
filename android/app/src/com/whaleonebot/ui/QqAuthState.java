@@ -411,10 +411,8 @@ public final class QqAuthState {
         if (isFatalError()) return "启动异常 · " + phase;
         if ("kicked-offline".equals(phase)) return "已掉线 · 被踢下线";
         if ("token-expired".equals(phase)) return "已掉线 · 票据过期";
-        if ("verify-required".equals(phase)) return "待安全滑块验证";
         if ("qr-ready".equals(phase)) return "待扫码确认";
         if ("scanned".equals(phase)) return "已扫码 · 待确认";
-        if ("pwd-logging-in".equals(phase)) return "账密登录中…";
         if ("quick-login".equals(phase)) return "免扫码快登中…";
         if (isSessionInitializing()) return "初始化 QQ 会话中…";
         if ("waiting-manual-login".equals(phase)) return "已掉线 · 待重新上线";
@@ -442,9 +440,8 @@ public final class QqAuthState {
         if (isFatalError()) {
             return "QQ 启动异常（" + phase + (error.isEmpty() ? "" : "：" + error) + "），请点击下方「复制诊断日志」查看末尾报错。";
         }
-        if ("kicked-offline".equals(phase)) return "账号被 QQ 安全中心或异地终端踢下线，已停止自动重登，请核查网络后手动重新上线。";
-        if ("token-expired".equals(phase)) return "QQ 快登令牌已过期（140022015），请选择按需扫码或账密重新上线。";
-        if ("verify-required".equals(phase)) return "腾讯安全中心要求完成滑块或新设备校验，请点击下方按钮打开验证页。";
+        if ("kicked-offline".equals(phase)) return "账号被 QQ 安全中心或异地终端踢下线，已停止自动重登，请核查网络后手动扫码重新上线。";
+        if ("token-expired".equals(phase)) return "QQ 快登令牌已过期（140022015），请点击下方按钮按需扫码重新上线。";
         if (isMsfDisconnected()) return "QQ 原生通道（MSF）已断开，正在尝试原生重连，也可点击「L1 · QQ 进程内热重连」立即恢复。";
         if (isSsoTicketInvalid()) {
             String err = lastMsfError.isEmpty() ? "-10003" : lastMsfError;

@@ -266,6 +266,11 @@ export class ControllerPool {
     return await sess.downloadStream(metaObjOrJson, timeoutMs);
   }
 
+  async openDownloadStream(peerId, metaObjOrJson, handlers = {}) {
+    const sess = await this.ensureSession(peerId);
+    return await sess.openDownloadStream(metaObjOrJson, handlers);
+  }
+
   async pingPeer(peerId, timeoutMs = 3000) {
     const cur = this.active.get(peerId);
     if (!cur?.session?.isOpen()) return -1;

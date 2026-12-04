@@ -5,14 +5,10 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.CheckBox;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-
-import com.whaleonebot.QqCredentialVault;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -156,22 +152,8 @@ final class BoundStartScreen extends Screen {
                         + "打开时登录态还在就直接快登；不在就停住等你手动拉码——它不会自己去拉。",
                 Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
 
-        // 辅助位：进程内热重连 / 仅重启 QQ 进程（都走安全的温和路径，不再是主入口）
-        LinearLayout restartRow = Ui.row(activity);
-        restartQqBtn = Ui.button(activity, t, "热重连 QQ", false);
-        restartQqBtn.setOnClickListener(v -> confirmProxyIfHijacked(() -> {
-            RemoteBridge.hotReconnectQq(activity);
-            host().toast("正在进程内热重连 QQ（不断容器、不影响 B 站与 Agent）");
-        }));
-        wakeBtn = Ui.button(activity, t, "仅重启 QQ 进程", false);
-        wakeBtn.setOnClickListener(v -> confirmProxyIfHijacked(() -> host().restartQqOnly()));
-        restartRow.addView(restartQqBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
-        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
-        rLp.leftMargin = dp(Theme.S2);
-        restartRow.addView(wakeBtn, rLp);
-        healthCard.addView(restartRow, topMargin(dp(Theme.S2)));
-
-        TextView manageSessBtn = Ui.button(activity, t, "下线 / 换号 / 健康中心", false);
+        // 四级重启（L1–L4）统一归口「全局检测与系统保活中心」，启动页保留常用启停、扫码与快捷跳转（A23）
+        TextView manageSessBtn = Ui.button(activity, t, "下线 / 换号 / 健康与四级重启中心", false);
         manageSessBtn.setOnClickListener(v -> openSessionActionsSheet());
         healthCard.addView(manageSessBtn, topMargin(dp(Theme.S2)));
 
@@ -302,7 +284,7 @@ final class BoundStartScreen extends Screen {
             }
             String foldLabel = manualExpandWhenOnline
                     ? "收起重新登录面板"
-                    : ("QQ 已在线（" + (st == null ? "" : st.uin) + "）· 展开多通道登录面板");
+                    : ("QQ 已在线（" + (st == null ? "" : st.uin) + "）· 展开扫码登录 / 换号");
             if (!foldLabel.equals(lastFoldLabel)) {
                 lastFoldLabel = foldLabel;
                 loginFoldBtn.setText(foldLabel);
@@ -409,12 +391,6 @@ final class BoundStartScreen extends Screen {
             });
         } else if (BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind)) {
             col.addView(sectionLabel("这个机器人"), sectionLp());
-            if (!host().containerRunning()) {
-                add(col, "准备容器", false, v -> {
-                    host().startContainer();
-                    host().toast("正在准备容器");
-                });
-            }
             add(col, "启动本机器人", true, v -> {
                 RemoteBridge.startBoundBot(activity, bot.id);
                 refresh();

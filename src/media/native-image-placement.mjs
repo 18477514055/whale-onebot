@@ -93,6 +93,7 @@ export function createNativeImagePlacement({ store, root, copy, download, maxDow
       const placed = await placeImage({
         store, token: asset.token, root,
         elementSubType: picSubType,
+        allowExistingVerified: true,
         resolveDestination: spec => msg.getRichMediaFilePathForGuild(spec),
         copy,
       });

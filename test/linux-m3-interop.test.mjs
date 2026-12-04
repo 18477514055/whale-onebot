@@ -30,7 +30,7 @@ import { ControllerPool } from '../linux/p2p/controller-pool.mjs';
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
 const makeTmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 
-test('Shared runtime-core/config-schema.json (21 groups / 378 fields) & themes.json (6 themes, dawn default)', () => {
+test('Shared runtime-core/config-schema.json (20 groups / 373 fields) & themes.json (6 themes, dawn default)', () => {
   const schema = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'runtime-core', 'config-schema.json'), 'utf8'));
   const themes = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'runtime-core', 'themes.json'), 'utf8'));
   assert.ok(schema.groupCount >= 14 && schema.groups.length === schema.groupCount);
@@ -179,8 +179,8 @@ test('Full-stack Web SPA dist + /api/host/schema + multi-device /api/peers HTTP 
 
     const schemaRes = await (await fetch(`${addr.url}/api/host/schema`)).json();
     assert.equal(schemaRes.ok, true);
-    assert.equal(schemaRes.schema.groupCount, 21);
-    assert.equal(schemaRes.schema.totalItems, 378);
+    assert.equal(schemaRes.schema.groupCount, 20);
+    assert.equal(schemaRes.schema.totalItems, 373);
     assert.equal(schemaRes.themes.defaultTheme, 'dawn');
     assert.equal(schemaRes.themes.themes.length, 6);
 

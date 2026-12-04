@@ -564,8 +564,41 @@ export class P2pHostServer {
     }
   }
 
-  async _handleDownloadStream(_streamId, metaJson) {
+  async _handleDownloadStream(_streamId, metaJson, writer) {
     const meta = metaJson ? JSON.parse(metaJson) : {};
+    if (meta.kind === 'openai_chat_stream' && writer) {
+      const bot = this.daemon.supervisor.getBot(meta.botId || undefined);
+      if (!bot || !bot.agentPort) throw new Error(`Bot not found or agentPort missing: ${meta.botId || ''}`);
+      const rawBody = Buffer.from(String(meta.body || '{}'), 'utf8');
+      await new Promise((resolve, reject) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port: Number(bot.agentPort),
+          path: '/api/openai/v1/chat/completions',
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'content-length': rawBody.length
+          },
+          timeout: 0
+        }, (upRes) => {
+          const ct = String(upRes.headers['content-type'] || 'application/json; charset=utf-8');
+          const hdrLine = Buffer.from(JSON.stringify({ status: upRes.statusCode || 502, contentType: ct }) + '\n', 'utf8');
+          let chain = writer.write(hdrLine);
+          upRes.on('data', (chunk) => {
+            chain = chain.then(() => writer.write(chunk)).catch(() => {});
+          });
+          upRes.on('end', () => {
+            chain.then(resolve, reject);
+          });
+          upRes.on('error', reject);
+        });
+        req.on('error', reject);
+        req.write(rawBody);
+        req.end();
+      });
+      return;
+    }
     if (meta.kind === 'backup_export' && this.daemon.backupInterop) {
       const bot = this.daemon.supervisor.getBot(meta.botId);
       if (!bot) throw new Error('Bot not found');
@@ -597,7 +630,7 @@ export class P2pHostServer {
         rpcHandler: (method, params) => this.dispatchLocalRpc(method, params),
         streamReceiver: {
           onUploadStream: (id, meta, buf) => this._handleUploadStream(id, meta, buf),
-          onDownloadStream: (id, meta) => this._handleDownloadStream(id, meta)
+          onDownloadStream: (id, meta, _sess, writer) => this._handleDownloadStream(id, meta, writer)
         },
         onDisconnected: (sess) => {
           if (this.sessions.get(sess.peerDeviceId) === sess) {

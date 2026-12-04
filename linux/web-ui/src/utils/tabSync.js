@@ -104,6 +104,8 @@ export function describeRoute(route = { page: 'home' }) {
     }
     case 'models':
       return { title: '模型库', icon: '🧩' };
+    case 'llm-gateway':
+      return { title: '本地模型网关', icon: '🔌' };
     case 'updates':
       return { title: '版本更新中心', icon: '⬆️' };
     case 'desktop-settings':

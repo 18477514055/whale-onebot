@@ -1,6 +1,7 @@
 /**
- * Unified QQ health & silence/anomaly parser shared by Desktop DeviceWorkspace & App notification watcher.
- * Mirrors Android QqAuthState.java rules (2026-12-02 conservative anomaly detection).
+ * 统一 QQ 健康与登录态解析器（与 Android QqAuthState.java 口径严格对齐）：
+ * 仅当 onebot-ready / agent-started / agent-running 且无 MSF 断连/票据风暴/保守异常时判为在线，
+ * 非在线精确细分：初始化中 / 待扫码 / 已掉线 / 未启动。
  */
 
 export function isSafeTencentUrl(raw) {
@@ -18,25 +19,16 @@ export function isSafeTencentUrl(raw) {
   }
 }
 
-export function parseQqHealth(snapshot) {
-  let raw = {};
-  try {
-    if (snapshot?.botStateJson) raw = JSON.parse(snapshot.botStateJson);
-  } catch {}
-  if ((!raw || !Object.keys(raw).length) && snapshot?.bots?.length) {
-    const active = snapshot.bots.find((b) => b.id === snapshot.activeBotId) || snapshot.bots[0];
-    raw = active?.runtime?.qq?.raw || active?.runtime?.qq || {};
-  }
-
+export function parseRawQqHealth(raw = {}, { fallbackUin = '', containerRunning = false, botRunning = false } = {}) {
   const phase = String(raw.phase || raw.state || '').trim();
-  const uin = String(raw.uin || snapshot?.loginUin || '').trim();
+  const uin = String(raw.uin || fallbackUin || '').trim();
   const msfStatus = String(raw.msfStatus ?? '').trim();
   const msfLow = msfStatus.toLowerCase();
   const msfDisconnected = ['2', 'disconnected', 'kdisconnected', 'login-disconnected'].includes(msfLow);
 
   const ssoErrCount = Number(raw.health?.sso?.ticketErrorCount || 0);
   const lastMsfError = String(raw.lastMsfError || '').trim();
-  const ssoInvalid = ssoErrCount >= 3 || (ssoErrCount === 0 && lastMsfError === '-10003');
+  const ssoInvalid = ssoErrCount >= 3 || (ssoErrCount === 0 && lastMsfError === '-10003') || Boolean(raw.ssoTicketInvalid);
 
   const offlineReason = String(raw.offlineReason || '').trim();
   const offlineMessage = String(raw.offlineMessage || '').trim();
@@ -45,43 +37,42 @@ export function parseQqHealth(snapshot) {
   const outboundFailCount = Number(anomaly.outboundFailCount || 0);
   const lastOutboundFailCode = String(anomaly.lastOutboundFailCode || '').trim();
   const msfZeroHeldMs = Number(anomaly.msfZeroHeldMs || 0);
-  const anomalyDegraded = postWakeSilent
+  const anomalyDegraded = Boolean(raw.anomalyDegraded)
+    || postWakeSilent
     || outboundFailCount >= 2
     || msfZeroHeldMs >= 60_000
     || offlineReason.startsWith('outbound_fail_')
     || offlineReason.startsWith('msf_zero_');
 
   const silenceVerdict = String(raw.health?.silence?.lastVerdict || '').trim();
-  const onlinePhases = new Set([
-    'authenticated', 'initializing-session', 'starting-session',
-    'waiting-session-ready', 'session-ready', 'onebot-ready',
-    'agent-started', 'agent-running'
-  ]);
+  const onlinePhases = new Set(['onebot-ready', 'agent-started', 'agent-running']);
+  const initPhases = new Set(['starting', 'authenticated', 'initializing-session', 'starting-session', 'waiting-session-ready', 'session-ready']);
   const online = Boolean(uin) && onlinePhases.has(phase) && !msfDisconnected && !ssoInvalid && !anomalyDegraded;
 
-  const offlineAlert = ['kicked-offline', 'token-expired', 'waiting-manual-login', 'verify-required', 'qr-ready'].includes(phase)
+  const offlineAlert = ['kicked-offline', 'token-expired', 'waiting-manual-login', 'qr-ready'].includes(phase)
     || (Boolean(raw.needsManualLogin) && !online);
 
   let badge = '未启动';
+  let shortBadge = '未启动';
   let tone = 'warn';
-  if (snapshot?.containerRunning || snapshot?.botRunning || phase) {
-    if (online) { badge = `在线 · ${uin}`; tone = 'ok'; }
-    else if (phase === 'kicked-offline') { badge = '已掉线 · 被踢下线'; tone = 'err'; }
-    else if (phase === 'token-expired') { badge = '已掉线 · 票据过期'; tone = 'err'; }
-    else if (phase === 'verify-required') { badge = '待安全滑块验证'; tone = 'err'; }
-    else if (phase === 'qr-ready') { badge = '待扫码确认'; tone = 'warn'; }
-    else if (phase === 'scanned') { badge = '已扫码 · 待确认'; tone = 'warn'; }
-    else if (phase === 'pwd-logging-in') { badge = '账密登录中…'; tone = 'warn'; }
-    else if (phase === 'waiting-manual-login') { badge = '已掉线 · 待重新上线'; tone = 'err'; }
-    else if (msfDisconnected) { badge = '长连接断开 · 重连中'; tone = 'warn'; }
-    else if (ssoInvalid) { badge = `票据异常 · ${lastMsfError || '-10003'}`; tone = 'err'; }
-    else if (postWakeSilent) { badge = '疑似哑火 · 唤醒后零入站'; tone = 'err'; }
+  if (containerRunning || botRunning || phase) {
+    if (online) { badge = `在线 · ${uin}`; shortBadge = `在线 (${uin})`; tone = 'ok'; }
+    else if (initPhases.has(phase)) { badge = '初始化中…'; shortBadge = '初始化中'; tone = 'warn'; }
+    else if (phase === 'kicked-offline') { badge = '已掉线 · 被踢下线'; shortBadge = '已掉线'; tone = 'err'; }
+    else if (phase === 'token-expired') { badge = '已掉线 · 票据过期'; shortBadge = '已掉线'; tone = 'err'; }
+    else if (phase === 'qr-ready') { badge = '待扫码确认'; shortBadge = '待扫码'; tone = 'warn'; }
+    else if (phase === 'scanned') { badge = '已扫码 · 待确认'; shortBadge = '已扫码待确认'; tone = 'warn'; }
+    else if (phase === 'waiting-manual-login') { badge = '已掉线 · 待重新扫码'; shortBadge = '已掉线'; tone = 'err'; }
+    else if (msfDisconnected) { badge = '已掉线 · 长连接断开'; shortBadge = '已掉线'; tone = 'err'; }
+    else if (ssoInvalid) { badge = `已掉线 · 票据异常 ${lastMsfError || '-10003'}`; shortBadge = '已掉线'; tone = 'err'; }
+    else if (postWakeSilent) { badge = '疑似哑火 · 唤醒后零入站'; shortBadge = '已掉线'; tone = 'err'; }
     else if (outboundFailCount >= 2 || offlineReason.startsWith('outbound_fail_')) {
-      badge = `发送连败 · ${lastOutboundFailCode || '1504'}`; tone = 'err';
+      badge = `已掉线 · 发送连败 ${lastOutboundFailCode || '1504'}`; shortBadge = '已掉线'; tone = 'err';
     } else if (msfZeroHeldMs >= 60_000 || offlineReason.startsWith('msf_zero_')) {
-      badge = '长连挂起 · MSF=0'; tone = 'err';
-    } else if (phase === 'degraded') { badge = '连接波动 · 降级观测'; tone = 'warn'; }
-    else if (phase) { badge = `状态 · ${phase}`; tone = 'warn'; }
+      badge = '已掉线 · MSF 挂起'; shortBadge = '已掉线'; tone = 'err';
+    } else if (phase === 'degraded') { badge = '已掉线 · 降级观测'; shortBadge = '已掉线'; tone = 'err'; }
+    else if (phase === 'stopped') { badge = '未启动'; shortBadge = '未启动'; tone = 'warn'; }
+    else if (phase) { badge = `初始化中 · ${phase}`; shortBadge = '初始化中'; tone = 'warn'; }
   }
 
   let silenceAlertBadge = '';
@@ -93,26 +84,48 @@ export function parseQqHealth(snapshot) {
   } else if (silenceVerdict === 'INBOUND_STALL_SUSPECT') silenceAlertBadge = '⚠ 疑似入站停滞';
   else if (silenceVerdict === 'SILENT_NO_REPLY') silenceAlertBadge = '⚠ 静默无回复';
 
-  const verifyUrl = isSafeTencentUrl(raw.verifyUrl) ? raw.verifyUrl : '';
   return {
-    phase,
-    uin,
-    msfStatus,
-    msfDisconnected,
-    ssoInvalid,
-    anomalyDegraded,
-    online,
-    offlineAlert,
-    offlineReason,
-    offlineMessage,
-    badge,
-    tone,
-    silenceVerdict,
-    silenceAlertBadge,
-    verifyUrl,
+    raw, phase, uin, online, offlineAlert,
+    msfStatus, msfDisconnected, ssoInvalid, ssoErrCount, lastMsfError,
+    offlineReason, offlineMessage,
+    postWakeSilent, outboundFailCount, lastOutboundFailCode, msfZeroHeldMs, anomalyDegraded,
+    silenceVerdict, silenceAlertBadge,
     canQuickLogin: Boolean(raw.canQuickLogin),
-    pwdLoginStatus: raw.pwdLoginStatus || null,
+    qrAt: Number(raw.qrAt || 0),
     lastInboundAt: Number(raw.health?.lastInboundAt || 0),
-    lastOutboundOkAt: Number(raw.health?.lastOutboundOkAt || raw.lastOutboundOkAt || 0)
+    lastOutboundOkAt: Number(raw.health?.lastOutboundOkAt || raw.lastOutboundOkAt || 0),
+    badge, shortBadge, tone
   };
+}
+
+export function parseQqHealth(snapshot) {
+  let raw = {};
+  try {
+    if (snapshot?.botStateJson) raw = JSON.parse(snapshot.botStateJson);
+  } catch {}
+  if ((!raw || !Object.keys(raw).length) && snapshot?.bots?.length) {
+    const active = snapshot.bots.find((b) => b.id === snapshot.activeBotId) || snapshot.bots[0];
+    raw = active?.runtime?.qq?.raw || active?.runtime?.qq || {};
+  }
+  return parseRawQqHealth(raw, {
+    fallbackUin: snapshot?.loginUin || '',
+    containerRunning: Boolean(snapshot?.containerRunning),
+    botRunning: Boolean(snapshot?.botRunning)
+  });
+}
+
+export function parseBotQqHealth(bot, snapshot) {
+  const bots = Array.isArray(snapshot?.bots) ? snapshot.bots : [];
+  const activeId = snapshot?.activeBotId || bots[0]?.id || '';
+  const isActive = Boolean(bot?.id && bot.id === activeId);
+  const botRaw = bot?.runtime?.qq?.raw || bot?.runtime?.qq;
+  if (botRaw && Object.keys(botRaw).length) {
+    return parseRawQqHealth(botRaw, {
+      fallbackUin: bot?.runtime?.qq?.uin || (isActive ? snapshot?.loginUin : ''),
+      containerRunning: Boolean(bot?.runtime?.qq?.running || (isActive && snapshot?.containerRunning)),
+      botRunning: Boolean(bot?.runtime?.agent?.running || (isActive && snapshot?.botRunning))
+    });
+  }
+  if (isActive && snapshot) return parseQqHealth(snapshot);
+  return parseRawQqHealth({}, {});
 }
