@@ -338,12 +338,23 @@ export function createCapabilities({
 
     // ── apiVersion 2 ──────────────────────────────────────────────────────
     [CAP_METHODS.secretsGet]: () => {
-      const secrets = readPluginSecrets(dataDir, pluginId);
+      let secrets = {};
+      let degraded = null;
+      try {
+        secrets = readPluginSecrets(dataDir, pluginId);
+      } catch (error) {
+        // ★ 钥匙丢了不该让整个插件瘫掉：读凭据失败时按"未配置"退化为只读，
+        //   并把原因原样带回给插件（它可以提示管理员），而不是抛出去让 12 个工具全部报错。
+        //   真机实测（2026-12-05）：.key 丢失后 B 站插件连匿名搜索都做不了。
+        //   写路径（secretsSet）不吞 —— 那里覆盖密文才是真丢数据，必须让管理员看见。
+        degraded = String(error?.code || 'E_SECRET_READ');
+        log(`[plugin:${pluginId}] 读凭据失败，按未配置处理（只读功能仍可用）：${error?.message ?? error}`);
+      }
       const out = {};
       for (const key of secretKeys) {
         if (typeof secrets[key] === 'string' && secrets[key]) out[key] = secrets[key];
       }
-      return { values: out, configured: Object.keys(out) };
+      return { values: out, configured: Object.keys(out), ...(degraded ? { degraded } : {}) };
     },
     [CAP_METHODS.secretsSet]: ({ values } = {}) => {
       if (!values || typeof values !== 'object' || Array.isArray(values)) throw fail('E_ARGS', 'values 必须是对象');

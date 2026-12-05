@@ -111,7 +111,7 @@ files/rootfs/opt/whale/native/libwhale-device.so → 67936 B, 0755
 ## 五、怎么装
 
 - 已有用户：直接覆盖安装，**不用重下 QQ**（除非你要重扫码）。登录态、知识库、记忆库都在 `files/`，覆盖安装不动它。
-- 测试机（Redmi Note 12 Turbo / `marble`）：只装 `whale-onebot-debug-*.apk` 或 `whale-onebot-beta-*.apk`。**release 签名 + `com.whaleonebot` 那一份永远不装这台机器**。
+- 测试机（android-device / `device-a`）：只装 `whale-onebot-debug-*.apk` 或 `whale-onebot-beta-*.apk`。**release 签名 + `com.whaleonebot` 那一份永远不装这台机器**。
 - 本版 `versionCode 12007`，可直接覆盖 1.2.5。
 
 ---

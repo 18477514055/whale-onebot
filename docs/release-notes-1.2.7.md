@@ -45,7 +45,7 @@
 ## 二、怎么装
 
 - **普通用户**：下载 `whale-onebot-1.2.7.apk` 直接覆盖安装即可，保留全部机器人配置、QQ 登录态、记忆库与知识库。
-- **测试机（Redmi Note 12 Turbo / `marble`）**：仅安装 debug 包 `whale-onebot-debug-1.2.7.apk` 或 `com.whaleonebot.beta` 包，**不要**安装 release 签名的 `com.whaleonebot`（P12）。
+- **测试机（android-device / `device-a`）**：仅安装 debug 包 `whale-onebot-debug-1.2.7.apk` 或 `com.whaleonebot.beta` 包，**不要**安装 release 签名的 `com.whaleonebot`（P12）。
 
 ---
 

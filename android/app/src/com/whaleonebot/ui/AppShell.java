@@ -79,8 +79,10 @@ public class AppShell {
         default void restartQqOnly() {}
         /** 只关掉 QQ（机器人）进程，容器与 Agent 不动；关掉后不会被任何自动逻辑拉起，直到用户点「打开 QQ」。 */
         default void stopQqOnly() {}
-        /** 只打开 QQ：登录态在就快登；不在就停在「等你手动拉码」，绝不自动拉码。 */
+        /** 只打开 QQ 子进程；不自动登录。 */
         default void startQqOnly() {}
+        /** 用户显式点击免扫码登录：一次请求，不自动重试。 */
+        default void manualQuickLogin() {}
         default void restartFullContainer() {}
         default String networkDiagnosticSummary() { return ""; }
         default String blackboxLog(int lines) { return ""; }

@@ -29,7 +29,7 @@ export const ALL_SUPPORTED_RPCS = Object.freeze([
   'system.snapshot',
   'container.start', 'container.stop', 'container.restartQq', 'container.stopQq',
   'container.startQq', 'container.hotReconnectQq', 'container.restartAgent', 'container.restartFull',
-  'login.requestQr', 'login.password', 'login.savedPassword', 'login.forgetSavedPassword',
+  'login.requestQr', 'login.quickLogin', 'login.password', 'login.savedPassword', 'login.forgetSavedPassword',
   'login.submitCaptcha', 'login.safeLogout', 'login.switchAccount', 'login.forceRelogin', 'login.wakeSession',
   'watchdog.set',
   'health.getConfig', 'health.setConfig', 'health.archive', 'health.annotate', 'health.exportBundle', 'health.clearTraffic',
@@ -282,7 +282,7 @@ export class P2pHostServer {
           bots,
           cores: reg.cores || [],
           activeBotId: activeBot?.id || '',
-          keepAliveMode: reg.keepAliveMode || 'standard',
+          keepAliveMode: reg.keepAliveMode || 'limited',
           timestamp: Date.now()
         };
       }
@@ -313,7 +313,7 @@ export class P2pHostServer {
         if (activeBot) await sup.stopBot(activeBot.id);
         return { ok: true };
       case 'container.startQq':
-        if (activeBot) sup.startQq(activeBot.id, { autoLogin: false });
+        if (activeBot) sup.startQq(activeBot.id);
         return { ok: true };
       case 'container.stopQq':
         if (activeBot) await sup.stopRole(activeBot.id, 'qq');
@@ -324,7 +324,7 @@ export class P2pHostServer {
           if (sup.getBotStatus(activeBot.id)?.runtime?.qq?.running) {
             await sup.sendQqCommand(activeBot.id, { action: 'hot_reconnect', reason: 'user_manual' });
           } else {
-            sup.startQq(activeBot.id, { autoLogin: false });
+            sup.startQq(activeBot.id);
           }
         }
         return { ok: true, msg: '已向 QQ 运行端发送温和热重连指令' };
@@ -341,13 +341,23 @@ export class P2pHostServer {
         }
         return { ok: true };
       case 'login.requestQr':
+        // 一次点击一张码：不自动重试，结果不确定时不补发。
         if (activeBot) {
           if (!sup.getBotStatus(activeBot.id)?.runtime?.qq?.running) {
-            sup.startQq(activeBot.id, { autoLogin: false });
+            sup.startQq(activeBot.id);
           }
           await sup.sendQqCommand(activeBot.id, { action: 'request_qr' });
         }
-        return { ok: true, msg: '已向 QQ 请求 1 张新二维码', qrUrl: activeBot ? sup.getBotStatus(activeBot.id)?.runtime?.qq?.qrUrl || '' : '' };
+        return { ok: true, msg: '已请求 1 张二维码（不自动重试）', qrUrl: activeBot ? sup.getBotStatus(activeBot.id)?.runtime?.qq?.qrUrl || '' : '' };
+      case 'login.quickLogin':
+        // 免扫码登录同样只由用户点击触发，一次一个请求。
+        if (activeBot) {
+          if (!sup.getBotStatus(activeBot.id)?.runtime?.qq?.running) {
+            sup.startQq(activeBot.id);
+          }
+          await sup.sendQqCommand(activeBot.id, { action: 'manual_quick_login' });
+        }
+        return { ok: true, msg: '已请求一次免扫码登录（不自动重试）' };
       case 'login.password':
       case 'login.savedPassword':
       case 'login.submitCaptcha':
@@ -374,7 +384,7 @@ export class P2pHostServer {
       case 'watchdog.set':
         return { ok: true, enabled: Boolean(p.enabled ?? true) };
       case 'health.getConfig':
-        return { ok: true, keepAliveMode: sup.loadRegistry().keepAliveMode || 'standard', configJson: JSON.stringify({ mode: sup.loadRegistry().keepAliveMode || 'standard' }) };
+        return { ok: true, keepAliveMode: sup.loadRegistry().keepAliveMode || 'limited', configJson: JSON.stringify({ mode: sup.loadRegistry().keepAliveMode || 'limited' }) };
       case 'health.setConfig': {
         let mode = p.mode;
         if (!mode && p.configJson) {
@@ -384,10 +394,10 @@ export class P2pHostServer {
           } catch {}
         }
         if (mode) {
-          const normalized = (mode === 'enhanced' || mode === 'extreme') ? 'standard' : String(mode).trim().toLowerCase();
-          if (['off', 'limited', 'standard'].includes(normalized)) {
-            sup.setKeepAliveMode(normalized);
-          } else {
+          try {
+            const result = sup.setKeepAliveMode(mode);
+            return { ok: true, keepAliveMode: result.mode, legacyModeMigrated: result.legacyMigrated };
+          } catch {
             return { ok: false, error: `Unsupported keepAliveMode: ${mode}`, keepAliveMode: sup.loadRegistry().keepAliveMode };
           }
         }
@@ -413,7 +423,7 @@ export class P2pHostServer {
         return { ok: true };
       case 'bots.startPlatform':
         if (activeBot && p.platform === 'bili') sup.startBili(activeBot.id);
-        if (activeBot && p.platform === 'qq') sup.startQq(activeBot.id, { autoLogin: false });
+        if (activeBot && p.platform === 'qq') sup.startQq(activeBot.id);
         return { ok: true };
       case 'bots.stopPlatform':
         if (activeBot && p.platform) await sup.stopRole(activeBot.id, p.platform);

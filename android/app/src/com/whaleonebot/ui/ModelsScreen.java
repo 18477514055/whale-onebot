@@ -1514,13 +1514,14 @@ final class ModelsScreen extends Screen {
         static int consolePortOf(String json) {
             if (json == null) return 0;
             try {
-                int at = json.indexOf("\"server\"");
-                if (at < 0) return 0;
-                java.util.regex.Matcher m = java.util.regex.Pattern
-                        .compile("\"port\"\\s*:\\s*(\\d{1,5})").matcher(json);
-                m.region(at, json.length());
-                if (!m.find()) return 0;
-                int port = Integer.parseInt(m.group(1));
+                // Read the server object's own port. The old regex matched the first "port" after the
+                // "server" key, which is correct only when server is the first such key in the file.
+                Map<String, Object> root = BotConfigJson.asObject(BotConfigJson.parse(json));
+                Map<String, Object> server = root == null ? null : BotConfigJson.asObject(root.get("server"));
+                if (server == null) return 0;
+                double v = BotConfigJson.numOf(server.get("port"));
+                if (Double.isNaN(v)) return 0;
+                int port = (int) Math.round(v);
                 return (port > 0 && port < 65536) ? port : 0;
             } catch (Throwable ignored) {
                 return 0;

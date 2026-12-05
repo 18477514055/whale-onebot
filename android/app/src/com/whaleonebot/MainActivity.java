@@ -382,6 +382,9 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
         if (clearSavedCred) QqCredentialVault.clear(this);
         if ("force_relogin".equals(action) && "qr".equals(mode)) {
             requestAt = System.currentTimeMillis();
+            ContainerService.startLogin(this, true);
+            toast("已请求一次二维码，等待当前 QQ 会话释放");
+            return;
         }
         try {
             ContainerService.sendBotCommand(this, new org.json.JSONObject()
@@ -505,7 +508,7 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
             return;
         }
         ContainerService.stopQqOnly(this);
-        toast("已关闭 QQ。登录态保留着——稍后点「打开 QQ」会先试快登，不会自己去拉二维码。");
+        toast("已关闭 QQ。登录态保留着——再点「打开 QQ」不会自动登录，需要免扫码登录或二维码时由你点。");
     }
 
     @Override public void startQqOnly() {
@@ -523,7 +526,12 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
             return;
         }
         ContainerService.startQqOnly(this);
-        toast("正在打开 QQ：登录态在就快登；不在就停在这里等你手动拉二维码。");
+        toast("正在打开 QQ 进程：不会自动登录；需要时点「免扫码登录」或「获取二维码」。");
+    }
+
+    @Override public void manualQuickLogin() {
+        ContainerService.startQuickLogin(this);
+        toast("已请求一次免扫码登录；失败后不会自动重试。");
     }
 
     @Override public void restartFullContainer() {

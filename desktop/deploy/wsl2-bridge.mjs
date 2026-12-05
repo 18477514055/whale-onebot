@@ -16,7 +16,7 @@ import { execFileSync, spawn } from 'node:child_process';
 export const DEFAULT_WSL_DAEMON_PORT = 41919;
 export const DEFAULT_WSL_P2P_PORT = 41988;
 
-/** 将 Windows 路径（如 <repo>）转为 WSL 路径（/mnt/d/qq-onebot）。 */
+/** 将 Windows 路径（如 <repo>）转为 WSL 路径（<repo>）。 */
 export function winToWslPath(winPath) {
   const norm = String(winPath || '').replace(/\\/g, '/');
   const m = norm.match(/^([A-Za-z]):\/(.*)$/);

@@ -92,7 +92,7 @@ public final class RemoteP2pAndQrTest {
 
     private static void testPairingUriAndQrRoundTrip() throws Exception {
         File tmp = Files.createTempDirectory("whale-remote-qr-").toFile();
-        RemoteStore store = new RemoteStore(tmp, "Redmi Note 12 Turbo");
+        RemoteStore store = new RemoteStore(tmp, "android-device");
         RemoteStore.LocalIdentity id = store.identity();
         RemoteStore.PairingTicket tk = store.issuePairingTicket(1_000_000L);
         RemoteCrypto.PairPayload payload = new RemoteCrypto.PairPayload(
@@ -106,7 +106,7 @@ public final class RemoteP2pAndQrTest {
         RemoteCrypto.PairPayload parsed = RemoteCrypto.PairPayload.parse(uri);
         check(id.deviceId.equals(parsed.deviceId), "pair URI deviceId");
         check(id.publicKeyB64.equals(parsed.pubKeyB64), "pair URI decompressed pubkey exact match");
-        check("Redmi Note 12 Tu".equals(parsed.deviceName) || "Redmi Note 12 Turbo".equals(parsed.deviceName), "pair URI deviceName");
+        check("Redmi Note 12 Tu".equals(parsed.deviceName) || "android-device".equals(parsed.deviceName), "pair URI deviceName");
         check("192.168.31.88:41988".equals(parsed.lanEndpoint), "pair URI LAN");
         check("[2409:8a00::1]:41988".equals(parsed.ipv6Endpoint), "pair URI IPv6");
         check(parsed.relays.size() == NostrSignaling.DEFAULT_RELAYS.size(), "default relays restored automatically");

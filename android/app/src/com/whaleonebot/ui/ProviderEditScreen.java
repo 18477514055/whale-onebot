@@ -626,8 +626,10 @@ final class ProviderEditScreen extends Screen {
             public void run() {
                 boolean ok = false;
                 String detail = "";
+                boolean unreachable = false;
                 try {
                     DashApi.Result r = DashApi.post(activity, "/api/providers/test-one", testBody(pid, base, key), 10000);
+                    unreachable = r != null && r.unreachable();
                     if (r != null && r.ok && r.data != null) {
                         Map<String, Object> root = BotConfigJson.asObject(r.data);
                         Map<String, Object> inner = root == null ? null : BotConfigJson.asObject(root.get("result"));
@@ -644,18 +646,28 @@ final class ProviderEditScreen extends Screen {
                     }
                 } catch (Throwable ex) {
                     ok = false;
+                    unreachable = true;
                     detail = ex.getMessage() == null ? "" : ex.getMessage();
                 }
                 final boolean result = ok;
-                final String msg = result
-                        ? "连通成功"
-                        : (detail != null && detail.length() > 0 ? ("连接失败：" + detail) : "连接失败（请检查地址、Key 或运行端状态）");
+                String msg;
+                if (result) {
+                    msg = "连通成功";
+                } else if (unreachable) {
+                    // The channel was never exercised: the local runtime itself is not answering.
+                    msg = "运行端未启动：通道测试需要运行端在线，请先启动运行端后再测";
+                } else if (detail != null && detail.length() > 0) {
+                    msg = "连接失败：" + detail;
+                } else {
+                    msg = "连接失败（请检查地址、Key 或运行端状态）";
+                }
+                final String toast = msg;
                 try {
                     activity.runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
                             restoreTestButton(btn);
-                            ModelsScreen.W.toast(activity, msg);
+                            ModelsScreen.W.toast(activity, toast);
                         }
                     });
                 } catch (Throwable ignored) {

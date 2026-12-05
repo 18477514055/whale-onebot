@@ -1,0 +1,39 @@
+// Shared on-disk protocol between Android's explicit QR click and the container driver.
+// Immutable receipts are created *before* a side effect. On uncertain outcomes do not replay.
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const MANUAL_QR_HANDOFF_EXIT = 43;
+export const MANUAL_QR_WINDOW_MS = 115_000; // Same upper bound as the Android QR interaction; not a server TTL claim.
+const requestId = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+
+export function validManualQrRequest(value, now = Date.now()) {
+  return Boolean(value && typeof value.id === 'string' && requestId.test(value.id)
+    && Number.isSafeInteger(value.at) && value.at > 0 && now >= value.at
+    && now - value.at <= MANUAL_QR_WINDOW_MS && typeof value.force === 'boolean');
+}
+
+export function openManualQrRequests(stateDir, clock = Date.now, kind = 'qr') {
+  if (kind !== 'qr' && kind !== 'quick') throw new TypeError('Unsupported manual login intent');
+  const receipts = path.join(stateDir, `manual-${kind}-receipts`);
+  const receipt = (value, phase) => path.join(receipts, `${value.id}.${phase}`);
+  return {
+    pending() {
+      try {
+        const file = path.join(stateDir, `manual-${kind}.json`);
+        if (fs.statSync(file).size > 1024) return null;
+        const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (!validManualQrRequest(value, clock()) || fs.existsSync(receipt(value, 'submitted'))) return null;
+        return { id: value.id, at: value.at, force: value.force };
+      } catch { return null; }
+    },
+    claim(value, phase) {
+      if (!validManualQrRequest(value, clock()) || !['handoff', 'submitted'].includes(phase)) return false;
+      try {
+        fs.mkdirSync(receipts, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(receipt(value, phase), '', { mode: 0o600, flag: 'wx' });
+        return true;
+      } catch { return false; }
+    }
+  };
+}

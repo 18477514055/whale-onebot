@@ -29,13 +29,13 @@
 ## 二、怎么装
 
 - **普通用户**：直接下载 `whale-onebot-1.2.14.apk` 覆盖安装即可，保留全部聊天记录、记忆库、知识库与配置。
-- **测试机（Redmi Note 12 Turbo / `marble`，P12）**：仅使用 `whale-onebot-debug-1.2.14.apk`（`pm install -r`）或 `whale-onebot-beta-1.2.14.apk`，切勿装 release 签名的 `com.whaleonebot`。
+- **测试机（android-device / `device-a`，P12）**：仅使用 `whale-onebot-debug-1.2.14.apk`（`pm install -r`）或 `whale-onebot-beta-1.2.14.apk`，切勿装 release 签名的 `com.whaleonebot`。
 
 ---
 
 ## 三、验证清单（如实写明）
 
-**已验证（本机全量单测 + 真机 `marble` 连续 80+ 分钟实跑）：**
+**已验证（本机全量单测 + 真机 `device-a` 连续 80+ 分钟实跑）：**
 - Android 全量 **158 个 Java 文件 `javac --release 8` 0 错误**，UTF-8 无 BOM 0 命中，原生 `AlertDialog` 0 命中；
 - `test/container-watchdog.test.mjs` **7/7 PASS**；主机侧纯 Java 逻辑回归 **14 套全绿**（含 `QqAuthStateTest` 20/20、`ComponentIndexTest` 26/26、`MirrorAndDouyinTest` 31/31、`RemoteP2pAndQrTest` 64/64）；QQ 协议核心测试 **110/110 PASS**；
 - 真机实测 `1.2.14` 覆盖安装 0 崩溃、固化设备指纹（`3.2.35-54395` / `deb-arm64-*` / `6.1.0-28-arm64` / `mid`）生效、首页离线红标生效、零后台循环刷码生效、按需出码 9 秒登录并 `+28s` 控制台就绪、OneBot 116 项协议能力全开、Keystore 密码库 `0600` 落盘、`wake_session` 8ms 无感唤醒、连续稳定运行无假死。

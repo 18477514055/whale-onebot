@@ -335,7 +335,7 @@ export class WhaleLinuxDaemon {
       p2pListening: Boolean(this.p2pHost?.listening),
       requireToken: this.requireToken,
       uptimeMs: Date.now() - this.startedAt,
-      keepAliveMode: reg.keepAliveMode || 'standard',
+      keepAliveMode: reg.keepAliveMode || 'limited',
       activeBotId: reg.activeBotId,
       botCount: reg.bots.length
     };
@@ -389,8 +389,8 @@ export class WhaleLinuxDaemon {
       // 2. 保活模式与 systemd
       if (p === '/api/host/keepalive' && method === 'POST') {
         const body = await readJsonBody(req);
-        const mode = this.supervisor.setKeepAliveMode(body.mode);
-        return sendJson(res, 200, { ok: true, keepAliveMode: mode });
+        const result = this.supervisor.setKeepAliveMode(body.mode);
+        return sendJson(res, 200, { ok: true, keepAliveMode: result.mode, legacyModeMigrated: result.legacyMigrated });
       }
       if (p === '/api/host/systemd/unit' && method === 'GET') {
         const unit = renderSystemdUnit({
@@ -472,7 +472,7 @@ export class WhaleLinuxDaemon {
           const role = body.role || 'agent';
           const out = {};
           if (role === 'agent' || role === 'all') out.agent = this.supervisor.startAgent(botId);
-          if (role === 'qq' || role === 'all') out.qq = this.supervisor.startQq(botId, { autoLogin: Boolean(body.autoLogin) });
+          if (role === 'qq' || role === 'all') out.qq = this.supervisor.startQq(botId);
           if (role === 'bili' || role === 'all') out.bili = this.supervisor.startBili(botId);
           return sendJson(res, 200, { ok: true, started: out, bot: this.supervisor.getBotStatus(botId) });
         }

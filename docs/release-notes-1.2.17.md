@@ -1,7 +1,7 @@
 # Whale OneBot 1.2.17
 
 > 版本：`versionCode 12018` / `versionName 1.2.17`（紧接 `1.2.16` 源码加固版，固化全部运行脚本进 APK 资产以防容器重启覆盖）  
-> 交付阶段：本地核心包 + 三端 APK 构建验签完成、已推送测试机 `marble` 覆盖安装、公开仓库源码与文档同步完成（本批暂未发布 GitHub Release）  
+> 交付阶段：本地核心包 + 三端 APK 构建验签完成、已推送测试机 `device-a` 覆盖安装、公开仓库源码与文档同步完成（本批暂未发布 GitHub Release）  
 > 改动层级：`[layer: core-bot]` + `[layer: environment]` + `[layer: shell-android]` + `[layer: docs]`
 
 ---
@@ -33,7 +33,7 @@
   - `whale-onebot-1.2.17.apk`（release 正式签名 `4e2e2ef3…`，无 debuggable，`109,954,692 B`）
   - `whale-onebot-debug-1.2.17.apk`（debug 签名，debuggable，`109,995,845 B`）
   - `whale-onebot-beta-1.2.17.apk`（`com.whaleonebot.beta`，release 正式签名 `4e2e2ef3…`，`109,954,692 B`）
-- 测试机 `marble`（`<PHONE_IP>:<ADB_PORT>`）覆盖安装 `whale-onebot-debug-1.2.17.apk` + `bot-core-1.2.17.zip` 成功：5s 解耦延迟、`waiting-manual-login` 独立拉起 Agent 与 B 站、124,448 段知识库与 660 条印象完好保留；前一轮热推同版脚本已实证 `mode=qq-attached` 与 `onebot.connected === true`（消除 401）。
+- 测试机 `device-a`（`<PHONE_IP>:<ADB_PORT>`）覆盖安装 `whale-onebot-debug-1.2.17.apk` + `bot-core-1.2.17.zip` 成功：5s 解耦延迟、`waiting-manual-login` 独立拉起 Agent 与 B 站、124,448 段知识库与 660 条印象完好保留；前一轮热推同版脚本已实证 `mode=qq-attached` 与 `onebot.connected === true`（消除 401）。
 
 ### 尚未实机闭环（如实标注）
 - 因当前测试机停在 `waiting-manual-login` 等待用户手动重新扫码登录 QQ，登录后的「10 秒缓启动 + 1.2 秒错峰 `catchup` 长时零 `-10003`」及「从 `qq-detached` 态扫码后触发 `AGENT_REATTACH_ON_QQ_LOGIN`」待用户本次扫码后实机观察验证。

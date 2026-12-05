@@ -32,7 +32,7 @@
 - Node 单元测试（`test/update-chain-v1228.test.mjs`、`incident-pilot-v1227.test.mjs`、`health-archive-v1226.test.mjs`、`keepalive-v1224.test.mjs`、`container-watchdog.test.mjs`）：11/11 通过。
 - Java 纯逻辑测试（`scripts/run-java-logic-tests.mjs`，19 个测试类含更新后的 `MirrorAndDouyinTest`、`ComponentIndexTest`）：全部通过；另以 `VerifyPackCoreDriver` 在 JVM 上实测 `scripts/pack-core.mjs` 产物通过 `ModuleArchive.row / checkCentral / unpack / verify`。
 - `scripts/verify-health-base.mjs`：24/24 通过（含 175 个 Java 文件编译）。
-- Debug APK（`1.2.28 / 12029`，MD5 校验一致）已构建并 `pm install -r` 安装至测试机 `marble` 且成功拉起。
+- Debug APK（`1.2.28 / 12029`，MD5 校验一致）已构建并 `pm install -r` 安装至测试机 `device-a` 且成功拉起。
 
 ## 本版未验证部分（P11 据实列出）
 1. GitHub Release `v1.2.28` 尚未公开发布（`core-release-pin.json` 仍指向 `v1.2.27`）；已发布 `v1.2.27` 核心 ZIP 系旧版打包器产物，待发布包含新打包 `bot-core-1.2.28.zip` 的 Release 后方可在真机端到端完成“一键更新全部 → 新版核心成功解包”全流程闭环。

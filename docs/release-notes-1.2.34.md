@@ -36,7 +36,7 @@
 - Node 单测：`test/container-watchdog.test.mjs` **17/17** + 媒体/视频/更新链 **35/35** + `web-cgi`/`native-bridge` **3/3** 全部通过；群链接卡片与文件提取回归脚本实测通过
 - Java 单测：`KeepAliveProfileTest`（38/38）+ `QqAuthStateTest`（69/69，含 5 个初始化中间态防假绿灯断言）+ `ComponentIndexTest`（32/32）**全绿**
 - Android 全量编译：175 个 `.java` `javac --release 8` EXIT=0，debug + release 双包 `apksigner verify` 通过
-- 测试机（Redmi Note 12 Turbo，Android 14）：已覆盖安装 debug `1.2.34 (12035)` 并同步更新容器内置核心 `bot-core-1.2.34`；proot 内实测 `ffmpeg 5.1.9` / `ffprobe 5.1.9` 均 `EXIT=0`
+- 测试机（android-device，Android 14）：已覆盖安装 debug `1.2.34 (12035)` 并同步更新容器内置核心 `bot-core-1.2.34`；proot 内实测 `ffmpeg 5.1.9` / `ffprobe 5.1.9` 均 `EXIT=0`
 
 ## 本版**没有**验证的部分（P11 据实列出）
 1. **真机群聊实网端到端看视频、识图、读群文件与开群链接尚未由真人发真实消息逐项触发** —— 已完成本地单测、协议桥测试及 proot 内 `ffmpeg`/`ffprobe` 可执行性验证，真实 QQ 群消息交互待用户实测。

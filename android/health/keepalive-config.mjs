@@ -17,14 +17,21 @@
  * 纯函数模块（不碰文件系统、不碰 proot），便于单测；读写由调用方负责。
  */
 
+/**
+ * 三档全局模式（Q09/Q10/Q13–Q15 已对齐）：
+ *  - off（关闭）：只观测与留证，不做任何自动恢复；
+ *  - limited（有限，默认）：只恢复「确切已退出」的独立组件（Agent、事件写入器）；
+ *  - full（全面）：在有限之上，再对「有第二份证据的独立组件挂起」做有界恢复。
+ * 三档都不自动发起 QQ 登录；免扫码登录与二维码只由用户点击触发。
+ */
 export const MODES = Object.freeze({
   OFF: 'off',
   LIMITED: 'limited',
   FULL: 'full',
 });
 
-/** 全面模式当前因策略待打磨，对用户彻底锁定不可启用。 */
-export const FULL_MODE_LOCKED = true;
+/** 全面模式已开放；用户必须主动选择，旧配置不会自动升级到 full。 */
+export const FULL_MODE_LOCKED = false;
 export const DEFAULT_MODE = MODES.LIMITED;
 
 /** 「有限」模式的默认参数（v2 严格标准）。 */
@@ -107,7 +114,7 @@ export const LIMITS = Object.freeze({
 
 /** 给人看的元数据：供 UI 精准调配与审计展示。 */
 export const DESCRIPTORS = Object.freeze([
-  { key: 'system.keepaliveMode', label: '全局保活模式', hint: '关闭=全交人工；有限(默认)=复用快登+严格硬假死克制恢复；全面=暂锁定未开放', unit: '', def: DEFAULT_MODE },
+  { key: 'system.keepaliveMode', label: '全局保活模式', hint: '关闭=只观测；有限(默认)=恢复已退出的独立组件；全面=再恢复有确证的独立组件挂起。三档都不自动登录 QQ', unit: '', def: DEFAULT_MODE },
   { key: 'system.autoStartOnBoot', label: '启动/更新后复用快登', hint: 'App 或容器启动后自动拉起 QQ 复用已有快登态；失败立刻转人工，绝不刷码', unit: '', def: true },
   { key: 'system.watchdogEnabled', label: '系统闹钟保活拉起', hint: '被系统杀后台后拉起 App/容器/Agent，快登有效且非人工关闭时顺带拉 QQ', unit: '', def: true },
   { key: 'system.watchdogFusePerDay', label: '每日闹钟拉活熔断', hint: '当天闹钟拉活超过此次数自动停手并告警，防高频重登泵', unit: '次', def: 5 },
@@ -126,15 +133,11 @@ export const DESCRIPTORS = Object.freeze([
   { key: 'system.selfHealEnabled', label: '兼容总开关标记', hint: '由全局保活模式自动派生（off=false / limited=true）', unit: '', def: true },
 ]);
 
-/** 归一全局模式：支持旧版无 keepaliveMode 自动迁入 limited，且强制锁定 full 不可启用。 */
+/** 归一全局模式：旧版无 keepaliveMode 迁入 limited；未知值回落 limited；full 由用户显式选择。 */
 export function normalizeMode(rawMode) {
   const s = typeof rawMode === 'string' ? rawMode.trim().toLowerCase() : '';
   if (!s) return { mode: DEFAULT_MODE, changed: false, reason: 'default-limited' };
-  if (s === MODES.OFF) return { mode: MODES.OFF, changed: false, reason: '' };
-  if (s === MODES.LIMITED) return { mode: MODES.LIMITED, changed: false, reason: '' };
-  if (s === MODES.FULL && FULL_MODE_LOCKED) {
-    return { mode: MODES.LIMITED, changed: true, reason: 'mode-locked' };
-  }
+  if (s === MODES.OFF || s === MODES.LIMITED || s === MODES.FULL) return { mode: s, changed: false, reason: '' };
   return { mode: DEFAULT_MODE, changed: true, reason: 'invalid-mode' };
 }
 
@@ -246,9 +249,24 @@ export function normalize(raw) {
     }
   }
 
-  // 模式与兼容键严格同步：off => selfHealEnabled=false；limited => selfHealEnabled=true
+  // 模式与兼容键严格同步：off => selfHealEnabled=false；limited/full => true
   config.system.selfHealEnabled = config.system.keepaliveMode !== MODES.OFF;
   return { config, changes };
+}
+
+/**
+ * 三档动作边界（唯一真源）。返回的是「允许做什么」，不是「一定做」。
+ * 任何一档都不含 QQ 登录：登录只由用户点击触发。
+ */
+export function componentRecoveryPlan(config) {
+  const mode = valueOf(config, 'system.keepaliveMode');
+  if (mode === MODES.OFF) {
+    return { mode, restartExited: false, recoverHung: false, observe: true, autoLogin: false };
+  }
+  if (mode === MODES.FULL) {
+    return { mode, restartExited: true, recoverHung: true, observe: true, autoLogin: false };
+  }
+  return { mode, restartExited: true, recoverHung: false, observe: true, autoLogin: false };
 }
 
 /** 某条路径的当前生效值（含默认值回落）。 */

@@ -53,7 +53,7 @@
 - `node scripts/run-java-logic-tests.mjs` → **exit=0，13 套全绿**；
 - `javac --release 8` 全量 `exit=0`。
 
-**真机（<TAILSCALE_HOST>:<ADB_PORT>，Redmi Note 12 Turbo / marble）**
+**真机（<TAILSCALE_HOST>:<ADB_PORT>，android-device / device-a）**
 热修三个容器脚本后 `/botstop` → `/botstart`：
 - **免扫码快登一次通过**：`expected=<BOT_UIN>` → `quick-login accepted` → `phase=agent-running`；
 - `stickers.json` 启动自动从 **293 MB → 1 644 965 B（≈1.57 MiB）**（1.2.10 的迁出逻辑首次真正跑起来）；

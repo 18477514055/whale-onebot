@@ -2,7 +2,8 @@ import com.whaleonebot.ui.KeepAliveProfile;
 
 /**
  * 纯 Java 逻辑断言（零 Android / org.json 依赖）：
- * 三档全局保活模式（off / limited / full[锁定]）、老版 v1 迁移、无损合并与微调识别。
+ * 三档全局保活模式（off / limited / full）、老版 v1 迁移、无损合并与微调识别。
+ * 三档都不自动发起 QQ 登录；全面已开放但必须由用户主动选择。
  */
 public final class KeepAliveProfileTest {
     private static int checks = 0;
@@ -42,13 +43,17 @@ public final class KeepAliveProfileTest {
         eq(migrated.silenceThresholdMin, 120, "旧版静默阈值 120 分钟应保留");
         ok(migrated.isCustomizedFromLimited(), "120 分钟偏离默认 60 分钟应标为已微调");
 
-        // 3. 全面模式彻底锁定不可激活（无论是解析还是 withMode）
+        // 3. 全面模式已开放：用户主动选择即生效（不再被拒绝）
         KeepAliveProfile fromFull = KeepAliveProfile.fromJson("{\"v\":2,\"keepaliveMode\":\"full\"}");
-        eq(fromFull.mode, KeepAliveProfile.MODE_LIMITED, "解析 full 必须强制降回 limited");
-        ok(fromFull.fullModeRejected, "解析 full 应标记 fullModeRejected=true");
+        eq(fromFull.mode, KeepAliveProfile.MODE_FULL, "解析 full 应生效");
+        ok(fromFull.isFull(), "isFull 应为 true");
+        ok(!fromFull.fullModeRejected, "full 不应再被标记为拒绝");
         KeepAliveProfile tryFull = d.withMode("full");
-        eq(tryFull.mode, KeepAliveProfile.MODE_LIMITED, "withMode(full) 必须强制降回 limited");
-        ok(tryFull.fullModeRejected, "withMode(full) 应标记 fullModeRejected=true");
+        eq(tryFull.mode, KeepAliveProfile.MODE_FULL, "withMode(full) 应生效");
+        ok(!tryFull.fullModeRejected, "withMode(full) 不应被拒绝");
+        ok(tryFull.effectiveComponentRestart() && tryFull.effectiveComponentHangRecovery(), "全面允许恢复已退出与确证挂起的独立组件");
+        ok(!d.effectiveComponentHangRecovery(), "有限不处理挂起组件");
+        ok(d.effectiveComponentRestart(), "有限允许恢复已退出的独立组件");
 
         // 4. 关闭模式：所有自动化有效门禁一律 false
         KeepAliveProfile off = d.withMode("off");
@@ -56,8 +61,13 @@ public final class KeepAliveProfileTest {
         ok(!off.effectiveAutoStartOnBoot(), "off 禁自动拉起");
         ok(!off.effectiveWatchdogEnabled(), "off 禁闹钟");
         ok(!off.effectiveNetworkRecoveryWake(), "off 禁网络唤醒");
-        ok(!off.effectiveHardFreezeRecovery(), "off 禁硬假死恢复");
-        eq(off.modeDisplayTitle(), "关闭（全交人工）", "off 标题");
+        ok(!off.effectiveComponentRestart(), "off 不自动恢复任何组件");
+        ok(!off.effectiveComponentHangRecovery(), "off 不处理挂起组件");
+        eq(off.modeDisplayTitle(), "关闭（只观测）", "off 标题");
+        eq(tryFull.modeDisplayTitle(), "全面", "full 标题");
+        // 旧值与未知值保守回落有限，全面必须主动选
+        eq(KeepAliveProfile.fromJson("{\"v\":2,\"keepaliveMode\":\"standard\"}").mode, KeepAliveProfile.MODE_LIMITED, "旧 standard 按有限执行");
+        eq(KeepAliveProfile.fromJson("{\"v\":2,\"keepaliveMode\":\"bogus\"}").mode, KeepAliveProfile.MODE_LIMITED, "未知值回落有限");
 
         // 5. 微调标记 + 无损合并写回（保留未知扩展键，不丢嵌套 keepalive）
         KeepAliveProfile tuned = d.withHeartbeatFreezeSec(300).withWatchdogFusePerDay(10).withNetworkRecoveryWake(true);

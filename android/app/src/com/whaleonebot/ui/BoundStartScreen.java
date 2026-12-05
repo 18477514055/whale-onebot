@@ -149,7 +149,7 @@ final class BoundStartScreen extends Screen {
         healthCard.addView(qqOnOffRow, topMargin(dp(Theme.S2)));
         healthCard.addView(Ui.text(activity,
                 "被踢下线后拉不到二维码时：先「关闭 QQ」再「打开 QQ」，就能重新出码，不必重启整个容器。"
-                        + "打开时登录态还在就直接快登；不在就停住等你手动拉码——它不会自己去拉。",
+                        + "「打开 QQ」只启动进程，不会登录；需要时点「免扫码登录」或「获取二维码」。",
                 Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
 
         // 四级重启（L1–L4）统一归口「全局检测与系统保活中心」，启动页保留常用启停、扫码与快捷跳转（A23）
@@ -179,8 +179,14 @@ final class BoundStartScreen extends Screen {
         // ---- 纯粹扫码登录区（已移除不稳定且高风控的账密通道，保留扫码 + 本机免扫码快登） ----
         qrChannelPane = Ui.column(activity);
         qrChannelPane.addView(Ui.text(activity,
-                "推荐使用手机 QQ 扫码或一键拉起本机 QQ 完成授权；登录成功后重启自动复用快登票据，无需重复扫码。",
+                "推荐使用手机 QQ 扫码或一键拉起本机 QQ 完成授权。QQ 进程不会自行登录：需要免扫码登录或二维码时，由你点下面的按钮。",
                 Theme.T_CAP, t.textSecondary), topMargin(dp(Theme.S1)));
+
+        TextView quickBtn = Ui.button(activity, t, "免扫码登录（用本机已保存的登录态）", false);
+        quickBtn.setOnClickListener(v -> host().manualQuickLogin());
+        LinearLayout.LayoutParams qbLp = Ui.llp(MATCH_PARENT, dp(Theme.TOUCH));
+        qbLp.topMargin = dp(Theme.S2);
+        qrChannelPane.addView(quickBtn, qbLp);
 
         qrCountdownText = Ui.strong(activity, "", Theme.T_CAP, t.toneStrong);
         qrCountdownText.setVisibility(View.GONE);
@@ -434,11 +440,12 @@ final class BoundStartScreen extends Screen {
             //   照它渲染就是"设备已掉线、界面还说已登录"（用户现场）。
             if (auth.snapshotStale) {
                 if (healthPill != null) {
-                    healthPill.setText("数据已过期 · 不知道");
+                    healthPill.setText(auth.shortBadge(running));
                     healthPill.setBackground(Drawables.round(0x26D9534F, 0x99D9534F, dp(1), dp(Theme.R_PILL)));
                     healthPill.setTextColor(t.dark ? 0xFFFF8A80 : 0xFFC62828);
                 }
-                if (healthDetail != null) healthDetail.setText(auth.snapshotNote() + "\n最后已知：phase=" + auth.phase);
+                if (healthDetail != null) healthDetail.setText(auth.monitorDetail(running));
+                if (healthMeta != null) healthMeta.setText("");
             } else {
             boolean extraSilWarn = !silBadge.isEmpty();
             int tone = (level == QqAuthState.LEVEL_ONLINE && !extraSilWarn) ? Ui.TONE_OK

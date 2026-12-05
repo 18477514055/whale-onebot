@@ -21,6 +21,12 @@ public final class HealthArchiveEngineTest {
 
     public static void main(String[] args) throws Exception {
         long t0 = 1_796_110_000_000L; // 固定基准时刻
+        HealthArchiveEngine.Meta ticket = HealthArchiveEngine.metaOf("TOKEN_EXPIRED", "-10003", "container");
+        check(ticket.isOfflineEvent && HealthArchiveEngine.ATTR_UNKNOWN.equals(ticket.attribution),
+                "票据失效是会话故障，平台原因仍未知");
+        HealthArchiveEngine.Meta stop = HealthArchiveEngine.metaOf("QQ_PROCESS_STOPPED_AWAITING_USER", "rc=42", "android");
+        check(!stop.isOfflineEvent && !stop.isErrorEvent && HealthArchiveEngine.ATTR_INTERNAL.equals(stop.attribution),
+                "本地按设计停止不是第二次掉线或崩溃");
 
         // 1. 噪音过滤 + 连环 -10004/-10003 + 5m 伴随观测聚合 + 双口径在线台账 + 人工标注反哺
         List<String> events = Arrays.asList(

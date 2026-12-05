@@ -179,7 +179,20 @@ test('Linux 5-item doctor, systemd unit template & Host Daemon live HTTP + Token
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode: 'enhanced' })
     })).json();
-    assert.equal(kaCompat.keepAliveMode, 'standard');
+    assert.equal(kaCompat.keepAliveMode, 'limited');
+    assert.equal(kaCompat.legacyModeMigrated, true);
+    const kaFull = await (await fetch(`${addr.url}/api/host/keepalive`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'full' })
+    })).json();
+    assert.equal(kaFull.keepAliveMode, 'full');
+    assert.equal(kaFull.legacyModeMigrated, false);
+    await (await fetch(`${addr.url}/api/host/keepalive`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'limited' })
+    })).json();
 
     // 在 Linux / WSL2 上进一步实测拉起内置 Agent 核心并打通 /api/console/status
     if (process.platform === 'linux' && fs.existsSync(path.join(REPO_ROOT, 'input', 'agent-app', 'src', 'index.js'))) {

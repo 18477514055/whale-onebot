@@ -2,8 +2,8 @@
  * [layer: shell-linux] P2P 端点解析与"已配对设备重启后自动恢复"的回归测试。
  *
  * 背景（真实事故）：手机端配对码把 LAN 与 Tailscale 两个地址用逗号拼在同一个
- * `lan` 字段里上报（`192.168.1.7:41988,100.64.0.103:41988`）。旧实现用
- * `lastIndexOf(':')` 直接把整串当成一个 host ⇒ 拼出 `192.168.1.7:41988,100.64.0.103:41988`
+ * `lan` 字段里上报（`192.0.2.7:41988,100.64.0.103:41988`）。旧实现用
+ * `lastIndexOf(':')` 直接把整串当成一个 host ⇒ 拼出 `192.0.2.7:41988,100.64.0.103:41988`
  * 这种不存在的地址，重连必然失败；而连接池又不做启动重连，于是用户看到的现象是
  * "之前明明配对了，重启之后又只剩本机了"。
  */
@@ -38,7 +38,7 @@ test('逗号分隔的多端点会被拆成多个候选，而不是拼成一个�
       name: 'phone',
       os: 'android',
       pubKeyB64: 'x',
-      lanEndpoint: '192.168.1.7:41988,100.64.0.103:41988',
+      lanEndpoint: '192.0.2.7:41988,100.64.0.103:41988',
       ipv6Endpoint: '[2409:8a1e::1]:41988'
     };
     fs.writeFileSync(path.join(dir, 'p2p-peers.json'), JSON.stringify({ PEER1: rec }, null, 2));
@@ -46,7 +46,7 @@ test('逗号分隔的多端点会被拆成多个候选，而不是拼成一个�
     const peers = pool2.listPeers();
     assert.equal(peers.length, 1);
     assert.equal(peers[0].peerId, 'PEER1');
-    assert.equal(peers[0].lanEndpoint, '192.168.1.7:41988,100.64.0.103:41988');
+    assert.equal(peers[0].lanEndpoint, '192.0.2.7:41988,100.64.0.103:41988');
     void pool;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

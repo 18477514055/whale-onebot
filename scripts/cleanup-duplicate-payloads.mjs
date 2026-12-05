@@ -139,8 +139,8 @@ async function main(){
   const file=path.resolve(args[i+1]);physicalInside(root,file);
   const audit=JSON.parse(fs.readFileSync(file,'utf8'));
   // Fresh process/mount/open-file references before either preview or apply.
-  const node=audit.active?.linuxNode??'/mnt/d/qq-onebot/.tools/node-v24.20.0-linux-x64/bin/node';
-  const probe=spawnSync('wsl.exe',['-d','Debian','--',node,'/mnt/d/qq-onebot/scripts/audit-storage.mjs','--probe-process-references'],{encoding:'utf8',timeout:30000,maxBuffer:2000000});
+  const node=audit.active?.linuxNode??'<repo>/.tools/node-v24.20.0-linux-x64/bin/node';
+  const probe=spawnSync('wsl.exe',['-d','Debian','--',node,'<repo>/scripts/audit-storage.mjs','--probe-process-references'],{encoding:'utf8',timeout:30000,maxBuffer:2000000});
   if(probe.status!==0)throw error('CLEANUP_PROCESS_PROBE_FAILED');
   const live=JSON.parse(probe.stdout);
   if(live.failures.length||live.records.some(x=>x.inspectionComplete!==true))throw error('CLEANUP_PROCESS_REFERENCES_UNKNOWN');

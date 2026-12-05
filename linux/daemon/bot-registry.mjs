@@ -19,7 +19,7 @@ import { spawn } from 'node:child_process';
 import { resolveWhalePaths } from '../../runtime-core/paths.mjs';
 import { findInstalledQqAppDir } from './qq-client.mjs';
 
-const DEFAULT_KEEPALIVE = 'standard'; // 'standard' | 'enhanced' | 'extreme'
+const DEFAULT_KEEPALIVE = 'limited'; // 'off' | 'limited' | 'full'
 
 const NATURAL_HOST_POOL = [
   'thinkpad-x1', 'ubuntu-workstation', 'dell-optiplex', 'debian-desktop',
@@ -155,7 +155,11 @@ export class BotSupervisor {
   }
 
   loadRegistry() {
-    return readJsonSafe(this.registryPath, { schemaVersion: 1, keepAliveMode: DEFAULT_KEEPALIVE, activeBotId: '', bots: [], cores: [] });
+    const reg = readJsonSafe(this.registryPath, { schemaVersion: 1, keepAliveMode: DEFAULT_KEEPALIVE, activeBotId: '', bots: [], cores: [] });
+    // 旧盘上的 standard/enhanced/extreme 一律按「有限」执行；只有用户主动选才写 full。
+    const raw = String(reg.keepAliveMode || '').trim().toLowerCase();
+    if (raw === 'standard' || raw === 'enhanced' || raw === 'extreme') reg.keepAliveMode = 'limited';
+    return reg;
   }
 
   saveRegistry(reg) {
@@ -321,16 +325,18 @@ export class BotSupervisor {
   }
 
   setKeepAliveMode(mode) {
-    // ★ Q5 全端统一三档语义：off / limited / standard（向下兼容旧 enhanced/extreme 映射到 standard）
+    // ★ 三档语义统一（Q11）：off / limited / full。旧 enhanced/extreme/standard 保守迁到 limited。
+    //   全面必须由用户主动选择，旧值不会自动升级。
     const raw = String(mode || '').trim().toLowerCase();
-    const normalized = (raw === 'enhanced' || raw === 'extreme') ? 'standard' : raw;
-    if (!['off', 'limited', 'standard'].includes(normalized)) {
+    const legacy = raw === 'enhanced' || raw === 'extreme' || raw === 'standard';
+    const normalized = legacy ? 'limited' : raw;
+    if (!['off', 'limited', 'full'].includes(normalized)) {
       throw new Error(`Invalid keepAliveMode: ${mode}`);
     }
     const reg = this.loadRegistry();
     reg.keepAliveMode = normalized;
     this.saveRegistry(reg);
-    return normalized;
+    return { mode: normalized, legacyMigrated: legacy };
   }
 
   botPaths(bot) {
@@ -466,7 +472,8 @@ export class BotSupervisor {
   }
 
   /** 启动 QQ 协议端（复用共享 android/container-bot.mjs；Linux 下附加 LD_PRELOAD=libwhale-device.so，严禁全机 /proc 扫杀）。 */
-  startQq(botId, { autoLogin = false, staggerDelayMs = 0 } = {}) {
+  /** 启动 QQ 协议端。只启动进程，不发起登录：登录由用户在界面点击后经手动请求触发。 */
+  startQq(botId, { staggerDelayMs = 0 } = {}) {
     const bot = this.getBot(botId);
     if (!bot) throw new Error(`Bot not found: ${botId}`);
     const bp = this.botPaths(bot);
@@ -511,7 +518,6 @@ export class BotSupervisor {
         ? bot.fakeHostname
         : stableDeviceHostname(bot.id),
       WHALE_FAKE_MAC: bot.fakeMac || stableDeviceMac(bot.id),
-      WHALE_AUTO_LOGIN: autoLogin ? '1' : '0',
       ...(bot.onebotToken ? { WHALE_ONEBOT_TOKEN: bot.onebotToken } : {})
     };
     const preloadList = [];

@@ -128,21 +128,34 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
             case "health.setConfig": {
                 File f = ctx.getFilesDir();
                 String cfgJson = p.optString("configJson", "");
+                String legacyMode = "";
                 if (cfgJson.isEmpty() && p.has("mode")) {
                     String m = p.optString("mode", "limited").trim().toLowerCase();
-                    if ("standard".equals(m)) m = KeepAliveProfile.MODE_LIMITED;
+                    // PC 旧值 standard/enhanced/extreme 一律保守迁到 limited；全面必须由用户主动选。
+                    if ("standard".equals(m) || "enhanced".equals(m) || "extreme".equals(m)) {
+                        m = KeepAliveProfile.MODE_LIMITED;
+                        legacyMode = "standard";
+                    }
                     cfgJson = new JSONObject()
                             .put("keepaliveMode", m)
                             .put("selfHealEnabled", !KeepAliveProfile.MODE_OFF.equals(m))
                             .toString();
                 }
                 KeepAliveProfile next = KeepAliveProfile.fromJson(cfgJson);
-                boolean ok = ContainerService.saveKeepAliveProfile(ctx, f, next, p.optString("summary", ""));
+                String summary = p.optString("summary", "");
+                if (legacyMode.isEmpty()) {
+                    summary = "远控设置保活模式 -> " + next.modeDisplayTitle()
+                            + (summary.isEmpty() ? "" : ("（" + summary + "）"));
+                } else {
+                    summary = "远控下发旧模式值 " + legacyMode + "，已保守迁移为「有限」（全面须在本机主动选择）";
+                }
+                boolean ok = ContainerService.saveKeepAliveProfile(ctx, f, next, summary);
                 return new JSONObject()
                         .put("ok", ok)
                         .put("keepAliveMode", next.mode)
                         .put("configJson", next.toMergedJson(ContainerService.readHealthConfigRaw(f)))
                         .put("fullModeRejected", next.fullModeRejected)
+                        .put("legacyModeMigrated", !legacyMode.isEmpty())
                         .toString();
             }
             case "health.archive": {
@@ -641,7 +654,7 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
 
     private String handleRequestQr() throws Exception {
         File files = ctx.getFilesDir();
-        QqAuthState auth = QqAuthState.parseBotJson(ContainerService.readBotStateJson(files));
+        QqAuthState auth = QqAuthState.parseBotJson(ContainerService.readBotStateJson(files), ContainerService.botStateAgeMs(files));
         if (auth.isOnline()) {
             return new JSONObject().put("ok", false).put("msg", "远端当前已在线（" + auth.uin + "），如需重登请先点「强制重登」或「安全下线」").toString();
         }
@@ -660,6 +673,8 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         }
         if ("force_relogin".equals(action) && "qr".equals(p.optString("mode", ""))) {
             qrRequestedAt = System.currentTimeMillis();
+            ContainerService.startLogin(ctx, true);
+            return new JSONObject().put("ok", true).put("msg", "已请求一次二维码，等待旧会话释放").toString();
         }
         JSONObject cmd = new JSONObject()
                 .put("action", action)

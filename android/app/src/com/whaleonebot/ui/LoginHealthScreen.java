@@ -97,10 +97,8 @@ final class LoginHealthScreen extends Screen {
         modeOffBtn.setOnClickListener(v -> applyGlobalMode(KeepAliveProfile.MODE_OFF));
         modeLimitedBtn = Ui.button(activity, t, "有限 · 默认", true);
         modeLimitedBtn.setOnClickListener(v -> applyGlobalMode(KeepAliveProfile.MODE_LIMITED));
-        modeFullBtn = Ui.button(activity, t, "全面 · 暂未开放", false);
-        modeFullBtn.setAlpha(0.45f);
-        modeFullBtn.setOnClickListener(v -> host().toast(
-                "「全面」模式策略仍在打磨中，暂不对用户开放；请使用「有限」模式并在下方按需精准调配"));
+        modeFullBtn = Ui.button(activity, t, "全面", false);
+        modeFullBtn.setOnClickListener(v -> applyGlobalMode(KeepAliveProfile.MODE_FULL));
         modeRow.addView(modeOffBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 0.9f));
         LinearLayout.LayoutParams ml2 = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1.1f);
         ml2.leftMargin = dp(Theme.S2);
@@ -179,7 +177,7 @@ final class LoginHealthScreen extends Screen {
         rSplit.addView(startQqBtn, rslp);
         rstCard.addView(rSplit, topMargin(dp(Theme.S2)));
         rstCard.addView(Ui.text(activity,
-                "被踢下线后拉不到二维码时，「关闭 QQ」再「打开 QQ」即可重新出码。打开时登录态在就快登，不在就等你手动拉码，绝不自动刷码。",
+                "被踢下线后拉不到二维码时，「关闭 QQ」再「打开 QQ」即可重新出码。「打开 QQ」只启动进程，不会登录。",
                 Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
 
         LinearLayout r12 = Ui.row(activity);
@@ -301,18 +299,15 @@ final class LoginHealthScreen extends Screen {
 
         // 0. 更新全局三档模式与精准调配卡（支持本机与远程同步）
         KeepAliveProfile prof = readCurrentProfile(remote, snap);
-        int dailyUsed = (remote && snap != null)
-                ? snap.dailyRestartsUsed
-                : ContainerService.readDailyRestartCount(activity.getFilesDir());
         String pSig = prof.mode + "|" + prof.isCustomizedFromLimited()
                 + "|" + prof.autoStartOnBoot + "|" + prof.watchdogEnabled + "|" + prof.watchdogFusePerDay
                 + "|" + prof.networkRecoveryWake + "|" + prof.probeMode + "|" + prof.probeIntervalSec
                 + "|" + prof.msfDownHoldSec + "|" + prof.inboundSilenceSec + "|" + prof.heartbeatFreezeSec
                 + "|" + prof.silenceThresholdMin + "|" + prof.maxGentleAttempts + "|" + prof.notifyAroundClock
-                + "|" + dailyUsed + "|" + tuningExpanded + "|" + remote;
+                + "|" + tuningExpanded + "|" + remote;
         if (!pSig.equals(lastProfileSig)) {
             lastProfileSig = pSig;
-            renderModeCard(prof, dailyUsed);
+            renderModeCard(prof);
         }
 
         // 1. 更新网络与保活自检
@@ -435,17 +430,18 @@ final class LoginHealthScreen extends Screen {
     }
 
     private void applyGlobalMode(String targetMode) {
-        if (KeepAliveProfile.MODE_FULL.equals(targetMode)) {
-            host().toast("「全面」模式暂未开放");
-            return;
-        }
         RemoteControlManager rm = RemoteBridge.mgr();
         KeepAliveProfile cur = readCurrentProfile(RemoteBridge.isRemote(), rm != null ? rm.activeSnapshot() : null);
         if (targetMode.equals(cur.mode)) return;
         KeepAliveProfile next = cur.withMode(targetMode);
-        String msg = KeepAliveProfile.MODE_OFF.equals(targetMode)
-                ? "已切换为「关闭」模式：所有自动化保活与重拉已停用，全面交由人工（观测记录照常）"
-                : "已切换为「有限」模式：支持复用快登态拉起 QQ，仅在严格硬假死时动用克制三阶恢复";
+        String msg;
+        if (KeepAliveProfile.MODE_OFF.equals(targetMode)) {
+            msg = "已切换为「关闭」：只观测与留证，不做任何自动恢复";
+        } else if (KeepAliveProfile.MODE_FULL.equals(targetMode)) {
+            msg = "已切换为「全面」：除恢复已退出的独立组件外，再处理有确证的独立组件挂起；仍不会自动登录 QQ";
+        } else {
+            msg = "已切换为「有限」：只恢复确切已退出的独立组件；不会自动登录 QQ";
+        }
         saveProfile(next, "全局模式切换：" + cur.modeDisplayTitle() + " -> " + next.modeDisplayTitle(), msg);
     }
 
@@ -469,27 +465,27 @@ final class LoginHealthScreen extends Screen {
         if (tuningToggleBtn != null) tuningToggleBtn.setText(tuningExpanded ? "收起详细精准调配 ▴" : "详细精准调配 ▾");
     }
 
-    private void renderModeCard(final KeepAliveProfile prof, int dailyUsed) {
+    private void renderModeCard(final KeepAliveProfile prof) {
         if (modePill != null) {
             modePill.setText(prof.modeDisplayTitle());
             applyPillTone(modePill, prof.isOff());
         }
         styleModeButton(modeOffBtn, prof.isOff(), false);
         styleModeButton(modeLimitedBtn, prof.isLimited(), false);
-        styleModeButton(modeFullBtn, false, true);
+        styleModeButton(modeFullBtn, prof.isFull(), false);
 
         if (modeDescText != null) {
             if (prof.isOff()) {
-                modeDescText.setText("当前为【关闭模式】：已停用自动拉起 QQ、系统闹钟拉活、自动唤醒与一切自动重启，全面交由人工处理；静默时间线与本地观测照常留痕。");
+                modeDescText.setText("当前为【关闭】：只做观测与留证，不自动恢复任何组件；QQ 登录只在你点击时发生。");
+            } else if (prof.isFull()) {
+                modeDescText.setText("当前为【全面】：恢复确切已退出的独立组件（Agent、事件写入器），并对有第二份证据的独立组件挂起做有界恢复；不触碰 QQ 会话，不自动登录。");
             } else {
-                modeDescText.setText("当前为【有限模式】：启动/更新后自动复用快速登录态（失败即停人工态、绝不刷码）；常态零主动发包探活（零风控）；仅确认严格硬假死（心跳停更≥"
-                        + (prof.heartbeatFreezeSec / 60) + "m 或 断链+零入站≥" + (prof.msfDownHoldSec / 60)
-                        + "m）才先温和唤醒，仍冻结才最多 1 次/24h 复用快登重拉，失败立即转人工告警。");
+                modeDescText.setText("当前为【有限】：只恢复确切已退出的独立组件（Agent、事件写入器）；挂起与 QQ 会话一律只留证，不自动登录。");
             }
         }
         if (modeQuotaText != null) {
-            modeQuotaText.setText("今日 24h 自动快登重拉配额：" + dailyUsed + " / " + prof.reloginMaxPerDay
-                    + " 次 · 闹钟熔断上限：" + prof.watchdogFusePerDay + " 次/日 · 本地 3s 文件心跳零风控");
+            modeQuotaText.setText("三档均不自动登录 QQ · 免扫码登录与二维码由你点击触发 · 闹钟熔断上限："
+                    + prof.watchdogFusePerDay + " 次/日");
         }
         if (resetLimitedBtn != null) {
             boolean showReset = prof.isLimited() && prof.isCustomizedFromLimited();
@@ -526,63 +522,41 @@ final class LoginHealthScreen extends Screen {
         tuningBox.addView(Ui.divider(activity, t), topMargin(dp(4)));
         if (!autoEditable) {
             tuningBox.addView(Ui.text(activity,
-                    "当前处于「关闭」模式：所有自动化保活项均已停用并锁定；仅「静默观测窗口」支持单独调整。切回「有限」模式即可精细调配。",
+                    "当前处于「关闭」：不自动恢复任何组件。下方开关只在你切回「有限」或「全面」后才生效。",
                     Theme.T_CAP, t.textSecondary), topMargin(dp(Theme.S2)));
         }
 
         // 分组 1：启动与系统拉活
-        addTuningSectionHeader("一、启动与系统拉活");
-        addBoolTuningRow(
-                "启动/更新后复用快登",
-                "App 启动或装包更新后自动拉起 QQ 复用快速登录态；快登失败立刻停人工态，绝不自动刷码。",
-                prof.autoStartOnBoot, autoEditable,
-                v -> saveProfile(prof.withAutoStartOnBoot(v),
-                        "启动/更新后复用快登 -> " + (v ? "开启" : "关闭"),
-                        "启动/更新后复用快登已" + (v ? "开启" : "关闭")));
+        addTuningSectionHeader("一、系统层拉活（不含 QQ 登录）");
         addBoolTuningRow(
                 "系统闹钟保活拉起",
-                "被 MIUI/HyperOS 杀后台后由系统闹钟拉起 App、容器与 Agent，快登有效且非人工关闭时顺带拉 QQ。",
+                "被 MIUI/HyperOS 杀后台后由系统闹钟拉起 App、容器与 Agent；不会顺带登录 QQ。",
                 prof.watchdogEnabled, autoEditable,
                 v -> saveProfile(prof.withWatchdogEnabled(v),
                         "系统闹钟保活拉起 -> " + (v ? "开启" : "关闭"),
                         "系统闹钟保活拉起已" + (v ? "开启" : "关闭")));
         addChoiceTuningRow(
                 "每日闹钟拉活熔断上限",
-                "单日被系统杀后台拉活超过此次数即熔断停手并告警，防高频重登泵。",
+                "单日被系统杀后台拉活超过此次数即熔断停手并告警。",
                 new String[]{"3 次", "5 次(默认)", "10 次"},
                 new int[]{3, 5, 10}, prof.watchdogFusePerDay, autoEditable,
                 v -> saveProfile(prof.withWatchdogFusePerDay(v),
                         "每日闹钟熔断上限 -> " + v + " 次",
                         "每日闹钟熔断上限已设为 " + v + " 次"));
-        addBoolTuningRow(
-                "网络切换自动轻同步",
-                "Wi-Fi/流量切换时自动发不掐网的轻同步；有限模式默认关闭。",
-                prof.networkRecoveryWake, autoEditable,
-                v -> saveProfile(prof.withNetworkRecoveryWake(v),
-                        "网络切换自动轻同步 -> " + (v ? "开启" : "关闭"),
-                        "网络切换自动轻同步已" + (v ? "开启" : "关闭")));
 
-        // 分组 2：严格硬假死与观测门槛
-        addTuningSectionHeader("二、严格硬假死与观测门槛");
+        // 分组 2：观测门槛
+        addTuningSectionHeader("二、观测门槛（只影响判定与留证，不触发登录）");
         addChoiceTuningRow(
-                "本地心跳硬冻结门槛（零风控）",
-                "进程存活但本机 bot.json 停更超过此时长判定为硬假死（纯本地文件检查，零网络发包）。",
-                new String[]{"2 分钟", "3 分钟(默认)", "5 分钟"},
-                new int[]{120, 180, 300}, prof.heartbeatFreezeSec, autoEditable,
-                v -> saveProfile(prof.withHeartbeatFreezeSec(v),
-                        "本地心跳硬冻结门槛 -> " + (v / 60) + " 分钟",
-                        "本地心跳硬冻结门槛已设为 " + (v / 60) + " 分钟"));
-        addChoiceTuningRow(
-                "MSF 断链持续门槛",
-                "内核明确报长连接断开需持续超过此时长，才计入硬假死证据 ①。",
+                "QQ 会话失效判定：断链持续",
+                "内核明确报长连接断开需持续超过此时长，才计入会话失效证据 ①。",
                 new String[]{"2 分钟", "3 分钟(默认)", "5 分钟"},
                 new int[]{120, 180, 300}, prof.msfDownHoldSec, autoEditable,
                 v -> saveProfile(prof.withMsfDownHoldSec(v),
-                        "MSF 断链持续门槛 -> " + (v / 60) + " 分钟",
-                        "MSF 断链持续门槛已设为 " + (v / 60) + " 分钟"));
+                        "断链持续门槛 -> " + (v / 60) + " 分钟",
+                        "断链持续门槛已设为 " + (v / 60) + " 分钟"));
         addChoiceTuningRow(
-                "入站静默证据门槛",
-                "判硬假死时要求同时至少这么久没有任何入站消息（证据 ②）。",
+                "QQ 会话失效判定：入站静默",
+                "判会话失效时要求同时至少这么久没有任何入站消息（证据 ②）。",
                 new String[]{"2 分钟", "3 分钟(默认)", "5 分钟"},
                 new int[]{120, 180, 300}, prof.inboundSilenceSec, autoEditable,
                 v -> saveProfile(prof.withInboundSilenceSec(v),
@@ -595,33 +569,18 @@ final class LoginHealthScreen extends Screen {
                 new int[]{30, 60, 120}, prof.silenceThresholdMin, true,
                 this::applySilenceThreshold);
 
-        // 分组 3：恢复配额与提醒
-        addTuningSectionHeader("三、恢复配额与提醒");
-        addChoiceTuningRow(
-                "确认硬假死后温和唤醒次数",
-                "仅切前台 + 轻同步，绝不掐断网络；用完无效才进入 24h 快登重拉判断。",
-                new String[]{"1 次(默认)", "2 次", "3 次"},
-                new int[]{1, 2, 3}, prof.maxGentleAttempts, autoEditable,
-                v -> saveProfile(prof.withMaxGentleAttempts(v),
-                        "硬假死温和唤醒次数 -> " + v + " 次",
-                        "硬假死温和唤醒次数已设为 " + v + " 次"));
-        addBoolTuningRow(
-                "主动发包探活（不推荐）",
-                "默认关闭（被动·零发包零风控）；开启后每 5 分钟向腾讯发一次轻量探活包。",
-                "interval".equals(prof.probeMode), autoEditable,
-                v -> saveProfile(prof.withProbeMode(v ? "interval" : "passive"),
-                        "主动发包探活 -> " + (v ? "定时(5m)" : "被动(零发包)"),
-                        v ? "已开启低频定时探活（不推荐常开）" : "已恢复被动零发包模式（零风控）"));
+        // 分组 3：提醒
+        addTuningSectionHeader("三、提醒");
         addBoolTuningRow(
                 "全天高优先级离线提醒",
-                "在快登失效、被踢或 24h 恢复配额用尽转人工时，全天推送高优系统通知。",
+                "QQ 会话失效、需要人工登录时全天推送高优系统通知。",
                 prof.notifyAroundClock, autoEditable,
                 v -> saveProfile(prof.withNotifyAroundClock(v),
                         "全天高优先级离线提醒 -> " + (v ? "开启" : "关闭"),
                         "全天高优先级离线提醒已" + (v ? "开启" : "关闭")));
 
         tuningBox.addView(Ui.text(activity,
-                "安全硬红线（不可调松）：24 小时内自动快登重拉硬上限 = 1 次；绝不自动刷二维码；绝不对在线会话强掐网。",
+                "硬边界（不可调松）：任何一档都不自动登录 QQ、都不自动刷二维码、都不对在线会话强掐网。",
                 Theme.T_CAP, t.textSecondary), topMargin(dp(Theme.S2)));
     }
 
@@ -1013,6 +972,7 @@ final class LoginHealthScreen extends Screen {
             case "LOCAL_FREEZE_CLEARED":     // 假死恢复
             case "KICKED_OFFLINE":           // 被踢下线
             case "TOKEN_EXPIRED":            // 票据过期
+            case "QQ_PROCESS_STOPPED_AWAITING_USER": // 这次退出是有意止损，不是崩溃
             case "MANUAL_LOGIN_REQUIRED":    // 需要人工扫码
             case "MSF_SSO_ERR":              // 底层会话错误码（-10003/-10004）
             case "WATCHDOG_QUICK_RESTART":   // 自动免扫码重建（人要知道它动过手）
@@ -1134,17 +1094,14 @@ final class LoginHealthScreen extends Screen {
 
         // A. QQ 行
         BotRegistry.Bot primary = BotRegistry.primary();
-        // ★ 2026-11-30：快照过期（进程死了但 bot.json 冻结在最后一刻）时，这一行**不许**显示"在线/正常"，
-        //   只能显示"不知道"。否则就会出现用户看到的那种矛盾：设备明明已掉线，界面还说已登录。
+        // 过期不能证明在线；有明确的会话失效或平台下线事件时，保留该故障并另标快照年龄。
         boolean qqStale = qq.snapshotStale;
         boolean qqWarn = qqStale || !contRun || qq.isOfflineAlert() || "degraded".equals(qq.phase)
                 || qq.isMsfDisconnected() || qq.isSsoTicketInvalid() || qq.isAnomalyDegraded() || !qq.silenceAlertBadge().isEmpty();
-        String qqBadge = qqStale ? "数据已过期 · 不知道" : qq.shortBadge(contRun);
-        String qqDetail = qqStale
-                ? (qq.snapshotNote() + "\n最后已知：phase=" + qq.phase + (qq.uin.isEmpty() ? "" : " · uin=" + qq.uin))
-                : (qq.detailMessage(contRun) + (qq.lastHealthyAt > 0
-                        ? ("\n上次探活：" + formatTime(qq.lastHealthyAt) + " · 快登票据：" + (qq.canQuickLogin ? "可用" : "无"))
-                        : ""));
+        String qqBadge = qq.shortBadge(contRun);
+        String qqDetail = qq.monitorDetail(contRun) + (!qqStale && !qq.hasConfirmedSessionEnd() && qq.lastHealthyAt > 0
+                ? ("\n上次探活：" + formatTime(qq.lastHealthyAt) + " · 快登票据：" + (qq.canQuickLogin ? "可用" : "无"))
+                : "");
         addPlatformRow(
                 "QQ 机器人",
                 qqBadge,
@@ -1259,7 +1216,7 @@ final class LoginHealthScreen extends Screen {
         long aiErr = byPf == null ? 0L : (long) DashApi.num(byPf, "agent");
 
         addMonitorEntryRow("QQ 独立检测页",
-                qq.snapshotStale ? "状态未知" : (qq.shortBadge(contRun) + (qqChatErr > 0 ? " · 聊天报错 " + qqChatErr : "")),
+                qq.shortBadge(contRun) + (qqChatErr > 0 ? " · 聊天报错 " + qqChatErr : ""),
                 "连接态 · 在线时长台账 · -10004 测试观测 · 静默四象限 · 聊天报错与待对账",
                 qq.snapshotStale || qq.isOfflineAlert() || qq.isSsoTicketInvalid() || qq.isMsfDisconnected()
                         || qq.isAnomalyDegraded() || !qq.silenceAlertBadge().isEmpty()

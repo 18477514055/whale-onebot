@@ -97,12 +97,24 @@ public final class HealthArchiveEngine {
     public static Meta metaOf(String code, String rawDetail, String src) {
         String c = nz(code);
         if ("KICKED_OFFLINE".equals(c)) {
-            return new Meta("QQ 被安全中心或其他终端踢下线", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_EXTERNAL,
-                    false, true, true, "请停止高频重试，稍等数分钟后在启动页手动「关闭 QQ → 打开 QQ」或重新扫码。");
+            return new Meta("收到 QQ 平台下线通知", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_EXTERNAL,
+                    false, true, true, "请核对原始平台通知；此处不推断触发原因，需要时手动获取二维码。");
         }
         if ("TOKEN_EXPIRED".equals(c)) {
-            return new Meta("QQ 快登票据已失效（需重新扫码）", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_EXTERNAL,
-                    false, true, true, "本地快速登录票据已被服务端作废，请点「获取二维码」扫码恢复。");
+            return new Meta("QQ 会话或快登票据失效（待人工登录）", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_UNKNOWN,
+                    false, true, true, "票据失败不等同于收到平台踢线通知。请按需手动获取二维码。");
+        }
+        if ("SSO_TICKET_STORM_OFFLINE".equals(c)) {
+            return new Meta("QQ 连续票据错误达到会话停止条件", DOMAIN_QQ_AUTH, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, true, "见连续票据错误和最后收发时间；平台原因待核对。");
+        }
+        if ("QR_SESSION_FAILED".equals(c)) {
+            return new Meta("扫码授权未完成", DOMAIN_QQ_AUTH, SEV_WARN, ATTR_EXTERNAL,
+                    false, false, true, "详情含错误类型、错误码与腾讯返回的原文；请核对 QQ 客户端版本后手动重试。");
+        }
+        if ("QQ_PROCESS_STOPPED_AWAITING_USER".equals(c)) {
+            return new Meta("QQ 进程按设计停止，等待人工登录", DOMAIN_PROCESS, SEV_INFO, ATTR_INTERNAL,
+                    false, false, false, "这是对本次会话故障的本地处理动作；不是新增的一次异常崩溃或掉线。");
         }
         if ("VERIFY_REQUIRED".equals(c)) {
             return new Meta("QQ 登录触发安全验证/滑块", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_EXTERNAL,

@@ -8,18 +8,19 @@ import java.util.Map;
  *
  * <p>与容器侧 {@code android/health/keepalive-config.mjs} 严格同源对齐：
  * <ul>
- *   <li>{@link #MODE_OFF}（关闭）：关闭一切自动化手段，全面交给人工；只读观测照常工作；</li>
- *   <li>{@link #MODE_LIMITED}（有限，默认）：启动/更新自动复用快登态（失败即转人工不刷码）、
- *       系统闹钟保活（每日熔断）、零常态发包探活、仅对严格硬假死执行克制三阶恢复；</li>
- *   <li>{@link #MODE_FULL}（全面）：当前策略待打磨，对用户彻底锁定不可启用（任何入参均降回 limited）。</li>
+ *   <li>{@link #MODE_OFF}（关闭）：只观测与留证，不做任何自动恢复；</li>
+ *   <li>{@link #MODE_LIMITED}（有限，默认）：只恢复确切已退出的独立组件（Agent、事件写入器）；</li>
+ *   <li>{@link #MODE_FULL}（全面）：在有限之上，再对有第二份证据的独立组件挂起做有界恢复。</li>
  * </ul>
+ * 三档都不自动发起 QQ 登录；免扫码登录与二维码只由用户点击触发。
  */
 public final class KeepAliveProfile {
 
     public static final String MODE_OFF = "off";
     public static final String MODE_LIMITED = "limited";
     public static final String MODE_FULL = "full";
-    public static final boolean FULL_MODE_LOCKED = true;
+    /** 全面模式已开放；用户必须主动选择，旧配置不会自动升级到 full。 */
+    public static final boolean FULL_MODE_LOCKED = false;
 
     public final String mode;
     public final boolean migratedFromV1;
@@ -80,12 +81,15 @@ public final class KeepAliveProfile {
 
     public boolean isOff() { return MODE_OFF.equals(mode); }
     public boolean isLimited() { return MODE_LIMITED.equals(mode); }
+    public boolean isFull() { return MODE_FULL.equals(mode); }
 
     /** 生效门禁：关闭模式下全部自动化手段一律关闭，零漏闸。 */
     public boolean effectiveAutoStartOnBoot() { return !isOff() && autoStartOnBoot; }
     public boolean effectiveWatchdogEnabled() { return !isOff() && watchdogEnabled; }
     public boolean effectiveNetworkRecoveryWake() { return !isOff() && networkRecoveryWake; }
-    public boolean effectiveHardFreezeRecovery() { return !isOff(); }
+    /** 仅恢复与登录无关的独立组件；任何一档都不自动登录 QQ。 */
+    public boolean effectiveComponentRestart() { return !isOff(); }
+    public boolean effectiveComponentHangRecovery() { return isFull(); }
 
     public long silenceThresholdMs() { return silenceThresholdMin * 60_000L; }
     public long heartbeatFreezeMs() { return heartbeatFreezeSec * 1000L; }
@@ -113,7 +117,8 @@ public final class KeepAliveProfile {
     }
 
     public String modeDisplayTitle() {
-        if (isOff()) return "关闭（全交人工）";
+        if (isOff()) return "关闭（只观测）";
+        if (isFull()) return "全面";
         return isCustomizedFromLimited() ? "有限（已微调）" : "有限（推荐默认）";
     }
 
@@ -309,7 +314,7 @@ public final class KeepAliveProfile {
     private static String normalizeModeRaw(String raw) {
         String s = safeTrim(raw).toLowerCase();
         if (MODE_OFF.equals(s)) return MODE_OFF;
-        if (MODE_LIMITED.equals(s)) return MODE_LIMITED;
+        if (MODE_FULL.equals(s)) return MODE_FULL;
         return MODE_LIMITED;
     }
 

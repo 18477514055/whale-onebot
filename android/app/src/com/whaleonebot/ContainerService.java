@@ -11,6 +11,8 @@ import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 
+import com.whaleonebot.ui.QqAuthState;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -133,7 +135,11 @@ public class ContainerService extends Service {
     /** 最近一次自动重启的时刻，用于「隔久了就归零」的时间窗口。 */
     private static volatile long lastBotRestartAt = 0;
     /** 出码兜底守护线程是否在跑（用户连点「刷新二维码」时不重复起线程）。 */
-    private static volatile boolean qrRetryRunning = false;
+    private static final String MANUAL_QR_FILE = "manual-qr.json";
+    private static final String EXTRA_MANUAL_QR = "manualQr";
+    private static final String EXTRA_FORCE_QR = "forceQr";
+    private static final long MANUAL_QR_WINDOW_MS = 115_000L;
+    private static final int MANUAL_QR_HANDOFF_EXIT = 43;
     private static PrintWriter logw = null;
     /** 日志文件（每次追加都重开，避免持有已关闭的 writer 导致整段日志悄悄丢失）。 */
     private static volatile File logFile = null;
@@ -666,21 +672,73 @@ public class ContainerService extends Service {
         } catch (Throwable ignored) {}
     }
 
-    /** 在容器里按需请求 1 张二维码（单进程合流：不再另起 container-login.mjs 抢 login.db）。 */
-    public static void startLogin(Context c) {
-        Intent i = new Intent(c, ContainerService.class).setAction(ACTION_LOGIN);
+    /** 在容器里按需请求一张二维码，不另起登录助手抢同一份登录状态。 */
+    public static void startLogin(Context c) { startLogin(c, false); }
+
+    public static void startLogin(Context c, boolean force) {
+        Intent i = new Intent(c, ContainerService.class).setAction(ACTION_LOGIN).putExtra(EXTRA_FORCE_QR, force);
         if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
     }
 
-    /** 让登录进程换一张新二维码。 */
-    public static void refreshQr(Context c) {
-        c.startService(new Intent(c, ContainerService.class).setAction(ACTION_REFRESH_QR));
-    }
+    public static void refreshQr(Context c) { startLogin(c); }
 
     /** 起机器人（幂等：已在跑就什么也不做）。 */
-    public static void startBot(Context c) {
-        Intent i = new Intent(c, ContainerService.class).setAction(ACTION_BOT);
+    public static void startBot(Context c) { startBot(c, false); }
+
+    private static void startBot(Context c, boolean manualQr) {
+        Intent i = new Intent(c, ContainerService.class).setAction(ACTION_BOT).putExtra(EXTRA_MANUAL_QR, manualQr);
         if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
+    }
+
+    /** Each click has one durable opaque ID, read only by the real QQ worker for this state directory. */
+    private static String publishManualLogin(File stateDir, boolean force, String kind) throws Exception {
+        mkdirs(stateDir);
+        final String id = java.util.UUID.randomUUID().toString();
+        File tmp = new File(stateDir, ".manual-" + kind + "-" + id);
+        try {
+            byte[] data = new org.json.JSONObject().put("id", id).put("at", System.currentTimeMillis())
+                    .put("force", force).toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(data);
+                out.getFD().sync();
+            }
+            java.nio.file.Files.move(tmp.toPath(), new File(stateDir, "manual-" + kind + ".json").toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } finally { tmp.delete(); }
+        return id;
+    }
+
+    /** 用户显式点击「免扫码登录」：一次一个持久请求，不经通用命令通道，不自动重试。 */
+    public static void startQuickLogin(Context c) {
+        File files = c.getFilesDir();
+        File qq = new File(files, "rootfs/opt/whale/qq-state");
+        try {
+            publishManualLogin(qq, false, "quick");
+        } catch (Exception e) {
+            android.util.Log.w("WhaleLog", "manual quick-login intent not persisted; no login attempted");
+            return;
+        }
+        setBotStopRequested(c, false);
+        if (!running) start(c);
+        if (!botRunning()) startBot(c, true);
+    }
+
+    private static boolean canHandOffManualQr(File files) {
+        File stateDir = new File(files, "rootfs/opt/whale/qq-state");
+        File request = new File(stateDir, MANUAL_QR_FILE);
+        if (!request.isFile() || request.length() > 1024L) return false;
+        try {
+            org.json.JSONObject data = new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(request.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8));
+            String id = data.optString("id", "");
+            long at = data.optLong("at", 0L);
+            long now = System.currentTimeMillis();
+            if (!id.matches("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
+                    || at <= 0 || at > now || now - at > MANUAL_QR_WINDOW_MS || !(data.opt("force") instanceof Boolean)) return false;
+            File receipts = new File(stateDir, "manual-qr-receipts");
+            // An explicit newer click may supersede the old request during the handoff.
+            return !new File(receipts, id + ".submitted").exists();
+        } catch (Throwable ignored) { return false; }
     }
 
     public static Runnable enrollBiliAccount(Context c,String bot,String slot,boolean fresh){return BiliProtocolControl.enroll(c,bot,slot,fresh);}
@@ -878,6 +936,7 @@ public class ContainerService extends Service {
         new Thread(() -> {
             pendingUserStartQq = false;
             setBotStopRequested(app, true);
+            new File(app.getFilesDir(), "rootfs/opt/whale/qq-state/" + MANUAL_QR_FILE).delete();
             try {
                 HealthEventWriter.write(app.getFilesDir(), "action", "USER_STOP_QQ",
                         null, null, "observed", "", "", "", "用户手动点击关闭 QQ（已抑制自动拉起）");
@@ -890,11 +949,7 @@ public class ContainerService extends Service {
 
     /**
      * ★ 2026-11-29 用户要求：**打开 QQ**。语义严格按用户口径：
-     * <ul>
-     *   <li>本地登录态还在 ⇒ 直接走**快速登录**（startBot 的既有快登路径）；</li>
-     *   <li>登录态不在 ⇒ **不自动拉取二维码**，只把状态置为待人工登录，由用户自己点「获取二维码」。</li>
-     * </ul>
-     * 这样"打开 QQ"永远不会在用户不知情时产生一次扫码请求。
+     * <p>打开 QQ：只启动 QQ 子进程。子进程不会自动登录——免扫码登录与二维码都只在用户明确点击后发起。</p>
      */
     public static void startQqOnly(final Context c) {
         if (c == null) return;
@@ -913,7 +968,7 @@ public class ContainerService extends Service {
             }
             pendingUserStartQq = false;
             if (botRunning()) { android.util.Log.i("WhaleLog", "QQ_START_BY_USER: 已经在跑，忽略"); return; }
-            android.util.Log.i("WhaleLog", "QQ_START_BY_USER: 启动 QQ（有快登票据则快登；没有则等用户手动获取二维码，不自动拉码）");
+            android.util.Log.i("WhaleLog", "QQ_START_BY_USER: 启动 QQ 子进程（不自动登录；免扫码与二维码均由用户点击触发）");
             startBot(app);
         }, "whale-start-qq").start();
     }
@@ -1039,32 +1094,27 @@ public class ContainerService extends Service {
             ensureDeviceIdentity();
         }
         if (ACTION_LOGIN.equals(action) || ACTION_REFRESH_QR.equals(action)) {
-            // ★ 2026-11-27 架构彻底合一（Q5/Q8）：废弃并发 container-login.mjs 抢占 login.db！
-            //   确保单进程 container-bot.mjs 运行，并通过 0600 原子命令 cmd.json 发送一次按需出码指令。
             final File files = svcFilesDir();
             File qq = new File(files, "rootfs/opt/whale/qq-state");
-            qq.mkdirs();
-            new File(qq, "qr.png").delete();
-            new File(qq, "qr.url").delete();
+            final boolean force = intent != null && intent.getBooleanExtra(EXTRA_FORCE_QR, false);
             try {
-                sendBotCommand(this, new org.json.JSONObject().put("action", "request_qr").put("at", System.currentTimeMillis()));
-            } catch (Throwable ignored) {}
+                publishManualLogin(qq, force, "qr");
+            } catch (Exception e) {
+                logLine("LOGIN: could not persist the user QR intent; no request sent");
+                return START_STICKY;
+            }
+            setBotStopRequested(this, false);
             if (!running && (worker == null || !worker.isAlive())) {
                 worker = new Thread(this::boot, "whale-boot");
                 worker.start();
             }
-            if (!botRunning()) {
-                startBot(this);
-            }
-            logLine("LOGIN(unified): dispatched one-shot request_qr to container-bot.mjs");
-            // ★ 2026-11-29 出码兜底（298 轮现场事故的补丁，重贴）：
-            //   02:42 现场 = 「request_qr 被当时那一代 consume 掉 → 那一代随即退出 → 新一代没有待办请求」
-            //   ⇒ 界面永远等不到 qr.png。这里每 12 秒查一次产物，最多 3 次，仍没有就重发一次（幂等）。
-            startQrRetryDaemon(qq);
+            if (!botRunning()) startBot(this, true);
+            logLine("LOGIN: one manual QR intent queued without retries");
             return START_STICKY;
         }
         if (ACTION_BOT.equals(action)) {
             final File files = svcFilesDir();
+            final boolean manualQrStart = intent != null && intent.getBooleanExtra(EXTRA_MANUAL_QR, false);
             new Thread(() -> {
                 // ★ D290 启动锁：把「判断是否在跑 + purgeStale + spawn + 记句柄」整段串行化。
                 //   以前这段完全无锁：两个 ACTION_BOT 并发进来会各起一个 container-bot.mjs，
@@ -1087,7 +1137,8 @@ public class ContainerService extends Service {
                                 "cd /opt/whale && WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
                                 + " WHALE_FAKE_MAC=" + fakeMac(files)
                                 + " LD_PRELOAD=/opt/whale/native/libwhale-device.so:/usr/lib/aarch64-linux-gnu/libgnutls.so.30 "
-                                + "exec node container-bot.mjs" + (isManagedEnv ? "" : " --with-agent"),
+                                + "exec node container-bot.mjs" + (manualQrStart ? " --manual-qr" : "")
+                                 + (isManagedEnv ? "" : " --with-agent"),
                                 new File(files, "rootfs/opt/whale/qq-state/bot.log"));
                         botProc = np;
                     } catch (Throwable t) { logLine("BOT FAIL: " + t); return; }
@@ -1101,8 +1152,38 @@ public class ContainerService extends Service {
                     // ★ D290：只有句柄仍属于本代时才清空。以前是无条件 botProc = null ——
                     //   旧线程退出时会把**新实例**的句柄抹掉，startBot 随后看不到有进程在跑，
                     //   于是再起一个，第三个再把第二个 SIGKILL（rc=137）。
-                    if (botProc == np) botProc = null;
+                    final boolean ownsGeneration = botProc == np;
+                    if (ownsGeneration) botProc = null;
                     logLine("BOT: exit rc=" + rc + " lifetimeMs=" + lifetimeMs);
+                    if (rc == MANUAL_QR_HANDOFF_EXIT) {
+                        if (ownsGeneration && !botStopRequested && canHandOffManualQr(files)) {
+                            logLine("BOT: resuming the pending user QR intent in a fresh generation");
+                            startBot(this, true);
+                        } else {
+                            logLine("BOT: no live user QR intent to hand off; waiting for manual action");
+                        }
+                        return;
+                    }
+                    // container-bot reserves 42 for an intentional terminal stop (ticket loss or explicit kick).
+                    // Stop even if the snapshot is unavailable: a stale/missing file must not start a new login.
+                    if (rc == 42) {
+                        consecutiveEarlyExits = 0;
+                        QqAuthState last = QqAuthState.parseBotJson(readBotStateJson(files), botStateAgeMs(files));
+                        File snapshotFile = new File(files, "rootfs/opt/whale/qq-state/bot.json");
+                        boolean terminalSnapshot = snapshotFile.lastModified() >= botSpawnAt
+                                && !last.snapshotStale && last.hasConfirmedSessionEnd();
+                        try {
+                            org.json.JSONObject snap = new org.json.JSONObject()
+                                    .put("phase", terminalSnapshot ? last.phase : "process-exit")
+                                    .put("offlineReason", terminalSnapshot ? last.offlineReason : "")
+                                    .put("rc", rc).put("lifetimeMs", lifetimeMs);
+                            HealthEventWriter.write(files, "result", "QQ_PROCESS_STOPPED_AWAITING_USER",
+                                    new org.json.JSONObject().put("id", "botProcessExit").put("actual", rc),
+                                    snap, "observed", "", "", "", "QQ 已按会话终止流程退出，等待人工登录");
+                        } catch (Throwable ignored) {}
+                        logLine("BOT: QQ 会话已停止，等待人工登录；不执行自动重拉");
+                        return;
+                    }
                     if (rc != 0 && !botStopRequested) {
                         consecutiveEarlyExits = lifetimeMs < 10_000L ? (consecutiveEarlyExits + 1) : 0;
                         File botJsonFile = new File(files, "rootfs/opt/whale/qq-state/bot.json");
@@ -1129,6 +1210,7 @@ public class ContainerService extends Service {
                     }
                     // ★ 2026-11-27：若退出前状态已是风控被踢/票据过期/待人工登录，严禁 8s 循环自动重启加重风控！
                     com.whaleonebot.ui.QqAuthState lastAuth = com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(files), botStateAgeMs(files));
+                    if (manualQrStart || !ownsGeneration) return;
                     if (consecutiveEarlyExits >= 3 && rc != 0 && !botStopRequested) {
                         logLine("BOT: 连续 " + consecutiveEarlyExits + " 次 10 秒内秒退 (rc=" + rc + ")，停止自动重启，请点击「导出诊断日志」排查 bot.log 末尾报错");
                         postOfflineNotification(this,
@@ -1151,25 +1233,13 @@ public class ContainerService extends Service {
                             try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
                             if (!botStopRequested && running) startBot(this);
                         } else {
-                            // ★ 2026-12-01 有限模式克制恢复：只有非 off 模式且共享 24h 重拉配额(<1)未用尽时，才复用快登重拉一次
+                            // QQ 子进程异常退出：不再自动重拉，更不会因此产生一次新的登录。
                             com.whaleonebot.ui.KeepAliveProfile prof = readKeepAliveProfile(files);
-                            if (!prof.effectiveHardFreezeRecovery()) {
-                                logLine("BOT: 当前保活模式为关闭（off），停止自动重拉（请手动点「打开 QQ」恢复）");
-                            } else if (!canConsumeDailyAutoRestart(files, prof)) {
-                                logLine("BOT: 24 小时自动快登重拉配额已用尽（" + readDailyRestartCount(files) + "/" + prof.reloginMaxPerDay
-                                        + "），停止自动重启并通知人工");
-                                postOfflineNotification(this,
-                                        "QQ 机器人已退出（今日自动恢复配额已用尽）",
-                                        "为保护登录态已停止自动重拉，请打开 App 手动点「打开 QQ」或扫码恢复。",
-                                        "");
-                            } else {
-                                recordDailyAutoRestart(files);
-                                lastBotRestartAt = System.currentTimeMillis();
-                                botRestarts++;
-                                logLine("BOT: 有限模式复用快登态，8s 后重拉一次（24h 配额已记账，第 " + botRestarts + " 次）");
-                                try { Thread.sleep(8000); } catch (InterruptedException ignored) {}
-                                if (!botStopRequested && running && readKeepAliveProfile(files).effectiveHardFreezeRecovery()) startBot(this);
-                            }
+                            logLine("BOT: 异常退出后不自动重拉（保活模式=" + prof.mode + "）；请手动点「打开 QQ」或获取二维码");
+                            postOfflineNotification(this,
+                                    "QQ 机器人进程已退出",
+                                    "未自动重登。请打开 App 手动点「打开 QQ」或获取二维码恢复。",
+                                    "");
                         }
                     }
                 } catch (Throwable t) { logLine("BOT FAIL: " + t); }
@@ -1347,15 +1417,21 @@ public class ContainerService extends Service {
                     .put("beforeMode", before.mode)
                     .put("afterMode", next.mode)
                     .put("silenceThresholdMs", next.silenceThresholdMs())
-                    .put("heartbeatFreezeSec", next.heartbeatFreezeSec)
                     .put("msfDownHoldSec", next.msfDownHoldSec)
-                    .put("autoStartOnBoot", next.autoStartOnBoot)
-                    .put("watchdogEnabled", next.watchdogEnabled);
+                    .put("inboundSilenceSec", next.inboundSilenceSec)
+                    .put("watchdogEnabled", next.watchdogEnabled)
+                    .put("componentRestart", next.effectiveComponentRestart())
+                    .put("componentHangRecovery", next.effectiveComponentHangRecovery())
+                    .put("autoLogin", false);
             HealthEventWriter.write(files, "config", "CONFIG_CHANGED", rule, snap, "observed", "", "", "", note);
         } catch (Throwable ignored) { }
         return true;
     }
 
+    /**
+     * 历史「24h 自动快登重拉」计数。Q09 之后不再有自动登录路径，这个数字只作历史展示：
+     * 不再新增、不再作为任何动作的准入条件。
+     */
     public static int readDailyRestartCount(File files) {
         return readDailyRestartTimestamps(files).size();
     }
@@ -1391,30 +1467,6 @@ public class ContainerService extends Service {
             }
         } catch (Throwable ignored) {}
         return null;
-    }
-
-    private static boolean canConsumeDailyAutoRestart(File files, com.whaleonebot.ui.KeepAliveProfile prof) {
-        java.util.List<Long> list = readDailyRestartTimestamps(files);
-        if (list.size() >= prof.reloginMaxPerDay) return false;
-        long now = System.currentTimeMillis();
-        for (Long t : list) {
-            if (t != null && now - t < prof.reloginCooldownMs()) return false;
-        }
-        return true;
-    }
-
-    private static void recordDailyAutoRestart(File files) {
-        if (files == null) return;
-        try {
-            java.util.List<Long> list = readDailyRestartTimestamps(files);
-            list.add(System.currentTimeMillis());
-            org.json.JSONArray arr = new org.json.JSONArray();
-            for (Long t : list) arr.put(t.longValue());
-            File f = dailyRestartStampFile(files);
-            File dir = f.getParentFile();
-            if (dir != null && !dir.isDirectory()) dir.mkdirs();
-            java.nio.file.Files.write(f.toPath(), arr.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        } catch (Throwable ignored) { }
     }
 
     public static boolean readHealthConfigSelfHeal(File files, boolean def) {
@@ -1594,7 +1646,7 @@ public class ContainerService extends Service {
                 HealthEventWriter.write(files, "judge", "LOCAL_FREEZE", rule, snap, "observed", "", "", "",
                         "在线态下进程仍在运行但 bot.json 超过 " + (freezeThresholdMs / 1000L) + "s 未更新：确认本地硬冻结");
             }
-            if (frozen && freezeLatch && prof.effectiveHardFreezeRecovery()) {
+            if (frozen && freezeLatch && prof.effectiveComponentRestart()) {
                 if (!freezeGentleAttempted) {
                     freezeGentleAttempted = true;
                     freezeGentleAt = now;
@@ -1604,27 +1656,17 @@ public class ContainerService extends Service {
                         logLine("LIMITED_FREEZE_GENTLE: 本地硬冻结已达 " + (age / 1000L) + "s，先发 1 次不掐网温和唤醒");
                     } catch (Throwable ignored) { }
                 } else if (!freezeRecoveryTried && freezeGentleAt > 0L && (now - freezeGentleAt >= 60_000L)) {
+                    // 轻同步后仍无心跳：只通知，不重启、不重登。
                     freezeRecoveryTried = true;
-                    if (auth.canQuickLogin && canConsumeDailyAutoRestart(files, prof)) {
-                        recordDailyAutoRestart(files);
-                        org.json.JSONObject rule = new org.json.JSONObject()
-                                .put("id", "limitedFreezeRecover").put("threshold", prof.reloginMaxPerDay).put("actual", 1);
-                        org.json.JSONObject snap = new org.json.JSONObject()
-                                .put("phase", auth.phase).put("heartbeatAgeMs", age);
-                        HealthEventWriter.write(files, "action", "LIMITED_FREEZE_RECOVER", rule, snap, "observed", "", "", "",
-                                "本地硬冻结且温和唤醒 60s 无效，动用 24h 唯一配额复用快登态重拉 QQ");
-                        logLine("LIMITED_FREEZE_RECOVER: 温和唤醒无效，使用 24h 配额复用快登重拉 QQ");
-                        stopBot(false, this);
-                        waitStaleClear(800L);
-                        if (!botStopRequested && running) startBot(this);
-                    } else {
-                        String reason = auth.canQuickLogin ? "24h 自动恢复配额已用尽" : "无可用快登票据";
-                        logLine("LIMITED_FREEZE_GIVE_UP: " + reason + "，停手并通知人工");
-                        postOfflineNotification(this,
-                                "QQ 机器人进程硬冻结，需要手动恢复",
-                                "检测到 QQ 本地心跳停更超过 " + (age / 1000L) + " 秒（" + reason + "），请点开 App 手动处理。",
-                                "");
-                    }
+                    HealthEventWriter.write(files, "action", "LOCAL_FREEZE_AWAITING_USER",
+                            new org.json.JSONObject().put("id", "limitedFreezeRecover").put("actual", age),
+                            new org.json.JSONObject().put("phase", auth.phase).put("heartbeatAgeMs", age),
+                            "observed", "", "", "", "轻同步后本地心跳仍未恢复，未自动重启或登录，等待人工处理");
+                    logLine("LIMITED_FREEZE_GIVE_UP: 轻同步后心跳未恢复，不自动重启或登录");
+                    postOfflineNotification(this,
+                            "QQ 机器人进程硬冻结，需要手动恢复",
+                            "检测到 QQ 本地心跳停更超过 " + (age / 1000L) + " 秒，未自动重登，请点开 App 手动处理。",
+                            "");
                 }
             } else if (!frozen && freezeLatch) {
                 freezeLatch = false;
@@ -1827,6 +1869,7 @@ public class ContainerService extends Service {
                     && new File(whaleDir, "container-health-writer.mjs").isFile()
                     && new File(healthDir, "events.mjs").isFile()
                     && new File(healthDir, "settlement.mjs").isFile()
+                    && new File(healthDir, "manual-qr-request.mjs").isFile()
                     && new File(bridgeDir, "native-bridge.mjs").isFile()
                     && new File(rootfs, "qq-onebot/src/service.mjs").isFile();
             if (!assetsIntact) {
@@ -1839,6 +1882,7 @@ public class ContainerService extends Service {
                 mkdirs(healthDir);
                 extractAssetAlways("health/events.mjs", new File(healthDir, "events.mjs"), 0644);
                 extractAssetAlways("health/settlement.mjs", new File(healthDir, "settlement.mjs"), 0644);
+                extractAssetAlways("health/manual-qr-request.mjs", new File(healthDir, "manual-qr-request.mjs"), 0644);
                 // [layer: environment] 保活参数契约（默认值 + 用户可调 + 上下限防呆）。
                 // container-bot.mjs 以相对路径 import ./health/keepalive-config.mjs，缺了它不会崩
                 // （动态 import 已 try/catch），但用户的自定义设置会全部退回默认值。
@@ -1899,7 +1943,7 @@ public class ContainerService extends Service {
             if(managedImage){
             // [layer: shell-android] 外壳层释放协议端 ARM64 原生桥产物到容器 /opt/whale/native/。
             // loader.node 已于 2026-11-25 改用 dladdr 同目录解析 libonebot-node-host.so（src/native/loader-bootstrap.cc），
-            // 彻底根治旧编译机绝对路径硬编码，原 /mnt/d/qq-onebot/.tmp/... 伪造目录补偿层已按 P3 删除。
+            // 彻底根治旧编译机绝对路径硬编码，原 <repo>/.tmp/... 伪造目录补偿层已按 P3 删除。
             File nativeDir=new File(whaleDir,"native");
             mkdirs(nativeDir);
             for(String n:new String[]{"loader.node","libonebot-node-host.so","consumer.node","probe.node"}){
@@ -1983,52 +2027,20 @@ public class ContainerService extends Service {
             while ((line = r.readLine()) != null) {
                 log("[container] " + line);
                 if(!savedBindingsChecked && line.contains("--- container ready ---")){savedBindingsChecked=true;InstalledRuntimeHost.containerReady(this);SavedBindingStartup.onReady(this);}
-                // 容器一就绪就把机器人拉起来 —— 但**要看是谁把我们拉起来的**（C1，2026-11-29 裁定）：
-                //   · 闹钟（watchdog）拉回来的 = 我们是被系统杀掉的 ⇒ 自动恢复 QQ；
-                //   · 人打开 App 的 = 他可能只想看一眼状态 ⇒ 只起容器与 Agent，QQ 等他自己点。
-                // 这样"人打开一次"不会再被算成一次自动重登（每次重登都是一次可被打分的鉴权事件）。
-                // ★★ 2026-11-29 现场：用户"划掉重开"后仍显示健康正常、QQ 却离线 —— 因为 bot.json 是 8 小时前的尸体。
-                //    客观判据：bot.json 的 mtime 超过 120s ⇒ 没有任何进程在写它 ⇒ 机器人没在跑 ⇒ 自动拉起。
-                //    （拉起属于"恢复"而非"额外登录"：服务端那边本来就已经是离线态。）
-                // ★★ 2026-11-29 20:25 现场补正：只看 mtime 不够。装包/force-stop 之后 bot.json 是**临死前刚写的**
-                //    （mtime 新鲜），于是判成"机器人在跑"、永远不拉起。所以再加一条客观事实：/proc 里有没有活的 bot 进程。
-                File staleBot = new File(files, "rootfs/opt/whale/qq-state/bot.json");
-                boolean botStateStale = !staleBot.isFile()
-                        || (System.currentTimeMillis() - staleBot.lastModified() > 120_000L);
-                boolean noLiveBot = !hasLiveBotProcess();
-                // ★ 2026-12-01 三档全局保活模式（默认「有限」）：
-                //   - 关闭(off)：绝不自动拉 QQ，全交人工；
-                //   - 有限(limited)：若启用了「启动/更新后复用快登」且上次并非被踢/令牌过期/需验证态，
-                //     容器就绪后自动拉起 QQ 复用快速登录态（快登失败后立刻停在人工态，绝不自动刷码）；
-                //   - 用户显式点击「打开 QQ」（pendingUserStartQq）则无条件执行一次。
-                final com.whaleonebot.ui.KeepAliveProfile kaProf = readKeepAliveProfile(files);
-                final com.whaleonebot.ui.QqAuthState prevAuth =
-                        com.whaleonebot.ui.QqAuthState.parseBotJson(readBotStateJson(files));
-                final boolean prevNeedsManual = prevAuth != null
-                        && ("kicked-offline".equals(prevAuth.phase)
-                            || "token-expired".equals(prevAuth.phase)
-                            || "verify-required".equals(prevAuth.phase));
+                // 容器就绪后不再因保活模式、闹钟来源或陈旧快照自动拉起 QQ。
+                // 免扫码登录与二维码都只由用户显式操作触发。
                 final boolean userRequestedQq = pendingUserStartQq && !botStopRequested;
-                boolean autoPullQq = userRequestedQq
-                        || (kaProf.effectiveAutoStartOnBoot()
-                            && !botStopRequested
-                            && !prevNeedsManual
-                            && ("watchdog".equals(launchSource) || botStateStale || noLiveBot));
+                boolean autoPullQq = userRequestedQq;
                 if (!managedImage && !autoBotStarted && line.contains("--- container ready ---")
                         && BindingControl.legacy(files, true) && autoPullQq) {
                     autoBotStarted = true;
                     pendingUserStartQq = false;
-                    if (userRequestedQq) log("容器就绪 → 执行用户点击的「打开 QQ」请求");
-                    else log("容器就绪 → 保活模式=" + kaProf.mode + "（来源=" + launchSource + "），自动拉起 QQ 复用快速登录态");
+                    log("容器就绪 → 执行用户点击的「打开 QQ」请求");
                     startBot(this);
                 } else if (!managedImage && line.contains("--- container ready ---")
                         && BindingControl.legacy(files, true) && !autoPullQq && !autoBotStarted) {
                     autoBotStarted = true;
-                    if (botStopRequested) log("容器就绪 → 用户已主动「关闭 QQ」，不自动拉起（等他点「打开 QQ」）");
-                    else if (kaProf.isOff()) log("容器就绪 → 全局保活模式=关闭，按裁定不自动拉起 QQ（交人工点「打开 QQ」）");
-                    else if (prevNeedsManual) log("容器就绪 → 上次登录态已失效（" + prevAuth.phase + "），不再盲目重拉，等人工处理");
-                    else if (!kaProf.autoStartOnBoot) log("容器就绪 → 精准调配已关闭「启动后复用快登」，不自动拉起 QQ");
-                    else log("容器就绪 → 来源=" + launchSource + "，当前无需重复拉起 QQ");
+                    log("容器就绪 → 不自动拉起 QQ（登录仅由用户显式触发）");
                 }
             }
             int rc = proc.waitFor();
@@ -2442,55 +2454,6 @@ public class ContainerService extends Service {
         } catch (Throwable ignored) {
             return "";
         }
-    }
-
-    /**
-     * 出码兜底守护线程：request_qr 是一次性指令，若它被「正在退出的那一代」消费掉，
-     * 新起来的那一代就没有待办请求，界面会永远拿不到二维码（298 轮现场）。
-     * 这里每 12 秒看一次产物，最多补发 3 次；一旦 qr.png / qr.url 出现就停手。
-     * ★ 幂等：多按一次「刷新二维码」只会重发同一条指令，不会产生副作用。
-     */
-    private void startQrRetryDaemon(final File qqStateDir) {
-        if (qrRetryRunning) return;
-        qrRetryRunning = true;
-        final Context svc = getApplicationContext();
-        new Thread(() -> {
-            try {
-                for (int i = 1; i <= 3; i++) {
-                    try { Thread.sleep(12_000L); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
-                    File png = new File(qqStateDir, "qr.png");
-                    File url = new File(qqStateDir, "qr.url");
-                    if ((png.isFile() && png.length() > 0L) || (url.isFile() && url.length() > 0L)) {
-                        logLine("QR_RETRY: 已出码（第 " + i + " 次检查），停手");
-                        return;
-                    }
-                    // 若用户已通过扫码/快登/账密上线或正在账密验证，立即停止补发 request_qr，避免登录后仍连发多余请求
-                    try {
-                        com.whaleonebot.ui.QqAuthState auth = com.whaleonebot.ui.QqAuthState.parseBotJson(
-                                readBotStateJson(svc.getFilesDir()));
-                        if (auth.isOnline()
-                                || "pwd-logging-in".equals(auth.phase)
-                                || "verify-required".equals(auth.phase)
-                                || "quick-login".equals(auth.phase)) {
-                            logLine("QR_RETRY: 当前阶段为 " + auth.phase + "（已在线或已切账密/验证），停止补发 request_qr");
-                            return;
-                        }
-                    } catch (Throwable ignored) {}
-                    if (!botRunning()) {
-                        logLine("QR_RETRY: 机器人进程不在跑，停止补发（等「打开 QQ」）");
-                        return;
-                    }
-                    try {
-                        sendBotCommand(svc, new org.json.JSONObject()
-                                .put("action", "request_qr").put("at", System.currentTimeMillis()));
-                        logLine("QR_RETRY: 第 " + i + " 次补发 request_qr（仍无 qr.png）");
-                    } catch (Throwable ignored) {}
-                }
-                logLine("QR_RETRY: 3 次补发后仍未出码，停手等人工");
-            } finally {
-                qrRetryRunning = false;
-            }
-        }, "whale-qr-retry").start();
     }
 
     private static void waitStaleClear(long maxWaitMs) {

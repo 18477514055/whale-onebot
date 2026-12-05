@@ -190,11 +190,11 @@ final class PlatformMonitorScreen extends Screen {
             head.addView(Ui.strong(activity, "1. QQ 通道实时状态", Theme.T_BODY, t.textPrimary),
                     new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
             head.addView(Ui.pill(activity, t,
-                    qq.snapshotStale ? "数据已过期·不知道" : qq.shortBadge(contRun),
+                    qq.shortBadge(contRun),
                     warn ? Ui.TONE_WARN : Ui.TONE_OK), Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
             c.addView(head, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
             c.addView(Ui.text(activity,
-                    qq.snapshotStale ? qq.snapshotNote() : qq.detailMessage(contRun),
+                    qq.monitorDetail(contRun),
                     Theme.T_CAP, t.textSecondary), mt(dp(4)));
 
             LinearLayout actRow = Ui.row(activity);

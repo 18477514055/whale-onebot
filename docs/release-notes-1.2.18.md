@@ -1,7 +1,7 @@
 # Whale OneBot 1.2.18
 
 > 版本：`versionCode 12019` / `versionName 1.2.18`（全平台登录体验、长期在线保活与四级快速重启架构全面升级）  
-> 交付阶段：本机全量单测与 169 个 Java 类编译通过、已构建 `debug` 包并通过 MD5 验签覆盖安装至测试机 `marble` 实机验证（未发布 GitHub Release，未推公开仓）  
+> 交付阶段：本机全量单测与 169 个 Java 类编译通过、已构建 `debug` 包并通过 MD5 验签覆盖安装至测试机 `device-a` 实机验证（未发布 GitHub Release，未推公开仓）  
 > 改动层级：`[layer: shell-android]` + `[layer: protocol]` + `[layer: environment]` + `[layer: docs]`
 
 ---
@@ -39,7 +39,7 @@
 - **自动化测试全绿**：
   - Node 全套测试（带 `--import ./test/preload.mjs`）：**128/128 PASS**（含 `container-watchdog` **10/10**、`bili-passport` **7/7**、`bili-resume` **7/7**、`bili-refresh-and-import` **2/2**、`core-deweb-and-market` **8/8**、`notice-events` + `bridge` 全绿）。
   - Java 纯逻辑测试（`scripts/run-java-logic-tests.mjs`）：**16 套全绿**（含新增 `LoginHealthAndRiskTest` **13/13**、`QqAuthStateTest` **20/20**）。
-- **测试机 `marble` 装机与实测**：
+- **测试机 `device-a` 装机与实测**：
   - 产出并验签 `dist/local-test-v1.2.18/whale-onebot-debug-1.2.18.apk`（`com.whaleonebot` / `12019` / `110,045,067 B` / MD5 `90251e55f539c0e0706b24cb87547e13` / SHA-256 `c8295574c52a...`），推送 MD5 校验一致，`pm install -r` 成功。
   - 冷启提速与指纹印记实证：容器 1s 就绪、`BOT: purged stale=0` 零冗余等待即启动、`.whale-assets-stamp` 落盘、`.ctl.json` 毫秒控制端口就绪、QQ 极速免扫码快登在线（`phase=agent-running`、`mode=qq-attached`、`CONSOLE_READY +32s`）、Agent `/api/chats` HTTP 200、B 站新版协议核心已同步进 rootfs、`logcat` 零崩溃。
 

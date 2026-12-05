@@ -33,7 +33,7 @@
 ## 已验证内容
 - 离线认知评测（`test/cognitive-memory-eval.test.mjs`）**5/5** + P0/P1/P2/v1.2.29/看门狗/保活全部 Node 测试：**56/56 通过**。
 - Java 纯逻辑测试（`scripts/run-java-logic-tests.mjs`）：**19 个测试类全部通过**；健康基座离线验收（`scripts/verify-health-base.mjs`）：**24/24 通过**（含 175 个 Java 文件真编译）。
-- 真机 `marble`（`100.64.0.103:41387`）：已推送并按 MD5 校验通过 `1.2.30 (12031)` Debug APK（`4ced2d07e131a0a0615a18f0925f02ed`）及 14 份第三阶段核心源码；实测真机 `/api/local/life-stream`、`/api/living-memory/kg/status`（`1625` 条既有活跃记忆 100% 完好）、`/api/living-memory/sleep/status` 全部 `HTTP 200` 正常响应且无 `AndroidRuntime` 报错。
+- 真机 `device-a`（`100.64.0.103:41387`）：已推送并按 MD5 校验通过 `1.2.30 (12031)` Debug APK（`4ced2d07e131a0a0615a18f0925f02ed`）及 14 份第三阶段核心源码；实测真机 `/api/local/life-stream`、`/api/living-memory/kg/status`（`1625` 条既有活跃记忆 100% 完好）、`/api/living-memory/sleep/status` 全部 `HTTP 200` 正常响应且无 `AndroidRuntime` 报错。
 
 ## 本版未验证部分（P11 据实列出）
 1. 1,625 条老记忆完整图谱后台回填、真实触发一次睡眠期自动巩固与真实群聊内牵挂闭环/兴趣匹配主动开口尚待长运行期继续观察。

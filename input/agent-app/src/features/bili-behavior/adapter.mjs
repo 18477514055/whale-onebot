@@ -278,7 +278,7 @@ export function createBiliAdapter({ call, selfUid, logger = console } = {}) {
       warn('[bili-adapter] followFeed called without selfUid; using host_mid=0');
     }
 
-    // ★ 实测（23049RAD8C，真账号，2026-11-22 03:1x）：`offset:''` 和 `offset:'0'` 都被协议端
+    // ★ 实测（ANDROID_DEVICE，真账号，2026-11-22 03:1x）：`offset:''` 和 `offset:'0'` 都被协议端
     //   判成 1400（参数不合法），**只有把 offset 整个省略**才拿到首页（回 `offset/has_more/items`）。
     //   所以这里不能在没翻页时塞空串 —— 那会让「关注流」这个来源永远失败。
     const params = { host_mid: hostMid };

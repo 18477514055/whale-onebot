@@ -12,6 +12,7 @@ import {
   valueOf,
   isMsfOnline,
   triggeredProbePlan,
+  componentRecoveryPlan,
   judgeDisconnect
 } from '../android/health/keepalive-config.mjs';
 
@@ -73,15 +74,25 @@ test('C8 布尔键接受覆盖，非布尔回落', () => {
   assert.ok(changes.some((c) => c.key === 'system.notifyAroundClock' && c.reason === 'not-boolean'));
 });
 
-test('C9 全面模式（full）彻底锁定不可启用，强制降回 limited 并留痕', () => {
-  assert.equal(FULL_MODE_LOCKED, true);
+test('C9 全面模式（full）已开放：用户主动选择即生效，任何一档都不自动登录 QQ', () => {
+  assert.equal(FULL_MODE_LOCKED, false);
   const r = normalizeMode('full');
-  assert.equal(r.mode, MODES.LIMITED);
-  assert.equal(r.changed, true);
-  assert.equal(r.reason, 'mode-locked');
-  const { config, changes } = normalize({ keepaliveMode: 'full' });
-  assert.equal(config.system.keepaliveMode, MODES.LIMITED);
-  assert.ok(changes.some((c) => c.key === 'system.keepaliveMode' && c.reason === 'mode-locked'));
+  assert.equal(r.mode, MODES.FULL);
+  assert.equal(r.changed, false);
+  const { config } = normalize({ keepaliveMode: 'full' });
+  assert.equal(config.system.keepaliveMode, MODES.FULL);
+  assert.equal(config.system.selfHealEnabled, true);
+  // 未知值仍保守回落 limited，不会被当成全面
+  assert.equal(normalizeMode('standard').mode, MODES.LIMITED);
+});
+
+test('C9b 三档动作边界：关闭只观测；有限恢复已退出组件；全面再处理确证挂起', () => {
+  const off = componentRecoveryPlan(normalize({ keepaliveMode: 'off' }).config);
+  assert.deepEqual(off, { mode: 'off', restartExited: false, recoverHung: false, observe: true, autoLogin: false });
+  const limited = componentRecoveryPlan(normalize({ keepaliveMode: 'limited' }).config);
+  assert.deepEqual(limited, { mode: 'limited', restartExited: true, recoverHung: false, observe: true, autoLogin: false });
+  const full = componentRecoveryPlan(normalize({ keepaliveMode: 'full' }).config);
+  assert.deepEqual(full, { mode: 'full', restartExited: true, recoverHung: true, observe: true, autoLogin: false });
 });
 
 test('C10 旧版 v1 配置（无 keepaliveMode）自动迁入 limited；off 模式同步派生 selfHealEnabled=false', () => {

@@ -53,7 +53,7 @@
 |---|---|---|
 | `whale-onebot-debug-1.2.9.apk`（`com.whaleonebot` / debuggable，测试机 `install -r` 用） | 109 638 989 | `5e082f07226afb929bfc9e33591e236cd3dc0e8feaf79af175fb30c65bb032f4` |
 | `whale-onebot-beta-1.2.9.apk`（`com.whaleonebot.beta` / release 签名并排测试包） | 109 601 932 | `d7cd6f8a9b4a2553c987dc633f00fcc5a4693dbf16128a0c414fc6691c6d7996` |
-| `whale-onebot-1.2.9.apk`（`com.whaleonebot` / release 签名正式包，**P12 红线：绝不装 Redmi Note 12 Turbo**） | 109 601 932 | `b0967b1e8ccefc73a5cbed517c53c670466933702f44bd3c6e23f7c18e940830` |
+| `whale-onebot-1.2.9.apk`（`com.whaleonebot` / release 签名正式包，**P12 红线：绝不装 android-device**） | 109 601 932 | `b0967b1e8ccefc73a5cbed517c53c670466933702f44bd3c6e23f7c18e940830` |
 | `bot-core-1.2.9.zip`（独立内置核心部件） | 2 433 290 | `f22d756d9001774aa57f3ae1b9ef4c0759760b9bdaf6ff06dc2a0a22a9ecd5eb` |
 | `release-index.json` | 13 531 | `cadcc086c521a95ee24a8f7af3e9ef0c30513d5f7143de6d47a9721a58579a68` |
 

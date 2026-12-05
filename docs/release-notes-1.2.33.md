@@ -27,7 +27,7 @@
 - Node 单测：`test/container-watchdog.test.mjs` **17/17 通过**（含新增账密多步验证 `step=0→1`、重输清旧 `sid`、非验证失败清空、`2`/`140022012` 分类回归测试）；`test/update-chain-v1228.test.mjs` + `test/keepalive-config.test.mjs` **21/21 通过**
 - Java 纯逻辑单测：`KeepAliveProfileTest`（38/38）+ `QqAuthStateTest`（49/49）+ `ComponentIndexTest`（32/32）**全部通过**
 - Android 全量编译：175 个 `.java` `javac --release 8` EXIT=0，debug + release 双包 `apksigner verify` 通过
-- 测试机（Redmi Note 12 Turbo，Android 14）：debug 包 `1.2.33 (12034)` 推包校验 MD5 一致并 `pm install -r` 覆盖成功
+- 测试机（android-device，Android 14）：debug 包 `1.2.33 (12034)` 推包校验 MD5 一致并 `pm install -r` 覆盖成功
 
 ## 本版**没有**验证的部分（P11 据实列出）
 1. **真机账密登录 + 腾讯滑块/新设备实网交互验证尚未由真人执行** —— 需由用户在手机解锁启动 App 后实测输入账密并完成人机验证。

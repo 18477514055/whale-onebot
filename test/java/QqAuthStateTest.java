@@ -15,6 +15,7 @@ public final class QqAuthStateTest {
     public static void main(String[] args) {
         testOnlineState();
         testOfflineAlertStates();
+        testTerminalEvidenceAndStaleness();
         testVerifyAndDeepLinkSafety();
         System.out.println("QqAuthStateTest OK (" + passed + " checks passed)");
     }
@@ -126,6 +127,35 @@ public final class QqAuthStateTest {
         check("verify_required".equals(pwd.pwdLoginStatus), "pwdLoginStatus parsed");
         check("需要安全滑块验证".equals(pwd.pwdLoginMessage), "pwdLoginMessage parsed");
         check("100000001".equals(pwd.pwdLoginUin), "pwdLoginUin parsed");
+    }
+
+    private static void testTerminalEvidenceAndStaleness() {
+        long staleAge = QqAuthState.STALE_AFTER_MS + 1;
+        QqAuthState latestIncident = QqAuthState.parseBotJson(
+                "{\"phase\":\"recovering\",\"needsManualLogin\":true,\"canQuickLogin\":true,"
+                        + "\"msfStatus\":\"online\",\"offlineReason\":\"sso_ticket_revoked_-10003\"}", staleAge);
+        check(latestIncident.hasConfirmedSessionEnd(), "legacy final ticket evidence remains valid after expiry");
+        check(!latestIncident.isOnline(), "legacy MSF flag never overrides the terminal evidence");
+        check(latestIncident.shortBadge(true).equals("QQ 会话失效 · 待人工登录"), "ticket failure is explicit");
+        check(latestIncident.monitorDetail(true).contains("-10003"), "detail preserves observed error code");
+        check(latestIncident.monitorDetail(true).contains("数据已过期"), "freshness stays visible separately");
+        check(!latestIncident.monitorDetail(true).contains("平台的下线通知"), "ticket failure is not a kick notification");
+        check(latestIncident.shortBadge(false).contains("会话失效"), "stopped host does not erase the final fault");
+
+        QqAuthState lastOnline = QqAuthState.parseBotJson(
+                "{\"phase\":\"agent-running\",\"uin\":\"12345678\",\"msfStatus\":\"online\"}", staleAge);
+        check(!lastOnline.isOnline(), "stale online snapshot remains non-online");
+        check(lastOnline.shortBadge(true).equals("当前状态未知"), "unconfirmed stale state is unknown");
+        QqAuthState transition = QqAuthState.parseBotJson(
+                "{\"phase\":\"recovering\",\"needsManualLogin\":true,\"offlineReason\":\"force_relogin_qr\"}", staleAge);
+        check(!transition.hasConfirmedSessionEnd(), "manual transition is not a terminal QQ fault");
+        check(transition.shortBadge(true).equals("当前状态未知"), "stale manual transition stays unknown");
+        QqAuthState ended = QqAuthState.parseBotJson(
+                "{\"phase\":\"token-expired\",\"needsManualLogin\":true,\"offlineReason\":\"sso_ticket_revoked_-10004\"}", staleAge);
+        check(ended.shortBadge(true).contains("会话失效"), "new terminal phase retains qualified ticket evidence");
+        QqAuthState platformNotice = QqAuthState.parseBotJson("{\"phase\":\"kicked-offline\"}", staleAge);
+        check(platformNotice.hasConfirmedSessionEnd(), "platform kick remains a known historical terminal event");
+        check(platformNotice.shortBadge(true).contains("平台通知"), "only kick phase labels platform notification");
     }
 
     private static void testVerifyAndDeepLinkSafety() {

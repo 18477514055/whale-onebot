@@ -26,4 +26,4 @@
 
 ## 验证记录
 - 全套 Node 语法检查与单测（含新增 `test/health-archive-v1226.test.mjs`）、18 套 Java 纯逻辑单测（含 `HealthArchiveEngineTest` 29 项）、`verify-health-base.mjs`（24/24）、Android 174 文件真编译与 Debug APK（`1.2.26 / 12027`）构建全绿。
-- 测试机 `marble` 热推新版 Core 1.2.26 + 覆盖安装 Debug APK 1.2.26 实机验收通过。
+- 测试机 `device-a` 热推新版 Core 1.2.26 + 覆盖安装 Debug APK 1.2.26 实机验收通过。

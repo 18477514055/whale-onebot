@@ -28,7 +28,7 @@ test('WSL 2 parser handles UTF-16LE wsl.exe output & winToWslPath conversion', (
   assert.equal(distros.length, 3);
   assert.deepEqual(distros[0], { name: 'Debian', state: 'Running', version: 2, isDefault: true });
   assert.deepEqual(distros[1], { name: 'Ubuntu', state: 'Stopped', version: 2, isDefault: false });
-  assert.equal(winToWslPath('D:\\qq-onebot\\linux\\daemon'), '/mnt/d/qq-onebot/linux/daemon');
+  assert.equal(winToWslPath('D:\\qq-onebot\\linux\\daemon'), '<repo>/linux/daemon');
 
   if (process.platform === 'win32') {
     const live = detectWslEnvironment();

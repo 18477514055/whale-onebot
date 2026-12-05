@@ -62,10 +62,44 @@ final class DashApi {
     }
 
     static int localPort(Context c) {
-        String text = readText(configFile(c));
-        if (text == null) return DEFAULT_PORT;
-        int p = ModelsScreen.U.consolePortOf(text);
-        return p > 0 ? p : DEFAULT_PORT;
+        int p = ModelsScreen.U.consolePortOf(readText(configFile(c)));
+        if (p > 0) return p;
+        // A managed binding worker runs its own console on an ephemeral port. Only its own status file names it.
+        int live = liveBindingConsolePort(c);
+        return live > 0 ? live : DEFAULT_PORT;
+    }
+
+    /** Port of a running binding worker, read only from the status file its supervisor writes. */
+    private static int liveBindingConsolePort(Context c) {
+        File bindings = new File(c.getFilesDir(), "rootfs/opt/whale/bindings");
+        File[] bots = bindings.listFiles();
+        if (bots == null) return 0;
+        long now = System.currentTimeMillis();
+        int best = 0;
+        long bestAt = 0;
+        for (File bot : bots) {
+            File status = new File(bot, "binding-status.json");
+            if (!status.isFile() || status.length() <= 0 || status.length() > 65536) continue;
+            try {
+                org.json.JSONObject doc = new org.json.JSONObject(new String(
+                        java.nio.file.Files.readAllBytes(status.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+                long at = doc.optLong("updatedAt", 0L);
+                org.json.JSONArray rows = doc.optJSONArray("bindings");
+                if (at <= 0 || at > now || now - at > 30_000L || rows == null) continue;
+                for (int i = 0; i < rows.length(); i++) {
+                    org.json.JSONObject row = rows.optJSONObject(i);
+                    int port = row == null ? 0 : row.optInt("consolePort", 0);
+                    String state = row == null ? "" : row.optString("state", "");
+                    // The worker's console is up from "starting"; a QQ worker without an account never reaches "verified".
+                    boolean serving = "verified".equals(state) || "starting".equals(state) || "disconnected".equals(state);
+                    if (port > 0 && port < 65536 && serving && at > bestAt) {
+                        best = port;
+                        bestAt = at;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return best;
     }
 
     /**
@@ -231,12 +265,20 @@ final class DashApi {
         final boolean ok;
         final Object data;
         final String error;
+        /** HTTP code, or <=0 when the request never reached the runtime. */
+        final int code;
 
-        Result(boolean ok, Object data, String error) {
+        Result(boolean ok, Object data, String error) { this(ok, data, error, ok ? 200 : -1); }
+
+        Result(boolean ok, Object data, String error, int code) {
             this.ok = ok;
             this.data = data;
             this.error = error;
+            this.code = code;
         }
+
+        /** True when the runtime itself could not be reached; the request was never answered. */
+        boolean unreachable() { return !ok && code <= 0; }
     }
 
     static Result get(Activity a, String path, int timeoutMs) {
@@ -253,8 +295,8 @@ final class DashApi {
         try {
             if (r.body != null && r.body.trim().length() > 0) parsed = BotConfigJson.parse(r.body);
         } catch (Throwable ignored) {}
-        if (!r.ok()) return new Result(false, parsed, r.reason());
-        return new Result(true, parsed, null);
+        if (!r.ok()) return new Result(false, parsed, r.reason(), r.code);
+        return new Result(true, parsed, null, r.code);
     }
 
     static Result delete(Activity a, String path, String jsonBody, int timeoutMs) {

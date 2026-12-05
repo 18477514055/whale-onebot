@@ -145,7 +145,7 @@ describe('B 站行为层适配层（离线单测）', () => {
       ]
     );
     assert.deepEqual(calls[0].params, { partition: 'tech', count: 5 });
-    // ★ 真机实测（23049RAD8C）：offset:'' / offset:'0' 都被判 1400，只有**省略 offset** 才拿到首页。
+    // ★ 真机实测（ANDROID_DEVICE）：offset:'' / offset:'0' 都被判 1400，只有**省略 offset** 才拿到首页。
     assert.deepEqual(calls[1].params, { host_mid: '12345' });
     assert.deepEqual(calls[2].params, { keyword: 'Nodejs', page: 1 });
     assert.deepEqual(calls[3].params, { mid: '12345' });

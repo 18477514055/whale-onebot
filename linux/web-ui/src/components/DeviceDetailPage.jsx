@@ -239,9 +239,9 @@ export default function DeviceDetailPage({
             <div className="caption" style={{ marginBottom: 6 }}>设备保活模式</div>
             <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
               {[
-                { id: 'off', label: '关闭' },
+                { id: 'off', label: '关闭（只观测）' },
                 { id: 'limited', label: '有限（默认推荐）' },
-                { id: 'standard', label: '标准保活' }
+                { id: 'full', label: '全面' }
               ].map((m) => (
                 <button
                   key={m.id}
@@ -249,12 +249,15 @@ export default function DeviceDetailPage({
                   disabled={busy}
                   onClick={() => runAction(`切换保活模式为 ${m.label}`, () => callPeerRpc(peerId, 'health.setConfig', {
                     mode: m.id,
-                    configJson: JSON.stringify({ mode: m.id, keepaliveMode: m.id === 'standard' ? 'limited' : m.id, selfHealEnabled: m.id !== 'off' })
+                    configJson: JSON.stringify({ mode: m.id, keepaliveMode: m.id, selfHealEnabled: m.id !== 'off' })
                   }))}
                 >
                   {m.label}
                 </button>
               ))}
+            </div>
+            <div className="caption" style={{ marginTop: 6 }}>
+              三档都不自动登录 QQ。有限只恢复已退出的独立组件；全面再处理有确证的独立组件挂起。旧配置里的「标准保活」按有限执行。
             </div>
           </div>
           {isLocal && (peer?.os || '').toLowerCase() === 'linux' && (

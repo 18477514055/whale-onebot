@@ -69,7 +69,7 @@
 ## 二、怎么装
 
 - **已有用户**：直接覆盖安装，**不用重下 QQ、不用重新扫码**（登录态与知识库/记忆库都在 `files/`，覆盖安装不动它）。
-- **测试机（Redmi Note 12 Turbo / `marble`）**：只装 `whale-onebot-debug-*.apk`（`com.whaleonebot`，debug 签名）或 `whale-onebot-beta-*.apk`（`com.whaleonebot.beta`）。**release 签名 + `com.whaleonebot` 那一份永远不装这台机器**（会触发卸载重装，`files/bots.json`、rootfs、QQ 登录态、知识库全没）。
+- **测试机（android-device / `device-a`）**：只装 `whale-onebot-debug-*.apk`（`com.whaleonebot`，debug 签名）或 `whale-onebot-beta-*.apk`（`com.whaleonebot.beta`）。**release 签名 + `com.whaleonebot` 那一份永远不装这台机器**（会触发卸载重装，`files/bots.json`、rootfs、QQ 登录态、知识库全没）。
 - 本版 `versionCode 12006`，可直接覆盖 1.2.4。
 
 ---

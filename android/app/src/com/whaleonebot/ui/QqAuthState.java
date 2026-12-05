@@ -332,11 +332,32 @@ public final class QqAuthState {
         }
     }
 
-    /** 快照过期时给人看的一句话；没过期返回空串。**绝不说"正常"** —— 过期就是不知道。 */
+    private boolean ticketSessionEnded() {
+        // 17:47 旧版止损分支保存过渡相位后退出，留下可确认的原因码和人工介入标记。
+        return needsManualLogin
+                && ("token-expired".equals(phase) || "recovering".equals(phase))
+                && ("sso_ticket_revoked_-10003".equals(offlineReason)
+                    || "sso_ticket_revoked_-10004".equals(offlineReason));
+    }
+
+    /** 持久化的会话终态不是心跳；后续快照过期不抹掉已知的故障。 */
+    public boolean hasConfirmedSessionEnd() {
+        return ticketSessionEnded() || "token-expired".equals(phase) || "kicked-offline".equals(phase);
+    }
+
+    /** 快照数据新鲜度，只说明多久未更新，不覆盖已知的会话终态。 */
     public String snapshotNote() {
         if (!snapshotStale) return "";
         long min = Math.max(1L, Math.round(snapshotAgeMs / 60000.0));
-        return "数据已过期（" + min + " 分钟前）· 不能据此判断在线，请以「打开 QQ / 获取二维码」的实际结果为准";
+        String age = "数据已过期（" + min + " 分钟前）";
+        return hasConfirmedSessionEnd() ? age + " · 上面是最后一次确认的故障" : age + " · 当前状态未知";
+    }
+
+    /** 状态详情与新鲜度分别投影，供各看板共用。 */
+    public String monitorDetail(boolean containerRunning) {
+        if (!snapshotStale) return detailMessage(containerRunning);
+        if (hasConfirmedSessionEnd()) return detailMessage(containerRunning) + "\n" + snapshotNote();
+        return snapshotNote() + (phase.isEmpty() ? "" : "\n最后记录：" + phase);
     }
 
     /** 容器/协议进程是否因启动或运行时致命错误退出（不再误显示为「启动中…」）。 */    public boolean isFatalError() {
@@ -454,11 +475,13 @@ public final class QqAuthState {
 
     /** 首页 QQ 卡片与顶部横幅用的简短状态胶囊文案。 */
     public String shortBadge(boolean containerRunning) {
+        if (ticketSessionEnded()) return "QQ 会话失效 · 待人工登录";
+        if ("kicked-offline".equals(phase)) return "被踢下线 · 收到平台通知";
+        if ("token-expired".equals(phase)) return "已掉线 · 票据过期";
+        if (snapshotStale) return "当前状态未知";
         if (!containerRunning) return "容器未启动";
         if (isOnline()) return "在线 · " + uin;
         if (isFatalError()) return "启动异常 · " + phase;
-        if ("kicked-offline".equals(phase)) return "已掉线 · 被踢下线";
-        if ("token-expired".equals(phase)) return "已掉线 · 票据过期";
         if ("qr-ready".equals(phase)) return "待扫码确认";
         if ("scanned".equals(phase)) return "已扫码 · 待确认";
         if ("quick-login".equals(phase)) return "免扫码快登中…";
@@ -477,6 +500,14 @@ public final class QqAuthState {
 
     /** 给人看的一句话人话诊断说明。 */
     public String detailMessage(boolean containerRunning) {
+        if (ticketSessionEnded()) {
+            String code = offlineReason.substring("sso_ticket_revoked_".length());
+            return "QQ 连接持续返回票据错误（" + code + "），本次会话已停止。请手动获取二维码后扫码登录。";
+        }
+        if ("kicked-offline".equals(phase)) return "已收到 QQ 平台的下线通知。具体触发原因以原始通知或事件记录为准，请手动登录。";
+        if ("token-expired".equals(phase)) return offlineMessage.isEmpty()
+                ? "本次快登票据已失效，请按需手动扫码重新登录。" : offlineMessage;
+        if (snapshotStale) return snapshotNote();
         if (!containerRunning) return "容器尚未启动，请先点击「启动容器」或「一键部署向导」。";
         if (!offlineMessage.isEmpty()) return offlineMessage;
         if (isOnline()) {
@@ -488,8 +519,6 @@ public final class QqAuthState {
         if (isFatalError()) {
             return "QQ 启动异常（" + phase + (error.isEmpty() ? "" : "：" + error) + "），请点击下方「复制诊断日志」查看末尾报错。";
         }
-        if ("kicked-offline".equals(phase)) return "账号被 QQ 安全中心或异地终端踢下线，已停止自动重登，请核查网络后手动扫码重新上线。";
-        if ("token-expired".equals(phase)) return "QQ 快登令牌已过期（140022015），请点击下方按钮按需扫码重新上线。";
         if (isMsfDisconnected()) return "QQ 原生通道（MSF）已断开，正在尝试原生重连，也可点击「L1 · QQ 进程内热重连」立即恢复。";
         if (isSsoTicketInvalid()) {
             String err = lastMsfError.isEmpty() ? "-10003" : lastMsfError;

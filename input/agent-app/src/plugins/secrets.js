@@ -30,23 +30,29 @@ function secretFile(dataDir, pluginId) {
   return path.join(secretsDir(dataDir), `${pluginId}.json`);
 }
 
-function ensureKey(dataDir) {
-  const file = keyFile(dataDir);
-  fs.mkdirSync(secretsDir(dataDir), { recursive: true, mode: 0o700 });
+function readKey(dataDir) {
   try {
-    const existing = fs.readFileSync(file);
+    const existing = fs.readFileSync(keyFile(dataDir));
     if (existing.length === KEY_BYTES) return existing;
     // 长度不对说明文件被截断/覆盖过：这时**不能**悄悄换一把新钥匙 ——
     // 那会让所有已存凭据永久解不开，而用户只看到"Cookie 莫名失效"。
     throw fail('E_SECRET_KEY', '插件凭据密钥文件已损坏（长度不对），请恢复 data/plugin-secrets/.key 或删除所有插件凭据后重配');
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;
+    return null;
   }
+}
+
+/** 只给写路径用：钥匙不存在就新建一把。**读路径绝不能调它**（见 decryptEnvelope）。 */
+function ensureKey(dataDir) {
+  const existing = readKey(dataDir);
+  if (existing) return existing;
+  fs.mkdirSync(secretsDir(dataDir), { recursive: true, mode: 0o700 });
   const key = crypto.randomBytes(KEY_BYTES);
-  const tmp = `${file}.${process.pid}.tmp`;
+  const tmp = `${keyFile(dataDir)}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, key, { mode: 0o600 });
-  fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, 0o600); } catch { /* Windows 上 chmod 基本无效，不阻断 */ }
+  fs.renameSync(tmp, keyFile(dataDir));
+  try { fs.chmodSync(keyFile(dataDir), 0o600); } catch { /* Windows 上 chmod 基本无效，不阻断 */ }
   return key;
 }
 
@@ -67,7 +73,15 @@ function readEnvelope(dataDir, pluginId) {
 function decryptEnvelope(dataDir, pluginId) {
   const envelope = readEnvelope(dataDir, pluginId);
   if (!envelope) return {};
-  const key = ensureKey(dataDir);
+  // ★ 这里必须用 readKey 而不是 ensureKey：读路径一旦顺手新建钥匙，已有的密文就永久作废。
+  //   真机实测（2026-12-05）：.key 丢失 + 10 月的旧密文，一次只读的「检测登录」就把钥匙造出来，
+  //   之后 12 个工具全部报「凭据解密失败」，而提示说的是"请重新配置凭据"——把钥匙丢了说成凭据坏了。
+  const key = readKey(dataDir);
+  if (!key) {
+    throw fail('E_SECRET_KEY_LOST',
+      `插件 ${pluginId} 的凭据密钥文件丢失（data/plugin-secrets/.key 不存在），已存凭据无法解密。`
+      + '请恢复该密钥文件；确认找不回来时再清掉这个插件的凭据重新配置');
+  }
   try {
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(envelope.iv, 'base64'));
     decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
@@ -76,7 +90,9 @@ function decryptEnvelope(dataDir, pluginId) {
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     // 认证失败 = 密文/密钥/文件被改过。报错而不是当成空：否则下一次写会覆盖掉还能恢复的数据
-    throw fail('E_SECRET_DECRYPT', '插件凭据解密失败（密钥或文件被改动过），请重新配置该插件的凭据');
+    throw fail('E_SECRET_KEY_LOST',
+      `插件 ${pluginId} 的凭据解密失败：密钥与密文对不上（密钥被换过，或密文被改动）。`
+      + '请恢复原密钥文件；确认找不回来时再清掉这个插件的凭据重新配置');
   }
 }
 

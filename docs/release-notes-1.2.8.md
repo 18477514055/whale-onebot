@@ -70,9 +70,9 @@
 
 ## 四、本地验收清单（三包与独立核心）
 
-- `dist/local-test-v1.2.8/whale-onebot-debug-1.2.8.apk`：`com.whaleonebot`（debuggable，用于 Redmi Note 12 Turbo `adb install -r` 自测）
+- `dist/local-test-v1.2.8/whale-onebot-debug-1.2.8.apk`：`com.whaleonebot`（debuggable，用于 android-device `adb install -r` 自测）
 - `dist/local-test-v1.2.8/whale-onebot-beta-1.2.8.apk`：`com.whaleonebot.beta`（release 签名并排测试包）
-- `dist/release-v1.2.8/whale-onebot-1.2.8.apk`：`com.whaleonebot`（release 签名正式包，**P12 红线：绝不装 Redmi Note 12 Turbo**）
+- `dist/release-v1.2.8/whale-onebot-1.2.8.apk`：`com.whaleonebot`（release 签名正式包，**P12 红线：绝不装 android-device**）
 - `dist/release-v1.2.8/bot-core-1.2.8.zip`：独立内置核心部件（含全部本次拟人化与接口升级，确定性正斜杠打包）
 - **未验范围（如实标注）**：本次仅在 PC 侧完成全量 Java 编译（154 文件）、JS 语法检查（27 文件）与跨层回归单测；尚未推上真机完成实机 UI 点按验收，也尚未推送 GitHub Release。
 

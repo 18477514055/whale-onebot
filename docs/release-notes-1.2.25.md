@@ -32,4 +32,4 @@
 ## 验证记录
 - P1 专项测试 `test/p1-affect-sticker-memory.test.mjs` + 全量 Node 测试（P0、保活配置、健康事件、健康结算、看门狗）全绿。
 - 17 套 Java 纯逻辑单测 + Android Debug APK 真编译（`versionName=1.2.25`, `versionCode=12026`）+ `verify-health-base.mjs`（24/24）全绿。
-- 真机测试机 `marble` 覆盖热推核心 + 安装 Debug APK 实机验收通过：默认有限模式自动复用快登态上线、PAD 实时接口与调制数据正常、老库 660 条长期记忆与表情资产零损失。
+- 真机测试机 `device-a` 覆盖热推核心 + 安装 Debug APK 实机验收通过：默认有限模式自动复用快登态上线、PAD 实时接口与调制数据正常、老库 660 条长期记忆与表情资产零损失。

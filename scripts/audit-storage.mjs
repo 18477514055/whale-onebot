@@ -7,15 +7,15 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 const root = path.resolve(import.meta.dirname, '..');
 if(process.platform==='linux'&&process.argv.includes('--probe-process-references')) {
-  assert.equal(root,'/mnt/d/qq-onebot');
+  assert.equal(root,'<repo>');
   const records=[],failures=[];
   const projectPaths=text=>[...new Set([...text.matchAll(/(?:\/mnt\/d|D:)\/(?:qq-onebot)\/[^\s\x00"']*/gi)].map(m=>m[0].replaceAll(/\\040/g,' ').replaceAll(/\\134/g,'\\')))];
-  const workPaths=text=>[...new Set([...text.matchAll(/(?:\/mnt\/d\/qq-onebot|\/qq-onebot)\/\.tmp\/integrated-inputs-[A-Za-z0-9]+/g)].map(m=>m[0].replace(/^\/qq-onebot\//,'/mnt/d/qq-onebot/')))];
+  const workPaths=text=>[...new Set([...text.matchAll(/(?:\/mnt\/d\/qq-onebot|\/qq-onebot)\/\.tmp\/integrated-inputs-[A-Za-z0-9]+/g)].map(m=>m[0].replace(/^\/qq-onebot\//,'<repo>/')))];
   for(const name of fs.readdirSync('/proc').filter(n=>/^\d+$/.test(n))) {
     const base='/proc/'+name;let args;
     try{args=fs.readFileSync(base+'/cmdline','utf8').split('\0').filter(Boolean);}catch(e){if(e.code!=='ENOENT'&&e.code!=='ESRCH')failures.push({pid:Number(name),field:'exact-driver-classification',code:e.code});continue;}
     if(!args.length)continue;
-    const launcher=args.some(v=>v==='/mnt/d/qq-onebot/scripts/integrated-preflight-linux.mjs'||v==='scripts/integrated-preflight-linux.mjs');
+    const launcher=args.some(v=>v==='<repo>/scripts/integrated-preflight-linux.mjs'||v==='scripts/integrated-preflight-linux.mjs');
     const nodeExe=/(?:^|\/)node$/.test(args[0]);
     const driver=nodeExe&&args[1]==='/input/driver.mjs';
     const bwrap=/(?:^|\/)bwrap$/.test(args[0]);
@@ -64,7 +64,7 @@ function safeJson(p) {
 function hostPath(v) {
   if(typeof v!=='string')return null;
   const normalized=v.replaceAll('\\','/');
-  if(normalized.startsWith('/mnt/d/qq-onebot/'))return abs(normalized.slice('/mnt/d/qq-onebot/'.length));
+  if(normalized.startsWith('<repo>/'))return abs(normalized.slice('<repo>/'.length));
   if(/^d:\/qq-onebot\//i.test(normalized))return path.resolve(normalized);
   return null;
 }
@@ -89,8 +89,8 @@ const activeRefs=new Set([live.work,abs('runtime/integrated/'+lock.profileId),lo
 for(const e of live.j.entries) {const p=hostPath(e.source);if(p&&inside(p))activeRefs.add(p);}
 for(const p of protectedRoots) activeRefs.add(abs(p));
 const linuxNode=live.j.entries.find(e=>e.kind==='node')?.source;
-assert(linuxNode?.startsWith('/mnt/d/qq-onebot/.tools/'));
-const processProbeResult=spawnSync('wsl.exe',['-d','Debian','--',linuxNode,'/mnt/d/qq-onebot/scripts/audit-storage.mjs','--probe-process-references'],{encoding:'utf8',timeout:20000,maxBuffer:2_000_000,windowsHide:true});
+assert(linuxNode?.startsWith('<repo>/.tools/'));
+const processProbeResult=spawnSync('wsl.exe',['-d','Debian','--',linuxNode,'<repo>/scripts/audit-storage.mjs','--probe-process-references'],{encoding:'utf8',timeout:20000,maxBuffer:2_000_000,windowsHide:true});
 let processProbe;
 try {assert.equal(processProbeResult.status,0);processProbe=JSON.parse(processProbeResult.stdout);}
 catch {processProbe={records:[],failures:[{operation:'project-process-probe',code:processProbeResult.error?.code??'FAILED'}],unavailable:true};}
@@ -238,7 +238,7 @@ const executionLeafCandidates=payloadCandidates.filter(x=>x.state==='candidate-r
 const uniquePayloads=new Map(executionLeafCandidates.map(x=>[x.declaredSha256,x.logicalBytes]));
 report.executionLeafSummary={candidateArray:'payloadCandidates; retain only state=candidate-rebuildable-payload-only',files:executionLeafCandidates.length,logicalBytes:executionLeafCandidates.reduce((n,x)=>n+x.logicalBytes,0),uniqueSha256:uniquePayloads.size,canonicalBytesIfOneCopyPerSha:[...uniquePayloads.values()].reduce((n,x)=>n+x,0),canonicalNotYetCreated:true,contentHashesAreDeclaredNotRecomputed:true,allHistoricalManifestsRemainUnmodified:true};
 report.candidateSummary.totalNonOverlappingLogicalBytes=report.candidateSummary.logicalBytes+report.executionLeafSummary.logicalBytes;
-report.manualExactProcessProbe={timing:'performed between first and second audit report, not separately timestamped',source:'read-only WSL commands in this audit session',exactDriverPattern:'(^|/| )scripts/integrated-preflight-linux[.]mjs( |$)',pidOutput:[214],cwdPid214:'/mnt/d/qq-onebot',fullArgvOrEnvironmentDumped:false,limitation:'Only this exact integrated driver was checked; root must recheck candidate executable open-file/liveness state immediately before any later deletion. Earlier absolute-node-and-script pattern returned no match and was NOT treated as proof of no owner.'};
+report.manualExactProcessProbe={timing:'performed between first and second audit report, not separately timestamped',source:'read-only WSL commands in this audit session',exactDriverPattern:'(^|/| )scripts/integrated-preflight-linux[.]mjs( |$)',pidOutput:[214],cwdPid214:'<repo>',fullArgvOrEnvironmentDumped:false,limitation:'Only this exact integrated driver was checked; root must recheck candidate executable open-file/liveness state immediately before any later deletion. Earlier absolute-node-and-script pattern returned no match and was NOT treated as proof of no owner.'};
 const filename='storage-audit-'+new Date().toISOString().replaceAll(/[:.]/g,'-')+'.json';
 const output=abs('evidence/'+filename);noLinks(path.dirname(output));
 fs.writeFileSync(output,JSON.stringify(report,null,2)+'\n',{flag:'wx'});
