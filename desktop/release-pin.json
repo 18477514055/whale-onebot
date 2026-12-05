@@ -1,7 +1,7 @@
 {
   "channelUrl": "https://github.com/18477514055/whale-onebot/releases/download/core-channel-desktop-v1/channel.json",
-  "url": "https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.3.6/release-index.json",
-  "sha256": "d1d0fa3478e1c6ef3730f0257aa7a22c50b52127caf8a5c0724069477365bc70",
+  "url": "https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.3.7/release-index.json",
+  "sha256": "9739ea0133a2330760bb9b1e79ec88ccc138e42280dc19332a9cc49c7db84630",
   "platform": "desktop",
   "channelPublicKey": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqs6R6dYowo7HZbt71MnHEyK7DOMF3B459qOGF7NOVzfEJeHVY/6zMhUDP7n4IaZ6xD1YDUu0uIOHhjQJm7UDsY4l+AvYmw6fXx51Sjdfj/aX2fj17WXSPfMlBnbx5iNc9AXMIHuU1GRzHDghFxblyaBxc3D7BTFeUagh2O+RPnOfRiazD2LTHHuHTIhump6eyY7aIQtd4G2e6bEjk8nPxq2D4SYP+ykxD9TFnhrevuxMNmM/Hz8hIR0T0p7BBPWOQC2dHdex+TbBL5UHt3Ume7plWE+Vo/NMVgL1Wqy1DAOBzK39xXlMwnMDQeefRe2RUSHGQX7cSU6qV7LNEctvWnaED+2vEmJPykM8wVkyzcDPwRrcYTRy+hsXBUkgllcRNtMRLXTvUyb88GUlxG/0+GmUTFY6rhiyA66K3IwEKFCCG7cLRUoZcqzgKBr0KC+BtJkMub4J0Ihh1RTDuLqRyUH9sddS4SNwiQFPoGfVZneZGYGd/ArsA688QqqkD4oVAgMBAAE=",
   "minSequence": 8
