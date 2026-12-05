@@ -173,7 +173,8 @@ try {
   fs.writeFileSync(path.join(pkgDir, 'IconView.java'), `
 package com.whaleonebot.ui;
 final class IconView {
-    static final int CHECK=1, CHAT=2, DOT=3, BOX=4, IMAGE=5, TUNE=6, MUSIC=7, PLAY=8, TV=9, CHEV_R=10;
+    static final int CHECK=1, CHAT=2, DOT=3, BOX=4, IMAGE=5, TUNE=6, MUSIC=7, PLAY=8, TV=9, CHEV_R=10,
+            QR=11, WIZARD=13, GLOBE=14, SHIELD=15, PALETTE=16, CPU=17, POWER=18;
 }
 `, 'utf8');
   fs.writeFileSync(path.join(pkgDir, 'ExportSchemaDriver.java'), DRIVER_JAVA, 'utf8');

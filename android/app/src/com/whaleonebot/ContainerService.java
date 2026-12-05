@@ -1868,6 +1868,30 @@ public class ContainerService extends Service {
             } else {
                 log("assets stamp matched (" + apkStamp + "), fast-skipped redundant copy");
             }
+            // ★ 2026-12-05 全新用户根治：environment.bin 内仅在 /opt/whale/node_modules 安装了 ws，
+            //   /qq-onebot/src/transport/server.mjs 位于 /qq-onebot 树下，Node ESM 向上查找不到 /opt/whale/node_modules，
+            //   导致新手机首装登录成功后立刻报 ERR_MODULE_NOT_FOUND(ws)！此处无条件补齐软链与 package.json。
+            try {
+                File qqOnebotDir = new File(rootfs, "qq-onebot");
+                mkdirs(qqOnebotDir);
+                File qqPkg = new File(qqOnebotDir, "package.json");
+                if (!qqPkg.isFile()) {
+                    writeUtf8(qqPkg, "{\"name\":\"whale-onebot\",\"type\":\"module\",\"private\":true}\n");
+                }
+                File optNodeModules = new File(whaleDir, "node_modules");
+                File qqNodeModules = new File(qqOnebotDir, "node_modules");
+                if (optNodeModules.isDirectory() && !qqNodeModules.exists()) {
+                    try { qqNodeModules.delete(); } catch (Throwable ignored) {}
+                    try {
+                        android.system.Os.symlink("../opt/whale/node_modules", qqNodeModules.getAbsolutePath());
+                        logLine("linked /qq-onebot/node_modules -> ../opt/whale/node_modules");
+                    } catch (Throwable linkErr) {
+                        logLine("link /qq-onebot/node_modules failed: " + linkErr);
+                    }
+                }
+            } catch (Throwable nmErr) {
+                logLine("ensure /qq-onebot node_modules failed: " + nmErr);
+            }
             // ★ 2026-11-24 修正：native 桥与那 525 个图形库**只在「内置环境」这条路上释放**。
             //   legacy（debug 的老 Debian rootfs）本来就有这些，且版本更新；无条件覆盖会把它换成旧库，
             //   真机后果是 QQ 内核每收一条消息都打 `dlsym failed NodeContextifyContextMetrics1`，

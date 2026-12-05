@@ -426,6 +426,7 @@ final class BoundStartScreen extends Screen {
         String sig = running + "|" + auth.phase + "|" + auth.uin + "|" + auth.offlineReason + "|" + auth.offlineMessage + "|" + auth.verifyUrl
                 + "|msf:" + auth.msfStatus + "|" + auth.lastMsfError + "|" + auth.ssoTicketErrorCount
                 + "|anom:" + auth.isAnomalyDegraded() + ":" + silBadge
+                + "|risk:" + auth.riskDefenseLevel + ":" + auth.riskDefenseReason + ":" + auth.coldStartActive + ":" + Math.round(auth.coldStartAgeHours * 10.0)
                 + "|stale:" + auth.snapshotStale + ":" + (auth.snapshotAgeMs / 30000L);
         if (!sig.equals(lastHealthSig)) {
             lastHealthSig = sig;
@@ -459,6 +460,19 @@ final class BoundStartScreen extends Screen {
                 if (!auth.hostname.isEmpty()) meta.append(meta.length() > 0 ? " · " : "").append("设备 ").append(auth.hostname);
                 if (!auth.kernelRelease.isEmpty()) meta.append(meta.length() > 0 ? " · " : "").append(auth.kernelRelease);
                 if (running) meta.append(meta.length() > 0 ? " · " : "").append("快登票据：").append(auth.canQuickLogin ? "可用" : "需重新登录");
+                String riskLabel = "red".equals(auth.riskDefenseLevel) ? "红灯止损"
+                        : ("yellow".equals(auth.riskDefenseLevel) ? "黄灯降速" : "绿灯正常");
+                meta.append(meta.length() > 0 ? "\n防风控：" : "防风控：").append(riskLabel);
+                if (!auth.riskDefenseReason.isEmpty()) meta.append(" (").append(auth.riskDefenseReason).append(")");
+                meta.append(" · 冷启动预热：");
+                if (auth.coldStartActive) {
+                    meta.append("预热中 ")
+                            .append(String.format(java.util.Locale.US, "%.1f", auth.coldStartAgeHours))
+                            .append("h/").append(auth.coldStartTotalHours).append("h（限速 ")
+                            .append(Math.round(auth.coldStartRateFactor * 100.0)).append("%）");
+                } else {
+                    meta.append("已完成");
+                }
                 String netDiag = host().networkDiagnosticSummary();
                 if (netDiag != null && !netDiag.isEmpty()) meta.append(meta.length() > 0 ? "\n网络出口：" : "网络出口：").append(netDiag);
                 healthMeta.setText(meta.toString());

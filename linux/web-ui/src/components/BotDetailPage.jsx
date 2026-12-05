@@ -6,7 +6,7 @@ import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
 
 const CROSS_PLATFORM_GROUPS = [
-  'group-1', 'group-7', 'group-8', 'group-9', 'group-11', 'group-16'
+  'group-1', 'group-7', 'group-8', 'group-9', 'group-11', 'group-16', 'group-20'
 ];
 
 const ALL_PLATFORMS = [

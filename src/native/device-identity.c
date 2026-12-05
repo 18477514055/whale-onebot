@@ -73,13 +73,23 @@ static void copy_str(char *dst, size_t dst_sz, const char *src, const char *fall
     dst[n] = '\0';
 }
 
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* 纯手写解析 MAC，严禁调用 sscanf()（GCC 14 + glibc 2.38 头文件会重映射为 __isoc23_sscanf@GLIBC_2.38，导致 Debian 12/Ubuntu 22.04/手机 proot 秒退） */
 static int parse_mac_str(const char *s, unsigned char out[6]) {
     if (!s || strlen(s) < 17) return 0;
-    unsigned int b[6];
-    if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
-        return 0;
+    for (int i = 0; i < 6; i++) {
+        int hi = hex_nibble(s[i * 3]);
+        int lo = hex_nibble(s[i * 3 + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        if (i < 5 && s[i * 3 + 2] != ':' && s[i * 3 + 2] != '-') return 0;
+        out[i] = (unsigned char)((hi << 4) | lo);
     }
-    for (int i = 0; i < 6; i++) out[i] = (unsigned char)(b[i] & 0xFF);
     /* 强制本地管理单播 MAC 位，避免被识别为非法广播/多播地址 */
     out[0] = (unsigned char)((out[0] & 0xFE) | 0x02);
     return 1;

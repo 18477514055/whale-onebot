@@ -439,16 +439,36 @@ export default function PlatformDetailPage({
           <section className="f-card">
             <div className="f-card-header">
               <h2 className="f-card-title">QQ 连接健康 · {botName || botId}</h2>
-              <div className="row" style={{ gap: 6 }}>
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                 <span className={`f-pill ${qqHealth.tone}`}>{qqHealth.badge}</span>
+                {qqHealth.riskDefense && (
+                  <span className={`f-pill ${qqHealth.riskDefense.level === 'red' ? 'err' : (qqHealth.riskDefense.level === 'yellow' ? 'warn' : 'ok')}`}>
+                    🛡️ 防风控：{qqHealth.riskDefense.level === 'red' ? '红灯止损' : (qqHealth.riskDefense.level === 'yellow' ? '黄灯降速' : '绿灯正常')}
+                    {qqHealth.riskDefense.reason ? ` (${qqHealth.riskDefense.reason})` : ''}
+                  </span>
+                )}
+                {qqHealth.coldStartWarmup?.active && (
+                  <span className="f-pill warn">
+                    🔥 冷启动预热 {qqHealth.coldStartWarmup.ageHours}h/{qqHealth.coldStartWarmup.totalHours}h（限速 {Math.round((qqHealth.coldStartWarmup.rateFactor || 1) * 100)}%）
+                  </span>
+                )}
                 {qqHealth.silenceAlertBadge && <span className="f-pill err">{qqHealth.silenceAlertBadge}</span>}
               </div>
             </div>
-            <div className="muted" style={{ marginBottom: 12 }}>
+            <div className="muted" style={{ marginBottom: 6 }}>
               {qqHealth.offlineMessage || (qqHealth.online
                 ? `QQ 原生会话在线（${qqHealth.uin} · MSF=${qqHealth.msfStatus || '1'}）`
                 : '当前未上线，请在下方点击「请求 / 刷新二维码」扫码重新上线')}
             </div>
+            {(qqHealth.hostname || qqHealth.coldStartWarmup) && (
+              <div className="caption" style={{ marginBottom: 12 }}>
+                {qqHealth.hostname ? `伪装设备主机名：${qqHealth.hostname}` : '伪装设备主机名：待启动'}
+                {' · '}
+                {qqHealth.coldStartWarmup?.active
+                  ? `新指纹预热中（${qqHealth.coldStartWarmup.ageHours}h / ${qqHealth.coldStartWarmup.totalHours}h，发送限速 ${Math.round((qqHealth.coldStartWarmup.rateFactor || 1) * 100)}%）`
+                  : '新指纹预热：已完成'}
+              </div>
+            )}
             <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
               <button className="f-btn primary" disabled={busy} onClick={() => runAction('打开 QQ 进程', () => callPeerRpc(peerId, 'container.startQq', { botId }))}>打开 QQ</button>
               <button className="f-btn" disabled={busy} onClick={() => runAction('关闭 QQ 进程', () => callPeerRpc(peerId, 'container.stopQq', { botId }))}>关闭 QQ</button>

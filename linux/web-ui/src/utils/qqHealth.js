@@ -84,12 +84,29 @@ export function parseRawQqHealth(raw = {}, { fallbackUin = '', containerRunning 
   } else if (silenceVerdict === 'INBOUND_STALL_SUSPECT') silenceAlertBadge = '⚠ 疑似入站停滞';
   else if (silenceVerdict === 'SILENT_NO_REPLY') silenceAlertBadge = '⚠ 静默无回复';
 
+  const riskRaw = raw.riskDefense && typeof raw.riskDefense === 'object' ? raw.riskDefense : {};
+  const riskLevel = String(riskRaw.level || 'green').trim().toLowerCase();
+  const riskDefense = {
+    level: ['green', 'yellow', 'red'].includes(riskLevel) ? riskLevel : 'green',
+    reason: String(riskRaw.reason || '').trim(),
+    cooldownUntil: Number(riskRaw.cooldownUntil || 0)
+  };
+  const warmupRaw = raw.coldStartWarmup && typeof raw.coldStartWarmup === 'object' ? raw.coldStartWarmup : {};
+  const coldStartWarmup = {
+    active: Boolean(warmupRaw.active),
+    ageHours: Number(warmupRaw.ageHours || 0),
+    totalHours: Number(warmupRaw.totalHours || 48),
+    rateFactor: Number(warmupRaw.rateFactor || 1)
+  };
+
   return {
     raw, phase, uin, online, offlineAlert,
+    hostname: String(raw.hostname || '').trim(),
     msfStatus, msfDisconnected, ssoInvalid, ssoErrCount, lastMsfError,
     offlineReason, offlineMessage,
     postWakeSilent, outboundFailCount, lastOutboundFailCode, msfZeroHeldMs, anomalyDegraded,
     silenceVerdict, silenceAlertBadge,
+    riskDefense, coldStartWarmup,
     canQuickLogin: Boolean(raw.canQuickLogin),
     qrAt: Number(raw.qrAt || 0),
     lastInboundAt: Number(raw.health?.lastInboundAt || 0),

@@ -36,9 +36,9 @@
 
 | 产物 | 当前版本 | 形态 |
 |---|---|---|
-| **协议端** `whale-onebot-protocol` | `v1.0.5` | Linux x64/arm64、Windows x64 **单可执行文件**，下载即跑，免装 Node |
+| **协议端** `whale-onebot-protocol` | `v1.0.6` | Linux x64/arm64、Windows x64 **单可执行文件**，下载即跑，免装 Node |
 | **机器人核心** `whale-core` | `v1.2.39` | `bot-core-*.zip`（内置三平台桥接层），独立升级与签名校验 |
-| **外壳** Android / Linux / Windows / 桌面 | Android `v1.2.39`、PC `v1.3.5` | APK / `.tar.gz` / `.zip` / `.exe` / `.AppImage` / Docker 镜像 |
+| **外壳** Android / Linux / Windows / 桌面 | Android `v1.2.40`、PC `v1.3.6` | APK / `.tar.gz` / `.zip` / `.exe` / `.AppImage` / Docker 镜像 |
 
 ### 覆盖范围
 
@@ -178,8 +178,8 @@ Node 24 SEA 单可执行文件：三平台（Linux x64 / Linux arm64 / Windows x
 **怎么做的**：一个宿主管家 Daemon 按 `bots.json` 托管多台机器人实例，每台有独立数据目录（排他锁）与独立回环端口。QQ 运行时由 `whale qq-install` 从腾讯官方源拉 `.deb` 并**免 root 解包**到自有目录 —— 不污染系统、也不需要 `apt`。
 
 ```bash
-tar -xzf whale-onebot-linux-x64-1.3.5.tar.gz
-cd whale-onebot-linux-x64-1.3.5
+tar -xzf whale-onebot-linux-x64-1.3.6.tar.gz
+cd whale-onebot-linux-x64-1.3.6
 ./bin/whale doctor        # 5 项原生自检
 ./bin/whale qq-install    # 免 root 装 QQ 运行时
 ./bin/whale daemon        # 起守护进程
@@ -252,6 +252,8 @@ docker exec whale-onebot whale qr --request
 | **模型库跨端同步** | 手机与电脑共用同一份 `model-library.json` 真源，任一端改动自动双向同步；内置硅基流动入口与开源免费 STT/TTS 目录（`whisper.cpp` / `sherpa-onnx` / `edge-tts` / `kokoro-onnx`，**不预下载任何权重**）。 |
 | **插件 / 技能 / MCP 市场** | 桌面与手机同一套市场，含 5 款脱敏通用插件包与 15 款精选 MCP（支持远程 HTTP / SSE 与官方 Registry 接入）。 |
 | **跨平台管理员与固定回复** | 管理员账号跨平台统一登记；6 条报错通道**默认静默**，可指定独立 `errorReceiver` 汇总。固定回复支持零模型唤醒、双库落盘与在线试跑。 |
+| **多字体与自定义动态背景** | 默认采用开源 **霞鹜文楷（LXGW WenKai）** 并支持多字体切换与本地字体导入；手机与桌面双端均支持静图 / GIF / 静音循环视频背景及毛玻璃透明度调节。 |
+| **QQ 防风控与保号闭环** | 原生 `libwhale-device.so` 伪装闭环（零 `LD_PRELOAD`/maps 泄漏、自然桌面主机名 + 固定 MAC）、全账号跨群频控与 10 分钟防群发去重、拟人延迟标已读、夜间作息切换、48h 新设备冷启动预热及绿/黄/红三档防风控状态双端实时可视化。 |
 | **按端分叉的保活** | 手机走移动端省电约束 + 保守纯观测；PC 走 `systemd --user` + 宿主管家进程。**这是刻意的分叉，不是遗漏。** |
 
 > **唯一的非对称点**：**远程部署**。手机可以远程给另一台手机部署机器人；但给电脑（Windows / Linux / 服务器）部署要由电脑自己装。**控制不受此限制** —— 手机照样能远程操控那台电脑。

@@ -72,6 +72,13 @@ public final class QqAuthState {
     public final String pwdLoginMessage;
     public final String pwdLoginUin;
     public final long pwdLoginAt;
+    // —— 2026-12-05 新增：QQ 防风控状态闭环与冷启动预热实时遥测 ——
+    public final String riskDefenseLevel;
+    public final String riskDefenseReason;
+    public final boolean coldStartActive;
+    public final double coldStartAgeHours;
+    public final long coldStartTotalHours;
+    public final double coldStartRateFactor;
 
     public QqAuthState(
             String phase, String uin, boolean canQuickLogin, boolean needsManualLogin,
@@ -161,7 +168,7 @@ public final class QqAuthState {
                 0L, 0L, 0L, "", false, "", "", "", "", 0L);
     }
 
-    /** 全参数构造器（含假绿灯异常审计与账密登录实时回执）。 */
+    /** 全参数构造器（含假绿灯异常审计与账密登录实时回执，向后兼容旧调用）。 */
     public QqAuthState(
             String phase, String uin, boolean canQuickLogin, boolean needsManualLogin,
             String offlineReason, String offlineMessage, String verifyUrl, long verifyAt,
@@ -176,6 +183,34 @@ public final class QqAuthState {
             String lastOutboundFailCode, boolean postWakeSilentSuspected,
             String pwdLoginRequestId, String pwdLoginStatus, String pwdLoginMessage,
             String pwdLoginUin, long pwdLoginAt) {
+        this(phase, uin, canQuickLogin, needsManualLogin, offlineReason, offlineMessage,
+                verifyUrl, verifyAt, qrAt, msfStatus, lastHealthyAt,
+                clientVer, hostname, kernelRelease, error,
+                silenceVerdict, onlineMs, inboundMessages, outboundOk, outboundFail,
+                lastOutboundOkAt, writerState, heartbeatAgeMs, snapshotAgeMs, snapshotStale,
+                lastMsfError, lastMsfErrorAt, ssoTicketErrorCount, ssoTicketStormSince, lastInboundAt,
+                lastWakeAt, msfZeroHeldMs, outboundFailStreak, lastOutboundFailCode, postWakeSilentSuspected,
+                pwdLoginRequestId, pwdLoginStatus, pwdLoginMessage, pwdLoginUin, pwdLoginAt,
+                "green", "", false, 0.0, 48L, 1.0);
+    }
+
+    /** 全参数构造器（含防风控三档状态与 48h 冷启动预热遥测）。 */
+    public QqAuthState(
+            String phase, String uin, boolean canQuickLogin, boolean needsManualLogin,
+            String offlineReason, String offlineMessage, String verifyUrl, long verifyAt,
+            long qrAt, String msfStatus, long lastHealthyAt,
+            String clientVer, String hostname, String kernelRelease, String error,
+            String silenceVerdict, long onlineMs, long inboundMessages,
+            long outboundOk, long outboundFail, long lastOutboundOkAt,
+            String writerState, long heartbeatAgeMs, long snapshotAgeMs, boolean snapshotStale,
+            String lastMsfError, long lastMsfErrorAt,
+            long ssoTicketErrorCount, long ssoTicketStormSince, long lastInboundAt,
+            long lastWakeAt, long msfZeroHeldMs, long outboundFailStreak,
+            String lastOutboundFailCode, boolean postWakeSilentSuspected,
+            String pwdLoginRequestId, String pwdLoginStatus, String pwdLoginMessage,
+            String pwdLoginUin, long pwdLoginAt,
+            String riskDefenseLevel, String riskDefenseReason,
+            boolean coldStartActive, double coldStartAgeHours, long coldStartTotalHours, double coldStartRateFactor) {
         this.phase = safe(phase);
         this.uin = safe(uin);
         this.canQuickLogin = canQuickLogin;
@@ -216,6 +251,13 @@ public final class QqAuthState {
         this.heartbeatAgeMs = nonNeg(heartbeatAgeMs);
         this.snapshotAgeMs = snapshotAgeMs;
         this.snapshotStale = snapshotStale;
+        String rLvl = safe(riskDefenseLevel).toLowerCase(java.util.Locale.ROOT);
+        this.riskDefenseLevel = ("red".equals(rLvl) || "yellow".equals(rLvl)) ? rLvl : "green";
+        this.riskDefenseReason = safe(riskDefenseReason);
+        this.coldStartActive = coldStartActive;
+        this.coldStartAgeHours = coldStartAgeHours < 0.0 ? 0.0 : coldStartAgeHours;
+        this.coldStartTotalHours = coldStartTotalHours > 0L ? coldStartTotalHours : 48L;
+        this.coldStartRateFactor = (coldStartRateFactor > 0.0 && coldStartRateFactor <= 1.0) ? coldStartRateFactor : 1.0;
     }
 
     public static QqAuthState empty() {
@@ -277,7 +319,13 @@ public final class QqAuthState {
                     str(doc, "pwdLoginStatus.status"),
                     str(doc, "pwdLoginStatus.message"),
                     str(doc, "pwdLoginStatus.uin"),
-                    num(doc, "pwdLoginStatus.at", 0L)
+                    num(doc, "pwdLoginStatus.at", 0L),
+                    str(doc, "riskDefense.level"),
+                    str(doc, "riskDefense.reason"),
+                    bool(doc, "coldStartWarmup.active", false),
+                    dbl(doc, "coldStartWarmup.ageHours", 0.0),
+                    num(doc, "coldStartWarmup.totalHours", 48L),
+                    dbl(doc, "coldStartWarmup.rateFactor", 1.0)
             );
         } catch (Throwable ignored) {
             return empty();
@@ -522,5 +570,10 @@ public final class QqAuthState {
     private static long num(Object doc, String path, long def) {
         double d = BotConfigJson.numOf(BotConfigJson.get(doc, path));
         return Double.isNaN(d) ? def : Math.round(d);
+    }
+
+    private static double dbl(Object doc, String path, double def) {
+        double d = BotConfigJson.numOf(BotConfigJson.get(doc, path));
+        return Double.isNaN(d) ? def : d;
     }
 }

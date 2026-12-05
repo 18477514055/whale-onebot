@@ -1329,25 +1329,66 @@ function writeQuotaCountedFlag(reason) {
   } catch {}
 }
 
+/**
+ * ★ Q7/2026-12-05 根治同进程二次登录污染原生 C++ nt_1 单例：
+ * 只要本进程已初始化过 nt_1 会话（initStarted=true），在发生被踢下线、票据风暴作废或用户点击获取/刷新二维码时，
+ * 必须释放通道、落盘 SKIP_AUTO_QUICK_FLAG 并优雅重启干净子进程（~2s），彻底杜绝僵尸 nt_1 后台继续狂打 -10003
+ * 以及扫码确认后仅触发 onUserLoggedIn(uin=?) 却永不进入登录成功回调的死锁。
+ */
+async function cleanExitToManualLogin({ action = 'force_relogin', code = 'needs_manual_login', phase = 'waiting-manual-login', message = '', mode = '' } = {}) {
+  try { originalChat?.close?.(); } catch {}
+  try { await onebot?.close?.(); } catch {}
+  onebot = null;
+  originalChat = null;
+  authenticated = false;
+  clearQrArtifacts();
+  await checkpointLoginDb(action);
+  try {
+    fs.writeFileSync(SKIP_AUTO_QUICK_FLAG, JSON.stringify({
+      action,
+      code,
+      phase,
+      message,
+      mode: String(mode || ''),
+      at: Date.now()
+    }), { mode: 0o600 });
+  } catch {}
+  writeQuotaCountedFlag('clean_reinit_' + action);
+  save('recovering', {
+    uin: null,
+    uid: null,
+    needsManualLogin: true,
+    offlineReason: code || ('clean_reinit_' + action),
+    offlineMessage: mode === 'qr'
+      ? '正在重建干净 QQ 登录通道并生成新二维码（约 2 秒）…'
+      : (message || '正在释放旧会话并切换至安全待扫码态（约 2 秒）…')
+  });
+  stopAuxiliaryWorkers();
+  log('CLEAN_REINIT_EXIT action=' + action + ' phase=' + phase + ' mode=' + (mode || 'wait') + ' (release nt_1 singleton)');
+  setTimeout(() => process.exit(1), 150).unref();
+}
+
 async function tryQuickLogin() {
   if (authenticated) return true;
-  // 若上一次是用户主动 safe_logout / switch_account / force_relogin 触发的干净子进程重建，本次开机跳过自动快登，直接停在待扫码态或按需出码
+  // 若上一次是 safe_logout / switch_account / force_relogin / 票据吊销 / 被踢触发的干净子进程重建，
+  // 本次开机跳过自动快登，直接停在对应离线态或按需出码
   if (fs.existsSync(SKIP_AUTO_QUICK_FLAG)) {
     let skipInfo = {};
     try { skipInfo = JSON.parse(fs.readFileSync(SKIP_AUTO_QUICK_FLAG, 'utf8')); } catch {}
     try { fs.unlinkSync(SKIP_AUTO_QUICK_FLAG); } catch {}
     const act = String(skipInfo.action || 'manual_logout');
-    enterManualOffline({
-      code: act === 'switch_account' ? 'switch_account' : 'manual_logout',
-      phase: 'waiting-manual-login',
-      message: act === 'switch_account'
+    const code = String(skipInfo.code || (act === 'switch_account' ? 'switch_account' : 'manual_logout'));
+    const phase = String(skipInfo.phase || 'waiting-manual-login');
+    const msg = String(skipInfo.message || (
+      act === 'switch_account'
         ? '已安全退出旧账号（聊天与记忆数据已完整保留），请使用扫码登录新账号'
         : (act === 'force_relogin'
           ? '已释放旧连接，请使用一键拉起 QQ 或扫码重新上线'
           : '已安全下线（聊天与记忆数据已完整保留），需要时随时可扫码重新上线')
-    });
-    if (act === 'force_relogin' && skipInfo.mode === 'qr') {
-      requestQrOnce('force_relogin');
+    ));
+    enterManualOffline({ code, phase, message: msg });
+    if (skipInfo.mode === 'qr') {
+      requestQrOnce(act);
     }
     return false;
   }
@@ -1656,6 +1697,13 @@ function onAuthenticatedCommon(value, source) {
   try { ssoStorm.noteHealthy(Date.now()); } catch {}
   try { healthAnomaly.noteForceRelogin(); } catch {}
   try { originalChat?.setProbeDegraded?.(false); } catch {}
+  // 全新登录成功时重置上一会话遗留的红/黄风控状态（新设备前 12h 仍保持黄灯冷启动预热）
+  const warmupOnLogin = computeColdStartWarmup();
+  state.coldStartWarmup = warmupOnLogin;
+  applyRiskDefenseLevel(
+    warmupOnLogin.active && warmupOnLogin.ageHours < 12 ? 'yellow' : 'green',
+    warmupOnLogin.active && warmupOnLogin.ageHours < 12 ? `cold_start_warmup_${warmupOnLogin.ageHours}h` : 'fresh_login_ok'
+  );
   if (wasPwdLogin) {
     updatePwdLoginStatus('succeeded', { requestId: pwdReqId, uin: ver.uin, code: '0', message: '账密登录成功（' + ver.uin + '），正在接入 QQ 会话…' });
   }
@@ -1714,8 +1762,10 @@ const listener = {
   onQRCodeLoginSucceed(value) { onAuthenticatedCommon(value, 'qr-or-quick'); },
   onLoginSuccess(value) { onAuthenticatedCommon(value, 'password-or-native'); },
   onUserLoggedIn(value) {
-    log('onUserLoggedIn uin=' + (value?.uin ?? '?'));
-    if (value?.uin && value?.uid) onAuthenticatedCommon(value, 'user-logged-in');
+    const u = value?.uin ?? value?.selfUin ?? (typeof value === 'string' ? value : '');
+    const uid = value?.uid ?? value?.selfUid ?? '';
+    log('onUserLoggedIn uin=' + (u || '?') + (u ? '' : (' type=' + typeof value + ' keys=' + (value && typeof value === 'object' ? Object.keys(value).join(',') : ''))));
+    if (u && uid) onAuthenticatedCommon({ ...value, uin: u, uid }, 'user-logged-in');
   },
   onQRCodeSessionQuickLoginFailed(err) {
     log('quick-login-failed ' + JSON.stringify(err ?? null));
@@ -1786,6 +1836,19 @@ async function executeCommand(cmd) {
   if (!action) return;
   log('CMD_RECV action=' + action);
   if (action === 'request_qr') {
+    // 若当前进程已经初始化过旧 nt_1 会话（例如刚经历票据作废或被踢下线），原地刷码必被 C++ nt_1 单例吞掉登录成功回调！
+    // 必须走 2 秒干净子进程重建后自动出码，保证扫码确认 100% 正常上线。
+    if (initStarted) {
+      log('REQUEST_QR_NEEDS_CLEAN_REINIT (nt_1 already initialized; respawning clean process for QR)');
+      await cleanExitToManualLogin({
+        action: 'force_relogin',
+        code: 'force_relogin_qr',
+        phase: 'waiting-manual-login',
+        message: '已重建干净登录通道，请使用一键拉起 QQ 或扫码上线',
+        mode: 'qr'
+      });
+      return { ok: true, mode: 'clean-reinit-qr' };
+    }
     requestQrOnce('cmd');
     return;
   }
@@ -2194,22 +2257,48 @@ async function evaluateLimitedMsfHardFreeze() {
 
     if (stormTrigger && !limitedSsoDegradedEmitted) {
       limitedSsoDegradedEmitted = true;
+      limitedMsfAlerted = true;
       originalChat?.setProbeDegraded?.(true);
       const errCode = stormEval.lastCode || '-10003';
+      // ★ 2026-12-05 实机复盘修复：-10004 后紧跟连续 -10003 说明服务端已作废本次会话票据！
+      //   此前执行 LIMITED_GENTLE_WAKE（切前后台 + msf.online + startMsgSync）会立刻引爆 10+ 次 -10003 洪峰，
+      //   随后 LIMITED_QUICK_REBUILD 杀进程重拉调 quickLogin 必吃 140022015 加重风控。
+      //   正确策略：立刻进入红灯停发 + 直接转 token-expired 人工扫码，零无效唤醒、零注定失败的快登重试！
+      applyRiskDefenseLevel('red', 'sso_ticket_revoked_' + errCode);
       healthEmit({
         kind: 'judge', code: 'SSO_TICKET_STORM_OFFLINE', domain: 'qq_auth', evidence: 'observed',
         rule: { id: 'ssoTicketStorm', threshold: holdMs, actual: stormEval.activeDurationMs },
         snapshot: { phase: state.phase, msfStatus: state.msfStatus, errCode, count: stormEval.count, inboundSilentMs },
+        decision: 'stop_and_notify_revoked',
         detail: '连续 ' + stormEval.count + ' 次 MSF 票据失效（' + errCode + '）持续 ' + Math.round(stormEval.activeDurationMs / 1000)
-          + 's 且零入站 ' + Math.round(inboundSilentMs / 1000) + 's → 脱离假在线绿灯，进入有限恢复'
+          + 's 且零入站 ' + Math.round(inboundSilentMs / 1000) + 's → 判定服务端已吊销票据，立即停手转人工扫码（防二次风控）'
       });
-      save('degraded', {
-        offlineReason: 'msf_ticket_invalid_' + errCode,
-        offlineMessage: 'QQ 底层连续票据失效（' + errCode + ' ×' + stormEval.count + '）且已静默，正尝试有限恢复…'
-      });
-      log('SSO_TICKET_STORM_OFFLINE code=' + errCode + ' count=' + stormEval.count
-        + ' durMs=' + stormEval.activeDurationMs + ' inboundSilentMs=' + inboundSilentMs);
+      dumpBlackbox('sso-ticket-revoked-' + errCode + '-x' + stormEval.count);
+      log('SSO_TICKET_STORM_REVOKED code=' + errCode + ' count=' + stormEval.count
+        + ' durMs=' + stormEval.activeDurationMs + ' inboundSilentMs=' + inboundSilentMs
+        + ' (skipped gentle-wake & quick-rebuild to protect account)');
+      const revokedMsg = 'QQ 会话票据已被服务端作废（' + errCode + ' ×' + stormEval.count + '），已自动停手保护账号避免加重风控，请稍后手动扫码重新上线';
+      authenticated = false;
+      if (initStarted) {
+        // 立刻释放旧 nt_1 会话并重启到干净待扫码态，彻底止住后台每分钟 -10003 轰炸并保证下次扫码可直接登录！
+        await cleanExitToManualLogin({
+          action: 'sso_ticket_revoked',
+          code: 'sso_ticket_revoked_' + errCode,
+          phase: 'token-expired',
+          message: revokedMsg
+        });
+      } else {
+        enterManualOffline({
+          phase: 'token-expired',
+          code: 'sso_ticket_revoked_' + errCode,
+          message: revokedMsg
+        });
+      }
+      return;
     }
+
+    // 票据风暴已在上方直接止损转人工；以下仅处理纯 MSF 断链硬假死（无票据作废错码）
+    if (stormTrigger) return;
 
     // 阶 1：先做纯安全温和唤醒（绝不掐网，绝不伪造网络切换，绝不提前恢复绿灯；须等真实入站/出站验真）
     if (limitedMsfGentleDone < maxGentle) {
@@ -2263,7 +2352,7 @@ async function evaluateLimitedMsfHardFreeze() {
     const dailyBudgetOk = dailyHistory.length < reloginMaxPerDay
       && (!lastDailyAt || (now - lastDailyAt) >= reloginCooldownMs);
     const canRebuild = ql.available && dailyBudgetOk
-      && (stormTrigger || !isMsfTicketInvalidError(state.lastMsfError));
+      && !stormTrigger && !isMsfTicketInvalidError(state.lastMsfError);
 
     if (canRebuild) {
       limitedMsfAlerted = true;
@@ -2512,6 +2601,19 @@ let nativeWatchdogTimer = null;
 let consoleWatchdogTimer = null;
 
 async function startBot() {
+  // 兜底确保 /qq-onebot/node_modules 软链就绪，防止全新手机首装因 ESM 找不到 /opt/whale/node_modules/ws 崩溃
+  try {
+    const projNm = path.join(PROJECT, 'node_modules');
+    const optNm = '/opt/whale/node_modules';
+    if (!fs.existsSync(projNm) && fs.existsSync(optNm)) {
+      fs.symlinkSync(optNm, projNm);
+      log('linked ' + projNm + ' -> ' + optNm);
+    }
+    const projPkg = path.join(PROJECT, 'package.json');
+    if (!fs.existsSync(projPkg) && fs.existsSync(PROJECT)) {
+      fs.writeFileSync(projPkg, '{"name":"whale-onebot","type":"module","private":true}\n');
+    }
+  } catch (e) { log('ensure project node_modules warn: ' + (e?.message ?? e)); }
   const { createOriginalChatBridge } = await import(pathToFileURL(path.join(PROJECT, 'src/host/original-chat-bridge.mjs')).href);
 
   let imagePlacement;
@@ -2567,7 +2669,17 @@ async function startBot() {
         log('NATIVE_KICKED_OFFLINE event received');
         applyRiskDefenseLevel('red', 'native_kicked_offline');
         authenticated = false;
-        enterManualOffline(classifyLoginError('1006501', '账号已被腾讯安全中心或其他终端踢下线'));
+        const kicked = classifyLoginError('1006501', '账号已被腾讯安全中心或其他终端踢下线');
+        if (initStarted) {
+          void cleanExitToManualLogin({
+            action: 'kicked_offline',
+            code: kicked.code || 'kicked_1006501',
+            phase: kicked.phase || 'kicked-offline',
+            message: kicked.message
+          });
+        } else {
+          enterManualOffline(kicked);
+        }
       }
     });
   }
@@ -2669,6 +2781,10 @@ async function startBot() {
           detail: detailMsg
         });
         originalChat?.setProbeDegraded?.(true);
+        if (anomalyNow.outboundFailActive && isMsfDisconnectedStatus(state.msfStatus)) {
+          // MSF 明确断链 + 连续出站 1504：立即切换黄灯限流，避免 3 小时内继续反复打死通道吃 1504
+          applyRiskDefenseLevel('yellow', 'msf_disconnected_outbound_1504');
+        }
         phase = 'degraded';
         save('degraded', { offlineReason: reason, offlineMessage: detailMsg });
         log('CONSERVATIVE_ANOMALY_DEGRADED reason=' + reason + ' ' + detailMsg);
@@ -3151,6 +3267,8 @@ async function startAgent(child) {
       try { oldProc.kill('SIGTERM'); } catch {}
       await new Promise((r) => setTimeout(r, 1500));
       try { if (oldProc.exitCode === null && oldProc.signalCode === null) oldProc.kill('SIGKILL'); } catch {}
+      // 登录后留 3s 缓冲待 NTQQ onSessionInitComplete 与离线消息同步落稳，避免 Agent 重连首秒抢发积压消息吃 1504
+      await new Promise((r) => setTimeout(r, 3000));
     } else {
       log('agent already running with matching token, skip');
       return;

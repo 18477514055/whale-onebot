@@ -236,6 +236,16 @@ if (isUpToDate(deviceSo, [deviceSrc])) {
   console.log(`[3/3] built ${path.relative(ROOT, deviceSo)} (${fs.statSync(deviceSo).size} B)`);
 }
 
+// GLIBC 版本兼容门禁：确保 libwhale-device.so 不引入 GLIBC_2.37+（如 __isoc23_sscanf@GLIBC_2.38），
+// 兼容 Debian 12 bookworm (glibc 2.36) / Ubuntu 22.04 (glibc 2.35) 与手机 proot 环境。
+{
+  const rawSo = fs.readFileSync(deviceSo);
+  const forbidden = rawSo.toString('latin1').match(/GLIBC_2\.(?:3[7-9]|[4-9]\d)/g);
+  if (forbidden && forbidden.length > 0) {
+    throw new Error(`libwhale-device.so (${arch}) 引入了不兼容的高版本 GLIBC 符号: ${[...new Set(forbidden)].join(', ')}`);
+  }
+}
+
 // 如果是当前架构 Linux，直接用精确 Node v24.20.0 烟测 dlopen(loader.node) 与 LD_PRELOAD(libwhale-device.so)
 if (process.platform === 'linux' && ((arch === 'x64' && process.arch === 'x64') || (arch === 'arm64' && process.arch === 'arm64'))) {
   const pinnedNode = path.join(ROOT, '.tools', `node-v24.20.0-linux-${arch}`, 'bin', 'node');
