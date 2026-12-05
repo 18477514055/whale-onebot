@@ -36,9 +36,9 @@
 
 | 产物 | 当前版本 | 形态 |
 |---|---|---|
-| **协议端** `whale-onebot-protocol` | `v1.0.4` | Linux x64/arm64、Windows x64 **单可执行文件**，下载即跑，免装 Node |
-| **机器人核心** `whale-core` | `v1.2.38` | `bot-core-*.zip`（内置三平台桥接层），独立升级与签名校验 |
-| **外壳** Android / Linux / Windows / 桌面 | Android `v1.2.38`、PC `v1.3.4` | APK / `.tar.gz` / `.zip` / `.exe` / `.AppImage` / Docker 镜像 |
+| **协议端** `whale-onebot-protocol` | `v1.0.5` | Linux x64/arm64、Windows x64 **单可执行文件**，下载即跑，免装 Node |
+| **机器人核心** `whale-core` | `v1.2.39` | `bot-core-*.zip`（内置三平台桥接层），独立升级与签名校验 |
+| **外壳** Android / Linux / Windows / 桌面 | Android `v1.2.39`、PC `v1.3.5` | APK / `.tar.gz` / `.zip` / `.exe` / `.AppImage` / Docker 镜像 |
 
 ### 覆盖范围
 
@@ -159,7 +159,9 @@ Node 24 SEA 单可执行文件：三平台（Linux x64 / Linux arm64 / Windows x
 
 **双角色（与所有端一致）**：既能当主控（并发操控多台手机 / Linux / Windows 节点，多标签 + 分屏并控 + 顶部设备切换胶囊），也能被控（本机跑机器人，接受手机或其他电脑远程管理）。这不是桌面端独有的 —— 手机与 Linux 端同样两头都能干。
 
-**界面**：与手机端 1:1 的分区结构（首页启动台 / 登录健康中心 / 机器人与核心 / 机器人配置 / 运行看板 / 系统设置），Fluent 2 设计语言，6 套主题，`Ctrl+K` 命令面板，系统托盘常驻。
+**界面**：与手机端 1:1 的分区结构（首页启动台 / 登录健康中心 / 机器人与核心 / 机器人配置 / **运行看板（1:1 复现手机八页）** / 系统设置 / **本地 OpenAI 网关** / **插件与 MCP 市场**），Fluent 2 设计语言，6 套主题，`Ctrl+K` 命令面板，系统托盘常驻。
+
+**本地 OpenAI 兼容网关**：控制台内置一个只在 `127.0.0.1` 监听的 `/v1` 网关（支持 `/v1/models`、`/bots/<slug>/v1` 路径隔离、API Key 鉴权、**真实 SSE 流与 `tool_calls` 透传，无 30s 超时**）。作用是把本机机器人直接接到任何认 OpenAI 协议的客户端上 —— 本机 / WSL2 / 远端电脑 / 远端手机都能统一配置，全局关掉时单机仍可独立运行。P2P 通道下有真流式 `openai_chat_stream`，降级走 `console_http`。
 
 **内嵌能力**：打包时自带 Node 运行时 + 自研原生扩展 + 协议端 + 核心 —— 脱离源码树也能独立工作。
 
@@ -176,8 +178,8 @@ Node 24 SEA 单可执行文件：三平台（Linux x64 / Linux arm64 / Windows x
 **怎么做的**：一个宿主管家 Daemon 按 `bots.json` 托管多台机器人实例，每台有独立数据目录（排他锁）与独立回环端口。QQ 运行时由 `whale qq-install` 从腾讯官方源拉 `.deb` 并**免 root 解包**到自有目录 —— 不污染系统、也不需要 `apt`。
 
 ```bash
-tar -xzf whale-onebot-linux-x64-1.3.2.tar.gz
-cd whale-onebot-linux-x64-1.3.2
+tar -xzf whale-onebot-linux-x64-1.3.5.tar.gz
+cd whale-onebot-linux-x64-1.3.5
 ./bin/whale doctor        # 5 项原生自检
 ./bin/whale qq-install    # 免 root 装 QQ 运行时
 ./bin/whale daemon        # 起守护进程
@@ -246,7 +248,10 @@ docker exec whale-onebot whale qr --request
 | **单机多机器人** | 独立数据目录排他锁 + 动态回环端口池。一台机器跑多个号，互不干扰。 |
 | **自由换核** | 默认自带内置核心；每个实例也可以切到外部核心，走标准 OneBot 11 接你自己的框架。 |
 | **跨端备份迁移** | 一键备份包在手机 ↔ Linux ↔ Windows 之间可恢复（配置 / 记忆 / 画像 / 知识库 / 表情包；登录态独立不混迁，避免风控）。 |
-| **多平台扩展** | QQ 之外还有 B 站（Beta）、抖音（测试版）的统一面板与健康档案；小黑盒规划中。 |
+| **多平台扩展** | QQ 之外还有 B 站（Beta）、抖音（测试版）的统一面板与健康档案；小黑盒规划中。三平台桥接层已内化进内置核心，随核心一起分发。 |
+| **模型库跨端同步** | 手机与电脑共用同一份 `model-library.json` 真源，任一端改动自动双向同步；内置硅基流动入口与开源免费 STT/TTS 目录（`whisper.cpp` / `sherpa-onnx` / `edge-tts` / `kokoro-onnx`，**不预下载任何权重**）。 |
+| **插件 / 技能 / MCP 市场** | 桌面与手机同一套市场，含 5 款脱敏通用插件包与 15 款精选 MCP（支持远程 HTTP / SSE 与官方 Registry 接入）。 |
+| **跨平台管理员与固定回复** | 管理员账号跨平台统一登记；6 条报错通道**默认静默**，可指定独立 `errorReceiver` 汇总。固定回复支持零模型唤醒、双库落盘与在线试跑。 |
 | **按端分叉的保活** | 手机走移动端省电约束 + 保守纯观测；PC 走 `systemd --user` + 宿主管家进程。**这是刻意的分叉，不是遗漏。** |
 
 > **唯一的非对称点**：**远程部署**。手机可以远程给另一台手机部署机器人；但给电脑（Windows / Linux / 服务器）部署要由电脑自己装。**控制不受此限制** —— 手机照样能远程操控那台电脑。

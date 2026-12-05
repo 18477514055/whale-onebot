@@ -109,26 +109,44 @@ $coreCandidates = @()
 $distDir = Join-Path $PSScriptRoot '../dist'
 if (Test-Path $distDir) {
   $coreCandidates = Get-ChildItem -Path $distDir -Recurse -File -Filter 'bot-core-*.zip' -ErrorAction SilentlyContinue |
-    Sort-Object LastWriteTime -Descending
+    Sort-Object -Descending -Property @(
+      {
+        if ($_.Name -match 'bot-core-(\d+)\.(\d+)\.(\d+)') {
+          [int]$matches[1] * 1000000 + [int]$matches[2] * 1000 + [int]$matches[3]
+        } else { 0 }
+      },
+      { $_.LastWriteTime }
+    )
 }
 if ($coreCandidates.Count -gt 0) {
   $newest = $coreCandidates[0]
   $needSwap = $true
   if (Test-Path $bundledCore) {
-    $cur = Get-Item $bundledCore
-    # 只有更新的包才覆盖，避免把已经更好的那份换回去
-    if ($cur.LastWriteTime -ge $newest.LastWriteTime) { $needSwap = $false }
+    $curHash = (Get-FileHash $bundledCore -Algorithm SHA256).Hash
+    $newHash = (Get-FileHash $newest.FullName -Algorithm SHA256).Hash
+    if ($curHash -eq $newHash) { $needSwap = $false }
   }
   if ($needSwap) {
     Copy-Item $newest.FullName $bundledCore -Force
     Write-Host ("[0/6] bundled core.zip <- {0} ({1:N0} B)" -f $newest.Name, (Get-Item $bundledCore).Length)
   } else {
-    Write-Host ("[0/6] bundled core.zip kept ({0:N0} B, newer than dist copies)" -f (Get-Item $bundledCore).Length)
+    Write-Host ("[0/6] bundled core.zip up-to-date ({0}, {1:N0} B)" -f $newest.Name, (Get-Item $bundledCore).Length)
   }
 } elseif (Test-Path $bundledCore) {
   Write-Warning ("[0/6] no bot-core-*.zip found under dist/; reusing existing bundled core ({0:N0} B). It may be stale." -f (Get-Item $bundledCore).Length)
 } else {
   throw "[0/6] bundled core.zip missing and no bot-core-*.zip under dist/. Build a core first (node scripts/pack-core.mjs --ver <ver>)."
+}
+
+# [layer: shell-android] 同步内置离线 release-index.json（匹配 core-release-pin.json，保障新用户 100% 离线首装）
+$bundledIdx = Join-Path $assetsDir 'bundled/release-index.json'
+$viewIdx = Join-Path $distDir 'views/android/release-index.json'
+if (Test-Path $viewIdx) {
+  Copy-Item $viewIdx $bundledIdx -Force
+  $idxSha = (Get-FileHash $bundledIdx -Algorithm SHA256).Hash.ToLower()
+  Write-Host ("[0/6] bundled release-index.json <- views/android ({0:N0} B, sha256={1})" -f (Get-Item $bundledIdx).Length, $idxSha.Substring(0, 16))
+} elseif (Test-Path $bundledIdx) {
+  Write-Warning "[0/6] dist/views/android/release-index.json missing; reusing existing bundled/release-index.json"
 }
 
 # 环境包同理：只检查存在性（它由 build-bot-release.py 产出，体量大，不在这里重打）

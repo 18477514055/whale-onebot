@@ -157,11 +157,11 @@ export default function DeviceDetailPage({
                         return <span key={pl} className={`f-pill ${tone}`}>💬 QQ：{botQq.shortBadge}</span>;
                       }
                       if (pl === 'bilibili') {
-                        const on = Boolean(b.runtime?.bili?.running);
-                        return <span key={pl} className={`f-pill ${on ? 'ok' : ''}`}>📺 B站：{on ? '运行中' : '待启动'}</span>;
+                        const on = Boolean(b.biliRunning || b.runtime?.bili?.running);
+                        return <span key={pl} className={`f-pill ${on ? 'ok' : ''}`}>📺 B站：{b.biliBadge || (on ? '运行中' : '待启动')}</span>;
                       }
                       if (pl === 'douyin') {
-                        return <span key={pl} className="f-pill">🎵 抖音</span>;
+                        return <span key={pl} className={`f-pill ${b.douyinVerified ? 'ok' : ''}`}>🎵 抖音：{b.douyinBadge || '待核验'}</span>;
                       }
                       return <span key={pl} className="f-pill">{pl}</span>;
                     })}
@@ -178,9 +178,9 @@ export default function DeviceDetailPage({
       <div className="grid-2">
         <section className="f-card col">
           <div className="f-card-header">
-            <h2 className="f-card-title">🛠️ 设备运行环境与 QQ 客户端</h2>
+            <h2 className="f-card-title">🛠️ 设备运行环境与平台依赖</h2>
             <span className={`f-pill ${qqClient?.ready || snapshot?.setupQq ? 'ok' : 'warn'}`}>
-              {qqClient?.ready || snapshot?.setupQq ? `QQ ${qqClient?.version || snapshot?.qqClientVersion || '已就绪'}` : '待安装 QQ'}
+              {qqClient?.ready || snapshot?.setupQq ? `QQ ${qqClient?.version || snapshot?.qqClientVersion || '已就绪'}` : 'QQ 未安装（仅 QQ 平台需要）'}
             </span>
           </div>
           <div className="caption">

@@ -435,31 +435,259 @@ export class P2pHostServer {
       case 'bili.blackbox':
         return { log: activeBot ? sup.getLogs(activeBot.id, 'bili', Number(p.lines || 80)).join('\n') : '' };
       case 'bili.importCookie':
-        if (activeBot && p.cookie) this.daemon.vault.set(`bili:${activeBot.id}`, { cookie: String(p.cookie) });
+        if (activeBot && (p.cookie || p.rawCookie)) {
+          this.daemon.vault.set(`bili:${activeBot.id}`, { cookie: String(p.cookie || p.rawCookie), savedAt: Date.now() });
+        }
         return { ok: true };
       case 'bili.forget':
         return { ok: activeBot ? this.daemon.vault.delete(`bili:${activeBot.id}`) : false };
       case 'bili.enroll':
       case 'bili.enrollCancel':
       case 'bili.reauthorize':
-      case 'bili.settingsGet':
-      case 'bili.settingsSet':
-      case 'bili.actionLog':
-        return { ok: true, method };
-      case 'douyin.importCookie':
-        if (activeBot && p.cookie) this.daemon.vault.set(`douyin:${activeBot.id}`, { cookie: String(p.cookie) });
-        return { ok: true };
-      case 'douyin.forget':
-        return { ok: activeBot ? this.daemon.vault.delete(`douyin:${activeBot.id}`) : false };
+        return { ok: true, method, note: '本机 B 站登录请通过 Cookie 导入或启动 B 站协议宿主后扫描终端二维码' };
+      case 'bili.settingsGet': {
+        if (!activeBot) return { ok: false, settings: {} };
+        const bindingId = String(p.bindingId || 'initial-bilibili').replace(/[^A-Za-z0-9._-]/g, '_');
+        const f = path.join(sup.botPaths(activeBot).dataDir, `bili-settings-${bindingId}.json`);
+        const defaults = {
+          'admin.uid': '',
+          'browse.enabled': true,
+          'browse.sources': ['recommend', 'follow'],
+          'browse.freeBrowse': true,
+          'browse.partitions': [],
+          'browse.keywords': [],
+          'browse.maxPerRun': 3,
+          'browse.maxPerDay': 20,
+          'browse.maxMinutesPerVideo': 3,
+          'browse.gapMinutes': 45,
+          'browse.jitterPercent': 40,
+          'browse.windows': ['09:00-12:00', '14:00-23:00'],
+          'browse.skipPercent': 70,
+          'read.enabled': true,
+          'read.maxPerVideo': 20,
+          'read.order': 'hot',
+          'read.storeToLibrary': true,
+          'write.enabled': false,
+          'write.commentPerDay': 10,
+          'write.commentPerVideo': 1,
+          'write.likePerDay': 50,
+          'write.coinPerDay': 10,
+          'write.followPerDay': 5,
+          'write.replyOnly': true,
+          'write.minChars': 15,
+          'write.maxChars': 80,
+          'write.reviewBeforeSend': true,
+          'dm.enabled': false,
+          'dm.maxPerDay': 20,
+          'dm.pollSeconds': 15,
+          'live.enabled': false,
+          'live.rooms': [],
+          'live.danmakuPerHour': 20,
+          'lib.retentionDays': 30,
+          'lib.condenseEnabled': true,
+          'lib.condenseAfterDays': 7,
+          'lib.condenseModel': '',
+          'risk.maxPerHour': 30,
+          'risk.backoffMinutes': 15,
+          'risk.stopOnVerify': true
+        };
+        let saved = {};
+        try { if (fs.existsSync(f)) saved = JSON.parse(fs.readFileSync(f, 'utf8')); } catch {}
+        const merged = { ...defaults, ...saved };
+        return { ok: true, settings: merged, json: JSON.stringify(merged) };
+      }
+      case 'bili.settingsSet': {
+        if (!activeBot) return { ok: false };
+        const bindingId = String(p.bindingId || 'initial-bilibili').replace(/[^A-Za-z0-9._-]/g, '_');
+        const dir = sup.botPaths(activeBot).dataDir;
+        fs.mkdirSync(dir, { recursive: true });
+        const f = path.join(dir, `bili-settings-${bindingId}.json`);
+        const val = typeof p.json === 'string' ? JSON.parse(p.json) : (p.settings || p.value || {});
+        fs.writeFileSync(f, JSON.stringify(val, null, 2) + '\n', 'utf8');
+        return { ok: true, updatedAt: Date.now() };
+      }
+      case 'bili.actionLog': {
+        if (!activeBot) return { ok: true, items: [], total: 0, page: 0, size: 20, today: { browse: 0, comment: 0, like: 0, coin: 0, follow: 0 }, pending: [] };
+        const dir = sup.botPaths(activeBot).dataDir;
+        const logFile = path.join(dir, 'bili-action-log.jsonl');
+        const page = Math.max(0, Number(p.page || 0));
+        const size = Math.max(1, Math.min(100, Number(p.size || 20)));
+        const all = [];
+        try {
+          if (fs.existsSync(logFile)) {
+            for (const line of fs.readFileSync(logFile, 'utf8').split(/\r?\n/)) {
+              if (!line.trim()) continue;
+              try { all.push(JSON.parse(line)); } catch {}
+            }
+          }
+        } catch {}
+        all.reverse();
+        const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
+        const dayTs = startOfDay.getTime();
+        const today = { browse: 0, comment: 0, like: 0, coin: 0, follow: 0 };
+        const pending = [];
+        for (const it of all) {
+          const ts = Number(it.ts || it.at || 0);
+          const act = String(it.action || it.type || '').toLowerCase();
+          if (ts >= dayTs) {
+            if (act.includes('browse') || act.includes('watch')) today.browse++;
+            else if (act.includes('comment') || act.includes('reply')) today.comment++;
+            else if (act.includes('like')) today.like++;
+            else if (act.includes('coin')) today.coin++;
+            else if (act.includes('follow')) today.follow++;
+          }
+          if (it.status === 'pending' || it.reviewStatus === 'pending') pending.push(it);
+        }
+        return {
+          ok: true,
+          items: all.slice(page * size, (page + 1) * size),
+          total: all.length,
+          page,
+          size,
+          today,
+          pending
+        };
+      }
+      case 'douyin.importCookie': {
+        if (!activeBot) return { ok: false, error: 'Bot not found' };
+        const rawCookie = String(p.rawCookie || p.cookie || '').trim();
+        if (!rawCookie) return { ok: false, error: 'Cookie 不能为空' };
+        const parts = rawCookie.split(';').map((s) => s.trim()).filter(Boolean);
+        const hasSessionId = /(?:^|;\s*)(?:sessionid|sessionid_ss|sid_tt)=[^;]+/i.test(rawCookie);
+        const uidMatch = rawCookie.match(/(?:^|;\s*)uid_tt=([^;]+)/i);
+        const meta = {
+          cookie: rawCookie,
+          savedAt: Date.now(),
+          lastCheckAt: Date.now(),
+          cookieFieldCount: parts.length,
+          hasSessionId,
+          uid: uidMatch ? uidMatch[1].slice(0, 24) : '',
+          nickname: '',
+          state: hasSessionId ? 'saved' : 'incomplete',
+          verified: false,
+          lastError: hasSessionId ? '' : '未检测到 sessionid / sid_tt，请确认已完成账号登录'
+        };
+        this.daemon.vault.set(`douyin:${activeBot.id}`, meta);
+        try {
+          const logFile = path.join(sup.botPaths(activeBot).logDir, 'douyin.log');
+          fs.mkdirSync(path.dirname(logFile), { recursive: true });
+          fs.appendFileSync(logFile, `[${new Date().toISOString()}] importCookie fields=${parts.length} hasSessionId=${hasSessionId}\n`);
+        } catch {}
+        return { ok: true, saved: true, ...meta, cookie: undefined };
+      }
+      case 'douyin.forget': {
+        if (!activeBot) return { ok: false };
+        const ok = this.daemon.vault.delete(`douyin:${activeBot.id}`);
+        try {
+          const logFile = path.join(sup.botPaths(activeBot).logDir, 'douyin.log');
+          fs.mkdirSync(path.dirname(logFile), { recursive: true });
+          fs.appendFileSync(logFile, `[${new Date().toISOString()}] forgetCookie ok=${ok}\n`);
+        } catch {}
+        return { ok };
+      }
       case 'douyin.summary':
-      case 'douyin.probe':
+      case 'douyin.probe': {
+        if (!activeBot) return { ok: false, saved: false, verified: false, state: 'stopped' };
+        const rec = this.daemon.vault.get(`douyin:${activeBot.id}`);
+        if (!rec || !rec.cookie) {
+          return { ok: true, saved: false, configured: false, verified: false, savedAt: 0, lastCheckAt: 0, cookieFieldCount: 0, hasSessionId: false, uid: '', nickname: '', state: 'stopped', lastError: '' };
+        }
+        if (method === 'douyin.probe') {
+          rec.lastCheckAt = Date.now();
+          rec.verified = Boolean(rec.hasSessionId);
+          rec.state = rec.hasSessionId ? 'verified' : 'incomplete';
+          rec.lastError = rec.hasSessionId ? '' : '缺少 sessionid / sid_tt';
+          this.daemon.vault.set(`douyin:${activeBot.id}`, rec);
+          try {
+            const logFile = path.join(sup.botPaths(activeBot).logDir, 'douyin.log');
+            fs.mkdirSync(path.dirname(logFile), { recursive: true });
+            fs.appendFileSync(logFile, `[${new Date().toISOString()}] probe state=${rec.state} verified=${rec.verified}\n`);
+          } catch {}
+        }
+        return {
+          ok: true,
+          saved: true,
+          configured: true,
+          verified: Boolean(rec.verified),
+          savedAt: Number(rec.savedAt || 0),
+          lastCheckAt: Number(rec.lastCheckAt || 0),
+          cookieFieldCount: Number(rec.cookieFieldCount || 0),
+          hasSessionId: Boolean(rec.hasSessionId),
+          uid: String(rec.uid || ''),
+          nickname: String(rec.nickname || ''),
+          state: String(rec.state || (rec.hasSessionId ? 'saved' : 'incomplete')),
+          lastError: String(rec.lastError || '')
+        };
+      }
       case 'douyin.blackbox':
-      case 'douyin.configGet':
-      case 'douyin.configSet':
-      case 'douyin.queueGet':
-      case 'douyin.queueAdd':
-      case 'douyin.queueClear':
-        return { ok: true, method, configured: Boolean(activeBot && this.daemon.vault.get(`douyin:${activeBot.id}`)) };
+        return { ok: true, log: activeBot ? sup.getLogs(activeBot.id, 'douyin', Number(p.lines || 80)).join('\n') : '' };
+      case 'douyin.configGet': {
+        if (!activeBot) return { ok: false, config: {} };
+        const f = path.join(sup.botPaths(activeBot).dataDir, 'douyin-config.json');
+        const def = {
+          actions: {
+            comment: 'require_approval',
+            like: 'require_approval',
+            favorite: 'require_approval',
+            follow: 'require_approval',
+            publishPost: 'require_approval',
+            editProfile: 'require_approval'
+          },
+          browseEnabled: false,
+          browseIntervalMin: 60,
+          dailyBrowseBudget: 20,
+          dailyWriteBudget: 5
+        };
+        let saved = {};
+        try { if (fs.existsSync(f)) saved = JSON.parse(fs.readFileSync(f, 'utf8')); } catch {}
+        const merged = {
+          ...def,
+          ...saved,
+          actions: { ...def.actions, ...(saved.actions || {}) }
+        };
+        return { ok: true, config: merged, json: JSON.stringify(merged) };
+      }
+      case 'douyin.configSet': {
+        if (!activeBot) return { ok: false };
+        const dir = sup.botPaths(activeBot).dataDir;
+        fs.mkdirSync(dir, { recursive: true });
+        const f = path.join(dir, 'douyin-config.json');
+        const val = typeof p.json === 'string' ? JSON.parse(p.json) : (p.config || p.value || {});
+        fs.writeFileSync(f, JSON.stringify(val, null, 2) + '\n', 'utf8');
+        return { ok: true, updatedAt: Date.now() };
+      }
+      case 'douyin.queueGet': {
+        if (!activeBot) return { ok: true, items: [], queue: [] };
+        const f = path.join(sup.botPaths(activeBot).dataDir, 'douyin-queue.json');
+        let items = [];
+        try { if (fs.existsSync(f)) items = JSON.parse(fs.readFileSync(f, 'utf8')); } catch {}
+        if (!Array.isArray(items)) items = [];
+        return { ok: true, items, queue: items };
+      }
+      case 'douyin.queueAdd': {
+        if (!activeBot) return { ok: false };
+        const raw = String(p.url || '').trim();
+        if (!/^https:\/\/(?:[a-z0-9-]+\.)?douyin\.com\/.+/i.test(raw)) {
+          return { ok: false, error: '仅支持公开抖音 HTTPS 作品链接（douyin.com）' };
+        }
+        const dir = sup.botPaths(activeBot).dataDir;
+        fs.mkdirSync(dir, { recursive: true });
+        const f = path.join(dir, 'douyin-queue.json');
+        let items = [];
+        try { if (fs.existsSync(f)) items = JSON.parse(fs.readFileSync(f, 'utf8')); } catch {}
+        if (!Array.isArray(items)) items = [];
+        if (!items.includes(raw)) items.push(raw);
+        fs.writeFileSync(f, JSON.stringify(items, null, 2) + '\n', 'utf8');
+        return { ok: true, items, queue: items };
+      }
+      case 'douyin.queueClear': {
+        if (!activeBot) return { ok: false };
+        const dir = sup.botPaths(activeBot).dataDir;
+        fs.mkdirSync(dir, { recursive: true });
+        const f = path.join(dir, 'douyin-queue.json');
+        fs.writeFileSync(f, '[]\n', 'utf8');
+        return { ok: true, items: [], queue: [] };
+      }
       case 'config.load': {
         if (!activeBot) return { ok: false, config: {} };
         const cfgFile = path.join(sup.botPaths(activeBot).dataDir, 'config.json');

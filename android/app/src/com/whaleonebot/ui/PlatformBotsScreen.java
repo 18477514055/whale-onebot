@@ -149,6 +149,19 @@ final class PlatformBotsScreen extends Screen {
                             : (dySum.uid != null && !dySum.uid.isEmpty() ? dySum.uid : "已保存登录态");
                     bindingTitle = "抖音  " + (dySum.verified ? "已登录 · " : "已保存 · ") + who;
                     bindingSub = dySum.verified ? "登录态有效 · 点击管理抖音页" : "已保存会话 · 点击进入验证";
+                } else if (BotRegistry.P_BILIBILI.equals(platformId)) {
+                    org.json.JSONObject bs = RemoteBridge.biliStatus(b.id, binding.id);
+                    boolean bLoggedIn = bs != null && (bs.optBoolean("loggedIn", false) || bs.optBoolean("running", false));
+                    String bName = bs != null ? bs.optString("uname", bs.optString("uid", "")) : "";
+                    if (bLoggedIn) {
+                        bindingTitle = "B 站  " + (bs.optBoolean("running", false) ? "运行中" : "已登录")
+                                + (!bName.isEmpty() ? (" · " + bName) : "");
+                        bindingSub = "托管会话正常 · 点击进入 B 站专属页";
+                    } else {
+                        String acc = binding.accountId == null || binding.accountId.isEmpty() ? "待登录" : binding.accountId;
+                        bindingTitle = "B 站  " + acc;
+                        bindingSub = "点击进入 B 站登录与配置页";
+                    }
                 } else {
                     bindingTitle = BotRegistry.PLATFORM_LABEL(platformId) + "  "
                             + (binding.accountId == null || binding.accountId.isEmpty() ? "待登录" : binding.accountId);

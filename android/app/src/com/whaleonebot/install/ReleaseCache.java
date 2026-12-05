@@ -81,10 +81,16 @@ final class ReleaseCache {
     require(location != null, "Missing redirect");
     URL u = new URL(from, location);
     String host = u.getHost();
-    if (host.equals("github.com")) return origin(u.toExternalForm());
+    if (host.equals("github.com")) {
+      String ext = u.toExternalForm();
+      int q = ext.indexOf('?');
+      origin(q >= 0 ? ext.substring(0, q) : ext);
+      return u;
+    }
+    int port = u.getPort();
     require(
         u.getProtocol().equals("https")
-            && u.getPort() == -1
+            && (port == -1 || port == 443)
             && u.getUserInfo() == null
             && u.getRef() == null
             && (host.equals("release-assets.githubusercontent.com")
@@ -157,6 +163,8 @@ final class ReleaseCache {
           c.setUseCaches(false);
           c.setRequestProperty("User-Agent", "WhaleOneBot-Android");
           c.setRequestProperty("Accept-Encoding", "identity");
+          c.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0");
+          c.setRequestProperty("Pragma", "no-cache");
           int status = c.getResponseCode();
           if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
             u = redirect(u, c.getHeaderField("Location"));

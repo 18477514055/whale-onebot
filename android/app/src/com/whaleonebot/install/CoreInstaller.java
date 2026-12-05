@@ -40,26 +40,61 @@ public final class CoreInstaller {
   }
 
   public static CoreInstaller open(Context ctx, boolean forceRefresh) throws Exception {
-    Map<String, Object> pin;
+    // ★ 100% 离线首装保障：进入安装器前，先将 APK 内置的 release-index.json / core.zip / environment.bin
+    //   按内容 SHA-256 预埋进 core-release-cache（带版本号标记，已预埋时 <1ms 跳过）。
+    com.whaleonebot.ui.BundledEnvironment.seedBundledCache(ctx);
+    Map<String, Object> bootstrap;
     try (InputStream in = ctx.getAssets().open("core-release-pin.json")) {
-      pin = parse(read(in, 4096));
+      bootstrap = parse(read(in, 4096));
     }
     ReleaseCache.Transport transport = u -> (HttpURLConnection) u.openConnection();
-    pin = SignedChannel.resolve(ctx.getFilesDir(), pin, transport, forceRefresh);
-    return new CoreInstaller(
-        ctx.getFilesDir(),
-        str(pin, "url"),
-        str(pin, "sha256"),
-        transport,
-        new Environment() {
-          public boolean ready(File f, String s) {
-            return ManagedEnvironment.ready(f, s);
-          }
+    File appFiles = ctx.getFilesDir();
+    Environment envImpl = new Environment() {
+      public boolean ready(File f, String s) {
+        return ManagedEnvironment.ready(f, s) || ManagedEnvironment.ready(appFiles, s);
+      }
 
-          public void prepare(File f, File a, String s) throws Exception {
-            ManagedEnvironment.prepare(f, a, s);
+      public void prepare(File f, File a, String s) throws Exception {
+        // 若主容器 files/rootfs 已用同份 environment.bin 铺好，优先复用（建符号链接避免重复解压 51.2 MB）
+        if (ManagedEnvironment.ready(appFiles, s) && !f.equals(appFiles)) {
+          try {
+            java.nio.file.Path dstRootfs = f.toPath().resolve("rootfs");
+            java.nio.file.Path srcRootfs = appFiles.toPath().resolve("rootfs");
+            if (!java.nio.file.Files.exists(dstRootfs, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+              java.nio.file.Files.createDirectories(f.toPath());
+              java.nio.file.Files.createSymbolicLink(dstRootfs, srcRootfs);
+            }
+            if (ManagedEnvironment.ready(appFiles, s)) return;
+          } catch (Throwable ignored) {
+            // 某些分区不支持符号链接时平滑回退常规解压
           }
-        });
+        }
+        ManagedEnvironment.prepare(f, a, s);
+      }
+    };
+    Map<String, Object> pin = SignedChannel.resolve(appFiles, bootstrap, transport, forceRefresh);
+    try {
+      return new CoreInstaller(
+          appFiles,
+          str(pin, "url"),
+          str(pin, "sha256"),
+          transport,
+          envImpl);
+    } catch (Exception primaryErr) {
+      // 若线上索引下载失败、断网或远端索引暂存损坏，且非强刷，则安全回退到 APK 内置受验 bootstrap + bundled/release-index.json
+      if (!forceRefresh
+          && (!str(pin, "sha256").equals(str(bootstrap, "sha256"))
+              || !str(pin, "url").equals(str(bootstrap, "url")))) {
+        android.util.Log.w("WhaleCore", "远端通道索引不可用，回退至 APK 内置离线索引: " + primaryErr.getMessage());
+        return new CoreInstaller(
+            appFiles,
+            str(bootstrap, "url"),
+            str(bootstrap, "sha256"),
+            transport,
+            envImpl);
+      }
+      throw primaryErr;
+    }
   }
 
   /**
@@ -67,15 +102,24 @@ public final class CoreInstaller {
    * 供「版本与国内镜像」与「一键更新全部」复用，避免再死绑 APK 内置旧 pin 或绕过签名校验。
    */
   public static byte[] indexBytes(Context ctx, boolean forceRefresh) throws Exception {
-    Map<String, Object> pin;
+    com.whaleonebot.ui.BundledEnvironment.seedBundledCache(ctx);
+    Map<String, Object> bootstrap;
     try (InputStream in = ctx.getAssets().open("core-release-pin.json")) {
-      pin = parse(read(in, 4096));
+      bootstrap = parse(read(in, 4096));
     }
     ReleaseCache.Transport transport = u -> (HttpURLConnection) u.openConnection();
-    pin = SignedChannel.resolve(ctx.getFilesDir(), pin, transport, forceRefresh);
+    Map<String, Object> pin = SignedChannel.resolve(ctx.getFilesDir(), bootstrap, transport, forceRefresh);
     ReleaseCache cache = new ReleaseCache(ctx.getFilesDir().getCanonicalFile(), transport);
-    File idxFile = cache.get("release-index", str(pin, "url"), str(pin, "sha256"), -1, META_LIMIT, null);
-    return java.nio.file.Files.readAllBytes(idxFile.toPath());
+    try {
+      File idxFile = cache.get("release-index", str(pin, "url"), str(pin, "sha256"), -1, META_LIMIT, null);
+      return java.nio.file.Files.readAllBytes(idxFile.toPath());
+    } catch (Exception primaryErr) {
+      if (!forceRefresh && !str(pin, "sha256").equals(str(bootstrap, "sha256"))) {
+        File idxFile = cache.get("release-index", str(bootstrap, "url"), str(bootstrap, "sha256"), -1, META_LIMIT, null);
+        return java.nio.file.Files.readAllBytes(idxFile.toPath());
+      }
+      throw primaryErr;
+    }
   }
 
   CoreInstaller(File dir, String url, String pin, ReleaseCache.Transport transport, Environment env)
@@ -141,27 +185,32 @@ public final class CoreInstaller {
 
       if (comps.get("core") instanceof List) {
         for (Object val : (List<?>) comps.get("core")) {
-          Map<String, Object> coreRaw = obj(val);
-          String v = tag(str(coreRaw, "version"));
-          Object cUrl = coreRaw.get("url");
-          if (!(cUrl instanceof String) || ((String) cUrl).isEmpty()) continue;
-          ReleaseCache.origin((String) cUrl);
-          Map<String, Object> coreArt = normalizeV2Artifact(coreRaw, "core", "core");
-          Map<String, Map<String, Object>> catalogRows = new LinkedHashMap<>();
-          catalogRows.put("core", coreArt);
-          catalogRows.putAll(latestPlugins);
-          inlineCatalogs.put(v, catalogRows);
-          v2CoreOrder.add(v);
+          try {
+            Map<String, Object> coreRaw = obj(val);
+            String v = tag(str(coreRaw, "version"));
+            Object cUrl = coreRaw.get("url");
+            if (!(cUrl instanceof String) || ((String) cUrl).isEmpty()) continue;
+            ReleaseCache.origin((String) cUrl);
+            Map<String, Object> coreArt = normalizeV2Artifact(coreRaw, "core", "core");
+            Map<String, Map<String, Object>> catalogRows = new LinkedHashMap<>();
+            catalogRows.put("core", coreArt);
+            catalogRows.putAll(latestPlugins);
+            inlineCatalogs.put(v, catalogRows);
+            v2CoreOrder.add(v);
 
-          Map<String, Object> syn = new LinkedHashMap<>();
-          Map<String, Object> legacySame = legacyReleases.get(v);
-          if (legacySame != null) syn.putAll(legacySame);
-          syn.put("version", v);
-          syn.put("abi", num(coreRaw, "abi"));
-          if (!syn.containsKey("environment") && defaultEnv != null) {
-            syn.put("environment", defaultEnv);
+            Map<String, Object> syn = new LinkedHashMap<>();
+            Map<String, Object> legacySame = legacyReleases.get(v);
+            if (legacySame != null) syn.putAll(legacySame);
+            syn.put("version", v);
+            syn.put("abi", num(coreRaw, "abi"));
+            if (!syn.containsKey("environment") && defaultEnv != null) {
+              syn.put("environment", defaultEnv);
+            }
+            if (!releases.containsKey(v)) releases.put(v, syn);
+          } catch (IOException badRow) {
+            // 单条损坏条目降级跳过，绝不连坐炸毁其余完好版本与离线回退
+            android.util.Log.w("WhaleCore", "跳过畸形核心索引条目: " + badRow.getMessage());
           }
-          if (!releases.containsKey(v)) releases.put(v, syn);
         }
       }
     }
@@ -176,6 +225,13 @@ public final class CoreInstaller {
       Map<String, Object> raw, String id, String kind) throws IOException {
     Map<String, Object> copy = new LinkedHashMap<>(raw);
     copy.put("id", id);
+    if (!copy.containsKey("file") && copy.get("url") instanceof String) {
+      String u = (String) copy.get("url");
+      int slash = u.lastIndexOf('/');
+      if (slash >= 0 && slash + 1 < u.length()) {
+        copy.put("file", u.substring(slash + 1));
+      }
+    }
     if (!copy.containsKey("schemaVersion")) copy.put("schemaVersion", 1L);
     if (!copy.containsKey("kind")) copy.put("kind", kind);
     if ("core".equals(id)) copy.put("requiresCoreAbi", null);

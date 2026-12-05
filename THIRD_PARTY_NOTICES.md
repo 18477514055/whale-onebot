@@ -95,3 +95,12 @@
 - 它只作为**运行时组件**放进容器（/agent/data/native/vec0.so），源码包里不含它的源码，也不声称为本工程原创。
 - 之前容器里那份 ec0.so 是 Termux（Android/bionic）版本，在 glibc 容器里无法加载，已保留为 ec0.so.android-bak。
 
+
+## 开源界面字体（SIL Open Font License 1.1）
+
+桌面端 Web UI 内置（及 Android 端按需下载）以下开源中文字体，均完整保留各自版权与 **SIL OFL 1.1** 许可：
+
+- **LXGW WenKai Lite（霞鹜文楷轻便版）** v1.530，SIL OFL 1.1，来源：https://github.com/lxgw/LxgwWenKai-Lite
+- **Smiley Sans（得意黑）** v2.0.1，SIL OFL 1.1，来源：https://github.com/atelier-anchor/smiley-sans
+- **Zhuque Fangsong（朱雀仿宋）** v0.212，SIL OFL 1.1，来源：https://github.com/TrionesType/zhuque
+- **ChillRoundGothic（寒蝉全圆体）** v3.750（按需下载），SIL OFL 1.1，来源：https://github.com/Warren2060/ChillRoundGothic

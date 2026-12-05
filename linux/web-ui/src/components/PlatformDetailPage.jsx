@@ -6,8 +6,10 @@ import BotDashboardPanel from './BotDashboardPanel.jsx';
 import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
 
-const PLATFORM_SPECIFIC_GROUPS = [
-  'group-0', 'group-2', 'group-3', 'group-4', 'group-5', 'group-10', 'group-14', 'group-17'
+// 仅属于 QQ / OneBot 平台的 config.json 分组（含群管、空间说说/群日报、好友申请/群黑话）
+const QQ_SPECIFIC_GROUPS = [
+  'group-0', 'group-2', 'group-3', 'group-4', 'group-5',
+  'group-10', 'group-12', 'group-14', 'group-15', 'group-17', 'group-19'
 ];
 
 const PLATFORM_META = {
@@ -17,9 +19,79 @@ const PLATFORM_META = {
   xiaoheihe: { label: '小黑盒', icon: '📦' }
 };
 
+const DOUYIN_WRITE_ACTIONS = [
+  { key: 'comment', label: '发表评论 / 回复评论' },
+  { key: 'like', label: '点赞作品或评论' },
+  { key: 'favorite', label: '收藏作品' },
+  { key: 'follow', label: '关注 / 取关作者' },
+  { key: 'publishPost', label: '发布图文 / 视频动态' },
+  { key: 'editProfile', label: '修改账号资料' }
+];
+
+const BILI_DEFAULT_SETTINGS = {
+  'admin.uid': '',
+  'browse.enabled': true,
+  'browse.sources': ['recommend', 'follow'],
+  'browse.freeBrowse': true,
+  'browse.partitions': [],
+  'browse.keywords': [],
+  'browse.maxPerRun': 3,
+  'browse.maxPerDay': 20,
+  'browse.maxMinutesPerVideo': 3,
+  'browse.gapMinutes': 45,
+  'browse.jitterPercent': 40,
+  'browse.windows': ['09:00-12:00', '14:00-23:00'],
+  'browse.skipPercent': 70,
+  'read.enabled': true,
+  'read.maxPerVideo': 20,
+  'read.order': 'hot',
+  'read.storeToLibrary': true,
+  'write.enabled': false,
+  'write.commentPerDay': 10,
+  'write.commentPerVideo': 1,
+  'write.likePerDay': 50,
+  'write.coinPerDay': 10,
+  'write.followPerDay': 5,
+  'write.replyOnly': true,
+  'write.minChars': 15,
+  'write.maxChars': 80,
+  'write.reviewBeforeSend': true,
+  'dm.enabled': false,
+  'dm.maxPerDay': 20,
+  'dm.pollSeconds': 15,
+  'live.enabled': false,
+  'live.rooms': [],
+  'live.danmakuPerHour': 20,
+  'lib.retentionDays': 30,
+  'lib.condenseEnabled': true,
+  'lib.condenseAfterDays': 7,
+  'lib.condenseModel': '',
+  'risk.maxPerHour': 30,
+  'risk.backoffMinutes': 15,
+  'risk.stopOnVerify': true
+};
+
+const DOUYIN_DEFAULT_CONFIG = {
+  actions: {
+    comment: 'require_approval',
+    like: 'require_approval',
+    favorite: 'require_approval',
+    follow: 'require_approval',
+    publishPost: 'require_approval',
+    editProfile: 'require_approval'
+  },
+  browseEnabled: false,
+  browseIntervalMin: 60,
+  dailyBrowseBudget: 20,
+  dailyWriteBudget: 5
+};
+
+const csvJoin = (arr) => (Array.isArray(arr) ? arr.join(', ') : String(arr || ''));
+const csvSplit = (s) => String(s || '').split(/[,，\n]/).map((x) => x.trim()).filter(Boolean);
+
 /**
- * 该机器人在该平台的专属设置页（启动与上线 / 平台专属配置 / 看板与日志，对齐 Q2-5 / Q4-4）。
- * 面包屑严格记住进入路径（从机器详情页来或从全部机器人来）。
+ * 该机器人在该平台的专属设置页（启动与上线 / 平台专属配置 / 看板与日志）。
+ * 严格按 platform 隔离：QQ / bilibili / douyin 各自只渲染本平台的配置、看板与日志，绝不串台。
  */
 export default function PlatformDetailPage({
   peer,
@@ -38,29 +110,56 @@ export default function PlatformDetailPage({
   const hostApiPrefix = peerId === 'local-wsl2' ? '/api/peers/local-wsl2/host' : '/api/host';
   const plMeta = PLATFORM_META[platform] || { label: platform, icon: '💬' };
 
+  const defaultLogRole = platform === 'bilibili' ? 'bili' : (platform === 'douyin' ? 'douyin' : 'qq');
+  const allowedLogRoles = platform === 'bilibili'
+    ? ['bili', 'agent']
+    : platform === 'douyin'
+      ? ['douyin', 'agent']
+      : ['qq', 'agent'];
+
   const [subTab, setSubTab] = useState(initialSubTab || 'start'); // 'start' | 'config' | 'dashboard'
   const [snapshot, setSnapshot] = useState(null);
   const [config, setConfig] = useState({});
   const [dirty, setDirty] = useState(false);
   const [conflictNotice, setConflictNotice] = useState(null);
-  const [consoleStatus, setConsoleStatus] = useState(null);
   const [logs, setLogs] = useState([]);
-  const [logRole, setLogRole] = useState(platform === 'bilibili' ? 'bili' : (platform === 'qq' ? 'qq' : 'agent'));
+  const [logRole, setLogRole] = useState(defaultLogRole);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
 
   // QQ 扫码登录展开状态
   const [expandLogin, setExpandLogin] = useState(false);
 
-  // B 站与抖音状态
+  // B 站专属状态（与 Android BiliSettings / BiliPlatformScreen 1:1 对齐）
+  const [biliBindingId, setBiliBindingId] = useState('initial-bilibili');
   const [biliInfo, setBiliInfo] = useState(null);
   const [biliCookie, setBiliCookie] = useState('');
+  const [biliSettings, setBiliSettings] = useState(BILI_DEFAULT_SETTINGS);
+  const [biliDirty, setBiliDirty] = useState(false);
+  const [biliActionData, setBiliActionData] = useState({ items: [], total: 0, page: 0, today: {}, pending: [] });
+  const [biliPage, setBiliPage] = useState(0);
+  const [platformIncidents, setPlatformIncidents] = useState([]);
+
+  // 抖音专属状态（与 Android DouyinSettings / DouyinPlatformScreen 1:1 对齐）
   const [douyinInfo, setDouyinInfo] = useState(null);
   const [douyinCookie, setDouyinCookie] = useState('');
   const [douyinUrl, setDouyinUrl] = useState('');
+  const [douyinQueue, setDouyinQueue] = useState([]);
+  const [douyinConfig, setDouyinConfig] = useState(DOUYIN_DEFAULT_CONFIG);
+  const [douyinDirty, setDouyinDirty] = useState(false);
 
   const dirtyRef = useRef(false);
   useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
+  const biliDirtyRef = useRef(false);
+  useEffect(() => { biliDirtyRef.current = biliDirty; }, [biliDirty]);
+  const douyinDirtyRef = useRef(false);
+  useEffect(() => { douyinDirtyRef.current = douyinDirty; }, [douyinDirty]);
+
+  // 切换 platform 时重置 logRole，避免跨平台残留
+  useEffect(() => {
+    setLogRole(platform === 'bilibili' ? 'bili' : (platform === 'douyin' ? 'douyin' : 'qq'));
+  }, [platform]);
+
   const [qrNow, setQrNow] = useState(() => Date.now());
 
   const notify = (m) => {
@@ -73,21 +172,67 @@ export default function PlatformDetailPage({
       const snap = await callPeerRpc(peerId, 'system.snapshot', { botId });
       setSnapshot(snap);
 
-      if (platform === 'bilibili') {
-        try { setBiliInfo(await callPeerRpc(peerId, 'bili.status', { botId, bindingId: 'initial-bilibili' })); } catch {}
+      if (platform === 'qq') {
+        if (!dirtyRef.current || forceConfig) {
+          try {
+            const cfgRes = await callPeerRpc(peerId, 'config.load', { botId });
+            setConfig(cfgRes?.config || (cfgRes?.json ? JSON.parse(cfgRes.json) : {}));
+            if (forceConfig) { setDirty(false); dirtyRef.current = false; setConflictNotice(null); }
+          } catch {}
+        }
+      } else if (platform === 'bilibili') {
+        try { setBiliInfo(await callPeerRpc(peerId, 'bili.status', { botId, bindingId: biliBindingId })); } catch {}
+        if (!biliDirtyRef.current || forceConfig) {
+          try {
+            const bsRes = await callPeerRpc(peerId, 'bili.settingsGet', { botId, bindingId: biliBindingId });
+            const parsed = bsRes?.settings || (bsRes?.json ? JSON.parse(bsRes.json) : null);
+            if (parsed && typeof parsed === 'object') {
+              setBiliSettings({ ...BILI_DEFAULT_SETTINGS, ...parsed });
+              if (forceConfig) { setBiliDirty(false); biliDirtyRef.current = false; }
+            }
+          } catch {}
+        }
+        try {
+          const actRes = await callPeerRpc(peerId, 'bili.actionLog', { botId, page: biliPage, size: 20 });
+          if (actRes) {
+            setBiliActionData({
+              items: Array.isArray(actRes.items) ? actRes.items : (Array.isArray(actRes.list) ? actRes.list : []),
+              total: Number(actRes.total || 0),
+              page: Number(actRes.page || biliPage),
+              today: actRes.today || {},
+              pending: Array.isArray(actRes.pending) ? actRes.pending : []
+            });
+          }
+        } catch {}
+        try {
+          const inc = await callPeerConsole(peerId, `api/incidents/grouped?days=14&limit=30&platform=bilibili&botId=${encodeURIComponent(botId)}`);
+          setPlatformIncidents(inc?.groups || inc?.items || []);
+        } catch { setPlatformIncidents([]); }
       } else if (platform === 'douyin') {
         try { setDouyinInfo(await callPeerRpc(peerId, 'douyin.summary', { botId })); } catch {}
-      }
-
-      if (!dirtyRef.current || forceConfig) {
         try {
-          const cfgRes = await callPeerRpc(peerId, 'config.load', { botId });
-          setConfig(cfgRes?.config || (cfgRes?.json ? JSON.parse(cfgRes.json) : {}));
-          if (forceConfig) { setDirty(false); dirtyRef.current = false; setConflictNotice(null); }
+          const qRes = await callPeerRpc(peerId, 'douyin.queueGet', { botId });
+          setDouyinQueue(Array.isArray(qRes?.items) ? qRes.items : (Array.isArray(qRes?.queue) ? qRes.queue : []));
         } catch {}
+        if (!douyinDirtyRef.current || forceConfig) {
+          try {
+            const dcRes = await callPeerRpc(peerId, 'douyin.configGet', { botId });
+            const parsed = dcRes?.config || (dcRes?.json ? JSON.parse(dcRes.json) : null);
+            if (parsed && typeof parsed === 'object') {
+              setDouyinConfig({
+                ...DOUYIN_DEFAULT_CONFIG,
+                ...parsed,
+                actions: { ...DOUYIN_DEFAULT_CONFIG.actions, ...(parsed.actions || {}) }
+              });
+              if (forceConfig) { setDouyinDirty(false); douyinDirtyRef.current = false; }
+            }
+          } catch {}
+        }
+        try {
+          const inc = await callPeerConsole(peerId, `api/incidents/grouped?days=14&limit=30&platform=douyin&botId=${encodeURIComponent(botId)}`);
+          setPlatformIncidents(inc?.groups || inc?.items || []);
+        } catch { setPlatformIncidents([]); }
       }
-
-      try { setConsoleStatus(await callPeerConsole(peerId, `api/status?botId=${encodeURIComponent(botId)}`)); } catch { setConsoleStatus(null); }
 
       if (isLocal && botId) {
         try {
@@ -112,7 +257,7 @@ export default function PlatformDetailPage({
     } catch (err) {
       notify(`刷新失败：${err.message}`);
     }
-  }, [peerId, botId, platform, isLocal, hostApiPrefix, logRole]);
+  }, [peerId, botId, platform, isLocal, hostApiPrefix, logRole, biliBindingId, biliPage]);
 
   useEffect(() => {
     refresh(true);
@@ -120,16 +265,21 @@ export default function PlatformDetailPage({
     return () => clearInterval(t);
   }, [refresh, isLocal]);
 
+  // 仅 QQ 平台有二维码时才按秒倒计时，避免其他平台无意义整页重渲染
+  const qqHealth = platform === 'qq' ? parseQqHealth(snapshot) : null;
+  const qrImgB64 = platform === 'qq' ? (snapshot?.qrPngB64 || '') : '';
+  const qrUrl = platform === 'qq' ? (snapshot?.qrUrl || '') : '';
   useEffect(() => {
+    if (platform !== 'qq' || (!qrImgB64 && !qrUrl)) return undefined;
     const t = setInterval(() => setQrNow(Date.now()), 1000);
     return () => clearInterval(t);
-  }, []);
+  }, [platform, qrImgB64, qrUrl]);
 
   useEffect(() => {
     return subscribeSettingSaved((ev) => {
       if (ev.tabId === tabId) return;
       if (ev.scope === 'bot-config' && ev.peerId === peerId && (!ev.botId || ev.botId === botId)) {
-        if (dirty) {
+        if (dirty || biliDirty || douyinDirty) {
           setConflictNotice({
             at: new Date(ev.updatedAt || Date.now()).toLocaleTimeString(),
             summary: ev.summary || '其他标签页已更新配置'
@@ -139,13 +289,17 @@ export default function PlatformDetailPage({
         }
       }
     });
-  }, [tabId, peerId, botId, dirty, refresh]);
+  }, [tabId, peerId, botId, dirty, biliDirty, douyinDirty, refresh]);
 
   const runAction = async (label, fn) => {
     setBusy(true);
     try {
       const res = await fn();
-      notify(`${label}已完成${res?.msg ? `（${res.msg}）` : ''}`);
+      if (res && res.ok === false && res.error) {
+        notify(`${label}失败：${res.error}`);
+      } else {
+        notify(`${label}已完成${res?.msg || res?.note ? `（${res.msg || res.note}）` : ''}`);
+      }
       await refresh(false);
     } catch (err) {
       notify(`${label}失败：${err.message}`);
@@ -154,14 +308,14 @@ export default function PlatformDetailPage({
     }
   };
 
-  const handleSaveConfig = async () => {
+  const handleSaveQqConfig = async () => {
     setBusy(true);
     try {
       await callPeerRpc(peerId, 'config.save', { botId, config, json: JSON.stringify(config, null, 2) });
       setDirty(false);
       setConflictNotice(null);
-      emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: `保存 ${plMeta.label} 平台配置`, updatedAt: Date.now() });
-      notify(`已保存 ${plMeta.label} 平台配置并广播同步`);
+      emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: '保存 QQ 平台配置', updatedAt: Date.now() });
+      notify('已保存 QQ 平台配置并广播同步');
     } catch (err) {
       notify(`保存失败：${err.message}`);
     } finally {
@@ -169,17 +323,55 @@ export default function PlatformDetailPage({
     }
   };
 
-  const qqHealth = parseQqHealth(snapshot);
-  const qrImgB64 = snapshot?.qrPngB64 || '';
-  const qrUrl = snapshot?.qrUrl || '';
+  const handleSaveBiliSettings = async () => {
+    setBusy(true);
+    try {
+      await callPeerRpc(peerId, 'bili.settingsSet', {
+        botId,
+        bindingId: biliBindingId,
+        settings: biliSettings,
+        json: JSON.stringify(biliSettings)
+      });
+      setBiliDirty(false);
+      setConflictNotice(null);
+      emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: '保存 B 站平台配置', updatedAt: Date.now() });
+      notify('已保存 B 站平台专属配置');
+    } catch (err) {
+      notify(`保存 B 站配置失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveDouyinConfig = async () => {
+    setBusy(true);
+    try {
+      await callPeerRpc(peerId, 'douyin.configSet', {
+        botId,
+        config: douyinConfig,
+        json: JSON.stringify(douyinConfig)
+      });
+      setDouyinDirty(false);
+      setConflictNotice(null);
+      emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: '保存抖音平台配置', updatedAt: Date.now() });
+      notify('已保存抖音平台专属配置');
+    } catch (err) {
+      notify(`保存抖音配置失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const qrRemainSec = (() => {
+    if (platform !== 'qq') return 0;
     const srvSec = Number(snapshot?.qrLeftSeconds ?? snapshot?.qrLeftSec ?? 0);
     if (srvSec > 0) return srvSec;
-    if (qqHealth.qrAt > 0 && (qrImgB64 || qrUrl)) {
+    if (qqHealth?.qrAt > 0 && (qrImgB64 || qrUrl)) {
       return Math.max(0, Math.round((120_000 - (qrNow - qqHealth.qrAt)) / 1000));
     }
     return 0;
   })();
+
   const handleDownloadQr = () => {
     if (!qrImgB64) { notify('当前没有可保存的二维码图片'); return; }
     const a = document.createElement('a');
@@ -188,7 +380,13 @@ export default function PlatformDetailPage({
     a.click();
     notify('二维码图片已保存');
   };
-  const showLoginForm = !qqHealth.online || expandLogin || Boolean(qrUrl) || Boolean(qrImgB64);
+
+  const setBiliField = (key, val) => {
+    setBiliSettings((prev) => ({ ...prev, [key]: val }));
+    setBiliDirty(true);
+  };
+
+  const showLoginForm = platform === 'qq' && (!qqHealth?.online || expandLogin || Boolean(qrUrl) || Boolean(qrImgB64));
   const originLabel = origin === 'device' ? `机器详情 (${peer?.name || peerId})` : (origin === 'monitor' ? '监测中心' : '全部机器人');
 
   return (
@@ -222,21 +420,21 @@ export default function PlatformDetailPage({
 
       {toast && <div className="f-card accent-border" style={{ padding: '10px 16px' }} role="status">{toast}</div>}
 
-      {/* 固定三子栏：启动与上线 / 平台专属配置 / 看板与日志 */}
+      {/* 三子栏：启动与上线 / 平台专属配置 / 看板与日志 */}
       <div className="segmented" role="tablist" style={{ alignSelf: 'flex-start' }}>
         <button role="tab" aria-selected={subTab === 'start'} className={`segmented-btn ${subTab === 'start' ? 'active' : ''}`} onClick={() => setSubTab('start')}>
           ▶️ 启动与上线
         </button>
         <button role="tab" aria-selected={subTab === 'config'} className={`segmented-btn ${subTab === 'config' ? 'active' : ''}`} onClick={() => setSubTab('config')}>
-          ⚙️ 平台专属配置
+          ⚙️ {plMeta.label} 专属配置
         </button>
         <button role="tab" aria-selected={subTab === 'dashboard'} className={`segmented-btn ${subTab === 'dashboard' ? 'active' : ''}`} onClick={() => setSubTab('dashboard')}>
-          📊 看板与日志
+          📊 {platform === 'douyin' ? '探活诊断与日志' : `${plMeta.label} 看板与日志`}
         </button>
       </div>
 
-      {/* 子栏 1：启动与上线 */}
-      {subTab === 'start' && platform === 'qq' && (
+      {/* ==================== 子栏 1：启动与上线 ==================== */}
+      {subTab === 'start' && platform === 'qq' && qqHealth && (
         <>
           <section className="f-card">
             <div className="f-card-header">
@@ -316,17 +514,26 @@ export default function PlatformDetailPage({
       )}
 
       {subTab === 'start' && platform === 'bilibili' && (
-        <section className="f-card col">
+        <section className="f-card col" style={{ gap: 12 }}>
           <div className="f-card-header">
-            <h2 className="f-card-title">📺 bilibili 协议启动与授权登录</h2>
-            <span className={`f-pill ${biliInfo?.state === 'verified' ? 'ok' : 'warn'}`}>{biliInfo?.state || '未启动'}</span>
+            <div>
+              <h2 className="f-card-title">📺 bilibili 协议启动与授权登录</h2>
+              <div className="caption">仅操作当前机器人的 B 站托管账号与协议宿主，与 QQ 会话完全独立。</div>
+            </div>
+            <span className={`f-pill ${biliInfo?.state === 'verified' || biliInfo?.running ? 'ok' : 'warn'}`}>
+              {biliInfo?.uname ? `${biliInfo.uname} (${biliInfo.state || '在线'})` : (biliInfo?.state || '未启动')}
+            </span>
+          </div>
+          <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+            <span className="caption">账号槽位 ID：</span>
+            <input className="f-input" style={{ maxWidth: 220 }} value={biliBindingId} onChange={(e) => setBiliBindingId(e.target.value.trim() || 'initial-bilibili')} />
           </div>
           <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
-            <button className="f-btn primary" disabled={busy} onClick={() => runAction('启动 B 站', () => callPeerRpc(peerId, 'bili.start', { botId, bindingId: 'initial-bilibili' }))}>启动 B 站</button>
-            <button className="f-btn" disabled={busy} onClick={() => runAction('重启 B 站', () => callPeerRpc(peerId, 'bili.restart', { botId, bindingId: 'initial-bilibili' }))}>热重启</button>
-            <button className="f-btn" disabled={busy} onClick={() => runAction('停止 B 站', () => callPeerRpc(peerId, 'bili.stop', { botId, bindingId: 'initial-bilibili' }))}>停止</button>
-            <button className="f-btn" disabled={busy} onClick={() => runAction('申请授权二维码', () => callPeerRpc(peerId, 'bili.enroll', { botId, slot: 'initial-bilibili', fresh: false }))}>拉取授权二维码</button>
-            <button className="f-btn danger" disabled={busy} onClick={() => runAction('清除登录态', () => callPeerRpc(peerId, 'bili.forget', { botId, bindingId: 'initial-bilibili' }))}>清除登录态</button>
+            <button className="f-btn primary" disabled={busy} onClick={() => runAction('启动 B 站', () => callPeerRpc(peerId, 'bili.start', { botId, bindingId: biliBindingId }))}>启动 B 站</button>
+            <button className="f-btn" disabled={busy} onClick={() => runAction('重启 B 站', () => callPeerRpc(peerId, 'bili.restart', { botId, bindingId: biliBindingId }))}>热重启</button>
+            <button className="f-btn" disabled={busy} onClick={() => runAction('停止 B 站', () => callPeerRpc(peerId, 'bili.stop', { botId, bindingId: biliBindingId }))}>停止</button>
+            <button className="f-btn" disabled={busy} onClick={() => runAction('申请授权二维码', () => callPeerRpc(peerId, 'bili.enroll', { botId, slot: biliBindingId, fresh: false }))}>拉取授权二维码</button>
+            <button className="f-btn danger" disabled={busy} onClick={() => runAction('清除登录态', () => callPeerRpc(peerId, 'bili.forget', { botId, bindingId: biliBindingId }))}>清除登录态</button>
           </div>
           {biliInfo?.authLink && (
             <div className="row" style={{ gap: 12 }}>
@@ -336,66 +543,383 @@ export default function PlatformDetailPage({
           )}
           <div className="row" style={{ gap: 8 }}>
             <input className="f-input" style={{ flex: 1 }} type="password" placeholder="或直接粘贴 B 站 Cookie（含 SESSDATA / bili_jct）" value={biliCookie} onChange={(e) => setBiliCookie(e.target.value)} />
-            <button className="f-btn primary" disabled={busy || !biliCookie.trim()} onClick={() => runAction('导入 B 站 Cookie', () => callPeerRpc(peerId, 'bili.importCookie', { botId, bindingId: 'initial-bilibili', rawCookie: biliCookie, cookie: biliCookie }))}>保存导入</button>
+            <button className="f-btn primary" disabled={busy || !biliCookie.trim()} onClick={() => runAction('导入 B 站 Cookie', () => callPeerRpc(peerId, 'bili.importCookie', { botId, bindingId: biliBindingId, rawCookie: biliCookie, cookie: biliCookie }))}>保存导入</button>
           </div>
         </section>
       )}
 
       {subTab === 'start' && platform === 'douyin' && (
-        <section className="f-card col">
-          <div className="f-card-header">
-            <h2 className="f-card-title">🎵 抖音（测试版）账号登录与作品队列</h2>
-            <span className={`f-pill ${(douyinInfo?.verified || douyinInfo?.configured) ? 'ok' : 'warn'}`}>
-              {douyinInfo?.verified ? `已验证 (${douyinInfo.uid || 'OK'})` : (douyinInfo?.configured || douyinInfo?.saved ? '已配置待探测' : '未登录')}
-            </span>
-          </div>
-          <div className="row" style={{ gap: 8 }}>
-            <input className="f-input" style={{ flex: 1 }} type="password" placeholder="粘贴抖音网页版 Cookie" value={douyinCookie} onChange={(e) => setDouyinCookie(e.target.value)} />
-            <button className="f-btn primary" disabled={busy || !douyinCookie.trim()} onClick={() => runAction('导入抖音 Cookie', () => callPeerRpc(peerId, 'douyin.importCookie', { botId, rawCookie: douyinCookie, cookie: douyinCookie }))}>保存并校验</button>
-            <button className="f-btn" disabled={busy} onClick={() => runAction('探测在线态', () => callPeerRpc(peerId, 'douyin.probe', { botId }))}>立即探测</button>
-            <button className="f-btn danger" disabled={busy} onClick={() => runAction('清除凭证', () => callPeerRpc(peerId, 'douyin.forget', { botId }))}>清除</button>
-          </div>
-          <div className="f-divider" />
-          <div className="row" style={{ gap: 8 }}>
-            <input className="f-input" style={{ flex: 1 }} placeholder="追加公开作品分享链接到待浏览队列" value={douyinUrl} onChange={(e) => setDouyinUrl(e.target.value)} />
-            <button className="f-btn" disabled={busy || !douyinUrl.trim()} onClick={() => runAction('加入队列', () => callPeerRpc(peerId, 'douyin.queueAdd', { botId, url: douyinUrl.trim() }))}>加入队列</button>
-            <button className="f-btn" disabled={busy} onClick={() => runAction('清空队列', () => callPeerRpc(peerId, 'douyin.queueClear', { botId }))}>清空</button>
-          </div>
+        <>
+          <section className="f-card col" style={{ gap: 12 }}>
+            <div className="f-card-header">
+              <div>
+                <h2 className="f-card-title">🎵 抖音（测试版）账号登录与保活状态</h2>
+                <div className="caption">独立凭证存储与只读保活，与 QQ / B 站完全隔离。</div>
+              </div>
+              <span className={`f-pill ${(douyinInfo?.verified || douyinInfo?.state === 'verified') ? 'ok' : (douyinInfo?.state === 'expired' ? 'err' : 'warn')}`}>
+                {douyinInfo?.verified ? `已验真 (${douyinInfo.nickname || douyinInfo.uid || 'OK'})` : (douyinInfo?.saved || douyinInfo?.configured ? '已存待核验' : '未登录')}
+              </span>
+            </div>
+            {douyinInfo?.lastError && (
+              <div className="caption" style={{ color: 'var(--statusErrFg)' }}>状态说明：{douyinInfo.lastError}</div>
+            )}
+            <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <input className="f-input" style={{ flex: 1, minWidth: 260 }} type="password" placeholder="粘贴抖音网页版 Cookie（含 sessionid / sid_tt）" value={douyinCookie} onChange={(e) => setDouyinCookie(e.target.value)} />
+              <button className="f-btn primary" disabled={busy || !douyinCookie.trim()} onClick={() => runAction('导入抖音 Cookie', () => callPeerRpc(peerId, 'douyin.importCookie', { botId, rawCookie: douyinCookie, cookie: douyinCookie }))}>保存并校验</button>
+              <button className="f-btn" disabled={busy} onClick={() => runAction('探测在线态', () => callPeerRpc(peerId, 'douyin.probe', { botId }))}>立即探测</button>
+              <button className="f-btn danger" disabled={busy} onClick={() => runAction('清除凭证', () => callPeerRpc(peerId, 'douyin.forget', { botId }))}>清除凭证</button>
+            </div>
+          </section>
+
+          <section className="f-card col" style={{ gap: 10 }}>
+            <div className="f-card-header">
+              <h2 className="f-card-title">公开作品链接候选队列（{douyinQueue.length}）</h2>
+              <button className="f-btn sm" disabled={busy || douyinQueue.length === 0} onClick={() => runAction('清空队列', () => callPeerRpc(peerId, 'douyin.queueClear', { botId }))}>清空队列</button>
+            </div>
+            <div className="row" style={{ gap: 8 }}>
+              <input className="f-input" style={{ flex: 1 }} placeholder="粘贴公开抖音 HTTPS 作品链接（https://www.douyin.com/video/... 或 https://v.douyin.com/...）" value={douyinUrl} onChange={(e) => setDouyinUrl(e.target.value)} />
+              <button className="f-btn primary" disabled={busy || !douyinUrl.trim()} onClick={async () => {
+                await runAction('加入队列', () => callPeerRpc(peerId, 'douyin.queueAdd', { botId, url: douyinUrl.trim() }));
+                setDouyinUrl('');
+              }}>校验并加入</button>
+            </div>
+            {douyinQueue.length === 0 ? (
+              <div className="caption">当前候选队列为空</div>
+            ) : (
+              <div className="col" style={{ gap: 6 }}>
+                {douyinQueue.map((u, idx) => (
+                  <div key={`${u}-${idx}`} className="row-between" style={{ padding: '6px 10px', borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+                    <span className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>{idx + 1}. {u}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      {subTab === 'start' && !['qq', 'bilibili', 'douyin'].includes(platform) && (
+        <section className="f-card">
+          <h2 className="f-card-title">{plMeta.icon} {plMeta.label}（预留平台）</h2>
+          <div className="caption" style={{ marginTop: 8 }}>该平台协议桥接处于预留阶段，暂无可启停的协议实例。</div>
         </section>
       )}
 
-      {/* 子栏 2：平台专属配置 */}
-      {subTab === 'config' && (
+      {/* ==================== 子栏 2：平台专属配置（严格分流） ==================== */}
+      {subTab === 'config' && platform === 'qq' && (
         <ConfigEditor
           schema={schema}
           config={config}
-          groupFilter={PLATFORM_SPECIFIC_GROUPS}
-          title={`${plMeta.label} 平台专属配置`}
-          subtitle="白名单/黑名单、回复与发送节奏、主动发言、群游戏、表情包、消息类型、平台行为与协议端连接（跨平台全局设置请回到机器人详情页）"
+          groupFilter={QQ_SPECIFIC_GROUPS}
+          title="QQ 平台专属配置"
+          subtitle="白名单/黑名单、回复与发送节奏、主动发言、群游戏、表情包、消息类型、群管理审核、QQ 空间说说与群日报、QQ 平台行为、协议端连接与好友申请（跨平台全局设置请回到机器人详情页）"
           onChange={(next) => { setConfig(next); setDirty(true); }}
           saving={busy}
-          onSave={handleSaveConfig}
+          onSave={handleSaveQqConfig}
         />
       )}
 
-      {/* 子栏 3：运行看板（1:1 完整复现手机端 8 项运行看板）与实时日志 */}
-      {subTab === 'dashboard' && (
+      {subTab === 'config' && platform === 'bilibili' && (
+        <div className="col" style={{ gap: 14 }}>
+          <section className="f-card row-between">
+            <div>
+              <h2 className="f-card-title">📺 B 站平台专属配置（36 项，与手机端 1:1 同步）</h2>
+              <div className="caption">读写路径：bili.settingsGet / bili.settingsSet（槽位 {biliBindingId}），绝不混入任何 QQ/OneBot 字段。</div>
+            </div>
+            <div className="row" style={{ gap: 8 }}>
+              <button className="f-btn" disabled={busy} onClick={() => { setBiliSettings({ ...BILI_DEFAULT_SETTINGS }); setBiliDirty(true); notify('已载入 B 站默认参数，点保存生效'); }}>恢复默认</button>
+              <button className="f-btn primary" disabled={busy || !biliDirty} onClick={handleSaveBiliSettings}>
+                {busy ? '保存中…' : (biliDirty ? '保存 B 站配置' : '已同步')}
+              </button>
+            </div>
+          </section>
+
+          <section className="f-card col" style={{ gap: 10 }}>
+            <h3 className="f-card-title">1. 管理员与定时巡看</h3>
+            <div className="grid-2">
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">B 站管理员 UID（留空则不指定）</span>
+                <input className="f-input" value={biliSettings['admin.uid'] || ''} onChange={(e) => setBiliField('admin.uid', e.target.value)} placeholder="纯数字 UID" />
+              </label>
+              <label className="row" style={{ gap: 8, alignItems: 'center', marginTop: 18 }}>
+                <input type="checkbox" checked={Boolean(biliSettings['browse.enabled'])} onChange={(e) => setBiliField('browse.enabled', e.target.checked)} />
+                <span>启用定时巡看</span>
+              </label>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['browse.freeBrowse'])} onChange={(e) => setBiliField('browse.freeBrowse', e.target.checked)} />
+                <span>自由巡看（综合推荐流，关闭后按下方分区取流）</span>
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">巡看来源（逗号分隔，如 recommend, follow）</span>
+                <input className="f-input" value={csvJoin(biliSettings['browse.sources'])} onChange={(e) => setBiliField('browse.sources', csvSplit(e.target.value))} />
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">指定分区（关闭自由巡看时生效，逗号分隔）</span>
+                <input className="f-input" value={csvJoin(biliSettings['browse.partitions'])} onChange={(e) => setBiliField('browse.partitions', csvSplit(e.target.value))} placeholder="如 动画, 科技, 游戏" />
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">偏好关键词（逗号分隔）</span>
+                <input className="f-input" value={csvJoin(biliSettings['browse.keywords'])} onChange={(e) => setBiliField('browse.keywords', csvSplit(e.target.value))} />
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">巡看活跃时段（逗号分隔，如 09:00-12:00, 14:00-23:00）</span>
+                <input className="f-input" value={csvJoin(biliSettings['browse.windows'])} onChange={(e) => setBiliField('browse.windows', csvSplit(e.target.value))} />
+              </label>
+              <div className="grid-2" style={{ gap: 8 }}>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">单轮最多看（条）</span>
+                  <input className="f-input" type="number" min={1} max={20} value={biliSettings['browse.maxPerRun']} onChange={(e) => setBiliField('browse.maxPerRun', Number(e.target.value) || 1)} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">每日浏览上限</span>
+                  <input className="f-input" type="number" min={1} max={200} value={biliSettings['browse.maxPerDay']} onChange={(e) => setBiliField('browse.maxPerDay', Number(e.target.value) || 1)} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">单视频最长（分钟）</span>
+                  <input className="f-input" type="number" min={1} max={30} value={biliSettings['browse.maxMinutesPerVideo']} onChange={(e) => setBiliField('browse.maxMinutesPerVideo', Number(e.target.value) || 1)} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">轮次间隔（分钟）</span>
+                  <input className="f-input" type="number" min={5} max={360} value={biliSettings['browse.gapMinutes']} onChange={(e) => setBiliField('browse.gapMinutes', Number(e.target.value) || 15)} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">间隔随机抖动（%）</span>
+                  <input className="f-input" type="number" min={0} max={90} value={biliSettings['browse.jitterPercent']} onChange={(e) => setBiliField('browse.jitterPercent', Number(e.target.value) || 0)} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">轮次随机跳过率（%）</span>
+                  <input className="f-input" type="number" min={0} max={95} value={biliSettings['browse.skipPercent']} onChange={(e) => setBiliField('browse.skipPercent', Number(e.target.value) || 0)} />
+                </label>
+              </div>
+            </div>
+          </section>
+
+          <section className="f-card col" style={{ gap: 10 }}>
+            <h3 className="f-card-title">2. 评论读取与写操作配额（默认关闭写入）</h3>
+            <div className="grid-2">
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['read.enabled'])} onChange={(e) => setBiliField('read.enabled', e.target.checked)} />
+                <span>自动读取视频评论区</span>
+              </label>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['read.storeToLibrary'])} onChange={(e) => setBiliField('read.storeToLibrary', e.target.checked)} />
+                <span>浏览摘要写入 B 站资料库</span>
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">单视频最多读评论数</span>
+                <input className="f-input" type="number" min={1} max={100} value={biliSettings['read.maxPerVideo']} onChange={(e) => setBiliField('read.maxPerVideo', Number(e.target.value) || 10)} />
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">评论排序方式</span>
+                <select className="f-select" value={biliSettings['read.order'] || 'hot'} onChange={(e) => setBiliField('read.order', e.target.value)}>
+                  <option value="hot">按热度（hot）</option>
+                  <option value="time">按时间（time）</option>
+                </select>
+              </label>
+            </div>
+            <div className="f-divider" />
+            <div className="grid-2">
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['write.enabled'])} onChange={(e) => setBiliField('write.enabled', e.target.checked)} />
+                <strong>开启 B 站写操作总闸（评论/点赞/投币/关注）</strong>
+              </label>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['write.reviewBeforeSend'])} onChange={(e) => setBiliField('write.reviewBeforeSend', e.target.checked)} />
+                <span>发评论前需人工审核（推荐开启）</span>
+              </label>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['write.replyOnly'])} onChange={(e) => setBiliField('write.replyOnly', e.target.checked)} />
+                <span>仅回复互动，不主动发根评论</span>
+              </label>
+              <div className="grid-2" style={{ gap: 8 }}>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">每日评论上限</span>
+                  <input className="f-input" type="number" min={0} max={100} value={biliSettings['write.commentPerDay']} onChange={(e) => setBiliField('write.commentPerDay', Number(e.target.value) || 0)} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">单视频评论上限</span>
+                  <input className="f-input" type="number" min={0} max={10} value={biliSettings['write.commentPerVideo']} onChange={(e) => setBiliField('write.commentPerVideo', Number(e.target.value) || 0)} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">每日点赞上限</span>
+                  <input className="f-input" type="number" min={0} max={200} value={biliSettings['write.likePerDay']} onChange={(e) => setBiliField('write.likePerDay', Number(e.target.value) || 0)} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">每日投币上限</span>
+                  <input className="f-input" type="number" min={0} max={50} value={biliSettings['write.coinPerDay']} onChange={(e) => setBiliField('write.coinPerDay', Number(e.target.value) || 0)} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">每日关注上限</span>
+                  <input className="f-input" type="number" min={0} max={50} value={biliSettings['write.followPerDay']} onChange={(e) => setBiliField('write.followPerDay', Number(e.target.value) || 0)} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">评论字数下限 / 上限</span>
+                  <div className="row" style={{ gap: 6 }}>
+                    <input className="f-input" type="number" min={1} max={200} value={biliSettings['write.minChars']} onChange={(e) => setBiliField('write.minChars', Number(e.target.value) || 5)} />
+                    <input className="f-input" type="number" min={10} max={500} value={biliSettings['write.maxChars']} onChange={(e) => setBiliField('write.maxChars', Number(e.target.value) || 80)} />
+                  </div>
+                </label>
+              </div>
+            </div>
+          </section>
+
+          <section className="f-card col" style={{ gap: 10 }}>
+            <h3 className="f-card-title">3. 私信、直播间、资料库浓缩与风控退避</h3>
+            <div className="grid-2">
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['dm.enabled'])} onChange={(e) => setBiliField('dm.enabled', e.target.checked)} />
+                <span>启用 B 站私信收发</span>
+              </label>
+              <div className="row" style={{ gap: 8 }}>
+                <label className="col" style={{ flex: 1, gap: 4 }}>
+                  <span className="caption">每日私信上限</span>
+                  <input className="f-input" type="number" min={0} max={200} value={biliSettings['dm.maxPerDay']} onChange={(e) => setBiliField('dm.maxPerDay', Number(e.target.value) || 0)} />
+                </label>
+                <label className="col" style={{ flex: 1, gap: 4 }}>
+                  <span className="caption">私信轮询（秒）</span>
+                  <input className="f-input" type="number" min={5} max={300} value={biliSettings['dm.pollSeconds']} onChange={(e) => setBiliField('dm.pollSeconds', Number(e.target.value) || 15)} />
+                </label>
+              </div>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['live.enabled'])} onChange={(e) => setBiliField('live.enabled', e.target.checked)} />
+                <span>启用直播间弹幕监听/互动</span>
+              </label>
+              <div className="row" style={{ gap: 8 }}>
+                <label className="col" style={{ flex: 1, gap: 4 }}>
+                  <span className="caption">直播间号（逗号分隔）</span>
+                  <input className="f-input" value={csvJoin(biliSettings['live.rooms'])} onChange={(e) => setBiliField('live.rooms', csvSplit(e.target.value))} />
+                </label>
+                <label className="col" style={{ width: 130, gap: 4 }}>
+                  <span className="caption">每小时弹幕上限</span>
+                  <input className="f-input" type="number" min={0} max={200} value={biliSettings['live.danmakuPerHour']} onChange={(e) => setBiliField('live.danmakuPerHour', Number(e.target.value) || 0)} />
+                </label>
+              </div>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['lib.condenseEnabled'])} onChange={(e) => setBiliField('lib.condenseEnabled', e.target.checked)} />
+                <span>启用资料库定期浓缩</span>
+              </label>
+              <div className="row" style={{ gap: 8 }}>
+                <label className="col" style={{ flex: 1, gap: 4 }}>
+                  <span className="caption">保留天数 / 浓缩触发天</span>
+                  <div className="row" style={{ gap: 6 }}>
+                    <input className="f-input" type="number" min={1} max={365} value={biliSettings['lib.retentionDays']} onChange={(e) => setBiliField('lib.retentionDays', Number(e.target.value) || 30)} />
+                    <input className="f-input" type="number" min={1} max={90} value={biliSettings['lib.condenseAfterDays']} onChange={(e) => setBiliField('lib.condenseAfterDays', Number(e.target.value) || 7)} />
+                  </div>
+                </label>
+                <label className="col" style={{ flex: 1, gap: 4 }}>
+                  <span className="caption">浓缩模型（空=跟主模型）</span>
+                  <input className="f-input" value={biliSettings['lib.condenseModel'] || ''} onChange={(e) => setBiliField('lib.condenseModel', e.target.value)} />
+                </label>
+              </div>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['risk.stopOnVerify'])} onChange={(e) => setBiliField('risk.stopOnVerify', e.target.checked)} />
+                <span>遇到风控验证立即暂停写操作</span>
+              </label>
+              <div className="row" style={{ gap: 8 }}>
+                <label className="col" style={{ flex: 1, gap: 4 }}>
+                  <span className="caption">每小时总请求上限</span>
+                  <input className="f-input" type="number" min={5} max={300} value={biliSettings['risk.maxPerHour']} onChange={(e) => setBiliField('risk.maxPerHour', Number(e.target.value) || 30)} />
+                </label>
+                <label className="col" style={{ flex: 1, gap: 4 }}>
+                  <span className="caption">风控退避时长（分钟）</span>
+                  <input className="f-input" type="number" min={1} max={240} value={biliSettings['risk.backoffMinutes']} onChange={(e) => setBiliField('risk.backoffMinutes', Number(e.target.value) || 15)} />
+                </label>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {subTab === 'config' && platform === 'douyin' && (
+        <div className="col" style={{ gap: 14 }}>
+          <section className="f-card row-between">
+            <div>
+              <h2 className="f-card-title">🎵 抖音平台专属配置（与手机端 1:1 同步）</h2>
+              <div className="caption">读写路径：douyin.configGet / douyin.configSet，绝不混入任何 QQ/OneBot 字段。</div>
+            </div>
+            <button className="f-btn primary" disabled={busy || !douyinDirty} onClick={handleSaveDouyinConfig}>
+              {busy ? '保存中…' : (douyinDirty ? '保存抖音配置' : '已同步')}
+            </button>
+          </section>
+
+          <section className="f-card col" style={{ gap: 10 }}>
+            <h3 className="f-card-title">写操作分级授权策略（安全默认：全部需要授权）</h3>
+            <div className="caption">开启 = 允许机器人自主执行该操作；关闭（默认）= 每次执行前必须经人工审批授权。</div>
+            <div className="col" style={{ gap: 8 }}>
+              {DOUYIN_WRITE_ACTIONS.map((a) => {
+                const autonomous = douyinConfig.actions?.[a.key] === 'autonomous';
+                return (
+                  <div key={a.key} className="row-between" style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--colorNeutralBackground2)' }}>
+                    <div>
+                      <strong>{a.label}</strong>
+                      <div className="caption">{autonomous ? '当前：自主进行（无需每次弹窗确认）' : '当前：需要授权（默认安全策略）'}</div>
+                    </div>
+                    <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+                      <input
+                        type="checkbox"
+                        checked={autonomous}
+                        onChange={(e) => {
+                          setDouyinConfig((prev) => ({
+                            ...prev,
+                            actions: { ...(prev.actions || {}), [a.key]: e.target.checked ? 'autonomous' : 'require_approval' }
+                          }));
+                          setDouyinDirty(true);
+                        }}
+                      />
+                      <span className="caption">{autonomous ? '自主' : '需审批'}</span>
+                    </label>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="f-card col" style={{ gap: 10 }}>
+            <h3 className="f-card-title">定时浏览计划与每日配额</h3>
+            <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+              <input
+                type="checkbox"
+                checked={Boolean(douyinConfig.browseEnabled)}
+                onChange={(e) => { setDouyinConfig((p) => ({ ...p, browseEnabled: e.target.checked })); setDouyinDirty(true); }}
+              />
+              <span>启用定时浏览计划</span>
+            </label>
+            <div className="grid-3">
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">浏览周期（分钟，15–1440）</span>
+                <input className="f-input" type="number" min={15} max={1440} value={douyinConfig.browseIntervalMin} onChange={(e) => { setDouyinConfig((p) => ({ ...p, browseIntervalMin: Number(e.target.value) || 60 })); setDouyinDirty(true); }} />
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">每日浏览上限（1–200）</span>
+                <input className="f-input" type="number" min={1} max={200} value={douyinConfig.dailyBrowseBudget} onChange={(e) => { setDouyinConfig((p) => ({ ...p, dailyBrowseBudget: Number(e.target.value) || 20 })); setDouyinDirty(true); }} />
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">每日写操作上限（0–100）</span>
+                <input className="f-input" type="number" min={0} max={100} value={douyinConfig.dailyWriteBudget} onChange={(e) => { setDouyinConfig((p) => ({ ...p, dailyWriteBudget: Number(e.target.value) || 5 })); setDouyinDirty(true); }} />
+              </label>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* ==================== 子栏 3：看板与日志（严格分流） ==================== */}
+      {subTab === 'dashboard' && platform === 'qq' && (
         <>
           <section className="f-card col" style={{ gap: 10 }}>
             <div className="f-card-header">
               <div>
-                <h2 className="f-card-title">📊 {plMeta.label} 运行看板（完整 8 项观测与关系面板）</h2>
-                <div className="caption">与手机端「运行看板」1:1 完整对齐：总览与体检 · 会话监控 · 调用明细 · 待对账 · 异常与主机 · 运行控制 · 亲密度与心情 · 好友申请</div>
+                <h2 className="f-card-title">📊 QQ 运行看板（完整 8 项观测与关系面板）</h2>
+                <div className="caption">与手机端 QQ「运行看板」1:1 完整对齐：总览与体检 · 会话监控 · 调用明细 · 待对账 · 异常与主机 · 运行控制 · 亲密度与心情 · 好友申请</div>
               </div>
             </div>
-            <BotDashboardPanel peerId={peerId} botId={botId} botName={botName} />
+            <BotDashboardPanel peerId={peerId} botId={botId} botName={botName} platform="qq" />
           </section>
 
           <section className="f-card">
             <div className="f-card-header">
-              <h2 className="f-card-title">实时日志流</h2>
+              <h2 className="f-card-title">QQ 与核心实时日志流</h2>
               <div className="segmented" role="tablist">
-                {['qq', 'agent', 'bili', 'douyin'].map((r) => (
+                {allowedLogRoles.map((r) => (
                   <button key={r} role="tab" aria-selected={logRole === r} className={`segmented-btn ${logRole === r ? 'active' : ''}`} onClick={() => setLogRole(r)}>
                     {r.toUpperCase()}
                   </button>
@@ -403,6 +927,137 @@ export default function PlatformDetailPage({
               </div>
             </div>
             <div className="f-log-box">{logs.length ? logs.join('\n') : '暂无日志输出'}</div>
+          </section>
+        </>
+      )}
+
+      {subTab === 'dashboard' && platform === 'bilibili' && (
+        <>
+          <section className="f-card col" style={{ gap: 12 }}>
+            <div className="f-card-header">
+              <div>
+                <h2 className="f-card-title">📺 B 站专属运行看板</h2>
+                <div className="caption">仅展示 B 站今日巡看/互动统计、每日配额进度、待审评论与 B 站动作流水（不含任何 QQ/OneBot 项）。</div>
+              </div>
+              <span className={`f-pill ${biliInfo?.running || biliInfo?.state === 'verified' ? 'ok' : 'warn'}`}>
+                {biliInfo?.state || '未启动'}
+              </span>
+            </div>
+            <div className="grid-4">
+              <div className="f-card" style={{ padding: 12, background: 'var(--colorNeutralBackground2)' }}>
+                <div className="caption">今日浏览 / 上限</div>
+                <div className="metric-val">{biliActionData.today?.browse ?? 0} / {biliSettings['browse.maxPerDay']}</div>
+              </div>
+              <div className="f-card" style={{ padding: 12, background: 'var(--colorNeutralBackground2)' }}>
+                <div className="caption">今日评论 / 上限</div>
+                <div className="metric-val">{biliActionData.today?.comment ?? 0} / {biliSettings['write.commentPerDay']}</div>
+              </div>
+              <div className="f-card" style={{ padding: 12, background: 'var(--colorNeutralBackground2)' }}>
+                <div className="caption">今日点赞 / 上限</div>
+                <div className="metric-val">{biliActionData.today?.like ?? 0} / {biliSettings['write.likePerDay']}</div>
+              </div>
+              <div className="f-card" style={{ padding: 12, background: 'var(--colorNeutralBackground2)' }}>
+                <div className="caption">今日投币 · 关注</div>
+                <div className="metric-val">{biliActionData.today?.coin ?? 0} · {biliActionData.today?.follow ?? 0}</div>
+              </div>
+            </div>
+          </section>
+
+          <section className="f-card col" style={{ gap: 10 }}>
+            <div className="f-card-header">
+              <h3 className="f-card-title">B 站动作流水（共 {biliActionData.total} 条）</h3>
+              <div className="row" style={{ gap: 6 }}>
+                <button className="f-btn sm" disabled={biliPage <= 0} onClick={() => setBiliPage((p) => Math.max(0, p - 1))}>上一页</button>
+                <span className="caption">第 {biliPage + 1} 页</span>
+                <button className="f-btn sm" disabled={(biliPage + 1) * 20 >= biliActionData.total} onClick={() => setBiliPage((p) => p + 1)}>下一页</button>
+              </div>
+            </div>
+            {biliActionData.items.length === 0 ? (
+              <div className="caption">暂无 B 站巡看/互动动作流水记录</div>
+            ) : (
+              <div className="col" style={{ gap: 6 }}>
+                {biliActionData.items.map((it, idx) => (
+                  <div key={idx} className="row-between" style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+                    <div>
+                      <strong>{it.action || it.type || 'action'}</strong>
+                      {it.target && <span className="caption" style={{ marginLeft: 8 }}>{it.target}</span>}
+                      {it.summary && <div className="caption">{it.summary}</div>}
+                    </div>
+                    <span className="caption">{it.ts ? new Date(it.ts).toLocaleString() : ''}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="f-card col" style={{ gap: 8 }}>
+            <h3 className="f-card-title">B 站专属异常事件（{platformIncidents.length}）</h3>
+            {platformIncidents.length === 0 ? (
+              <div className="caption">近 14 天暂无 B 站未处理异常</div>
+            ) : (
+              platformIncidents.map((g, idx) => (
+                <div key={idx} className="row-between" style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+                  <span>{g.code || g.title || g.message || 'B 站异常'}</span>
+                  <span className="f-pill warn">{g.count || 1} 次</span>
+                </div>
+              ))
+            )}
+          </section>
+
+          <section className="f-card">
+            <div className="f-card-header">
+              <h2 className="f-card-title">B 站黑匣子与核心日志流</h2>
+              <div className="segmented" role="tablist">
+                {allowedLogRoles.map((r) => (
+                  <button key={r} role="tab" aria-selected={logRole === r} className={`segmented-btn ${logRole === r ? 'active' : ''}`} onClick={() => setLogRole(r)}>
+                    {r.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="f-log-box">{logs.length ? logs.join('\n') : '暂无 B 站日志输出'}</div>
+          </section>
+        </>
+      )}
+
+      {subTab === 'dashboard' && platform === 'douyin' && (
+        <>
+          <section className="f-card col" style={{ gap: 10 }}>
+            <div className="f-card-header">
+              <div>
+                <h2 className="f-card-title">🎵 抖音探活状态与异常诊断</h2>
+                <div className="caption">仅展示抖音账号探活结果、候选队列进度与抖音专属黑匣子（不含任何 QQ/OneBot 项）。</div>
+              </div>
+              <button className="f-btn sm" disabled={busy} onClick={() => runAction('立即探测', () => callPeerRpc(peerId, 'douyin.probe', { botId }))}>立即探活</button>
+            </div>
+            <div className="grid-3">
+              <div className="f-card" style={{ padding: 12, background: 'var(--colorNeutralBackground2)' }}>
+                <div className="caption">登录凭证状态</div>
+                <div className="metric-val">{douyinInfo?.verified ? '已验真' : (douyinInfo?.saved ? '待核验' : '未登录')}</div>
+              </div>
+              <div className="f-card" style={{ padding: 12, background: 'var(--colorNeutralBackground2)' }}>
+                <div className="caption">候选作品队列</div>
+                <div className="metric-val">{douyinQueue.length} 条</div>
+              </div>
+              <div className="f-card" style={{ padding: 12, background: 'var(--colorNeutralBackground2)' }}>
+                <div className="caption">近 14 天抖音异常</div>
+                <div className="metric-val">{platformIncidents.length} 组</div>
+              </div>
+            </div>
+          </section>
+
+          <section className="f-card">
+            <div className="f-card-header">
+              <h2 className="f-card-title">抖音黑匣子与核心日志流</h2>
+              <div className="segmented" role="tablist">
+                {allowedLogRoles.map((r) => (
+                  <button key={r} role="tab" aria-selected={logRole === r} className={`segmented-btn ${logRole === r ? 'active' : ''}`} onClick={() => setLogRole(r)}>
+                    {r.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="f-log-box">{logs.length ? logs.join('\n') : '暂无抖音日志输出'}</div>
           </section>
         </>
       )}

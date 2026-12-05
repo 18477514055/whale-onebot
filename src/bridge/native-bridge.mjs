@@ -3987,8 +3987,8 @@ export class NativeBridge extends EventEmitter {
       if (typeof this.richMedia?.getGroupFileList !== 'function') throw unsupported();
       ({ page } = await this.readGroupFilePage(code, { fileCount, startIndex, folderId }, options));
     } catch (nativeErr) {
-      // 原生 getGroupFileList 在 Android/Linux NTQQ 上经常无回调超时 1502；平滑回退到 Web CGI 群文件列表
-      if (this.webCgi?.hasAuthProvider?.() && nativeErr?.code !== 'CANCELLED' && nativeErr?.code !== 'STALE_SESSION') {
+      // 原生 getGroupFileList 在 Android/Linux NTQQ 上经常无回调超时 1502；平滑回退到 Web CGI 群文件列表（明确拒绝 1500 不盲目回退）
+      if (this.webCgi?.hasAuthProvider?.() && nativeErr?.code !== 'CANCELLED' && nativeErr?.code !== 'STALE_SESSION' && nativeErr?.outcome !== 'rejected') {
         try {
           const cgiRes = await this.webCgi.getGroupFileList(code, folderId ?? '/', { startIndex, fileCount });
           if (!this.attached || this.generation !== generation || options?.signal?.aborted)

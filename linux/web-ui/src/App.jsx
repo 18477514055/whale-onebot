@@ -15,6 +15,7 @@ import NewBotWizard from './components/NewBotWizard.jsx';
 import CommandPalette from './components/CommandPalette.jsx';
 import QrCodeBlock from './components/QrCodeBlock.jsx';
 import { parseQqHealth } from './utils/qqHealth.js';
+import { applyBackgroundVars, applyFontAppearance } from './utils/appearance.js';
 import {
   describeRoute,
   loadSavedTabs,
@@ -82,8 +83,20 @@ export default function App() {
     autoLaunch: false,
     desktopNotifications: true,
     restoreTabsOnStartup: true,
-    uiScale: 100
+    uiScale: 100,
+    fontId: window.localStorage.getItem('whale_font') || 'lxgw-wenkai',
+    bgOverlayOpacity: 55,
+    cardOpacity: 82,
+    bgBlurPx: 6,
+    bgMotionPaused: false
   });
+  const [appearance, setAppearance] = useState({
+    background: { hasBackground: false },
+    customFont: { hasCustomFont: false }
+  });
+  const [bgVideoNotice, setBgVideoNotice] = useState('');
+  const bgVideoRef = useRef(null);
+  const bgTranscodeTriedRef = useRef(0);
 
   // 全局 P2P 加密配对弹窗
   const [showPairModal, setShowPairModal] = useState(false);
@@ -178,7 +191,17 @@ export default function App() {
       window.whaleDesktop.getDesktopSettings().then((s) => {
         if (s && typeof s === 'object') setDesktopSettings((cur) => ({ ...cur, ...s }));
       }).catch(() => {});
+    } else {
+      apiJson('/api/desktop/settings').then((res) => {
+        if (res?.settings && typeof res.settings === 'object') {
+          setDesktopSettings((cur) => ({ ...cur, ...res.settings }));
+        }
+      }).catch(() => {});
     }
+
+    apiJson('/api/ui/appearance').then((res) => {
+      if (res?.ok) setAppearance({ background: res.background || { hasBackground: false }, customFont: res.customFont || { hasCustomFont: false } });
+    }).catch(() => {});
 
     loadPeersAndBots();
     const timer = setInterval(loadPeersAndBots, 6000);
@@ -195,6 +218,72 @@ export default function App() {
     });
   }, [navigateActiveTab, openNewTab]);
 
+  const refreshAppearance = useCallback(async () => {
+    try {
+      const res = await apiJson('/api/ui/appearance');
+      if (res?.ok) {
+        setAppearance({
+          background: res.background || { hasBackground: false },
+          customFont: res.customFont || { hasCustomFont: false }
+        });
+        setBgVideoNotice('');
+      }
+    } catch {}
+  }, []);
+
+  // 应用字体与背景 CSS 变量（随设置/背景实时生效）
+  useEffect(() => {
+    const fid = desktopSettings.fontId || 'lxgw-wenkai';
+    window.localStorage.setItem('whale_font', fid);
+    applyFontAppearance(fid, appearance.customFont?.hasCustomFont ? appearance.customFont.updatedAt : 0);
+  }, [desktopSettings.fontId, appearance.customFont?.hasCustomFont, appearance.customFont?.updatedAt]);
+
+  useEffect(() => {
+    applyBackgroundVars({
+      hasBackground: Boolean(appearance.background?.hasBackground),
+      bgOverlayOpacity: desktopSettings.bgOverlayOpacity,
+      cardOpacity: desktopSettings.cardOpacity,
+      bgBlurPx: desktopSettings.bgBlurPx
+    });
+  }, [appearance.background?.hasBackground, desktopSettings.bgOverlayOpacity, desktopSettings.cardOpacity, desktopSettings.bgBlurPx]);
+
+  // 切后台/最小化或手动暂停动态壁纸时自动暂停视频省电
+  useEffect(() => {
+    const syncPlay = () => {
+      const v = bgVideoRef.current;
+      if (!v) return;
+      if (document.hidden || desktopSettings.bgMotionPaused) {
+        try { v.pause(); } catch {}
+      } else {
+        v.play().catch(() => {});
+      }
+    };
+    syncPlay();
+    document.addEventListener('visibilitychange', syncPlay);
+    return () => document.removeEventListener('visibilitychange', syncPlay);
+  }, [desktopSettings.bgMotionPaused, appearance.background?.updatedAt, appearance.background?.kind]);
+
+  const handleBgVideoError = useCallback(async () => {
+    const bg = appearance.background;
+    if (!bg?.hasBackground || bg.kind !== 'video') return;
+    if (bg.ext !== '.webm' && bgTranscodeTriedRef.current !== bg.updatedAt) {
+      bgTranscodeTriedRef.current = bg.updatedAt;
+      setBgVideoNotice('当前视频编码（如 H.264）暂不受 Electron 内置解码器支持，正在尝试调用本机 FFmpeg 无感转码为 WebM…');
+      try {
+        const res = await apiJson('/api/ui/background/transcode-webm', { method: 'POST', body: '{}' });
+        if (res?.ok && res.background) {
+          setAppearance((cur) => ({ ...cur, background: res.background }));
+          setBgVideoNotice('');
+          return;
+        }
+      } catch (err) {
+        setBgVideoNotice(err?.message || '视频无法播放：建议将视频转为 WebM 格式，或安装 FFmpeg 后重新上传。');
+        return;
+      }
+    }
+    setBgVideoNotice('背景视频解码失败，建议转换为 WebM（VP8/VP9/AV1）格式或改用 GIF/图片。');
+  }, [appearance.background]);
+
   // 监听跨标签页保存事件（机器人增删、主题切换、桌面设置同步）
   useEffect(() => {
     return subscribeSettingSaved((ev) => {
@@ -203,9 +292,11 @@ export default function App() {
       } else if (ev.scope === 'theme' && ev.summary) {
         setThemeId(ev.summary);
         syncHtmlTheme(ev.summary, themes);
+      } else if (ev.scope === 'appearance') {
+        refreshAppearance();
       }
     });
-  }, [loadPeersAndBots, themes]);
+  }, [loadPeersAndBots, themes, refreshAppearance]);
 
   // 后台掉线 / 哑火桌面系统告警通知（通过 peersRef + connectedKey 避免每 6 秒 setPeers 引发全网轮询风暴）
   const peersRef = useRef(peers);
@@ -229,16 +320,47 @@ export default function App() {
       for (const p of connectedPeers) {
         try {
           const snap = await callPeerRpc(p.peerId, 'system.snapshot', {});
-          const qh = parseQqHealth(snap);
-          const needsAlert = !qh.online && (qh.offlineAlert || qh.ssoInvalid || qh.anomalyDegraded || qh.msfDisconnected);
-          const sig = `${qh.phase}|${qh.offlineReason}|${qh.silenceAlertBadge}`;
-          if (needsAlert || qh.silenceAlertBadge) {
-            banners.push(`「${p.name}」${qh.silenceAlertBadge || qh.badge}`);
+          const snapBots = Array.isArray(snap?.bots) ? snap.bots : [];
+          const hasAnyQq = snapBots.length === 0 || snapBots.some((b) => !Array.isArray(b.platforms) || b.platforms.includes('qq'));
+          const qh = hasAnyQq ? parseQqHealth(snap) : null;
+          const peerAlerts = [];
+          const sigParts = [];
+          if (qh) {
+            const needsAlert = !qh.online && (qh.offlineAlert || qh.ssoInvalid || qh.anomalyDegraded || qh.msfDisconnected);
+            if (needsAlert || qh.silenceAlertBadge) {
+              peerAlerts.push(`QQ ${qh.silenceAlertBadge || qh.badge}`);
+              sigParts.push(`qq:${qh.phase}|${qh.offlineReason}|${qh.silenceAlertBadge}`);
+            }
+          }
+          const activeId = snap?.activeBotId || snapBots[0]?.id || 'default';
+          const activePlats = snapBots.find((b) => b.id === activeId)?.platforms || [];
+          if (activePlats.includes('bilibili') || activePlats.includes('bili')) {
+            try {
+              const bs = await callPeerRpc(p.peerId, 'bili.status', { botId: activeId, bindingId: 'initial-bilibili' });
+              if (bs?.state === 'expired' || bs?.state === 'error') {
+                peerAlerts.push('bilibili 登录态失效');
+                sigParts.push(`bili:${bs.state}`);
+              }
+            } catch {}
+          }
+          if (activePlats.includes('douyin')) {
+            try {
+              const ds = await callPeerRpc(p.peerId, 'douyin.summary', { botId: activeId });
+              if (ds?.state === 'expired') {
+                peerAlerts.push('抖音凭证失效');
+                sigParts.push(`dy:${ds.state}`);
+              }
+            } catch {}
+          }
+          if (peerAlerts.length > 0) {
+            const msg = peerAlerts.join(' · ');
+            const sig = sigParts.join('|');
+            banners.push(`「${p.name}」${msg}`);
             if (notifiedSigsRef.current.get(p.peerId) !== sig) {
               notifiedSigsRef.current.set(p.peerId, sig);
               if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
                 new Notification(`Whale OneBot 告警 · ${p.name}`, {
-                  body: qh.offlineMessage || `${qh.badge}${qh.silenceAlertBadge ? ' · ' + qh.silenceAlertBadge : ''}`,
+                  body: qh?.offlineMessage || msg,
                   icon: '/app-icon.png'
                 });
               }
@@ -557,6 +679,9 @@ export default function App() {
             onChangeTheme={changeTheme}
             desktopSettings={desktopSettings}
             onUpdateDesktopSettings={updateDesktopSettings}
+            appearance={appearance}
+            onRefreshAppearance={refreshAppearance}
+            bgVideoNotice={bgVideoNotice}
             onOpenLlmGateway={() => navigateActiveTab({ page: 'llm-gateway' })}
             tabId={tab.id}
           />
@@ -575,8 +700,41 @@ export default function App() {
     }
   };
 
+  const bgMediaUrl = appearance.background?.hasBackground
+    ? `/api/ui/background/media?v=${appearance.background.updatedAt || 1}`
+    : '';
+
   return (
     <div className="desktop-shell">
+      {/* 0. 自定义背景媒体层（静图 / GIF / 静音循环视频） */}
+      {appearance.background?.hasBackground && (
+        <div className="app-bg-layer" aria-hidden="true">
+          {appearance.background.kind === 'video' ? (
+            <video
+              ref={bgVideoRef}
+              key={bgMediaUrl}
+              className="app-bg-media"
+              src={bgMediaUrl}
+              muted
+              autoPlay={!desktopSettings.bgMotionPaused}
+              loop
+              playsInline
+              disablePictureInPicture
+              onError={handleBgVideoError}
+            />
+          ) : (
+            <img
+              key={bgMediaUrl}
+              className="app-bg-media"
+              src={bgMediaUrl}
+              alt=""
+              style={desktopSettings.bgMotionPaused && appearance.background.kind === 'gif' ? { opacity: 0.25 } : undefined}
+            />
+          )}
+          <div className="app-bg-scrim" />
+        </div>
+      )}
+
       {/* 1. 顶栏：单窗口浏览器式多标签页（每个标签页独立控制台，支持新建/关闭/拖拽排序） */}
       <header className="desktop-titlebar">
         <button className="brand-lockup" onClick={() => navigateActiveTab({ page: 'home' })} title="回到首页设备管理">

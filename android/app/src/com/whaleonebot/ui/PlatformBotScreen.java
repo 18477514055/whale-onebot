@@ -142,17 +142,24 @@ final class PlatformBotScreen extends Screen {
     }
 
     private void openExtensionsSheet() {
-        String[] items = {
-                "自有插件市场与审批",
-                "自有技能市场",
-                "MCP 管理器（远程 HTTP/SSE 与本机）",
-                "群梗库 · 表情包 · 动态草稿"
-        };
+        final boolean isQq = BotRegistry.P_QQ.equals(platformId);
+        String[] items = isQq
+                ? new String[] {
+                        "自有插件市场与审批",
+                        "自有技能市场",
+                        "MCP 管理器（远程 HTTP/SSE 与本机）",
+                        "群梗库 · 表情包 · 动态草稿"
+                }
+                : new String[] {
+                        "自有插件市场与审批",
+                        "自有技能市场",
+                        "MCP 管理器（远程 HTTP/SSE 与本机）"
+                };
         PromptSheet.choose(activity, t, "扩展中心", items, idx -> {
             if (idx == 0) shell.pushPlugins();
             else if (idx == 1) shell.pushNativeManage("skills");
             else if (idx == 2) shell.pushNativeManage("mcp");
-            else if (idx == 3) shell.pushNativeManage("content-ops");
+            else if (idx == 3 && isQq) shell.pushNativeManage("content-ops");
         }, null, null);
     }
 

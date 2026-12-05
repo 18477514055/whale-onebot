@@ -29,7 +29,7 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 final class DouyinPlatformScreen extends Screen {
 
     private final BotRegistry.Bot bot;
-    private final String tab;
+    private String tab;
     private LinearLayout content;
     private ScrollView pageScroll;
     private int savedScrollY = 0;
@@ -64,8 +64,23 @@ final class DouyinPlatformScreen extends Screen {
         final String botName = bot == null || bot.name == null || bot.name.isEmpty() ? "抖音机器人" : bot.name;
         final boolean remote = RemoteBridge.isRemote();
 
-        content.addView(header(botName + " · 抖音" + (remote ? "（远程）" : "")), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        final boolean isConfigTab = "config".equals(tab);
+        content.addView(header(botName + " · 抖音" + (isConfigTab ? "配置" : "上线") + (remote ? "（远程）" : "")),
+                Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
+        // 顶部子页切换栏（严格区分「启动与上线」与「配置与配额」）
+        LinearLayout tabRow = Ui.row(activity);
+        TextView tStart = Ui.button(activity, t, "启动与上线", !isConfigTab);
+        tStart.setOnClickListener(v -> { if (isConfigTab) { tab = "start"; render(); } });
+        tabRow.addView(tStart, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
+        TextView tCfg = Ui.button(activity, t, "权限与定时配置", isConfigTab);
+        tCfg.setOnClickListener(v -> { if (!isConfigTab) { tab = "config"; render(); } });
+        LinearLayout.LayoutParams tabCfgLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+        tabCfgLp.leftMargin = dp(Theme.S2);
+        tabRow.addView(tCfg, tabCfgLp);
+        content.addView(tabRow, topMargin(dp(Theme.S2)));
+
+        if (!isConfigTab) {
         // ---------------- 1. 账号登录与实时健康卡（本机 & 远程统一） ----------------
         content.addView(sectionLabel("抖音账号登录与保活状态"));
         LinearLayout loginCard = Ui.addCard(content, activity, t, Theme.S1);
@@ -177,7 +192,9 @@ final class DouyinPlatformScreen extends Screen {
         TextView dyMonBtn = Ui.button(activity, t, "抖音独立检测与报错处置 →", false);
         dyMonBtn.setOnClickListener(v -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_DOUYIN));
         loginCard.addView(dyMonBtn, topMargin(dp(Theme.S2)));
+        }
 
+        if (isConfigTab) {
         // ---------------- 2. 写操作分级权限（默认全部需要授权） ----------------
         content.addView(sectionLabel("写操作权限策略（安全默认：全部需要授权）"));
         LinearLayout permCard = Ui.addCard(content, activity, t, Theme.S1);
@@ -238,7 +255,9 @@ final class DouyinPlatformScreen extends Screen {
         TextView editQuota = Ui.button(activity, t, "调整浏览周期与每日预算", false);
         editQuota.setOnClickListener(v -> showQuotaEditor(botId, cfg));
         browseCard.addView(editQuota, topMargin(dp(Theme.S3)));
+        }
 
+        if (!isConfigTab) {
         // ---------------- 4. 公开作品链接候选队列 ----------------
         content.addView(sectionLabel("公开作品链接候选队列"));
         LinearLayout queueCard = Ui.addCard(content, activity, t, Theme.S1);
@@ -297,6 +316,7 @@ final class DouyinPlatformScreen extends Screen {
                 queueCard.addView(Ui.text(activity, "… 共 " + candidates.size() + " 条链接待处理",
                         Theme.T_CAP, t.textTertiary), topMargin(dp(6)));
             }
+        }
         }
 
         final int keepY = savedScrollY;

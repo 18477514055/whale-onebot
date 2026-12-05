@@ -171,11 +171,56 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 /* ----------------- 三段式桌面工作台壳层 ----------------- */
 .desktop-shell {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100vh;
   overflow: hidden;
   background: var(--shellCanvasBg);
+}
+
+/* 自定义背景媒体层（支持 JPG/PNG/WebP/GIF/WebM/MP4，带毛玻璃与压暗可读性保护） */
+.app-bg-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.app-bg-media {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.app-bg-scrim {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--shellCanvasBg) calc(var(--bg-overlay-alpha, 0.55) * 100%), transparent);
+}
+.desktop-titlebar,
+.desktop-body {
+  position: relative;
+  z-index: 1;
+}
+html[data-has-bg="true"] .desktop-shell {
+  background: transparent;
+}
+html[data-has-bg="true"] .desktop-titlebar,
+html[data-has-bg="true"] .left-rail {
+  background: color-mix(in srgb, var(--shellRailBg) var(--card-surface-alpha, 82%), transparent);
+  backdrop-filter: blur(var(--bg-blur-px, 6px));
+}
+html[data-has-bg="true"] .f-card,
+html[data-has-bg="true"] .command-bar,
+html[data-has-bg="true"] .rail-footer-card {
+  background: color-mix(in srgb, var(--colorNeutralBackground1) var(--card-surface-alpha, 82%), transparent);
+  backdrop-filter: blur(var(--bg-blur-px, 6px));
+}
+html[data-has-bg="true"] .f-dialog,
+html[data-has-bg="true"] .cmd-palette {
+  background: color-mix(in srgb, var(--colorNeutralBackground1) 94%, transparent);
+  backdrop-filter: blur(12px);
 }
 
 /* 顶部 Title + 多设备并发 Tab Bar (46px) */

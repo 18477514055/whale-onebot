@@ -114,6 +114,44 @@ const CLIENT_PLAT_VER = (IS_WIN ? 'Windows ' : 'Linux ') + os.release();
 const CLIENT_HOST_NAME = (process.env.WHALE_FAKE_HOSTNAME && String(process.env.WHALE_FAKE_HOSTNAME).trim()) || os.hostname();
 const MACHINE_ID = readStableMachineId(DEVICE_DIR);
 
+// P2-2 防风控：版本与 AppID 一致性校验（Linux 3.2.x 应配 537403759/5373xxxxx，Windows 9.9.x 应配 537291048/5372xxxxx）
+const APPID_VERSION_MISMATCH = (() => {
+  if (IS_WIN && CLIENT_APP_VER.startsWith('3.')) return `win32 平台检测到 Linux 客户端版本 ${CLIENT_VER}`;
+  if (!IS_WIN && CLIENT_APP_VER.startsWith('9.')) return `linux 平台检测到 Windows 客户端版本 ${CLIENT_VER}`;
+  if (!/^\d{9}$/.test(String(CLIENT_APPID))) return `AppID 格式异常: ${CLIENT_APPID}`;
+  return '';
+})();
+
+// P2-3 防风控：新设备指纹 48 小时冷启动预热期（持久化在 qq-state/device-birth.json）
+const DEVICE_BIRTH_FILE = path.join(STATE, 'device-birth.json');
+const COLD_START_HOURS = 48;
+function readOrInitDeviceBirth() {
+  try {
+    if (fs.existsSync(DEVICE_BIRTH_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(DEVICE_BIRTH_FILE, 'utf8'));
+      const birthAt = Number(parsed?.birthAt || 0);
+      if (Number.isFinite(birthAt) && birthAt > 0) return birthAt;
+    }
+  } catch {}
+  const now = Date.now();
+  try {
+    fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(DEVICE_BIRTH_FILE, JSON.stringify({ birthAt: now, host: CLIENT_HOST_NAME, machineId: MACHINE_ID.slice(0, 8) }, null, 2), { mode: 0o600 });
+  } catch {}
+  return now;
+}
+const DEVICE_BIRTH_AT = readOrInitDeviceBirth();
+function computeColdStartWarmup(now = Date.now()) {
+  const ageHours = Math.max(0, (now - DEVICE_BIRTH_AT) / 3_600_000);
+  const active = ageHours < COLD_START_HOURS;
+  return {
+    birthAt: DEVICE_BIRTH_AT,
+    ageHours: Math.round(ageHours * 10) / 10,
+    active,
+    rateScale: active ? (ageHours < 12 ? 0.4 : 0.7) : 1.0
+  };
+}
+
 const resolvedAccount = resolveContainerAccount({
   env: process.env,
   stateDir: STATE,
@@ -185,7 +223,46 @@ const state = {
   hostname: os.hostname(),
   kernelRelease: os.release(),
   pwdLoginStatus: null,
+  srvClockOffsetMs: 0,
+  coldStartWarmup: computeColdStartWarmup(),
+  riskDefense: { level: 'green', reason: 'normal', updatedAt: Date.now(), escalations: 0 },
 };
+
+// P3 防风控：三级自动风险降级状态机（Green / Yellow / Red）
+const riskDefenseState = {
+  level: 'green',
+  reason: 'normal',
+  updatedAt: Date.now(),
+  lastIncidentAt: 0,
+  escalations: 0,
+};
+function applyRiskDefenseLevel(level, reason = '') {
+  const rank = { green: 0, yellow: 1, red: 2 };
+  const next = rank[level] !== undefined ? level : 'green';
+  const now = Date.now();
+  if (next !== 'green') riskDefenseState.lastIncidentAt = now;
+  const changed = next !== riskDefenseState.level;
+  if (rank[next] > rank[riskDefenseState.level]) riskDefenseState.escalations += 1;
+  riskDefenseState.level = next;
+  riskDefenseState.reason = String(reason || (next === 'green' ? 'normal' : next));
+  riskDefenseState.updatedAt = now;
+  state.riskDefense = { ...riskDefenseState };
+  try { onebot?.core?.setRiskDefenseLevel?.(next); } catch {}
+  if (changed) {
+    log(`RISK_DEFENSE level=${next} reason=${riskDefenseState.reason} escalations=${riskDefenseState.escalations}`);
+    recordBlackbox('RISK_DEFENSE', `level=${next} reason=${riskDefenseState.reason}`);
+    if (next === 'red') dumpBlackbox(`risk-red-${riskDefenseState.reason}`);
+  }
+}
+function evaluateRiskDefenseRecovery(now = Date.now()) {
+  state.coldStartWarmup = computeColdStartWarmup(now);
+  if (riskDefenseState.level === 'yellow' && riskDefenseState.lastIncidentAt > 0 && now - riskDefenseState.lastIncidentAt >= 30 * 60_000) {
+    // 30 分钟内无新增风控信号且已过冷启动最敏感期（12h），平滑恢复 green
+    if (!state.coldStartWarmup.active || state.coldStartWarmup.ageHours >= 12) {
+      applyRiskDefenseLevel('green', 'cooldown_recovered');
+    }
+  }
+}
 let finished = false;
 let switchAccountPending = false;
 
@@ -1095,8 +1172,21 @@ log('wrapper ok exports=' + Object.getOwnPropertyNames(w).length);
 w.NodeIO3MiscService.get().addO3MiscListener({ getOnAmgomDataPiece() {} });
 const engine = w.NodeIQQNTWrapperEngine.get();
 const callbacks = {};
-for (const n of ['onLog', 'onGetSrvCalTime', 'onShowErrUITips', 'onInstallFinished',
+for (const n of ['onLog', 'onShowErrUITips', 'onInstallFinished',
   'onUpdateGeneralFlag', 'onGetOfflineMsg', 'fixPicImgType', 'getAppSetting']) callbacks[n] = () => {};
+// P2-1 防风控：真实接住服务端校准时钟回调，记录时钟偏差供诊断与日志（不再空置）
+callbacks.onGetSrvCalTime = (srvTime) => {
+  try {
+    const raw = Number(srvTime?.srvTime ?? srvTime?.time ?? srvTime ?? 0);
+    if (Number.isFinite(raw) && raw > 1_000_000_000) {
+      const srvMs = raw > 1e12 ? raw : raw * 1000;
+      state.srvClockOffsetMs = Math.round(srvMs - Date.now());
+    }
+  } catch {}
+};
+if (APPID_VERSION_MISMATCH) {
+  log('APPID_VERSION_WARN ' + APPID_VERSION_MISMATCH + ' ver=' + CLIENT_VER + ' appid=' + CLIENT_APPID);
+}
 engine.initWithDeskTopConfig({
   base_path_prefix: '', platform_type: CLIENT_PLATFORM_TYPE, app_type: 4,
   app_version: CLIENT_VER, os_version: os.version(), use_xlog: true,
@@ -2261,7 +2351,9 @@ function initializeSession() {
     platVer: CLIENT_PLAT_VER, appid: CLIENT_APPID,
     defaultFileDownloadPath: path.join(RUNTIME, 'downloads'),
     deviceInfo: { guid, buildVer: CLIENT_VER, localId: 2052, devName: CLIENT_HOST_NAME,
-      devType: IS_WIN ? 'Windows' : 'Linux', vendorName: '', osVer: os.version() || os.type(), vendorOsName: IS_WIN ? 'Windows' : 'Linux',
+      devType: IS_WIN ? 'Windows' : 'Linux', vendorName: IS_WIN ? 'Microsoft' : 'Debian',
+      osVer: IS_WIN ? 'Windows 11' : ('Linux ' + (os.release() || '6.1.0-28-amd64')),
+      vendorOsName: IS_WIN ? 'Windows' : 'Linux',
       setMute: false, vendorType: 0 },
     deviceConfig: '{"appearance":{"isSplitViewMode":true},"msg":{}}',
     rdeliveryConfig: { appKey: '', systemId: 0, appId: '', logicEnvironment: '', platform: CLIENT_PLATFORM_TYPE,
@@ -2473,6 +2565,7 @@ async function startBot() {
     originalChat.on('event', (ev) => {
       if (ev?.meta_event_type === 'lifecycle' && ev?.reason === 'kicked_offline') {
         log('NATIVE_KICKED_OFFLINE event received');
+        applyRiskDefenseLevel('red', 'native_kicked_offline');
         authenticated = false;
         enterManualOffline(classifyLoginError('1006501', '账号已被腾讯安全中心或其他终端踢下线'));
       }
@@ -2505,10 +2598,21 @@ async function startBot() {
     projectRoot: PROJECT, token: onebotToken,
     port: obPort, wsPort: obWsPort,
     authorizationPolicy: 'native-session', conversationPolicy: 'original',
-    minimumWriteIntervalMs: 0, agentPlusCompatibility: true,
+    minimumWriteIntervalMs: 850, writeJitterMaxMs: 950,
+    globalMaxPerMinute: 12, globalMaxPerHour: 120,
+    dedupWindowMs: 600000, dedupMaxTargets: 3,
+    agentPlusCompatibility: true,
     // ★ D290 出站打点入口（只计数；实现层未接时不会被调用）
     onHealthEvent: healthCountHook,
   });
+  // P2-3 新设备指纹 48h 冷启动保护：前 12 小时自动处于黄灯半速预热
+  const warmupInit = computeColdStartWarmup();
+  state.coldStartWarmup = warmupInit;
+  if (warmupInit.active && warmupInit.ageHours < 12) {
+    applyRiskDefenseLevel('yellow', `cold_start_warmup_${warmupInit.ageHours}h`);
+  } else {
+    onebot.core?.setRiskDefenseLevel?.(riskDefenseState.level);
+  }
   const child = { port: onebot.address.port, wsPort: onebot.wsAddress.port };
   onlineSegmentStartAt = Date.now();
   save('onebot-ready', {
@@ -2534,6 +2638,16 @@ async function startBot() {
       && msfDisconnectedSince > 0
       && (Date.now() - msfDisconnectedSince >= 15_000);
     const ssoStormPresent = ssoStorm.snapshot().count >= 3;
+    const stormCountNow = ssoStorm.snapshot().count;
+    if (stormCountNow >= 5) {
+      applyRiskDefenseLevel('red', `sso_storm_${stormCountNow}`);
+    } else if (stormCountNow >= 2 || msfDownSustained) {
+      if (riskDefenseState.level === 'green') {
+        applyRiskDefenseLevel('yellow', stormCountNow >= 2 ? `sso_errors_${stormCountNow}` : 'msf_down_sustained');
+      }
+    } else {
+      evaluateRiskDefenseRecovery(Date.now());
+    }
     const anomalyNow = authenticated ? healthAnomaly.evaluate(Date.now()) : null;
     if (authenticated && anomalyNow?.anyDegraded) {
       // ★ 2026-12-02 Q1/Q2 保守纯观测：唤醒后哑火 / 持续 MSF=0 / 连出 1504 如实标为疑似掉线并推送通知

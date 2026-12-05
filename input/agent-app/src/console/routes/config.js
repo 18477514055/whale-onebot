@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  DEFAULT_CONFIG, SAFE_BEHAVIOR_RESET_KEYS,
   reloadConfig, conversationConfigForChat, identityPilotEnabled,
   pinImageGenKeyHost, imageGenKeyResolve,
   asrCredentialResolve, asrCredentialSlotOf, asrCredentialSlot, asrEndpointHost,
@@ -815,6 +816,31 @@ export function registerConfigRoutes(router, deps = {}) {
       config: safeConfigWithAsrStatus(next),
       configConflict: getConfigConflict(),
       ...(warnings.length ? { warnings } : {})
+    });
+  });
+
+  // 一键恢复推荐默认行为与防风控设置（仅重置 SAFE_BEHAVIOR_RESET_KEYS，绝对保留 API Key / 白名单 / 人设 / 管理员库 / 固定回复 / MCP / 插件）
+  router.add('POST', '/api/config/reset-defaults', async (req, res) => {
+    const previous = structuredClone(getConfig());
+    const patch = {};
+    for (const key of SAFE_BEHAVIOR_RESET_KEYS) {
+      if (!Object.hasOwn(DEFAULT_CONFIG, key)) continue;
+      const val = structuredClone(DEFAULT_CONFIG[key]);
+      patch[key] = (val && typeof val === 'object' && !Array.isArray(val))
+        ? { __replace__: val }
+        : val;
+    }
+    const next = updateConfig(patch);
+    if (JSON.stringify(next.proactive || {}) !== JSON.stringify(previous.proactive || {})) {
+      if (next.proactive?.enabled) orchestrator.startProactiveLoop();
+      else orchestrator.stopProactiveLoop();
+    }
+    auditWrite('config.reset_defaults', 'config', { req, resetKeys: [...SAFE_BEHAVIOR_RESET_KEYS] });
+    emit('status', { configUpdated: true });
+    return json(res, 200, {
+      ok: true,
+      resetKeys: [...SAFE_BEHAVIOR_RESET_KEYS],
+      config: safeConfigWithAsrStatus(next)
     });
   });
 

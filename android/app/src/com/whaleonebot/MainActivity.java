@@ -153,6 +153,11 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
         if (shell != null) shell.onResume();
     }
 
+    @Override protected void onPause() {
+        super.onPause();
+        if (shell != null) shell.onPause();
+    }
+
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
@@ -192,6 +197,7 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
     @Override protected void onDestroy() {
         polling = false;
         handler.removeCallbacks(tick);
+        if (shell != null) shell.onDestroy();
         super.onDestroy();
     }
 

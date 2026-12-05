@@ -458,7 +458,7 @@ final class DeployWizardScreen extends Screen {
     private void runDownloadCore() {
         if (busyAction) return;
         busyAction = true;
-        busyMessage = "经国内镜像拉取推荐内置核心…";
+        busyMessage = RemoteBridge.isRemote() ? "正在通知远端准备内置核心…" : "正在从安装包离线准备内置核心（免联网）…";
         renderStep();
         new Thread(() -> {
             String err = null;
@@ -469,6 +469,7 @@ final class DeployWizardScreen extends Screen {
                     if (r == null || !r.optBoolean("ok", true)) err = "远端核心下载启动失败";
                     RemoteBridge.mgr().triggerSnapshotRefresh();
                 } else {
+                    BundledEnvironment.seedBundledCache(activity);
                     CoreInstaller ci = CoreInstaller.open(activity);
                     String ver = ci.current();
                     if (ver == null || ver.isEmpty()) {
@@ -477,34 +478,39 @@ final class DeployWizardScreen extends Screen {
                     }
                     if (ver == null || ver.isEmpty()) throw new Exception("未读到可用核心版本");
                     CoreManagerScreen.createCores(ci, ver, 1);
-                    // 等待本次核心下载完成（最多 120 秒）
-                    long deadline = System.currentTimeMillis() + 120_000L;
+                    // 等待本次核心安装/解压完成（最多 240 秒），禁止超时后静默假报成功
+                    long deadline = System.currentTimeMillis() + 240_000L;
+                    String lastShown = "";
                     while (System.currentTimeMillis() < deadline) {
                         CoreManagerScreen.Download d = CoreManagerScreen.currentDownload();
                         if (d == null || !d.running) break;
                         final String label = d.total > 0
                                 ? (d.label + " " + Ui.formatProgress(d.bytes, d.total))
                                 : d.label;
-                        activity.runOnUiThread(() -> {
-                            busyMessage = label;
-                            if (step == 2) renderStep();
-                        });
+                        if (!label.equals(lastShown)) {
+                            lastShown = label;
+                            activity.runOnUiThread(() -> {
+                                busyMessage = label;
+                                if (step == 2) renderStep();
+                            });
+                        }
                         Thread.sleep(600L);
                     }
                     CoreManagerScreen.Download doneState = CoreManagerScreen.currentDownload();
-                    if (doneState != null && !doneState.running
-                            && doneState.label != null && !doneState.label.startsWith("已完成")) {
+                    if (doneState != null && doneState.running) {
+                        err = "核心仍在后台解包，请稍等片刻或前往「核心管理」查看进度";
+                    } else if (doneState != null && doneState.label != null && !doneState.label.startsWith("已完成")) {
                         err = doneState.label;
                     }
                 }
             } catch (Throwable ex) {
-                err = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+                err = CoreManagerScreen.safe(ex);
             }
             final String finalErr = err;
             activity.runOnUiThread(() -> {
                 busyAction = false;
                 busyMessage = "";
-                host().toast(finalErr == null ? "核心已准备就绪" : ("核心下载未完成：" + finalErr));
+                host().toast(finalErr == null ? "核心已准备就绪" : ("核心准备未完成：" + finalErr));
                 renderStep();
             });
         }, "wizard-core").start();

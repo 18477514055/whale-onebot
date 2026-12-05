@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { apiJson, osBadge } from '../api.js';
 import { emitSettingSaved } from '../utils/tabSync.js';
+import { FONT_CATALOG } from '../utils/appearance.js';
 
 /**
  * 左下角齿轮图标「桌面设置」（严格对齐 Q4-1 / Q2-6）：
@@ -19,6 +20,9 @@ export default function DesktopSettingsPage({
   onChangeTheme,
   desktopSettings,
   onUpdateDesktopSettings,
+  appearance = { background: { hasBackground: false }, customFont: { hasCustomFont: false } },
+  onRefreshAppearance,
+  bgVideoNotice = '',
   onOpenLlmGateway,
   tabId
 }) {
@@ -148,6 +152,88 @@ export default function DesktopSettingsPage({
     }
   };
 
+  const handlePickBackground = async (fileFromInput = null) => {
+    setBusy(true);
+    try {
+      if (!fileFromInput && window.whaleDesktop?.pickMediaFile) {
+        const picked = await window.whaleDesktop.pickMediaFile({ kind: 'background' });
+        if (!picked || picked.canceled) return;
+        await apiJson('/api/ui/background', {
+          method: 'POST',
+          body: JSON.stringify({ filePath: picked.filePath })
+        });
+      } else if (fileFromInput) {
+        const dot = fileFromInput.name.lastIndexOf('.');
+        const ext = dot >= 0 ? fileFromInput.name.slice(dot).toLowerCase() : '.png';
+        const res = await fetch(`/api/ui/background?ext=${encodeURIComponent(ext)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: fileFromInput
+        });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok || !j.ok) throw new Error(j.error || `HTTP ${res.status}`);
+      } else {
+        document.getElementById('whale-bg-upload-input')?.click();
+        return;
+      }
+      if (onRefreshAppearance) await onRefreshAppearance();
+      emitSettingSaved({ scope: 'appearance', summary: '更新自定义背景', tabId });
+      notify('✅ 已应用自定义背景');
+    } catch (err) {
+      notify(`设置背景失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearBackground = async () => {
+    setBusy(true);
+    try {
+      await apiJson('/api/ui/background', { method: 'DELETE' });
+      if (onRefreshAppearance) await onRefreshAppearance();
+      emitSettingSaved({ scope: 'appearance', summary: '恢复默认背景', tabId });
+      notify('已恢复默认纯色/主题背景');
+    } catch (err) {
+      notify(`清除背景失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePickCustomFont = async (fileFromInput = null) => {
+    setBusy(true);
+    try {
+      if (!fileFromInput && window.whaleDesktop?.pickMediaFile) {
+        const picked = await window.whaleDesktop.pickMediaFile({ kind: 'font' });
+        if (!picked || picked.canceled) return;
+        await apiJson('/api/ui/font', {
+          method: 'POST',
+          body: JSON.stringify({ filePath: picked.filePath })
+        });
+      } else if (fileFromInput) {
+        const dot = fileFromInput.name.lastIndexOf('.');
+        const ext = dot >= 0 ? fileFromInput.name.slice(dot).toLowerCase() : '.ttf';
+        const res = await fetch(`/api/ui/font?ext=${encodeURIComponent(ext)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: fileFromInput
+        });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok || !j.ok) throw new Error(j.error || `HTTP ${res.status}`);
+      } else {
+        document.getElementById('whale-font-upload-input')?.click();
+        return;
+      }
+      await patchSetting({ fontId: 'custom' }, '本地导入自定义字体');
+      if (onRefreshAppearance) await onRefreshAppearance();
+      emitSettingSaved({ scope: 'appearance', summary: '导入自定义字体', tabId });
+    } catch (err) {
+      notify(`导入字体失败：${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="col" style={{ gap: 'var(--spacingVerticalL)' }}>
       <header className="command-bar">
@@ -179,6 +265,119 @@ export default function DesktopSettingsPage({
               </button>
             ))}
           </div>
+        </div>
+
+        <div className="f-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
+          <div className="row-between">
+            <div>
+              <strong>界面字体风格（默认霞鹜文楷 · 圆润飘逸）</strong>
+              <div className="caption">内置开源 OFL 字体，支持多风格秒切或导入本地 .ttf / .otf / .woff2</div>
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <input
+                id="whale-font-upload-input"
+                type="file"
+                accept=".ttf,.otf,.woff2,.woff"
+                style={{ display: 'none' }}
+                onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) handlePickCustomFont(f); }}
+              />
+              <button className="f-btn sm" disabled={busy} onClick={() => handlePickCustomFont(null)}>导入本地字体…</button>
+              {appearance?.customFont?.hasCustomFont && (
+                <button className="f-btn sm" disabled={busy} onClick={async () => {
+                  await apiJson('/api/ui/font', { method: 'DELETE' });
+                  if ((localSettings.fontId || 'lxgw-wenkai') === 'custom') await patchSetting({ fontId: 'lxgw-wenkai' }, '切回霞鹜文楷');
+                  if (onRefreshAppearance) await onRefreshAppearance();
+                }}>清除导入</button>
+              )}
+            </div>
+          </div>
+          <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+            {FONT_CATALOG.filter((f) => f.id !== 'custom' || appearance?.customFont?.hasCustomFont).map((f) => (
+              <button
+                key={f.id}
+                className={`f-btn sm ${(localSettings.fontId || 'lxgw-wenkai') === f.id ? 'primary' : ''}`}
+                onClick={() => patchSetting({ fontId: f.id }, `字体：${f.name}`)}
+                title={f.desc}
+              >
+                {f.name}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="f-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
+          <div className="row-between">
+            <div>
+              <strong>自定义背景（支持 JPG / PNG / WebP / GIF / 视频 MP4 · WebM）</strong>
+              <div className="caption">
+                {appearance?.background?.hasBackground
+                  ? `当前已启用：${appearance.background.kind === 'video' ? '视频' : (appearance.background.kind === 'gif' ? '动图 GIF' : '静图')}（${appearance.background.ext} · ${(Number(appearance.background.bytes || 0) / 1048576).toFixed(2)} MB）`
+                  : '未设置自定义背景（使用主题默认画布）。视频支持静音循环并在切后台时自动暂停省电。'}
+              </div>
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <input
+                id="whale-bg-upload-input"
+                type="file"
+                accept="image/*,video/mp4,video/webm,.gif,.webp,.png,.jpg,.jpeg,.mp4,.webm"
+                style={{ display: 'none' }}
+                onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) handlePickBackground(f); }}
+              />
+              <button className="f-btn primary sm" disabled={busy} onClick={() => handlePickBackground(null)}>上传 / 选择背景…</button>
+              {appearance?.background?.hasBackground && (
+                <button className="f-btn sm" disabled={busy} onClick={handleClearBackground}>恢复默认</button>
+              )}
+            </div>
+          </div>
+          {bgVideoNotice && (
+            <div className="caption" style={{ color: 'var(--statusWarnFg)', padding: '6px 10px', borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+              ⚠ {bgVideoNotice}
+            </div>
+          )}
+          {appearance?.background?.hasBackground && (
+            <div className="grid-3" style={{ gap: 12 }}>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">背景遮罩压暗浓度：{localSettings.bgOverlayOpacity ?? 55}%</span>
+                <input
+                  type="range"
+                  min={15}
+                  max={92}
+                  value={localSettings.bgOverlayOpacity ?? 55}
+                  onChange={(e) => patchSetting({ bgOverlayOpacity: Number(e.target.value) }, '调整背景遮罩浓度')}
+                />
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">卡片毛玻璃不透明度：{localSettings.cardOpacity ?? 82}%</span>
+                <input
+                  type="range"
+                  min={50}
+                  max={100}
+                  value={localSettings.cardOpacity ?? 82}
+                  onChange={(e) => patchSetting({ cardOpacity: Number(e.target.value) }, '调整卡片透明度')}
+                />
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">背景毛玻璃模糊度：{localSettings.bgBlurPx ?? 6}px</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={24}
+                  value={localSettings.bgBlurPx ?? 6}
+                  onChange={(e) => patchSetting({ bgBlurPx: Number(e.target.value) }, '调整背景模糊度')}
+                />
+              </label>
+            </div>
+          )}
+          {appearance?.background?.hasBackground && (appearance.background.kind === 'video' || appearance.background.kind === 'gif') && (
+            <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+              <input
+                type="checkbox"
+                checked={Boolean(localSettings.bgMotionPaused)}
+                onChange={(e) => patchSetting({ bgMotionPaused: e.target.checked }, e.target.checked ? '已暂停动态壁纸' : '已恢复动态壁纸')}
+              />
+              <span className="caption">暂停动态壁纸（切后台/最小化到托盘也会自动暂停省电）</span>
+            </label>
+          )}
         </div>
 
         <div className="f-list-row">

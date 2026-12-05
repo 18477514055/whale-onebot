@@ -37,15 +37,38 @@ final class SignedChannel {
     return target;
   }
 
-  private static byte[] fetch(ReleaseCache.Transport transport) throws IOException {
-    // 镜像只作传输层，返回字节仍须通过 verify() 的 RSA-3072 签名校验。
+  private static final class VerifiedFetch {
+    final byte[] bytes;
+    final Map<String, Object> target;
+    VerifiedFetch(byte[] bytes, Map<String, Object> target) {
+      this.bytes = bytes;
+      this.target = target;
+    }
+  }
+
+  private static VerifiedFetch fetchVerified(
+      ReleaseCache.Transport transport, String key, long floor, long now) throws IOException {
+    // 镜像只作传输层：逐源拉取并在循环内直接验签 + 验序号 + 验有效期，任一脏缓存/劫持自动切下一源。
     List<URL> candidates = ReleaseCache.candidateUrls(CHANNEL);
     IOException last = null;
     for (int idx = 0; idx < candidates.size(); idx++) {
+      URL candidate = candidates.get(idx);
+      boolean isOfficial = "github.com".equals(candidate.getHost());
       try {
-        return fetchOne(candidates.get(idx), transport);
-      } catch (IOException ex) {
-        last = ex;
+        byte[] bytes = fetchOne(candidate, transport, isOfficial);
+        Map<String, Object> target = verify(bytes, key);
+        require(
+            num(target, "sequence") >= floor && num(target, "expires") > now,
+            "Expired/replayed release pointer");
+        if (isOfficial) com.whaleonebot.net.MirrorFetch.recordSuccessPrefix("");
+        else com.whaleonebot.net.MirrorFetch.recordSuccessPrefix(
+            com.whaleonebot.net.MirrorFetch.sourcePrefixOf(candidate.toExternalForm(), CHANNEL));
+        return new VerifiedFetch(bytes, target);
+      } catch (Exception ex) {
+        if (isOfficial) com.whaleonebot.net.MirrorFetch.markOfficialFailed();
+        last = (ex instanceof IOException)
+            ? (IOException) ex
+            : new IOException(ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(), ex);
       }
     }
     throw last != null ? last : new IOException("Signed channel unavailable");
@@ -61,13 +84,15 @@ final class SignedChannel {
     }
   }
 
-  private static byte[] fetchOne(URL startUrl, ReleaseCache.Transport transport) throws IOException {
+  private static byte[] fetchOne(URL startUrl, ReleaseCache.Transport transport, boolean isOfficial) throws IOException {
     URL url = withCacheBuster(startUrl);
     for (int i = 0; i < 6; i++) {
       HttpURLConnection c = transport.open(url);
       try {
         c.setInstanceFollowRedirects(false);
-        c.setConnectTimeout(6000);
+        c.setConnectTimeout(isOfficial
+            ? com.whaleonebot.net.MirrorFetch.OFFICIAL_CONNECT_TIMEOUT_MS
+            : com.whaleonebot.net.MirrorFetch.MIRROR_CONNECT_TIMEOUT_MS);
         c.setReadTimeout(15000);
         c.setUseCaches(false);
         c.setRequestProperty("User-Agent", "WhaleOneBot-Android");
@@ -122,28 +147,24 @@ final class SignedChannel {
             && now * 1000L - saved.lastModified() < 3600000L) return old;
       }
     }
-    byte[] bytes;
+    VerifiedFetch fetched;
     try {
-      bytes = fetch(transport);
+      fetched = fetchVerified(transport, key, floor, now);
     } catch (IOException unavailable) {
-      if (old == null)
-        return bootstrap; // Only the exact APK-bundled bootstrap, never a network-supplied pin.
-      require(
-          num(old, "sequence") >= floor && num(old, "expires") > now,
-          "Signed release pointer expired or superseded; cannot refresh");
-      return old;
+      if (old != null && num(old, "sequence") >= floor && num(old, "expires") > now) {
+        return old;
+      }
+      // 所有镜像均不可达或脏缓存时，安全回退到 APK 内置受验 bootstrap（永不接受未签名网络 pin）
+      return bootstrap;
     }
-    Map<String, Object> next = verify(bytes, key);
-    require(
-        num(next, "sequence") >= floor && num(next, "expires") > now,
-        "Expired/replayed release pointer");
+    Map<String, Object> next = fetched.target;
     if (old != null && num(old, "sequence") == num(next, "sequence")) {
       require(
           str(old, "sha256").equals(str(next, "sha256"))
               && str(old, "url").equals(str(next, "url")),
           "Conflicting release pointer");
     }
-    atomic(saved, bytes);
+    atomic(saved, fetched.bytes);
     return next;
   }
 }

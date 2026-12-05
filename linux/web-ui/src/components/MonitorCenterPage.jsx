@@ -114,10 +114,11 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
     setDashLoading(true);
     const q = dashBotId ? `?botId=${encodeURIComponent(dashBotId)}` : '';
     const qAnd = (extra) => (q ? `${q}&${extra}` : `?${extra}`);
+    const platParam = filterPlatform && filterPlatform !== 'all' ? `&platform=${encodeURIComponent(filterPlatform)}` : '';
     try {
       const [stRes, incRes, usgRes, sesRes, metRes] = await Promise.allSettled([
         callPeerConsole(dashPeerId, `api/status${q}`),
-        callPeerConsole(dashPeerId, `api/incidents/grouped${qAnd('state=open&limit=30')}`),
+        callPeerConsole(dashPeerId, `api/incidents/grouped${qAnd(`state=open&limit=30${platParam}`)}`),
         callPeerConsole(dashPeerId, `api/usage/breakdown${qAnd('days=7')}`),
         callPeerConsole(dashPeerId, `api/sessions${qAnd('limit=20')}`),
         callPeerConsole(dashPeerId, `api/metrics${q}`)
@@ -136,7 +137,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
     } finally {
       setDashLoading(false);
     }
-  }, [dashPeerId, dashBotId]);
+  }, [dashPeerId, dashBotId, filterPlatform]);
 
   useEffect(() => {
     loadBotDashboard();
@@ -191,7 +192,17 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
     let kaSum = 0;
     for (const r of filtered) {
       if (!r.connected) continue;
-      if (r.qqHealth && (r.qqHealth.offlineAlert || r.qqHealth.ssoInvalid || r.qqHealth.anomalyDegraded || r.qqHealth.silenceAlertBadge)) {
+      const activePlats = Array.isArray(r.activeBot?.platforms) && r.activeBot.platforms.length ? r.activeBot.platforms : ['qq'];
+      if ((filterPlatform === 'all' || filterPlatform === 'qq') && activePlats.includes('qq')
+        && r.qqHealth && (r.qqHealth.offlineAlert || r.qqHealth.ssoInvalid || r.qqHealth.anomalyDegraded || r.qqHealth.silenceAlertBadge)) {
+        alertCount++;
+      }
+      if ((filterPlatform === 'all' || filterPlatform === 'bilibili') && (activePlats.includes('bilibili') || activePlats.includes('bili'))
+        && (r.bili?.state === 'expired' || r.bili?.state === 'error')) {
+        alertCount++;
+      }
+      if ((filterPlatform === 'all' || filterPlatform === 'douyin') && activePlats.includes('douyin')
+        && r.douyin?.state === 'expired') {
         alertCount++;
       }
       kaSum += Number(r.snapshot?.keepAliveScore ?? 100);
@@ -214,11 +225,14 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
     for (const r of filtered) {
       const evs = r.archive?.events || r.archive?.incidents || [];
       for (const ev of evs) {
+        const evPlat = String(ev.platform || 'qq').toLowerCase();
+        const normPlat = evPlat === 'bili' ? 'bilibili' : evPlat;
+        if (filterPlatform !== 'all' && normPlat !== filterPlatform && normPlat !== 'agent') continue;
         all.push({ ...ev, peerName: r.peer.name, peerId: r.peer.peerId });
       }
     }
     return all.sort((a, b) => Number(b.at || b.tsWall || 0) - Number(a.at || a.tsWall || 0)).slice(0, 20);
-  }, [filtered]);
+  }, [filtered, filterPlatform]);
 
   const currentDashRow = onlineRows.find((r) => r.peer.peerId === dashPeerId);
   const currentDashBots = currentDashRow?.bots || [];
@@ -298,9 +312,11 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
         {dashStatus && (
           <div className="grid-4" style={{ gap: 10 }}>
             <div className="f-card" style={{ padding: 10 }}>
-              <div className="caption">核心版本 / OneBot</div>
+              <div className="caption">{(filterPlatform === 'all' || filterPlatform === 'qq') ? '核心版本 / OneBot' : '核心版本 / 运行态'}</div>
               <div style={{ fontWeight: 700, marginTop: 4 }}>
-                v{dashStatus.version || '—'} · {dashStatus.onebot?.connected ? '🟢 在线' : '🔴 离线'}
+                v{dashStatus.version || '—'} · {(filterPlatform === 'all' || filterPlatform === 'qq')
+                  ? (dashStatus.onebot?.connected ? '🟢 OneBot 在线' : '🔴 OneBot 离线')
+                  : (dashStatus.paused ? '🟡 已暂停' : '🟢 运行中')}
               </div>
             </div>
             <div className="f-card" style={{ padding: 10 }}>
@@ -343,7 +359,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
         </div>
 
         {dashTab === 'full' && (
-          <BotDashboardPanel peerId={dashPeerId} botId={dashBotId} />
+          <BotDashboardPanel peerId={dashPeerId} botId={dashBotId} platform={filterPlatform} />
         )}
 
         {dashTab === 'incidents' && (
@@ -447,48 +463,57 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
               <div className="muted">设备当前离线或不可达{item.error ? `（${item.error}）` : ''}。</div>
             ) : (
               <div>
-                {(filterPlatform === 'all' || filterPlatform === 'qq') && qh && (
-                  <div className="f-list-row">
-                    <div>
-                      <strong>💬 QQ 协议端（{botName}）</strong>
-                      <div className="caption">{qh.offlineMessage || qh.badge}{qh.silenceAlertBadge ? ` · ${qh.silenceAlertBadge}` : ''}</div>
-                    </div>
-                    <div className="row" style={{ gap: 8 }}>
-                      <span className={`f-pill ${qh.tone}`}>{qh.badge}</span>
-                      <button className="f-btn sm" onClick={() => onOpenPlatform({ peerId: item.peer.peerId, peerName: item.peer.name, botId, botName, platform: 'qq', origin: 'monitor' })}>
-                        进入上线页 →
-                      </button>
-                    </div>
-                  </div>
-                )}
-                {(filterPlatform === 'all' || filterPlatform === 'bilibili') && (
-                  <div className="f-list-row">
-                    <div>
-                      <strong>📺 bilibili 宿主（{botName}）</strong>
-                      <div className="caption">状态：{biliText}</div>
-                    </div>
-                    <div className="row" style={{ gap: 8 }}>
-                      <span className={`f-pill ${biliText === 'verified' ? 'ok' : 'warn'}`}>{biliText}</span>
-                      <button className="f-btn sm" onClick={() => onOpenPlatform({ peerId: item.peer.peerId, peerName: item.peer.name, botId, botName, platform: 'bilibili', origin: 'monitor' })}>
-                        进入上线页 →
-                      </button>
-                    </div>
-                  </div>
-                )}
-                {(filterPlatform === 'all' || filterPlatform === 'douyin') && (
-                  <div className="f-list-row">
-                    <div>
-                      <strong>🎵 抖音互动（{botName}）</strong>
-                      <div className="caption">凭证：{dyText}</div>
-                    </div>
-                    <div className="row" style={{ gap: 8 }}>
-                      <span className={`f-pill ${item.douyin?.verified ? 'ok' : 'warn'}`}>{dyText}</span>
-                      <button className="f-btn sm" onClick={() => onOpenPlatform({ peerId: item.peer.peerId, peerName: item.peer.name, botId, botName, platform: 'douyin', origin: 'monitor' })}>
-                        进入上线页 →
-                      </button>
-                    </div>
-                  </div>
-                )}
+                {(() => {
+                  const plats = Array.isArray(item.activeBot?.platforms) && item.activeBot.platforms.length
+                    ? item.activeBot.platforms.map((p) => (p === 'bili' ? 'bilibili' : p))
+                    : ['qq'];
+                  return (
+                    <>
+                      {(filterPlatform === 'all' || filterPlatform === 'qq') && plats.includes('qq') && qh && (
+                        <div className="f-list-row">
+                          <div>
+                            <strong>💬 QQ 协议端（{botName}）</strong>
+                            <div className="caption">{qh.offlineMessage || qh.badge}{qh.silenceAlertBadge ? ` · ${qh.silenceAlertBadge}` : ''}</div>
+                          </div>
+                          <div className="row" style={{ gap: 8 }}>
+                            <span className={`f-pill ${qh.tone}`}>{qh.badge}</span>
+                            <button className="f-btn sm" onClick={() => onOpenPlatform({ peerId: item.peer.peerId, peerName: item.peer.name, botId, botName, platform: 'qq', origin: 'monitor' })}>
+                              进入上线页 →
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {(filterPlatform === 'all' || filterPlatform === 'bilibili') && plats.includes('bilibili') && (
+                        <div className="f-list-row">
+                          <div>
+                            <strong>📺 bilibili 宿主（{botName}）</strong>
+                            <div className="caption">状态：{biliText}</div>
+                          </div>
+                          <div className="row" style={{ gap: 8 }}>
+                            <span className={`f-pill ${biliText === 'verified' ? 'ok' : (biliText === 'expired' ? 'err' : 'warn')}`}>{biliText}</span>
+                            <button className="f-btn sm" onClick={() => onOpenPlatform({ peerId: item.peer.peerId, peerName: item.peer.name, botId, botName, platform: 'bilibili', origin: 'monitor' })}>
+                              进入上线页 →
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {(filterPlatform === 'all' || filterPlatform === 'douyin') && plats.includes('douyin') && (
+                        <div className="f-list-row">
+                          <div>
+                            <strong>🎵 抖音互动（{botName}）</strong>
+                            <div className="caption">凭证：{dyText}</div>
+                          </div>
+                          <div className="row" style={{ gap: 8 }}>
+                            <span className={`f-pill ${item.douyin?.verified ? 'ok' : (item.douyin?.state === 'expired' ? 'err' : 'warn')}`}>{dyText}</span>
+                            <button className="f-btn sm" onClick={() => onOpenPlatform({ peerId: item.peer.peerId, peerName: item.peer.name, botId, botName, platform: 'douyin', origin: 'monitor' })}>
+                              进入上线页 →
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
                 {item.doctor?.checks?.length > 0 && (
                   <div className="row" style={{ flexWrap: 'wrap', gap: 6, marginTop: 10 }}>
                     <span className="caption">自检 (doctor)：</span>

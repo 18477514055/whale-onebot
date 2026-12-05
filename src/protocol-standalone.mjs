@@ -197,6 +197,22 @@ function materializeNativeAssets(dataDir) {
   };
 }
 
+const NATURAL_HOST_POOL = [
+  'thinkpad-x1', 'ubuntu-workstation', 'dell-optiplex', 'debian-desktop',
+  'matebook-pro', 'rog-desktop', 'hp-elitebook', 'lenovo-yoga'
+];
+
+function naturalHostname(seed) {
+  const h = crypto.createHash('sha256').update(`whale-host-v2:${seed}`).digest('hex');
+  return `${NATURAL_HOST_POOL[parseInt(h.slice(0, 2), 16) % NATURAL_HOST_POOL.length]}-${h.slice(2, 6)}`;
+}
+
+function stableMac(seed) {
+  const buf = crypto.createHash('sha256').update(`whale-mac-v1:${seed}`).digest();
+  return [(buf[0] & 0xfe) | 0x02, buf[1], buf[2], buf[3], buf[4], buf[5]]
+    .map((b) => b.toString(16).padStart(2, '0')).join(':');
+}
+
 function ensureLinuxRuntimeReexec(nativeDir, runtimeLibDir) {
   if (process.platform !== 'linux' || process.env.WHALE_PROTOCOL_REEXEC === '1') return;
   const preload = [];
@@ -214,10 +230,12 @@ function ensureLinuxRuntimeReexec(nativeDir, runtimeLibDir) {
   const needPreload = preload.some((p) => !(process.env.LD_PRELOAD || '').includes(p));
   if (!needLib && !needPreload) return;
 
+  const seed = os.hostname();
   const env = {
     ...process.env,
     WHALE_PROTOCOL_REEXEC: '1',
-    WHALE_FAKE_HOSTNAME: process.env.WHALE_FAKE_HOSTNAME || `deb-${process.arch === 'arm64' ? 'arm64' : 'x64'}-${crypto.createHash('sha256').update(os.hostname()).digest('hex').slice(0, 8)}`
+    WHALE_FAKE_HOSTNAME: process.env.WHALE_FAKE_HOSTNAME || naturalHostname(seed),
+    WHALE_FAKE_MAC: process.env.WHALE_FAKE_MAC || stableMac(seed)
   };
   if (runtimeLibDir) {
     env.WHALE_RUNTIME_LIB_DIR = runtimeLibDir;
@@ -343,21 +361,26 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
   const appid = process.env.WHALE_QQ_APPID || (isWin ? '537291048' : '537403759');
   const platType = isWin ? 3 : 5;
   const platVer = `${isWin ? 'Windows ' : 'Linux '}${os.release()}`;
-  const hostName = process.env.WHALE_FAKE_HOSTNAME || `${isWin ? 'win' : 'deb'}-${process.arch}-${crypto.createHash('sha256').update(os.hostname()).digest('hex').slice(0, 8)}`;
+  // libwhale-device.so 构造期已缓存自然主机名并擦除 WHALE_FAKE_HOSTNAME，此处优先读 os.hostname()
+  const rawOsHost = os.hostname();
+  const hostName = process.env.WHALE_FAKE_HOSTNAME
+    || (rawOsHost && rawOsHost !== 'localhost' && !/^deb-(arm64|x64)-/.test(rawOsHost) ? rawOsHost : naturalHostname(opts.dataDir || rawOsHost));
   const machineId = readOrCreateMachineId(opts.dataDir);
+  let srvCalTimeOffsetMs = 0;
 
   w.NodeIO3MiscService.get().addO3MiscListener({ getOnAmgomDataPiece() {} });
   const engine = w.NodeIQQNTWrapperEngine.get();
   const cbs = {};
-  for (const n of ['onLog', 'onGetSrvCalTime', 'onShowErrUITips', 'onInstallFinished', 'onUpdateGeneralFlag', 'onGetOfflineMsg', 'fixPicImgType', 'getAppSetting']) {
+  for (const n of ['onLog', 'onShowErrUITips', 'onInstallFinished', 'onUpdateGeneralFlag', 'onGetOfflineMsg', 'fixPicImgType', 'getAppSetting']) {
     cbs[n] = () => {};
   }
+  cbs.onGetSrvCalTime = () => Date.now() + srvCalTimeOffsetMs;
   engine.initWithDeskTopConfig({
     base_path_prefix: '',
     platform_type: platType,
     app_type: 4,
     app_version: clientVer,
-    os_version: os.version(),
+    os_version: isWin ? 'Windows 11' : 'Debian GNU/Linux 12 (bookworm)',
     use_xlog: true,
     qua,
     global_path_config: { desktopGlobalPath: globalDir },
@@ -405,9 +428,9 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
         localId: 2052,
         devName: hostName,
         devType: isWin ? 'Windows' : 'Linux',
-        vendorName: '',
-        osVer: os.version() || os.type(),
-        vendorOsName: isWin ? 'Windows' : 'Linux',
+        vendorName: isWin ? 'Microsoft' : 'Debian',
+        osVer: isWin ? 'Windows 11' : 'Debian GNU/Linux 12 (bookworm)',
+        vendorOsName: isWin ? 'Windows' : 'Debian',
         setMute: false,
         vendorType: 0
       },
@@ -442,7 +465,12 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
         wsPath: opts.wsPath,
         authorizationPolicy: 'native-session',
         conversationPolicy: 'original',
-        minimumWriteIntervalMs: 0,
+        minimumWriteIntervalMs: 850,
+        writeJitterMaxMs: 950,
+        globalMaxPerMinute: 12,
+        globalMaxPerHour: 120,
+        dedupWindowMs: 600000,
+        dedupMaxTargets: 3,
         agentPlusCompatibility: opts.agentPlusCompat,
         reverseWebSocket: opts.reverseWs.length
           ? opts.reverseWs.map((url) => ({ url, token, role: 'Universal' }))

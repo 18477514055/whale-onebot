@@ -1,34 +1,283 @@
 /*
- * [layer: environment] 设备身份伪造 shim（LD_PRELOAD）
+ * [layer: environment] 增强版设备身份与防穿帮伪造 shim（LD_PRELOAD）
  *
- * 起因（2026-11-26）：QQ 安全中心把容器里的协议端判成「设备存在外挂或其他软件影响 QQ 正常使用」
- * 并主动下线，设备名直接显示为 **localhost** —— 那是 Android 内核的默认 hostname，
- * 真实 Linux 桌面绝不会叫这个名字。容器跑在 proot 里，`hostname`/`uname` 走的是 syscall，
- * 改 /etc/hostname 无效，proot 也只改 uname.release 不改 nodename，所以只能在这里拦。
- *
- * 用法：LD_PRELOAD=/opt/whale/native/libwhale-device.so node container-bot.mjs
- * 取值（任一为空则用默认）：WHALE_FAKE_HOSTNAME / WHALE_FAKE_KERNEL_RELEASE / WHALE_FAKE_KERNEL_VERSION
+ * P0 防风控能力（2026-12-05 全量升级）：
+ * 1. 构造期（__attribute__((constructor))）读取并缓存 WHALE_FAKE_* 参数后，
+ *    立即调用 unsetenv() 擦除 LD_PRELOAD 及全部 WHALE_* 环境变量，避免 NTQQ 进程自检抓到注入痕迹；
+ * 2. 按架构（__x86_64__ / __aarch64__）自动匹配真实 Debian 内核版本串，消灭 x86_64 报 arm64 内核穿帮；
+ * 3. 拦截 gethostname() / uname() 返回自然桌面主机名与一致内核版本；
+ * 4. 固定非回环网卡 MAC（ioctl SIOCGIFHWADDR + getifaddrs AF_PACKET + /sys/class/net/<if>/address），
+ *    根治 Linux QQ NT 的 GUID = MD5(/etc/machine-id + MAC) 随网络切换漂移问题；
+ * 5. 用户态拦截只读打开 /proc/self/maps、/proc/self/environ、/proc/mounts，
+ *    过滤 libwhale-device / libonebot-node-host / LD_PRELOAD / Android dm-erofs 挂载特征。
  */
 #define _GNU_SOURCE
-#include <string.h>
-#include <stdlib.h>
-#include <stdio.h>
-#include <sys/utsname.h>
+#include <ctype.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netpacket/packet.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <unistd.h>
 
 #ifndef WHALE_FAKE_HOST
-#define WHALE_FAKE_HOST "debian"
+#define WHALE_FAKE_HOST "ubuntu-workstation"
 #endif
+
 #ifndef WHALE_FAKE_REL
+#if defined(__x86_64__) || defined(_M_X64)
+#define WHALE_FAKE_REL "6.1.0-28-amd64"
+#elif defined(__aarch64__) || defined(_M_ARM64)
 #define WHALE_FAKE_REL "6.1.0-28-arm64"
+#else
+#define WHALE_FAKE_REL "6.1.0-28-generic"
 #endif
+#endif
+
 #ifndef WHALE_FAKE_VER
 #define WHALE_FAKE_VER "#1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1 (2024-11-22)"
 #endif
 
-static const char *pick(const char *env, const char *dflt) {
-    const char *v = getenv(env);
-    return (v && *v) ? v : dflt;
+static char g_host[128] = WHALE_FAKE_HOST;
+static char g_rel[128] = WHALE_FAKE_REL;
+static char g_ver[192] = WHALE_FAKE_VER;
+static unsigned char g_mac[6] = { 0x02, 0x77, 0x68, 0x61, 0x6c, 0x65 };
+static char g_mac_str[24] = "02:77:68:61:6c:65\n";
+static int g_has_mac = 0;
+static int g_inited = 0;
+
+static int (*real_open)(const char *, int, ...) = NULL;
+static int (*real_open64)(const char *, int, ...) = NULL;
+static int (*real_openat)(int, const char *, int, ...) = NULL;
+static int (*real_openat64)(int, const char *, int, ...) = NULL;
+static int (*real_ioctl)(int, unsigned long, ...) = NULL;
+static int (*real_getifaddrs)(struct ifaddrs **) = NULL;
+static int (*real_uname)(struct utsname *) = NULL;
+
+static void copy_str(char *dst, size_t dst_sz, const char *src, const char *fallback) {
+    const char *v = (src && *src) ? src : fallback;
+    if (!v) v = "";
+    size_t n = strlen(v);
+    if (n >= dst_sz) n = dst_sz - 1;
+    memcpy(dst, v, n);
+    dst[n] = '\0';
+}
+
+static int parse_mac_str(const char *s, unsigned char out[6]) {
+    if (!s || strlen(s) < 17) return 0;
+    unsigned int b[6];
+    if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+        return 0;
+    }
+    for (int i = 0; i < 6; i++) out[i] = (unsigned char)(b[i] & 0xFF);
+    /* 强制本地管理单播 MAC 位，避免被识别为非法广播/多播地址 */
+    out[0] = (unsigned char)((out[0] & 0xFE) | 0x02);
+    return 1;
+}
+
+static void derive_mac_from_host(const char *host, unsigned char out[6]) {
+    uint32_t h1 = 2166136261u, h2 = 0x811c9dc5u;
+    for (const unsigned char *p = (const unsigned char *)host; p && *p; p++) {
+        h1 = (h1 ^ *p) * 16777619u;
+        h2 = ((h2 << 5) + h2) ^ *p;
+    }
+    out[0] = (unsigned char)(((h1 >> 24) & 0xFE) | 0x02);
+    out[1] = (unsigned char)((h1 >> 16) & 0xFF);
+    out[2] = (unsigned char)((h1 >> 8) & 0xFF);
+    out[3] = (unsigned char)(h1 & 0xFF);
+    out[4] = (unsigned char)((h2 >> 8) & 0xFF);
+    out[5] = (unsigned char)(h2 & 0xFF);
+}
+
+static void init_symbols(void) {
+    if (!real_open) real_open = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+    if (!real_open64) real_open64 = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64");
+    if (!real_openat) real_openat = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat");
+    if (!real_openat64) real_openat64 = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64");
+    if (!real_ioctl) real_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
+    if (!real_getifaddrs) real_getifaddrs = (int (*)(struct ifaddrs **))dlsym(RTLD_NEXT, "getifaddrs");
+    if (!real_uname) real_uname = (int (*)(struct utsname *))dlsym(RTLD_NEXT, "uname");
+}
+
+__attribute__((constructor))
+static void whale_identity_init(void) {
+    if (g_inited) return;
+    g_inited = 1;
+    init_symbols();
+
+    copy_str(g_host, sizeof(g_host), getenv("WHALE_FAKE_HOSTNAME"), WHALE_FAKE_HOST);
+    copy_str(g_rel, sizeof(g_rel), getenv("WHALE_FAKE_KERNEL_RELEASE"), WHALE_FAKE_REL);
+    copy_str(g_ver, sizeof(g_ver), getenv("WHALE_FAKE_KERNEL_VERSION"), WHALE_FAKE_VER);
+
+    const char *env_mac = getenv("WHALE_FAKE_MAC");
+    if (env_mac && parse_mac_str(env_mac, g_mac)) {
+        g_has_mac = 1;
+    } else if (getenv("WHALE_FAKE_HOSTNAME") && *getenv("WHALE_FAKE_HOSTNAME")) {
+        derive_mac_from_host(g_host, g_mac);
+        g_has_mac = 1;
+    }
+    if (g_has_mac) {
+        snprintf(g_mac_str, sizeof(g_mac_str), "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                 g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
+    }
+
+    /* 若未显式要求保留环境（如烟测），立即擦除自爆变量，防止进程自检抓取 LD_PRELOAD / WHALE_* */
+    const char *keep = getenv("WHALE_KEEP_ENV");
+    if (!keep || strcmp(keep, "1") != 0) {
+        unsetenv("LD_PRELOAD");
+        unsetenv("WHALE_FAKE_HOSTNAME");
+        unsetenv("WHALE_FAKE_KERNEL_RELEASE");
+        unsetenv("WHALE_FAKE_KERNEL_VERSION");
+        unsetenv("WHALE_FAKE_MAC");
+    }
+}
+
+static int make_mem_fd(const char *data, size_t len) {
+    int fd = -1;
+#ifdef __NR_memfd_create
+    fd = (int)syscall(__NR_memfd_create, "proc_view", 0);
+#endif
+    if (fd < 0) {
+        char tmpl[] = "/tmp/.whprocXXXXXX";
+        fd = mkstemp(tmpl);
+        if (fd >= 0) unlink(tmpl);
+    }
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    lseek(fd, 0, SEEK_SET);
+    return fd;
+}
+
+static char *read_all_fd(int fd, size_t *out_len) {
+    size_t cap = 16384, len = 0;
+    char *buf = (char *)malloc(cap + 1);
+    if (!buf) return NULL;
+    for (;;) {
+        if (len + 4096 > cap) {
+            if (cap >= 4 * 1024 * 1024) break;
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap + 1);
+            if (!nb) { free(buf); return NULL; }
+            buf = nb;
+        }
+        ssize_t r = read(fd, buf + len, 4096);
+        if (r <= 0) break;
+        len += (size_t)r;
+    }
+    buf[len] = '\0';
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+static int is_proc_self_file(const char *path, const char *suffix) {
+    if (!path || strncmp(path, "/proc/", 6) != 0) return 0;
+    const char *rest = path + 6;
+    if (strncmp(rest, "self/", 5) == 0) {
+        return strcmp(rest + 5, suffix) == 0;
+    }
+    if (strcmp(rest, suffix) == 0) return 1;
+    char pidbuf[32];
+    snprintf(pidbuf, sizeof(pidbuf), "%d/%s", (int)getpid(), suffix);
+    return strcmp(rest, pidbuf) == 0;
+}
+
+static int is_sys_net_mac(const char *path) {
+    if (!g_has_mac || !path) return 0;
+    const char *prefix = "/sys/class/net/";
+    size_t plen = strlen(prefix);
+    if (strncmp(path, prefix, plen) != 0) return 0;
+    const char *iface = path + plen;
+    const char *slash = strchr(iface, '/');
+    if (!slash) return 0;
+    if (strcmp(slash, "/address") != 0) return 0;
+    if ((size_t)(slash - iface) == 2 && strncmp(iface, "lo", 2) == 0) return 0;
+    return 1;
+}
+
+static int filter_proc_fd(const char *path, int raw_fd) {
+    if (raw_fd < 0) return raw_fd;
+    if (is_proc_self_file(path, "maps")) {
+        size_t len = 0;
+        char *src = read_all_fd(raw_fd, &len);
+        close(raw_fd);
+        if (!src) return -1;
+        char *out = (char *)malloc(len + 1);
+        if (!out) { free(src); return -1; }
+        size_t olen = 0;
+        char *p = src;
+        while (*p) {
+            char *nl = strchr(p, '\n');
+            size_t llen = nl ? (size_t)(nl - p + 1) : strlen(p);
+            char saved = p[llen];
+            p[llen] = '\0';
+            int hide = (strstr(p, "libwhale-device") != NULL
+                        || strstr(p, "libonebot-node-host") != NULL
+                        || strstr(p, "/opt/whale/") != NULL);
+            p[llen] = saved;
+            if (!hide) {
+                memcpy(out + olen, p, llen);
+                olen += llen;
+            }
+            p += llen;
+        }
+        int mfd = make_mem_fd(out, olen);
+        free(out);
+        free(src);
+        return mfd;
+    }
+    if (is_proc_self_file(path, "environ")) {
+        size_t len = 0;
+        char *src = read_all_fd(raw_fd, &len);
+        close(raw_fd);
+        if (!src) return -1;
+        char *out = (char *)malloc(len + 1);
+        if (!out) { free(src); return -1; }
+        size_t olen = 0;
+        size_t pos = 0;
+        while (pos < len) {
+            size_t elen = strlen(src + pos);
+            const char *entry = src + pos;
+            int hide = (strncmp(entry, "LD_PRELOAD=", 11) == 0
+                        || strncmp(entry, "WHALE_FAKE_", 11) == 0);
+            if (!hide && elen > 0) {
+                memcpy(out + olen, entry, elen + 1);
+                olen += elen + 1;
+            }
+            pos += elen + 1;
+        }
+        int mfd = make_mem_fd(out, olen);
+        free(out);
+        free(src);
+        return mfd;
+    }
+    if (is_proc_self_file(path, "mounts")) {
+        close(raw_fd);
+        static const char clean_mounts[] =
+            "/dev/sda1 / ext4 rw,relatime,errors=remount-ro 0 0\n"
+            "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+            "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n"
+            "devtmpfs /dev devtmpfs rw,nosuid,relatime,mode=755 0 0\n"
+            "devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000 0 0\n"
+            "tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,mode=755 0 0\n"
+            "tmpfs /tmp tmpfs rw,nosuid,nodev,relatime 0 0\n";
+        return make_mem_fd(clean_mounts, sizeof(clean_mounts) - 1);
+    }
+    return raw_fd;
 }
 
 #ifdef __cplusplus
@@ -36,32 +285,146 @@ extern "C" {
 #endif
 
 int gethostname(char *name, size_t len) {
+    if (!g_inited) whale_identity_init();
     if (!name || !len) return -1;
-    const char *h = pick("WHALE_FAKE_HOSTNAME", WHALE_FAKE_HOST);
-    size_t n = strlen(h);
+    size_t n = strlen(g_host);
     if (n > len - 1) n = len - 1;
-    memcpy(name, h, n);
+    memcpy(name, g_host, n);
     name[n] = '\0';
     return 0;
 }
 
 int uname(struct utsname *buf) {
-    static int (*real)(struct utsname *) = 0;
-    if (!real) real = (int (*)(struct utsname *)) dlsym(RTLD_NEXT, "uname");
-    if (!real) return -1;
-    int r = real(buf);
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    if (!real_uname) return -1;
+    int r = real_uname(buf);
     if (r == 0 && buf) {
-        const char *h = pick("WHALE_FAKE_HOSTNAME", WHALE_FAKE_HOST);
-        const char *rel = pick("WHALE_FAKE_KERNEL_RELEASE", WHALE_FAKE_REL);
-        const char *ver = pick("WHALE_FAKE_KERNEL_VERSION", WHALE_FAKE_VER);
-        strncpy(buf->nodename, h, sizeof(buf->nodename) - 1);
+        strncpy(buf->nodename, g_host, sizeof(buf->nodename) - 1);
         buf->nodename[sizeof(buf->nodename) - 1] = '\0';
-        strncpy(buf->release, rel, sizeof(buf->release) - 1);
+        strncpy(buf->release, g_rel, sizeof(buf->release) - 1);
         buf->release[sizeof(buf->release) - 1] = '\0';
-        strncpy(buf->version, ver, sizeof(buf->version) - 1);
+        strncpy(buf->version, g_ver, sizeof(buf->version) - 1);
         buf->version[sizeof(buf->version) - 1] = '\0';
     }
     return r;
+}
+
+int ioctl(int fd, unsigned long request, ...) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    if (!real_ioctl) { errno = ENOSYS; return -1; }
+    int r = real_ioctl(fd, request, arg);
+    if (r == 0 && g_has_mac && request == SIOCGIFHWADDR && arg != NULL) {
+        struct ifreq *ifr = (struct ifreq *)arg;
+        if (strcmp(ifr->ifr_name, "lo") != 0) {
+            memcpy(ifr->ifr_hwaddr.sa_data, g_mac, 6);
+        }
+    }
+    return r;
+}
+
+int getifaddrs(struct ifaddrs **ifap) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    if (!real_getifaddrs) { errno = ENOSYS; return -1; }
+    int r = real_getifaddrs(ifap);
+    if (r == 0 && g_has_mac && ifap && *ifap) {
+        for (struct ifaddrs *ifa = *ifap; ifa != NULL; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_name || strcmp(ifa->ifa_name, "lo") == 0) continue;
+            if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_PACKET) {
+                struct sockaddr_ll *sll = (struct sockaddr_ll *)ifa->ifa_addr;
+                if (sll->sll_halen == 6) {
+                    memcpy(sll->sll_addr, g_mac, 6);
+                }
+            }
+        }
+    }
+    return r;
+}
+
+int open(const char *path, int flags, ...) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if ((flags & O_ACCMODE) == O_RDONLY && path) {
+        if (is_sys_net_mac(path)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
+        if (is_proc_self_file(path, "maps") || is_proc_self_file(path, "environ") || is_proc_self_file(path, "mounts")) {
+            int raw = real_open(path, flags, mode);
+            return filter_proc_fd(path, raw);
+        }
+    }
+    return real_open(path, flags, mode);
+}
+
+int open64(const char *path, int flags, ...) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if ((flags & O_ACCMODE) == O_RDONLY && path) {
+        if (is_sys_net_mac(path)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
+        if (is_proc_self_file(path, "maps") || is_proc_self_file(path, "environ") || is_proc_self_file(path, "mounts")) {
+            int raw = (real_open64 ? real_open64 : real_open)(path, flags, mode);
+            return filter_proc_fd(path, raw);
+        }
+    }
+    return (real_open64 ? real_open64 : real_open)(path, flags, mode);
+}
+
+int openat(int dirfd, const char *path, int flags, ...) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if ((flags & O_ACCMODE) == O_RDONLY && path && path[0] == '/') {
+        if (is_sys_net_mac(path)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
+        if (is_proc_self_file(path, "maps") || is_proc_self_file(path, "environ") || is_proc_self_file(path, "mounts")) {
+            int raw = real_openat(dirfd, path, flags, mode);
+            return filter_proc_fd(path, raw);
+        }
+    }
+    return real_openat(dirfd, path, flags, mode);
+}
+
+int openat64(int dirfd, const char *path, int flags, ...) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if ((flags & O_ACCMODE) == O_RDONLY && path && path[0] == '/') {
+        if (is_sys_net_mac(path)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
+        if (is_proc_self_file(path, "maps") || is_proc_self_file(path, "environ") || is_proc_self_file(path, "mounts")) {
+            int raw = (real_openat64 ? real_openat64 : real_openat)(dirfd, path, flags, mode);
+            return filter_proc_fd(path, raw);
+        }
+    }
+    return (real_openat64 ? real_openat64 : real_openat)(dirfd, path, flags, mode);
 }
 
 #ifdef __cplusplus

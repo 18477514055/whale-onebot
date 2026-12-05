@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { callPeerConsole } from '../api.js';
 
 /**
@@ -208,8 +208,16 @@ function ScalarGrid({ data, title, badge }) {
   );
 }
 
-export default function BotDashboardPanel({ peerId = 'local', botId = '', botName = '', initialTab = 'overview' }) {
+export default function BotDashboardPanel({ peerId = 'local', botId = '', botName = '', platform = 'all', initialTab = 'overview' }) {
+  const isQqScope = platform === 'all' || platform === 'qq';
+  const visibleTabs = useMemo(
+    () => (isQqScope ? DASH_TABS : DASH_TABS.filter((t) => t.id !== 'reconcile' && t.id !== 'people')),
+    [isQqScope]
+  );
   const [tab, setTab] = useState(initialTab);
+  useEffect(() => {
+    if (!visibleTabs.some((t) => t.id === tab)) setTab('overview');
+  }, [visibleTabs, tab]);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
   const [fetchedAt, setFetchedAt] = useState(0);
@@ -321,7 +329,8 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
             incident: inp.status === 'fulfilled' ? inp.value : null
           });
         } else if (sub === 'incidents') {
-          setIncidentsData(await callGet('api/incidents/grouped', 'days=14&limit=40&state=open'));
+          const platParam = platform && platform !== 'all' ? `&platform=${encodeURIComponent(platform)}` : '';
+          setIncidentsData(await callGet('api/incidents/grouped', `days=14&limit=40&state=open${platParam}`));
         } else if (sub === 'usage') {
           setUsageBreakdown(await callGet('api/usage/breakdown', 'range=7'));
         } else if (sub === 'skills') {
@@ -533,7 +542,7 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
       {/* 顶部 8 大分面导航（1:1 对齐手机「运行看板」全部 8 项） */}
       <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-          {DASH_TABS.map((t) => (
+          {visibleTabs.map((t) => (
             <button
               key={t.id}
               className={`f-btn sm ${tab === t.id ? 'primary' : ''}`}
@@ -560,13 +569,23 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
             {/* 卡 1：实时状态 */}
             <section className="f-card col" style={{ gap: 6 }}>
               <div className="row-between">
-                <h3 className="f-card-title" style={{ margin: 0 }}>📡 实时连接与编排</h3>
-                <span className={`f-pill ${statusData?.onebot?.connected ? 'ok' : 'warn'}`}>
-                  {statusData?.onebot?.connected ? '在线' : '离线'}
-                </span>
+                <h3 className="f-card-title" style={{ margin: 0 }}>{isQqScope ? '📡 实时连接与编排' : '📡 机器人核心编排'}</h3>
+                {isQqScope ? (
+                  <span className={`f-pill ${statusData?.onebot?.connected ? 'ok' : 'warn'}`}>
+                    {statusData?.onebot?.connected ? 'OneBot 在线' : 'OneBot 离线'}
+                  </span>
+                ) : (
+                  <span className={`f-pill ${statusData?.paused ? 'warn' : 'ok'}`}>
+                    {statusData?.paused ? '已暂停' : '运行中'}
+                  </span>
+                )}
               </div>
-              <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">连接状态</span><strong>{statusData?.onebot?.connected ? 'OneBot 已连接' : (statusData?.onebot?.error || '未连接')}</strong></div>
-              <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">最近心跳 / 事件</span><strong>{ago(statusData?.onebot?.lastHeartbeatAt)} · {ago(statusData?.onebot?.lastEventAt)}</strong></div>
+              {isQqScope && (
+                <>
+                  <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">OneBot 连接</span><strong>{statusData?.onebot?.connected ? 'OneBot 已连接' : (statusData?.onebot?.error || '未连接')}</strong></div>
+                  <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">最近心跳 / 事件</span><strong>{ago(statusData?.onebot?.lastHeartbeatAt)} · {ago(statusData?.onebot?.lastEventAt)}</strong></div>
+                </>
+              )}
               <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">当前主模型</span><strong className="mono">{statusData?.orchestrator?.model || '—'}</strong></div>
               <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">进行中 / 活跃会话</span><strong>{Array.isArray(statusData?.orchestrator?.running) ? statusData.orchestrator.running.length : (statusData?.orchestrator?.running ?? 0)} / {Array.isArray(statusData?.orchestrator?.activeSessions) ? statusData.orchestrator.activeSessions.length : (statusData?.orchestrator?.activeSessions ?? 0)}</strong></div>
               <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">编排模式</span><strong>{statusData?.paused ? '已暂停' : (statusData?.orchestrator?.mode || 'active')}</strong></div>
@@ -631,7 +650,7 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
               <div className="caption">
                 <strong>生效表达调制：</strong>
                 气泡 ≤ {moodData.modulation.maxBubbles} · 字数 ≤ {moodData.modulation.maxChars} · 节奏 ×{Number(moodData.modulation.delayScale || 1).toFixed(2)} · 温度 {Number(moodData.modulation.tempDelta || 0) >= 0 ? '+' : ''}{Number(moodData.modulation.tempDelta || 0).toFixed(2)}
-                {Number(moodData.modulation.participationFactor ?? 1) < 0.99 ? ` · 群插话 ×${Math.round(Number(moodData.modulation.participationFactor) * 100)}%` : ''}
+                {isQqScope && Number(moodData.modulation.participationFactor ?? 1) < 0.99 ? ` · 群插话 ×${Math.round(Number(moodData.modulation.participationFactor) * 100)}%` : ''}
               </div>
             )}
             {lifeStream?.slice && (

@@ -395,6 +395,15 @@ public final class BotConfigScreen extends Screen {
         // ---------------- 区块 4：高级与底层参数（带全局关键词搜索） ----------------
         col.addView(blockLabel("高级与底层参数", false), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S4)));
 
+        TextView resetDefaultsBtn = Ui.button(activity, t, "一键恢复推荐默认行为设置（保留 Key / 白名单 / 人设）", false);
+        resetDefaultsBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirmResetRecommendedDefaults();
+            }
+        });
+        col.addView(resetDefaultsBtn, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+
         TextView toggleExpert = Ui.button(activity, t,
                 expertExpanded
                         ? ("收起全部 " + BotConfigSchema.totalFieldCount() + " 项高级参数与搜索 ▴")
@@ -447,6 +456,64 @@ public final class BotConfigScreen extends Screen {
             if (title != null && title.startsWith(prefix)) return i;
         }
         return -1;
+    }
+
+    /**
+     * 一键恢复推荐默认行为与 QQ 防风控基线（仅重置行为参数，绝不清除 API Key / 白名单 / 人设 / 管理员库 / 固定回复 / MCP / 插件）。
+     */
+    @SuppressWarnings("unchecked")
+    private void confirmResetRecommendedDefaults() {
+        new android.app.AlertDialog.Builder(activity)
+                .setTitle("恢复推荐默认行为设置")
+                .setMessage("将发信限频（12/分、120/时、跨群去重）、防风控行为闭环、拟人化、主动发言、表情包、情绪与记忆参数重置为推荐默认值。\n\n你的 API Key、模型供应商、白名单/黑名单、人设、管理员库、固定回复、MCP 与插件均完整保留。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认恢复", (d, w) -> {
+                    try {
+                        Object base = (data instanceof Map) ? BotConfigJson.deepCopy(data) : new LinkedHashMap<String, Object>();
+                        if (!(base instanceof Map)) base = new LinkedHashMap<String, Object>();
+                        Map<String, Object> rootMap = (Map<String, Object>) base;
+                        // 构建推荐默认行为补丁（与后端 DEFAULT_CONFIG / SAFE_BEHAVIOR_RESET_KEYS 一致）
+                        String presetJson = "{"
+                                + "\"wakeDelayMs\":10000,\"wakeDelayMinMs\":8000,\"wakeDelayMaxMs\":12000,"
+                                + "\"directWakeDelayMs\":300,\"drainDelayMs\":10000,\"maxBatchWaitMs\":20000,\"maxConcurrentRuns\":2,"
+                                + "\"failureNotice\":{\"enabled\":true,\"cooldownMinutes\":8},"
+                                + "\"pokeAuto\":{\"enabled\":true},"
+                                + "\"send\":{\"minGapMs\":1000,\"maxGapMs\":3000,\"byLengthMs\":20,\"maxPerMinute\":12,\"maxPerHour\":120,\"globalMaxPerMinute\":12,\"globalMaxPerHour\":120,\"dedupWindowMs\":600000,\"dedupMaxTargets\":3,\"queueWhenLimited\":true,\"maxQueueWaitMs\":50000,\"hardSplitAt\":4000,\"typingIndicator\":true},"
+                                + "\"antiRisk\":{\"enabled\":true,\"autoReadReceipt\":{\"enabled\":true,\"minDelayMs\":1200,\"maxDelayMs\":3800,\"privateProb\":1.0,\"groupProb\":0.85,\"silentAbsorbProb\":0.4},\"sleepPresence\":{\"enabled\":true,\"sleepStart\":\"00:00\",\"sleepEnd\":\"07:00\"},\"coldStartHours\":48,\"highRiskWriteMinGapMs\":3000,\"highRiskWriteMaxGapMs\":8000,\"highRiskDailyCap\":20},"
+                                + "\"humanize\":{\"enabled\":true,\"preset\":\"active\",\"respectPersonaCard\":true,\"replyDelay\":{\"enabled\":true,\"minMs\":500,\"maxMs\":1800,\"perCharMs\":12,\"capMs\":8000},\"antiAi\":{\"enabled\":true,\"blockSevere\":true},\"shape\":{\"enabled\":true,\"maxBubbles\":3,\"maxChars\":60},\"personaState\":{\"enabled\":true,\"sleepStart\":\"00:00\",\"sleepEnd\":\"07:00\"},\"relationship\":{\"enabled\":true},\"memeUse\":{\"level\":\"heavy\"},\"actions\":{\"enabled\":true,\"maxPerRun\":10,\"stickerCooldownMs\":60000,\"pokeCooldownMs\":45000,\"voiceCooldownMs\":600000,\"reactCooldownMs\":30000}},"
+                                + "\"proactive\":{\"enabled\":true,\"probability\":0.2,\"dailyCapPerChat\":1,\"groupEnabled\":true,\"privateEnabled\":false,\"careEnabled\":true,\"interestShareEnabled\":true},"
+                                + "\"groupDynamics\":{\"enabled\":true},"
+                                + "\"sticker\":{\"enabled\":true,\"autoCollect\":true,\"encourage\":2},"
+                                + "\"moodEngine\":{\"enabled\":true,\"perChat\":true,\"affectParticipation\":true},"
+                                + "\"memoryCognition\":{\"actrEnabled\":true,\"kgEnabled\":true,\"sleepConsolidationEnabled\":true},"
+                                + "\"workingMemory\":{\"enabled\":true,\"hidePrivateInGroup\":true},"
+                                + "\"livingMemory\":{\"enabled\":true,\"mode\":\"active\"},"
+                                + "\"intimacy\":{\"scoring\":{\"enabled\":true,\"profile\":\"normal\",\"maxPeopleInPrompt\":5}},"
+                                + "\"groupGame\":{\"enabled\":true},"
+                                + "\"reminders\":{\"enabled\":true}"
+                                + "}";
+                        Object presetObj = BotConfigJson.parse(presetJson);
+                        if (presetObj instanceof Map) {
+                            Map<String, Object> presetMap = (Map<String, Object>) presetObj;
+                            for (Map.Entry<String, Object> entry : presetMap.entrySet()) {
+                                rootMap.put(entry.getKey(), entry.getValue());
+                            }
+                        }
+                        String out = BotConfigJson.write(rootMap);
+                        if (cfg.saveConfigJson(out)) {
+                            pending.clear();
+                            data = rootMap;
+                            loaded = true;
+                            cfg.toast("已恢复推荐默认行为设置（Key / 白名单 / 人设均已保留）");
+                            renderPage(Motion.FADE);
+                        } else {
+                            cfg.toast("写入配置失败，请重试");
+                        }
+                    } catch (Throwable ex) {
+                        cfg.toast("恢复默认失败：" + describe(ex));
+                    }
+                })
+                .show();
     }
 
     private void openGroupByTitle(String prefix) {

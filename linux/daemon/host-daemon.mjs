@@ -44,9 +44,49 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
   '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2'
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf'
 };
+
+function serveFileWithRange(req, res, filePath, contentType) {
+  const stat = fs.statSync(filePath);
+  const total = stat.size;
+  const range = String(req.headers.range || '').trim();
+  if (range && range.startsWith('bytes=')) {
+    const [rawStart, rawEnd] = range.slice(6).split('-');
+    const start = rawStart ? Number.parseInt(rawStart, 10) : 0;
+    const end = rawEnd ? Math.min(total - 1, Number.parseInt(rawEnd, 10)) : total - 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
+      res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+      return res.end();
+    }
+    res.writeHead(206, {
+      'Content-Type': contentType,
+      'Content-Range': `bytes ${start}-${end}/${total}`,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': (end - start) + 1,
+      'Cache-Control': 'no-store'
+    });
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+    return;
+  }
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': total,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store'
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
 
 function isLoopbackHost(host) {
   const h = String(host || '127.0.0.1').trim().toLowerCase();
@@ -258,9 +298,10 @@ export class WhaleLinuxDaemon {
 
   _handleSupervisorEvent(ev) {
     if (ev.type === 'process-exit' && ev.code && ev.code !== 0) {
+      const plat = ev.role === 'bili' ? 'bilibili' : (ev.role === 'qq' ? 'qq' : (ev.role === 'douyin' ? 'douyin' : 'agent'));
       this.archive.recordEvent({
         botId: ev.botId,
-        platform: ev.role === 'bili' ? 'bili' : 'qq',
+        platform: plat,
         code: 'BOT_START_FAILED',
         message: `${ev.role} exited with code=${ev.code} signal=${ev.signal || ''}`
       });
@@ -473,7 +514,9 @@ export class WhaleLinuxDaemon {
           bots: this.supervisor.listBots(),
           logs: active ? {
             agent: this.supervisor.getLogs(active.id, 'agent', 200),
-            qq: this.supervisor.getLogs(active.id, 'qq', 200)
+            qq: this.supervisor.getLogs(active.id, 'qq', 200),
+            bilibili: this.supervisor.getLogs(active.id, 'bili', 200),
+            douyin: this.supervisor.getLogs(active.id, 'douyin', 200)
           } : {}
         });
         res.writeHead(200, {
@@ -1075,7 +1118,54 @@ export class WhaleLinuxDaemon {
             this.peerBotCache.set(peer.peerId, { updatedAt: Date.now(), bots: botsList });
             for (const b of botsList) {
               const isActive = b.id === activeId;
-              const qInfo = evalQq(b, isActive);
+              const plats = Array.isArray(b.platforms) && b.platforms.length ? b.platforms : ['qq'];
+              const hasQq = plats.includes('qq');
+              const hasBili = plats.includes('bilibili') || plats.includes('bili');
+              const hasDouyin = plats.includes('douyin');
+              const qInfo = hasQq
+                ? evalQq(b, isActive)
+                : { qqOnline: false, qqPhase: '', qqUin: '', qqBadge: '', qqTone: 'warn' };
+              let biliRunning = Boolean(b?.runtime?.bili?.running);
+              let biliBadge = biliRunning ? '运行中' : '未启动';
+              let biliTone = biliRunning ? 'ok' : 'warn';
+              if (hasBili) {
+                try {
+                  const bs = await this._callPeerRpc(peer.peerId, 'bili.status', { botId: b.id, bindingId: 'initial-bilibili' }, 2500);
+                  if (bs) {
+                    if (bs.running || bs.state === 'verified' || bs.loggedIn) {
+                      biliRunning = Boolean(bs.running || bs.state === 'verified');
+                      biliBadge = bs.uname ? `在线 (${bs.uname})` : (bs.state === 'verified' || bs.running ? '运行中' : '已登录');
+                      biliTone = 'ok';
+                    } else if (bs.state === 'expired' || bs.state === 'error') {
+                      biliBadge = '登录失效';
+                      biliTone = 'err';
+                    }
+                  }
+                } catch {}
+              }
+              let douyinVerified = false;
+              let douyinSaved = false;
+              let douyinBadge = '未登录';
+              let douyinTone = 'warn';
+              if (hasDouyin) {
+                try {
+                  const ds = await this._callPeerRpc(peer.peerId, 'douyin.summary', { botId: b.id }, 2500);
+                  if (ds) {
+                    douyinSaved = Boolean(ds.saved || ds.configured);
+                    douyinVerified = Boolean(ds.verified || ds.state === 'verified');
+                    if (douyinVerified) {
+                      douyinBadge = ds.nickname ? `在线 (${ds.nickname})` : (ds.uid ? `已验证 (${ds.uid})` : '已验证');
+                      douyinTone = 'ok';
+                    } else if (ds.state === 'expired') {
+                      douyinBadge = '凭证失效';
+                      douyinTone = 'err';
+                    } else if (douyinSaved) {
+                      douyinBadge = '已存待核验';
+                      douyinTone = 'warn';
+                    }
+                  }
+                } catch {}
+              }
               const agentRunning = Boolean(b?.runtime?.agent?.running || (isActive && snap?.botRunning));
               aggregated.push({
                 ...b,
@@ -1086,6 +1176,13 @@ export class WhaleLinuxDaemon {
                 peerControlMode: peer.controlMode,
                 agentRunning,
                 ...qInfo,
+                biliRunning,
+                biliBadge,
+                biliTone,
+                douyinSaved,
+                douyinVerified,
+                douyinBadge,
+                douyinTone,
                 keepAliveScore: snap?.keepAliveScore ?? 100
               });
             }
@@ -1173,6 +1270,226 @@ export class WhaleLinuxDaemon {
         fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
         fs.writeFileSync(cfgFile, JSON.stringify(next, null, 2) + '\n', 'utf8');
         return sendJson(res, 200, { ok: true, settings: next });
+      }
+
+      // 9.5 自定义壁纸（静图/GIF/视频 Range 流 + FFmpeg 智能转 WebM）与自定义字体管理
+      const uiAssetsDir = path.join(this.supervisor.paths.home, 'ui-assets');
+      const inspectUiAssets = () => {
+        const bgExts = ['.mp4', '.webm', '.gif', '.webp', '.png', '.jpg', '.jpeg'];
+        let bg = null;
+        for (const ext of bgExts) {
+          const fp = path.join(uiAssetsDir, `background${ext}`);
+          if (fs.existsSync(fp)) {
+            const st = fs.statSync(fp);
+            const kind = (ext === '.mp4' || ext === '.webm') ? 'video' : (ext === '.gif' ? 'gif' : 'image');
+            bg = { file: fp, ext, kind, mime: MIME_TYPES[ext] || 'application/octet-stream', bytes: st.size, updatedAt: Math.round(st.mtimeMs) };
+            break;
+          }
+        }
+        const fontExts = ['.woff2', '.ttf', '.otf', '.woff'];
+        let customFont = null;
+        for (const ext of fontExts) {
+          const fp = path.join(uiAssetsDir, `custom-font${ext}`);
+          if (fs.existsSync(fp)) {
+            const st = fs.statSync(fp);
+            customFont = { file: fp, ext, mime: MIME_TYPES[ext] || 'font/ttf', bytes: st.size, updatedAt: Math.round(st.mtimeMs) };
+            break;
+          }
+        }
+        const downloadedFonts = [];
+        const dlDir = path.join(uiAssetsDir, 'fonts');
+        if (fs.existsSync(dlDir)) {
+          for (const f of fs.readdirSync(dlDir)) {
+            const m = f.match(/^([a-z0-9-]+)\.(woff2|ttf|otf)$/i);
+            if (m) downloadedFonts.push(m[1]);
+          }
+        }
+        return { bg, customFont, downloadedFonts };
+      };
+
+      if (p === '/api/ui/appearance' && method === 'GET') {
+        const info = inspectUiAssets();
+        return sendJson(res, 200, {
+          ok: true,
+          background: info.bg ? { hasBackground: true, kind: info.bg.kind, ext: info.bg.ext, mime: info.bg.mime, bytes: info.bg.bytes, updatedAt: info.bg.updatedAt } : { hasBackground: false },
+          customFont: info.customFont ? { hasCustomFont: true, ext: info.customFont.ext, bytes: info.customFont.bytes, updatedAt: info.customFont.updatedAt } : { hasCustomFont: false },
+          downloadedFonts: info.downloadedFonts
+        });
+      }
+
+      if (p === '/api/ui/background/media' && (method === 'GET' || method === 'HEAD')) {
+        const info = inspectUiAssets();
+        if (!info.bg) return sendJson(res, 404, { ok: false, error: 'No custom background' });
+        return serveFileWithRange(req, res, info.bg.file, info.bg.mime);
+      }
+
+      if (p === '/api/ui/background' && method === 'DELETE') {
+        if (fs.existsSync(uiAssetsDir)) {
+          for (const f of fs.readdirSync(uiAssetsDir)) {
+            if (f.startsWith('background.')) try { fs.unlinkSync(path.join(uiAssetsDir, f)); } catch {}
+          }
+        }
+        return sendJson(res, 200, { ok: true, background: { hasBackground: false } });
+      }
+
+      if (p === '/api/ui/background' && method === 'POST') {
+        const ALLOWED_BG = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp4', '.webm']);
+        fs.mkdirSync(uiAssetsDir, { recursive: true });
+        const clearOldBg = () => {
+          for (const f of fs.readdirSync(uiAssetsDir)) {
+            if (f.startsWith('background.')) try { fs.unlinkSync(path.join(uiAssetsDir, f)); } catch {}
+          }
+        };
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const body = await readJsonBody(req);
+          const srcPath = String(body.filePath || '').trim();
+          if (!srcPath || !fs.existsSync(srcPath)) return sendJson(res, 400, { ok: false, error: '源文件不存在' });
+          const ext = path.extname(srcPath).toLowerCase();
+          if (!ALLOWED_BG.has(ext)) return sendJson(res, 400, { ok: false, error: `不支持的背景格式：${ext}` });
+          const st = fs.statSync(srcPath);
+          if (st.size > 200 * 1024 * 1024) return sendJson(res, 413, { ok: false, error: '背景文件不能超过 200 MB' });
+          clearOldBg();
+          const dst = path.join(uiAssetsDir, `background${ext}`);
+          fs.copyFileSync(srcPath, dst);
+        } else {
+          const rawExt = String(urlObj.searchParams.get('ext') || '').toLowerCase();
+          const ext = rawExt.startsWith('.') ? rawExt : `.${rawExt}`;
+          if (!ALLOWED_BG.has(ext)) return sendJson(res, 400, { ok: false, error: `不支持的背景格式：${ext}` });
+          const tmp = path.join(uiAssetsDir, `.bg-upload-${Date.now()}${ext}`);
+          await new Promise((resolve, reject) => {
+            let received = 0;
+            const MAX_BG = 200 * 1024 * 1024;
+            const ws = fs.createWriteStream(tmp);
+            req.on('data', (chunk) => {
+              received += chunk.length;
+              if (received > MAX_BG) {
+                ws.destroy();
+                try { fs.unlinkSync(tmp); } catch {}
+                reject(new Error('背景文件不能超过 200 MB'));
+              }
+            });
+            req.pipe(ws);
+            ws.on('finish', resolve);
+            ws.on('error', reject);
+            req.on('error', reject);
+          });
+          clearOldBg();
+          fs.renameSync(tmp, path.join(uiAssetsDir, `background${ext}`));
+        }
+        const info = inspectUiAssets();
+        return sendJson(res, 200, {
+          ok: true,
+          background: info.bg ? { hasBackground: true, kind: info.bg.kind, ext: info.bg.ext, mime: info.bg.mime, bytes: info.bg.bytes, updatedAt: info.bg.updatedAt } : { hasBackground: false }
+        });
+      }
+
+      if (p === '/api/ui/background/transcode-webm' && method === 'POST') {
+        const info = inspectUiAssets();
+        if (!info.bg || info.bg.kind !== 'video') {
+          return sendJson(res, 400, { ok: false, error: '当前没有可转码的视频背景' });
+        }
+        if (info.bg.ext === '.webm') {
+          return sendJson(res, 200, { ok: true, alreadyWebm: true, background: { hasBackground: true, kind: 'video', ext: '.webm', mime: 'video/webm', bytes: info.bg.bytes, updatedAt: info.bg.updatedAt } });
+        }
+        const { spawn } = await import('node:child_process');
+        const dstTmp = path.join(uiAssetsDir, `.bg-transcode-${Date.now()}.webm`);
+        const dstFinal = path.join(uiAssetsDir, 'background.webm');
+        const result = await new Promise((resolve) => {
+          const child = spawn('ffmpeg', [
+            '-y', '-i', info.bg.file,
+            '-an', '-c:v', 'libvpx-vp9', '-crf', '34', '-b:v', '0', '-deadline', 'realtime', '-cpu-used', '6',
+            '-vf', 'scale=min(1920\\,iw):-2',
+            dstTmp
+          ], { stdio: ['ignore', 'ignore', 'pipe'] });
+          let stderr = '';
+          child.stderr?.on('data', (c) => { stderr += c.toString().slice(-500); });
+          child.on('error', (err) => resolve({ ok: false, noFfmpeg: err.code === 'ENOENT', error: err.message }));
+          child.on('close', (code) => resolve({ ok: code === 0, code, stderr }));
+        });
+        if (!result.ok) {
+          try { if (fs.existsSync(dstTmp)) fs.unlinkSync(dstTmp); } catch {}
+          return sendJson(res, result.noFfmpeg ? 404 : 500, {
+            ok: false,
+            noFfmpeg: Boolean(result.noFfmpeg),
+            error: result.noFfmpeg
+              ? '未检测到本机 FFmpeg，Electron 内置解码器不支持该 MP4（H.264/HEVC）编码。建议将视频转为 WebM 格式，或安装 FFmpeg 后重试。'
+              : `FFmpeg 转码 WebM 失败：${result.stderr || result.error || '未知错误'}`
+          });
+        }
+        try { fs.unlinkSync(info.bg.file); } catch {}
+        fs.renameSync(dstTmp, dstFinal);
+        const after = inspectUiAssets();
+        return sendJson(res, 200, {
+          ok: true,
+          transcoded: true,
+          background: after.bg ? { hasBackground: true, kind: 'video', ext: '.webm', mime: 'video/webm', bytes: after.bg.bytes, updatedAt: after.bg.updatedAt } : { hasBackground: false }
+        });
+      }
+
+      if (p === '/api/ui/font/file' && method === 'GET') {
+        const fontId = String(urlObj.searchParams.get('id') || 'custom').replace(/[^a-z0-9-]/gi, '');
+        if (fontId === 'custom') {
+          const info = inspectUiAssets();
+          if (!info.customFont) return sendJson(res, 404, { ok: false, error: 'No custom font' });
+          return serveFileWithRange(req, res, info.customFont.file, info.customFont.mime);
+        }
+        const dlDir = path.join(uiAssetsDir, 'fonts');
+        for (const ext of ['.woff2', '.ttf', '.otf']) {
+          const fp = path.join(dlDir, `${fontId}${ext}`);
+          if (fs.existsSync(fp)) return serveFileWithRange(req, res, fp, MIME_TYPES[ext] || 'font/ttf');
+        }
+        return sendJson(res, 404, { ok: false, error: `Font not downloaded: ${fontId}` });
+      }
+
+      if (p === '/api/ui/font' && method === 'DELETE') {
+        if (fs.existsSync(uiAssetsDir)) {
+          for (const f of fs.readdirSync(uiAssetsDir)) {
+            if (f.startsWith('custom-font.')) try { fs.unlinkSync(path.join(uiAssetsDir, f)); } catch {}
+          }
+        }
+        return sendJson(res, 200, { ok: true, customFont: { hasCustomFont: false } });
+      }
+
+      if (p === '/api/ui/font' && method === 'POST') {
+        const ALLOWED_FONT = new Set(['.ttf', '.otf', '.woff2', '.woff']);
+        fs.mkdirSync(uiAssetsDir, { recursive: true });
+        const clearOldFont = () => {
+          for (const f of fs.readdirSync(uiAssetsDir)) {
+            if (f.startsWith('custom-font.')) try { fs.unlinkSync(path.join(uiAssetsDir, f)); } catch {}
+          }
+        };
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const body = await readJsonBody(req);
+          const srcPath = String(body.filePath || '').trim();
+          if (!srcPath || !fs.existsSync(srcPath)) return sendJson(res, 400, { ok: false, error: '字体文件不存在' });
+          const ext = path.extname(srcPath).toLowerCase();
+          if (!ALLOWED_FONT.has(ext)) return sendJson(res, 400, { ok: false, error: `不支持的字体格式：${ext}` });
+          if (fs.statSync(srcPath).size > 50 * 1024 * 1024) return sendJson(res, 413, { ok: false, error: '字体文件不能超过 50 MB' });
+          clearOldFont();
+          fs.copyFileSync(srcPath, path.join(uiAssetsDir, `custom-font${ext}`));
+        } else {
+          const rawExt = String(urlObj.searchParams.get('ext') || '').toLowerCase();
+          const ext = rawExt.startsWith('.') ? rawExt : `.${rawExt}`;
+          if (!ALLOWED_FONT.has(ext)) return sendJson(res, 400, { ok: false, error: `不支持的字体格式：${ext}` });
+          const tmp = path.join(uiAssetsDir, `.font-upload-${Date.now()}${ext}`);
+          await new Promise((resolve, reject) => {
+            let received = 0;
+            const ws = fs.createWriteStream(tmp);
+            req.on('data', (chunk) => {
+              received += chunk.length;
+              if (received > 50 * 1024 * 1024) { ws.destroy(); try { fs.unlinkSync(tmp); } catch {} reject(new Error('字体文件不能超过 50 MB')); }
+            });
+            req.pipe(ws);
+            ws.on('finish', resolve);
+            ws.on('error', reject);
+          });
+          clearOldFont();
+          fs.renameSync(tmp, path.join(uiAssetsDir, `custom-font${ext}`));
+        }
+        const info = inspectUiAssets();
+        return sendJson(res, 200, { ok: true, customFont: info.customFont ? { hasCustomFont: true, ext: info.customFont.ext, bytes: info.customFont.bytes, updatedAt: info.customFont.updatedAt } : { hasCustomFont: false } });
       }
       if (p === '/api/llm-gateway' && method === 'GET') {
         return sendJson(res, 200, { ok: true, gateway: this.llmGateway.status() });

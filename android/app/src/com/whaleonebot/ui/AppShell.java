@@ -86,8 +86,10 @@ public class AppShell {
         default String blackboxLog(int lines) { return ""; }
     }
 
-    /** 选图请求码。宿主应在 onActivityResult 里把 requestCode 原样转给 {@link #onActivityResult}。 */
+    /** 选背景媒体（静图/GIF/视频）请求码。 */
     public static final int REQ_PICK_IMAGE = 0x5701;
+    /** 选本地字体文件（.ttf / .otf）请求码。 */
+    public static final int REQ_PICK_FONT = 0x5706;
     /** 多选文本文件导入请求码（知识库 / 记忆库共用）。 */
     public static final int REQ_PICK_MULTI_TEXT = 0x5705;
 
@@ -252,6 +254,7 @@ public class AppShell {
         NameDirectory.syncAsync(activity, false, null);
         com.whaleonebot.install.CoreInstaller.checkAuto(activity.getApplicationContext());
         this.store = new ThemeStore(activity);
+        Ui.applyAppearance(this.store);
         this.theme = store.theme();
         BotRegistry.Bot firstBot = BotRegistry.primary();
         this.botId = firstBot == null ? "" : firstBot.id;
@@ -281,9 +284,20 @@ public class AppShell {
         return root;
     }
 
-    /** 宿主在 onResume 里调用：只做一次全量状态同步，不启动任何轮询。 */
+    /** 宿主在 onResume 里调用：恢复动图/视频壁纸并做一次全量状态同步。 */
     public void onResume() {
+        if (backdrop != null) backdrop.onHostResume();
         refresh();
+    }
+
+    /** 宿主在 onPause 里调用：暂停动图/视频壁纸省电。 */
+    public void onPause() {
+        if (backdrop != null) backdrop.onHostPause();
+    }
+
+    /** 宿主在 onDestroy 里调用：彻底释放视频解码器与动图资源。 */
+    public void onDestroy() {
+        if (backdrop != null) backdrop.onHostDestroy();
     }
 
     /** 点击系统 QQ 离线高优先级通知后，由 MainActivity 调用：自动切目标设备并直达 QQ 上线页。 */
@@ -417,23 +431,65 @@ public class AppShell {
             }, "pick-multi-text").start();
             return true;
         }
+        if (requestCode == REQ_PICK_FONT) {
+            if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+                host.toast("已取消选择字体");
+                return true;
+            }
+            final android.net.Uri fontUri = data.getData();
+            host.toast("正在导入并验证字体文件…");
+            new Thread(() -> {
+                String err = null;
+                try {
+                    store.importCustomFont(activity.getContentResolver(), fontUri);
+                } catch (Throwable ex) {
+                    err = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+                }
+                final String finalErr = err;
+                activity.runOnUiThread(() -> {
+                    if (finalErr != null) {
+                        host.toast("字体导入失败：" + finalErr);
+                    } else {
+                        useFont(ThemeStore.FONT_CUSTOM);
+                        host.toast("已导入并应用本地字体");
+                    }
+                });
+            }, "import-font").start();
+            return true;
+        }
         if (requestCode != REQ_PICK_IMAGE) return false;
         if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
             host.toast("已取消选择");
             return true;
         }
-        long startedAt = System.currentTimeMillis();
-        try {
-            store.importBackground(activity.getContentResolver(), data.getData());
-        } catch (Throwable t) {
-            String m = t.getMessage();
-            host.toast("图片读取失败" + (m == null ? "" : "：" + m));
-            return true;
-        }
-        backdrop.invalidateBackground();
-        long cost = System.currentTimeMillis() - startedAt;
-        host.toast("背景已更新（转存 " + Math.max(1, cost) + " ms）");
-        if (current != null) current.refresh();
+        final android.net.Uri mediaUri = data.getData();
+        host.toast("正在导入自定义背景…");
+        new Thread(() -> {
+            long startedAt = System.currentTimeMillis();
+            String err = null;
+            String kind = ThemeStore.BG_IMAGE;
+            try {
+                kind = store.importBackground(activity.getContentResolver(), mediaUri);
+            } catch (Throwable ex) {
+                err = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+            }
+            final String finalErr = err;
+            final String finalKind = kind;
+            final long cost = System.currentTimeMillis() - startedAt;
+            activity.runOnUiThread(() -> {
+                if (finalErr != null) {
+                    host.toast("背景读取失败：" + finalErr);
+                    return;
+                }
+                Ui.applyAppearance(store);
+                backdrop.invalidateBackground();
+                screenCache.clear();
+                Entry top = stack.get(stack.size() - 1);
+                showScreen(create(top), MOTION_FADE);
+                String label = ThemeStore.BG_VIDEO.equals(finalKind) ? "视频背景" : (ThemeStore.BG_GIF.equals(finalKind) ? "GIF 动图背景" : "图片背景");
+                host.toast(label + "已更新（" + Math.max(1, cost) + " ms）");
+            });
+        }, "import-bg").start();
         return true;
     }
 
@@ -918,6 +974,7 @@ public class AppShell {
                     break;
             }
             s.build();
+            Ui.applyFontTree(s.root);
             // 不缓存写配置页与动态状态页，防止子页保存后返回父页用内存旧副本覆写丢失 API Key 或陷入 P_NEWBOT 空态死锁
             if (e != null && kind != P_BOTLIST && kind != P_NEWBOT && kind != P_ENV && kind != P_PLATFORMBOTS && kind != P_PLATFORMBOT && kind != P_BOT && kind != P_QQ && kind != P_BILI_ACCOUNT && kind != P_DOUYIN_ACCOUNT && kind != P_DEPLOY_WIZARD && kind != P_CORE_MANAGER && kind != P_EXTERNAL_ACCOUNT && kind != P_VERSION && kind != P_MODELS && kind != P_MODELPICK && kind != P_PROVIDER && kind != P_PERGROUP && kind != P_PERSONATPL && kind != P_KB && kind != P_NATIVE_MANAGE && kind != P_ADMIN_CANNED && kind != P_MODEL_LIBRARY && kind != P_WEB_SEARCH && kind != P_PERSONA_EDIT && kind != P_LOGIN_HEALTH && kind != P_HEALTH_ARCHIVE && kind != P_PLATFORM_MONITOR) screenCache.put(e, s);
             return s;
@@ -1073,19 +1130,66 @@ public class AppShell {
 
     void clearCustomBg() {
         store.clearCustomBg();
+        Ui.applyAppearance(store);
         backdrop.invalidateBackground();
-        if (current != null) current.refresh();
+        screenCache.clear();
+        Entry top = stack.get(stack.size() - 1);
+        showScreen(create(top), MOTION_FADE);
+    }
+
+    void useFont(String fontId) {
+        store.setFontId(fontId);
+        Ui.applyAppearance(store);
+        screenCache.clear();
+        Entry top = stack.get(stack.size() - 1);
+        showScreen(create(top), MOTION_FADE);
+    }
+
+    void setBgOverlayOpacity(int pct) {
+        store.setBgOverlayOpacity(pct);
+        backdrop.applyScrim();
+    }
+
+    void setCardOpacity(int pct) {
+        store.setCardOpacity(pct);
+        Ui.applyAppearance(store);
+        screenCache.clear();
+        Entry top = stack.get(stack.size() - 1);
+        showScreen(create(top), MOTION_FADE);
+    }
+
+    void setBgMotionPaused(boolean paused) {
+        store.setBgMotionPaused(paused);
+        backdrop.syncMotionState();
+    }
+
+    void pickFont() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "font/ttf", "font/otf", "application/x-font-ttf", "application/x-font-otf", "application/octet-stream"
+        });
+        try {
+            activity.startActivityForResult(
+                    Intent.createChooser(intent, "选择本地字体文件（.ttf / .otf）"), REQ_PICK_FONT);
+        } catch (Throwable t) {
+            host.toast("这台机器上没有可用的文件选择器");
+        }
     }
 
     void pickImage() {
-        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
-        intent.setType("image/*");
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.setType("*/*");
         intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/webm"
+        });
         try {
             activity.startActivityForResult(
-                    Intent.createChooser(intent, "选择背景图片"), REQ_PICK_IMAGE);
+                    Intent.createChooser(intent, "选择背景（图片 / PNG / GIF / 视频）"), REQ_PICK_IMAGE);
         } catch (Throwable t) {
-            host.toast("这台机器上没有可用的图片选择器");
+            host.toast("这台机器上没有可用的媒体选择器");
         }
     }
 

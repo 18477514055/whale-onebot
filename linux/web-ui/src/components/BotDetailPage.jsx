@@ -6,8 +6,7 @@ import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
 
 const CROSS_PLATFORM_GROUPS = [
-  'group-1', 'group-6', 'group-7', 'group-8', 'group-9',
-  'group-11', 'group-12', 'group-15', 'group-16', 'group-18', 'group-19'
+  'group-1', 'group-7', 'group-8', 'group-9', 'group-11', 'group-16'
 ];
 
 const ALL_PLATFORMS = [
@@ -21,7 +20,7 @@ const MODEL_SLOTS = [
   { slot: 'chat', label: '主对话模型 (LLM)', category: 'llm', desc: '日常回复、工具调用与核心对话' },
   { slot: 'memory', label: '记忆整理模型 (LLM)', category: 'llm', desc: '长期记忆提炼与画像整理（不选则复用主模型）' },
   { slot: 'vision', label: '视觉理解模型 (LLM)', category: 'llm', desc: '图片、表情包与视频关键帧识别' },
-  { slot: 'asr', label: '语音转文字 (ASR)', category: 'audio', subtype: 'asr', desc: '收到的 QQ 语音消息自动转写' },
+  { slot: 'asr', label: '语音转文字 (ASR)', category: 'audio', subtype: 'asr', desc: '收到的语音消息自动转写' },
   { slot: 'tts', label: '语音合成 (TTS)', category: 'audio', subtype: 'tts', desc: '机器人主动发送语音回复' },
   { slot: 'image', label: '图像生成', category: 'image', desc: '聊天调用 generate_image 创作配图/表情' },
   { slot: 'video', label: '视频生成', category: 'video', desc: '聊天调用 generate_video 创作短视频（含每小时防刷爆限流）' },
@@ -70,7 +69,7 @@ export default function BotDetailPage({
     exactMatch: false, requireAt: true, allowPrivate: false, onlyAdmin: false, maskInMemory: false,
     dynamic: '', chatCooldownSec: 120
   });
-  const [testInput, setTestInput] = useState({ text: '', kind: 'group', mentionsSelf: true, senderId: '' });
+  const [testInput, setTestInput] = useState({ text: '', platform: 'qq', kind: 'group', mentionsSelf: true, senderId: '' });
   const [testResult, setTestResult] = useState(null);
 
   // 按 Q3-2：远程设备已有机器人默认使用该设备自己的模型库，也支持切换选用本机模型库
@@ -392,9 +391,11 @@ export default function BotDetailPage({
                   ? `${consoleStatus.orchestrator?.activeSessions ?? consoleStatus.sessions?.active ?? 0} 活跃`
                   : '待机'}
               </div>
-              {consoleStatus?.onebot && (
+              {consoleStatus && (
                 <div className="caption" style={{ marginTop: 4 }}>
-                  OneBot：{consoleStatus.onebot.connected ? '在线' : '离线'}
+                  {connectedPlatforms.includes('qq') && consoleStatus.onebot
+                    ? `OneBot：${consoleStatus.onebot.connected ? '在线' : '离线'}`
+                    : (consoleStatus.paused ? '核心已暂停' : '核心运行中')}
                   {consoleStatus.incidents?.open ? ` · 未处置异常 ${consoleStatus.incidents.open}` : ''}
                 </div>
               )}
@@ -843,9 +844,14 @@ export default function BotDetailPage({
             <section className="f-card col">
               <h3 className="f-card-title">🧪 在线触发试跑（不发消息、不写库）</h3>
               <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <select className="f-select" style={{ width: 110 }} value={testInput.platform || 'qq'} onChange={(e) => setTestInput({ ...testInput, platform: e.target.value })}>
+                  <option value="qq">QQ</option>
+                  <option value="bilibili">bilibili</option>
+                  <option value="douyin">抖音</option>
+                </select>
                 <input className="f-input" style={{ flex: 1, minWidth: 200 }} placeholder="模拟收到的消息内容，如：指令" value={testInput.text} onChange={(e) => setTestInput({ ...testInput, text: e.target.value })} />
                 <select className="f-select" style={{ width: 110 }} value={testInput.kind} onChange={(e) => setTestInput({ ...testInput, kind: e.target.value })}>
-                  <option value="group">群聊</option>
+                  <option value="group">群聊 / 公开</option>
                   <option value="private">私聊</option>
                 </select>
                 <label className="row" style={{ gap: 4 }}><input type="checkbox" checked={testInput.mentionsSelf} onChange={(e) => setTestInput({ ...testInput, mentionsSelf: e.target.checked })} /> 已 @ 机器人</label>
@@ -954,16 +960,46 @@ export default function BotDetailPage({
 
       {/* 子视图 6：跨平台全局设置（影响该机器人所有平台） */}
       {sectionTab === 'global-config' && (
-        <ConfigEditor
-          schema={schema}
-          config={config}
-          groupFilter={CROSS_PLATFORM_GROUPS}
-          title="跨平台全局设置（作用于该机器人所有已连接平台）"
-          subtitle="包含人格与角色、记忆、知识库、亲密度、插件与 MCP、内容审核、日报动态、语音行为与 Web 搜索（按 Ctrl+S 保存并广播同步）"
-          onChange={(next) => { setConfig(next); setDirty(true); }}
-          saving={busy}
-          onSave={() => handleSaveConfig(config, '保存跨平台全局设置')}
-        />
+        <div className="col" style={{ gap: 12 }}>
+          <section className="f-card row-between" style={{ padding: '12px 16px' }}>
+            <div>
+              <strong>一键恢复推荐默认行为与防风控基线</strong>
+              <div className="caption">仅重置发信保护、防风控节拍、拟人化、情绪、记忆与主动发言为推荐默认值，绝不清除你的模型 Key、白名单、人设与管理员账号库。</div>
+            </div>
+            <button
+              className="f-btn sm"
+              disabled={busy}
+              onClick={async () => {
+                if (!window.confirm('确认将当前机器人的行为与防风控参数恢复为推荐默认值？（模型 Key、白名单、人设与管理员库会完整保留）')) return;
+                setBusy(true);
+                try {
+                  await callPeerConsole(peerId, `api/config/reset-defaults?botId=${encodeURIComponent(botId)}`, {
+                    method: 'POST',
+                    body: JSON.stringify({ scope: 'behavior' })
+                  });
+                  await refresh(true);
+                  notify('已恢复推荐默认行为设置（已完整保留模型 Key / 白名单 / 人设 / 管理员库）');
+                } catch (err) {
+                  notify(`恢复默认失败：${err.message}`);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              ↺ 一键恢复默认设置
+            </button>
+          </section>
+          <ConfigEditor
+            schema={schema}
+            config={config}
+            groupFilter={CROSS_PLATFORM_GROUPS}
+            title="跨平台全局设置（作用于该机器人所有已连接平台）"
+            subtitle="包含人格与角色、记忆、情绪与亲密度、插件与 MCP、语音行为等跨平台通用项（QQ 专属群管/说说/好友申请请进入 QQ 专属页；按 Ctrl+S 保存）"
+            onChange={(next) => { setConfig(next); setDirty(true); }}
+            saving={busy}
+            onSave={() => handleSaveConfig(config, '保存跨平台全局设置')}
+          />
+        </div>
       )}
     </div>
   );

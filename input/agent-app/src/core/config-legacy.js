@@ -420,10 +420,11 @@ export const DEFAULT_CONFIG = {
   wakeDelayMaxMs: 12000,
   // 被 @ / 私聊 / 引用机器人时的短聚批：不再等 8-12 秒，但仍留一点窗口合并连发
   directWakeDelayMs: 300,
-  drainDelayMs: 1000,
+  drainDelayMs: 10000,
   maxBatchWaitMs: 20000,
-  // 发生错误/未响应时默认直接保持沉默（不再向群/私聊发送「刚走神了/卡了一下」）
-  failureNotice: { enabled: false, cooldownMinutes: 8 },
+  // 发生错误/未响应时的温和提示（冷却 8 分钟；已按手机实机行为基线校准，绝不覆写老用户磁盘配置）
+  failureNotice: { enabled: true, cooldownMinutes: 8 },
+  pokeAuto: { enabled: true },
   runtime: { mode: 'observe', paused: false },
   timeControl: DEFAULT_TIME_CONTROL,
   maxConcurrentRuns: 2,     // 全局同时进行的 agent 运行数
@@ -454,20 +455,47 @@ export const DEFAULT_CONFIG = {
     lifecycleRolloverInputTokens: 32000, // 上次实际输入达到此值时，下一批先换代
     maxTranscriptChars: 240000       // 生命周期追加式模型上下文硬预算
   },
-  // 发送保护
+  // 发送保护与 P1 防风控安全基线（仅作新实例默认值与「一键恢复默认」，绝不覆写老用户已有字段）
   send: {
     minGapMs: 1000,         // 相邻两条消息最小间隔
     maxGapMs: 3000,         // 最大间隔
     byLengthMs: 20,         // 按字数附加的间隔（毫秒/字）
-    maxPerMinute: 80,
-    maxPerHour: 500,
+    maxPerMinute: 12,       // 单会话每分钟安全上限（P1 防风控基线）
+    maxPerHour: 120,        // 单会话每小时安全上限
+    globalMaxPerMinute: 12, // 全账号跨群每分钟硬上限
+    globalMaxPerHour: 120,  // 全账号跨群每小时硬上限
+    dedupWindowMs: 600000,  // 跨会话 10 分钟相似文案去重窗口（防群发特征）
+    dedupMaxTargets: 3,     // 10 分钟内相同文案触达 >=3 个不同会话自动拦截
+    queueWhenLimited: true, // 触顶优先短排队平滑释放
+    maxQueueWaitMs: 50000,
     hardSplitAt: 4000,      // QQ 硬限制切分（0 = 不限制）
     typingIndicator: true   // 私聊发言前亮「正在输入」（群聊 QQ 没有这个能力）
   },
-  // 人类化（可选）：只影响"怎么发"，不改模型内容本身。
-  // 默认关闭：延迟发送会改变用户可感知的节奏，升级后应由管理员显式打开。
+  // QQ 防风控行为闭环（P1/P2）
+  antiRisk: {
+    enabled: true,
+    autoReadReceipt: {
+      enabled: true,
+      minDelayMs: 1200,
+      maxDelayMs: 3800,
+      privateProb: 1.0,
+      groupProb: 0.85,
+      silentAbsorbProb: 0.4
+    },
+    sleepPresence: {
+      enabled: true,
+      sleepStart: '00:00',
+      sleepEnd: '07:00'
+    },
+    coldStartHours: 48,
+    highRiskWriteMinGapMs: 3000,
+    highRiskWriteMaxGapMs: 8000,
+    highRiskDailyCap: 20
+  },
+  // 人类化（按手机实机行为基线默认开启；仅作新实例与「一键恢复默认」基线，绝不覆写老用户已有字段）
   humanize: {
-    enabled: false,
+    enabled: true,
+    preset: 'active',
     // 角色卡优先（behaviorProfile='card'）时，平台不再用状态行/助手腔过滤去改卡的语气。
     respectPersonaCard: true,
     // 回复前的等待：按本轮总字数模拟"读完再打字"的时间，夹在 [minMs,maxMs] 内再叠加字数。
@@ -502,25 +530,25 @@ export const DEFAULT_CONFIG = {
     // 梗密度：off=不主动用梗；light=只接对方用过的梗；normal=贴合时用一次；heavy=闲聊里更主动。
     // 技术/学习/情绪严肃场景仍由平台规则压住，不受这里影响。
     memeUse: {
-      level: 'normal'
+      level: 'heavy'
     },
     // 动作策略：同一种动作在会话内有冷却，整轮有次数上限，避免连续贴纸/拍一拍/语音。
     actions: {
       enabled: true,
-      maxPerRun: 4,
+      maxPerRun: 10,
       stickerCooldownMs: 60000,
-      pokeCooldownMs: 300000,
+      pokeCooldownMs: 45000,
       voiceCooldownMs: 600000,
       reactCooldownMs: 30000
     }
   },
-  // 主动开话题（可选）
+  // 主动开话题（按手机实机行为基线校准；单对象每日上限 1 次克制防骚扰）
   proactive: {
-    enabled: false,
+    enabled: true,
     checkIntervalMinMs: 1800000,
     checkIntervalMaxMs: 5400000,
     idleThresholdMs: 1800000,   // 会话静默多久才算"冷场"
-    probability: 0.25,
+    probability: 0.2,
     // 冷场开话题的作用范围（控制台「主动开话题」的两个复选框）：
     // groupEnabled 沿用 allow.groups；privateEnabled 沿用 allow.private（deny 优先）。
     // 群聊默认开（保持升级前行为）；私聊默认关 —— 主动私聊是直接打扰，需显式打开。
@@ -610,9 +638,9 @@ export const DEFAULT_CONFIG = {
     chats: [],
     maxChars: 300
   },
-  // 群游戏（实验性，默认关）：白名单制、每群同时一局；私聊发词默认关闭（风控考虑）。
+  // 群游戏（按手机实机行为基线默认开启；私聊发词默认保持关闭以防风控）
   groupGame: {
-    enabled: false,
+    enabled: true,
     chats: [],
     allowPrivateInvite: false,
     // 游戏期间私聊豁免（默认关）：开启后引擎发给**本局在册玩家**的私聊不再要求对方在
@@ -1085,6 +1113,7 @@ export const DEFAULT_CONFIG = {
   // 心情与精力引擎（默认开启；P1 升级为 PAD 三维情感 + 睡眠压力 S + 社交电量 B + 3 项硬调制）
   moodEngine: {
     enabled: true,
+    perChat: true,
     affectParticipation: true,
     // 低社交电量时的群聊回复概率倍率（基于用户当前群回复概率乘算，默认 50%，允许 0~100%）
     lowBatteryReplyPercent: 50,
@@ -1120,8 +1149,8 @@ export const DEFAULT_CONFIG = {
       maxPeopleInPrompt: 5
     }
   },
-  // 长期语义记忆：独立服务 + 向量库，默认关闭且先走 shadow，不改变既有 MemoryStore 行为。
-  livingMemory: structuredClone(LIVING_MEMORY_DEFAULTS),
+  // 长期语义记忆：按手机实机行为基线默认 active（绝不覆写老用户已有字段）
+  livingMemory: { ...structuredClone(LIVING_MEMORY_DEFAULTS), enabled: true, mode: 'active' },
   // 技能包（Skill Pack）：只读 Markdown 流程 + 工具白名单，不执行第三方代码。
   // enabled=false 时不注册 skill_list / skill_use，也不读技能目录。
   skills: {
@@ -1149,6 +1178,18 @@ export const DEFAULT_CONFIG = {
     singleInstanceLock: true
   }
 };
+
+/**
+ * 「一键恢复推荐默认行为设置」仅重置下列行为/防风控/拟人化参数，
+ * 绝对保留用户的 API Key、模型供应商、白名单/黑名单、人设、管理员库、固定回复、MCP、插件与隔离分区。
+ */
+export const SAFE_BEHAVIOR_RESET_KEYS = Object.freeze([
+  'send', 'antiRisk', 'humanize', 'proactive', 'groupDynamics', 'sticker',
+  'moodEngine', 'memoryCognition', 'workingMemory', 'livingMemory', 'intimacy',
+  'groupGame', 'reminders', 'pokeAuto', 'failureNotice', 'pacing',
+  'wakeDelayMs', 'wakeDelayMinMs', 'wakeDelayMaxMs', 'directWakeDelayMs',
+  'drainDelayMs', 'maxBatchWaitMs', 'maxConcurrentRuns'
+]);
 
 /** 语音转写的供应商。四家国内云的转写接口都不是 OpenAI 协议，各有各的签名/换取流程，所以各是一个 provider：
  *  local   本机 whisper.cpp（零 Key）

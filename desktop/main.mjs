@@ -27,7 +27,12 @@ const DEFAULT_DESKTOP_SETTINGS = Object.freeze({
   hfMirror: 'https://hf-mirror.com',
   modelScopeEnabled: true,
   proxyUrl: '',
-  p2pPort: process.platform === 'win32' ? 41989 : 41988
+  p2pPort: process.platform === 'win32' ? 41989 : 41988,
+  fontId: 'lxgw-wenkai',
+  bgOverlayOpacity: 55,
+  cardOpacity: 82,
+  bgBlurPx: 6,
+  bgMotionPaused: false
 });
 
 function resolveRuntimeRoots() {
@@ -113,6 +118,17 @@ function saveDesktopSettings(patch = {}) {
   if (Number.isInteger(Number(patch.p2pPort)) && Number(patch.p2pPort) >= 1024 && Number(patch.p2pPort) <= 65535) {
     next.p2pPort = Number(patch.p2pPort);
   }
+  if (typeof patch.fontId === 'string' && patch.fontId.trim()) next.fontId = patch.fontId.trim();
+  if (Number.isFinite(Number(patch.bgOverlayOpacity))) {
+    next.bgOverlayOpacity = Math.max(10, Math.min(92, Math.round(Number(patch.bgOverlayOpacity))));
+  }
+  if (Number.isFinite(Number(patch.cardOpacity))) {
+    next.cardOpacity = Math.max(45, Math.min(100, Math.round(Number(patch.cardOpacity))));
+  }
+  if (Number.isFinite(Number(patch.bgBlurPx))) {
+    next.bgBlurPx = Math.max(0, Math.min(24, Math.round(Number(patch.bgBlurPx))));
+  }
+  if (typeof patch.bgMotionPaused === 'boolean') next.bgMotionPaused = patch.bgMotionPaused;
   desktopSettings = next;
 
   try {
@@ -552,6 +568,29 @@ if (!gotLock) {
       }));
       ipcMain.handle('whale:get-desktop-settings', () => ({ ...desktopSettings }));
       ipcMain.handle('whale:set-desktop-settings', (_ev, patch) => saveDesktopSettings(patch || {}));
+      ipcMain.handle('whale:pick-media-file', async (_ev, opts = {}) => {
+        const kind = opts?.kind === 'font' ? 'font' : 'background';
+        const filters = kind === 'font'
+          ? [{ name: '字体文件', extensions: ['ttf', 'otf', 'woff2', 'woff'] }]
+          : [
+              { name: '图片 / 动图 / 视频背景', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp4', 'webm'] },
+              { name: '图片与动图', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif'] },
+              { name: '视频背景', extensions: ['webm', 'mp4'] }
+            ];
+        const res = await dialog.showOpenDialog(mainWindow || undefined, {
+          title: kind === 'font' ? '选择本地字体文件' : '选择自定义背景（图片 / GIF / 视频）',
+          properties: ['openFile'],
+          filters
+        });
+        if (res.canceled || !res.filePaths?.length) return { canceled: true };
+        const filePath = res.filePaths[0];
+        return {
+          canceled: false,
+          filePath,
+          name: path.basename(filePath),
+          ext: path.extname(filePath).toLowerCase()
+        };
+      });
       ipcMain.handle('whale:open-data-dir', async () => {
         if (!whaleHomeDir) return { ok: false, error: '数据目录尚未初始化' };
         fs.mkdirSync(whaleHomeDir, { recursive: true });

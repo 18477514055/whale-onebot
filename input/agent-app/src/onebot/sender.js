@@ -250,6 +250,11 @@ export class SendQueue {
     this.sendHealth = { streak: 0, lastError: '', lastOkAt: 0, lastFailAt: 0, alerted: false };
     this.minuteTimes = new Map(); // chatKey -> [ts]
     this.hourTimes = new Map();   // chatKey -> [ts]
+    // P1 防风控：全账号跨会话速率桶 + 10 分钟相似文案去重记录 + 夜间作息前后台同步态
+    this.globalMinuteTimes = [];
+    this.globalHourTimes = [];
+    this.crossChatDedup = new Map(); // normalizedText -> Map<chatKey, ts>
+    this._lastSleepPresence = null;
     this.mentionCache = new Map(); // chatKey -> { at, members }（协议端成员名单，10 分钟缓存）
     this.mentionDirectoryPending = new Map(); // chatKey -> Promise
   }
@@ -346,27 +351,117 @@ export class SendQueue {
     if (entry.muted) throw mutedError(entry.untilTs);
   }
 
-  #checkRate(chatKey) {
+  #checkRate(chatKey, textForDedup = '') {
     const now = Date.now();
-    const cfg = getConfig().send;
+    const cfg = getConfig().send || {};
     const minute = (this.minuteTimes.get(chatKey) || []).filter((t) => now - t < 60000);
     const hour = (this.hourTimes.get(chatKey) || []).filter((t) => now - t < 3600000);
-    // 回退值必须与 config.js 的默认值一致（80）。此前这里是 8，
-    // 配置缺失/为 0 时限频突然收紧 10 倍，行为不可预测。
-    if (minute.length >= Math.max(1, Number(cfg.maxPerMinute) || DEFAULT_MAX_PER_MINUTE)) {
-      const msg = `发送频率超限（每分钟最多 ${cfg.maxPerMinute || DEFAULT_MAX_PER_MINUTE} 条），请等一会再发`;
+    const maxPerMinute = Math.max(1, Number(cfg.maxPerMinute) || DEFAULT_MAX_PER_MINUTE);
+    const maxPerHour = Math.max(1, Number(cfg.maxPerHour) || DEFAULT_MAX_PER_HOUR);
+    if (minute.length >= maxPerMinute) {
+      const msg = `发送频率超限（单会话每分钟最多 ${maxPerMinute} 条），请等一会再发`;
       reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'sendRateMinute', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
     }
-    if (hour.length >= Math.max(1, Number(cfg.maxPerHour) || DEFAULT_MAX_PER_HOUR)) {
-      const msg = `发送频率超限（每小时最多 ${cfg.maxPerHour} 条）`;
+    if (hour.length >= maxPerHour) {
+      const msg = `发送频率超限（单会话每小时最多 ${maxPerHour} 条）`;
       reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'sendRateHour', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
+    }
+    // P1 全局跨会话安全速率桶（仅当配置显式启用/默认 >0 时生效）
+    const gMinCap = Number(cfg.globalMaxPerMinute);
+    const gHrCap = Number(cfg.globalMaxPerHour);
+    this.globalMinuteTimes = this.globalMinuteTimes.filter((t) => now - t < 60000);
+    this.globalHourTimes = this.globalHourTimes.filter((t) => now - t < 3600000);
+    if (Number.isFinite(gMinCap) && gMinCap > 0 && this.globalMinuteTimes.length >= gMinCap) {
+      const msg = `全账号发信频次触顶（跨群每分钟最多 ${gMinCap} 条，防风控保护），请稍后再发`;
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'globalSendRateMinute', snapshot: { chatKey }, detail: msg });
+      throw new Error(msg);
+    }
+    if (Number.isFinite(gHrCap) && gHrCap > 0 && this.globalHourTimes.length >= gHrCap) {
+      const msg = `全账号发信频次触顶（跨群每小时最多 ${gHrCap} 条，防风控保护）`;
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'globalSendRateHour', snapshot: { chatKey }, detail: msg });
+      throw new Error(msg);
+    }
+    // P1 跨群 10 分钟相似文案去重闸门（防止群发营销特征触发风控）
+    const dedupTargets = Number(cfg.dedupMaxTargets);
+    const dedupWindowMs = Math.max(60_000, Number(cfg.dedupWindowMs) || 600_000);
+    const normText = String(textForDedup || '').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 240);
+    if (Number.isFinite(dedupTargets) && dedupTargets >= 2 && normText.length >= 6) {
+      let seenChats = this.crossChatDedup.get(normText);
+      if (seenChats) {
+        for (const [k, ts] of seenChats) {
+          if (now - ts >= dedupWindowMs) seenChats.delete(k);
+        }
+        if (!seenChats.size) this.crossChatDedup.delete(normText);
+      }
+      if (seenChats && !seenChats.has(chatKey) && seenChats.size >= dedupTargets - 1) {
+        const msg = `触发跨群防群发去重保护（10 分钟内相同内容已发送至 ${seenChats.size} 个不同会话），本次自动跳过`;
+        reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'crossChatDedup', snapshot: { chatKey }, detail: msg });
+        throw new Error(msg);
+      }
+      if (!seenChats) {
+        seenChats = new Map();
+        this.crossChatDedup.set(normText, seenChats);
+        if (this.crossChatDedup.size > 512) {
+          this.crossChatDedup.delete(this.crossChatDedup.keys().next().value);
+        }
+      }
+      seenChats.set(chatKey, now);
     }
     minute.push(now);
     hour.push(now);
     this.minuteTimes.set(chatKey, minute);
     this.hourTimes.set(chatKey, hour);
+    this.globalMinuteTimes.push(now);
+    this.globalHourTimes.push(now);
+  }
+
+  /**
+   * P1 防风控行为闭环：收到消息后模拟真人阅读延迟（1.2~3.8s）自动标记已读，消除「只收不读」机器人特征。
+   */
+  scheduleAutoReadReceipt(chatKey, messageId, { silentAbsorb = false } = {}) {
+    if (!messageId || typeof this.onebot?.markMessageRead !== 'function') return false;
+    const ar = getConfig().antiRisk || {};
+    if (ar.enabled === false || ar.autoReadReceipt?.enabled === false) return false;
+    const isPrivate = String(chatKey || '').startsWith('private:');
+    const prob = silentAbsorb
+      ? Number(ar.autoReadReceipt?.silentAbsorbProb ?? 0.4)
+      : Number(isPrivate ? (ar.autoReadReceipt?.privateProb ?? 1.0) : (ar.autoReadReceipt?.groupProb ?? 0.85));
+    if (Math.random() > Math.max(0, Math.min(1, prob))) return false;
+    const minMs = Math.max(300, Number(ar.autoReadReceipt?.minDelayMs) || 1200);
+    const maxMs = Math.max(minMs, Number(ar.autoReadReceipt?.maxDelayMs) || 3800);
+    const delayMs = randInt(minMs, maxMs);
+    const timer = setTimeout(() => {
+      this.onebot.markMessageRead(messageId).catch(() => {});
+    }, delayMs);
+    timer.unref?.();
+    return true;
+  }
+
+  /**
+   * P1 防风控行为闭环：按作息时间窗（默认 00:00–07:00）低频切换在线/离开状态，打破 24×7 机械在线曲线。
+   */
+  async syncSleepPresence(nowDate = new Date()) {
+    const ar = getConfig().antiRisk || {};
+    if (ar.enabled === false || ar.sleepPresence?.enabled === false) return { changed: false, sleeping: false };
+    const parseHm = (s, fallback) => {
+      const m = String(s || '').match(/^(\d{1,2}):(\d{2})$/);
+      return m ? (Number(m[1]) * 60 + Number(m[2])) : fallback;
+    };
+    const startMin = parseHm(ar.sleepPresence?.sleepStart, 0);
+    const endMin = parseHm(ar.sleepPresence?.sleepEnd, 7 * 60);
+    const nowMin = nowDate.getHours() * 60 + nowDate.getMinutes();
+    const sleeping = startMin <= endMin
+      ? (nowMin >= startMin && nowMin < endMin)
+      : (nowMin >= startMin || nowMin < endMin);
+    if (this._lastSleepPresence === sleeping) return { changed: false, sleeping };
+    this._lastSleepPresence = sleeping;
+    if (typeof this.onebot?.call === 'function') {
+      // OneBot set_online_status: status=10(在线)/30(离开)
+      await this.onebot.call('set_online_status', { status: sleeping ? 30 : 10, ext_status: 0, battery_status: 0 }, 8000).catch(() => {});
+    }
+    return { changed: true, sleeping };
   }
 
   #gap(text, isLast, voice) {
@@ -601,7 +696,7 @@ export class SendQueue {
       promises.push(chain(async () => {
         assertCanSend(chatKey, options.signal, { gameScoped: options.gameScoped === true });
         if (options.runId && this.store.hasUncertainEffects(options.runId)) throw new Error('Previous send delivery is uncertain');
-        this.#checkRate(chatKey);
+        this.#checkRate(chatKey, text);
         // ★ 三段式拟人时序：先走完阅读/发现延迟（此时不亮「正在输入…」），进入打字阶段才亮「正在输入…」
         if (preTypingMs > 0) await sleepAbortable(preTypingMs, options.signal);
         if (i === 0 && gdCfg.enabled !== false && gdCfg.preSendAbortEnabled !== false && options.persona === true && options.sinceTs) {

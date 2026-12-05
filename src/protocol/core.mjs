@@ -24,6 +24,29 @@ const ACCEPT_WITHOUT_RECEIPT = action => typeof action === 'string' &&
   (['send_msg', 'send_private_msg', 'send_group_msg', 'send_group_forward_msg',
     'send_private_forward_msg'].includes(action) || action.endsWith('_poke'));
 
+// 高危写动作（群管/加好友/删人等）：需要比普通聊天更长的随机抖动间隔（3~8s）与每日安全配额
+const HIGH_RISK_WRITE_ACTIONS = new Set([
+  'set_group_kick', 'set_group_ban', 'set_group_whole_ban', 'set_group_admin',
+  'set_group_leave', 'set_group_add_request', 'set_friend_add_request', 'delete_friend'
+]);
+const SEND_DEDUP_ACTIONS = new Set(['send_msg', 'send_private_msg', 'send_group_msg']);
+const RISK_DEFENSE_LEVELS = new Set(['green', 'yellow', 'red']);
+
+function extractMessageTextForDedup(params) {
+  if (!params || typeof params !== 'object') return '';
+  const msg = params.message;
+  let text = '';
+  if (typeof msg === 'string') {
+    text = msg;
+  } else if (Array.isArray(msg)) {
+    text = msg
+      .filter((seg) => seg && seg.type === 'text' && typeof seg.data?.text === 'string')
+      .map((seg) => seg.data.text)
+      .join('');
+  }
+  return text.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 240);
+}
+
 export class OfflineBridge extends EventEmitter {
   capabilities() { return []; }
   async probe() { return {online:false}; }
@@ -36,12 +59,20 @@ export class OneBotCore extends EventEmitter {
   #eventContexts = new WeakMap();
   #asyncJobs = new Set(); #asyncBytes = 0;
   #rateQueue = []; #rateJobs = new Set(); #rateBytes = 0; #rateTimer; #rateRunning = false; #lastRateEnd = -Infinity;
-  #active = 0; #mutatingChats = new Set(); #lastWrite = -Infinity; #verifiedAt = -Infinity; #seen = new Map(); #onEvent; #onOffline;
+  #active = 0; #mutatingChats = new Set(); #lastWrite = -Infinity; #nextWriteGapMs = 0; #verifiedAt = -Infinity; #seen = new Map(); #onEvent; #onOffline;
   #onOutbound;
   #refreshPending = 0;
   #probeSequence = 0;
   #acceptedProbe = 0;
-  constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 750, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock = () => performance.now(), outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected', onOutbound, onHealthEvent} = {}) {
+  // P1/P3 防风控：全局出站速率桶、跨会话 10 分钟相似文案去重闸门、高危写动作限流、三级自动降级状态机
+  #globalWriteMinute = [];
+  #globalWriteHour = [];
+  #dedupRecords = new Map(); // normalizedText -> Map<chatKey, lastTs>
+  #lastHighRiskWrite = -Infinity;
+  #highRiskDayKey = '';
+  #highRiskDayCount = 0;
+  #riskDefenseLevel = 'green';
+  constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 850, writeJitterMaxMs, globalMaxPerMinute, globalMaxPerHour, dedupWindowMs = 600000, dedupMaxTargets, highRiskWriteMinGapMs, highRiskDailyCap, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock = () => performance.now(), outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected', onOutbound, onHealthEvent} = {}) {
     super();
     if (!profile?.actions || typeof profile.validateParams !== 'function' || typeof profile.acceptIdentity !== 'function')
       throw new TypeError('A OneBot 11 adapter profile is required');
@@ -61,12 +92,31 @@ export class OneBotCore extends EventEmitter {
     if(!Number.isSafeInteger(rateLimitIntervalMs)||rateLimitIntervalMs<0||rateLimitIntervalMs>3600000||!Number.isSafeInteger(maxRatePending)||maxRatePending<1||maxRatePending>1024||!Number.isSafeInteger(maxRateBytes)||maxRateBytes<1||maxRateBytes>32*1024*1024||!Number.isSafeInteger(maxRateWaitMs)||maxRateWaitMs<1||maxRateWaitMs>3600000)throw new TypeError('Invalid rate queue limit');
     Object.assign(this,{rateLimitIntervalMs,maxRatePending,maxRateBytes,maxRateWaitMs});
     this.#bridge = bridge; this.timeoutMs = timeoutMs; this.minimumWriteIntervalMs = minimumWriteIntervalMs; this.maxConcurrent = maxConcurrent; this.clock = clock; this.proofMaxAgeMs = proofMaxAgeMs;
+    // P1 防风控默认参数：writeJitterMaxMs 默认为 0 保持确定性单测行为；生产入口（container-bot / protocol-standalone）显式传入 950ms（850~1800ms 抖动）。
+    this.writeJitterMaxMs = Number.isSafeInteger(writeJitterMaxMs) && writeJitterMaxMs >= 0 ? writeJitterMaxMs : 0;
+    this.globalMaxPerMinute = Number.isSafeInteger(globalMaxPerMinute) && globalMaxPerMinute >= 0
+      ? globalMaxPerMinute
+      : (minimumWriteIntervalMs > 0 ? 12 : 0);
+    this.globalMaxPerHour = Number.isSafeInteger(globalMaxPerHour) && globalMaxPerHour >= 0
+      ? globalMaxPerHour
+      : (minimumWriteIntervalMs > 0 ? 120 : 0);
+    this.dedupWindowMs = Number.isSafeInteger(dedupWindowMs) && dedupWindowMs >= 0 ? dedupWindowMs : 600000;
+    this.dedupMaxTargets = Number.isSafeInteger(dedupMaxTargets) && dedupMaxTargets >= 0
+      ? dedupMaxTargets
+      : (minimumWriteIntervalMs > 0 ? 3 : 0);
+    this.highRiskWriteMinGapMs = Number.isSafeInteger(highRiskWriteMinGapMs) && highRiskWriteMinGapMs >= 0
+      ? highRiskWriteMinGapMs
+      : (minimumWriteIntervalMs > 0 ? 3000 : 0);
+    this.highRiskDailyCap = Number.isSafeInteger(highRiskDailyCap) && highRiskDailyCap >= 0
+      ? highRiskDailyCap
+      : (minimumWriteIntervalMs > 0 ? 20 : 0);
+    this.#nextWriteGapMs = minimumWriteIntervalMs;
     this.outcomeStore=outcomeStore; this.#uncertain=outcomeStore?.pending===true;
     // ★ 是否在「上一次写结果未知」时冻结全部写入（fail-closed）。
     //   默认 **关**（用户 2026-11-19 口径：外发优先，真发不出才记账）。
     //   开 = 严格的「宁可不说也不重复说」，适合对幂等要求极高的管理动作。
     this.#freezeOnUnknown = freezeOnUnknown === true;
-    this.metrics = {calls:0, blocked:0, failures:0, unknownOutcomes:0, lastUnknownAction:null, lastUnknownLatching:false, lastActionFailure:null, events:0, droppedEvents:0, asyncAccepted:0, asyncCompleted:0, asyncFailed:0, asyncCancelled:0,rateAccepted:0,rateCompleted:0,rateFailed:0,rateCancelled:0,rateExpired:0};
+    this.metrics = {calls:0, blocked:0, failures:0, unknownOutcomes:0, lastUnknownAction:null, lastUnknownLatching:false, lastActionFailure:null, events:0, droppedEvents:0, asyncAccepted:0, asyncCompleted:0, asyncFailed:0, asyncCancelled:0,rateAccepted:0,rateCompleted:0,rateFailed:0,rateCancelled:0,rateExpired:0, riskBlocked:0, dedupBlocked:0};
     this.#onEvent = event => this.#receive(event);
     this.#onOffline = () => this.invalidate();
     bridge.on('event',this.#onEvent); bridge.on('offline',this.#onOffline);
@@ -76,6 +126,107 @@ export class OneBotCore extends EventEmitter {
     const healthOutbound = typeof onOutbound === 'function' ? onOutbound
       : (typeof onHealthEvent === 'function' ? onHealthEvent : undefined);
     this.#onOutbound = typeof healthOutbound === 'function' ? healthOutbound : undefined;
+  }
+  /** P3 风险自动降级档位：green(正常) / yellow(发信频率减半、抖动加倍) / red(仅允许读与心跳，冻结全部群发写动作)。 */
+  setRiskDefenseLevel(level) {
+    const normalized = String(level || 'green').trim().toLowerCase();
+    if (!RISK_DEFENSE_LEVELS.has(normalized)) return this.#riskDefenseLevel;
+    this.#riskDefenseLevel = normalized;
+    return this.#riskDefenseLevel;
+  }
+  getRiskDefenseLevel() {
+    return this.#riskDefenseLevel;
+  }
+  #rollNextWriteGap() {
+    const base = this.minimumWriteIntervalMs;
+    const jitter = this.writeJitterMaxMs > 0 ? Math.floor(Math.random() * (this.writeJitterMaxMs + 1)) : 0;
+    const scale = this.#riskDefenseLevel === 'yellow' ? 2 : 1;
+    this.#nextWriteGapMs = (base + jitter) * scale;
+  }
+  #checkAntiRiskWrite(action, params, writeKey, now) {
+    if (this.#riskDefenseLevel === 'red') {
+      this.metrics.riskBlocked++;
+      return { blocked: true, retcode: 1429, wording: 'Risk defense RED active; outbound writes paused to protect account' };
+    }
+    const scale = this.#riskDefenseLevel === 'yellow' ? 0.5 : 1;
+    if (this.globalMaxPerMinute > 0) {
+      const capMin = Math.max(1, Math.floor(this.globalMaxPerMinute * scale));
+      this.#globalWriteMinute = this.#globalWriteMinute.filter((t) => now - t < 60_000);
+      if (this.#globalWriteMinute.length >= capMin) {
+        this.metrics.riskBlocked++;
+        return { blocked: true, retcode: 1429, wording: `Global outbound rate cap reached (${capMin}/min)` };
+      }
+    }
+    if (this.globalMaxPerHour > 0) {
+      const capHr = Math.max(1, Math.floor(this.globalMaxPerHour * scale));
+      this.#globalWriteHour = this.#globalWriteHour.filter((t) => now - t < 3_600_000);
+      if (this.#globalWriteHour.length >= capHr) {
+        this.metrics.riskBlocked++;
+        return { blocked: true, retcode: 1429, wording: `Global outbound hourly cap reached (${capHr}/hr)` };
+      }
+    }
+    if (HIGH_RISK_WRITE_ACTIONS.has(action)) {
+      const gap = this.highRiskWriteMinGapMs * (this.#riskDefenseLevel === 'yellow' ? 2 : 1);
+      if (gap > 0 && now - this.#lastHighRiskWrite < gap) {
+        this.metrics.riskBlocked++;
+        return { blocked: true, retcode: 1429, wording: 'High-risk moderation write throttled for anti-risk safety' };
+      }
+      if (this.highRiskDailyCap > 0) {
+        const dayKey = new Date().toISOString().slice(0, 10);
+        if (dayKey !== this.#highRiskDayKey) {
+          this.#highRiskDayKey = dayKey;
+          this.#highRiskDayCount = 0;
+        }
+        if (this.#highRiskDayCount >= this.highRiskDailyCap) {
+          this.metrics.riskBlocked++;
+          return { blocked: true, retcode: 1429, wording: `High-risk daily write cap reached (${this.highRiskDailyCap}/day)` };
+        }
+      }
+    }
+    if (this.dedupMaxTargets > 0 && this.dedupWindowMs > 0 && SEND_DEDUP_ACTIONS.has(action) && writeKey) {
+      const norm = extractMessageTextForDedup(params);
+      if (norm.length >= 6) {
+        let targets = this.#dedupRecords.get(norm);
+        if (targets) {
+          for (const [k, ts] of targets) {
+            if (now - ts >= this.dedupWindowMs) targets.delete(k);
+          }
+          if (!targets.size) this.#dedupRecords.delete(norm);
+        }
+        if (targets && !targets.has(writeKey) && targets.size >= this.dedupMaxTargets - 1) {
+          this.metrics.dedupBlocked++;
+          return { blocked: true, retcode: 1429, wording: 'Cross-chat duplicate broadcast blocked by anti-risk gate' };
+        }
+      }
+    }
+    return { blocked: false };
+  }
+  #recordAntiRiskWrite(action, params, writeKey, now) {
+    if (this.globalMaxPerMinute > 0) this.#globalWriteMinute.push(now);
+    if (this.globalMaxPerHour > 0) this.#globalWriteHour.push(now);
+    if (HIGH_RISK_WRITE_ACTIONS.has(action)) {
+      this.#lastHighRiskWrite = now;
+      const dayKey = new Date().toISOString().slice(0, 10);
+      if (dayKey !== this.#highRiskDayKey) {
+        this.#highRiskDayKey = dayKey;
+        this.#highRiskDayCount = 0;
+      }
+      this.#highRiskDayCount += 1;
+    }
+    if (this.dedupMaxTargets > 0 && this.dedupWindowMs > 0 && SEND_DEDUP_ACTIONS.has(action) && writeKey) {
+      const norm = extractMessageTextForDedup(params);
+      if (norm.length >= 6) {
+        let targets = this.#dedupRecords.get(norm);
+        if (!targets) {
+          targets = new Map();
+          this.#dedupRecords.set(norm, targets);
+          if (this.#dedupRecords.size > 512) {
+            this.#dedupRecords.delete(this.#dedupRecords.keys().next().value);
+          }
+        }
+        targets.set(writeKey, now);
+      }
+    }
   }
   // ★ D290：出站打点唯一出口。只上报，不改控制流；回调自身抛错也不得影响发送路径。
   #healthOutbound(code, extra) {
@@ -243,7 +394,7 @@ export class OneBotCore extends EventEmitter {
     if(this.#closed||this.#rateRunning||!this.#rateQueue.length)return;
     const job=this.#rateQueue[0],now=this.clock();
     const busy=this.#active>=this.maxConcurrent||(this.#profile.actions[job.action].mutates&&this.#mutatingChats.has(this.#writeKey(job.action,job.params)));
-    const due=Math.max(this.#lastRateEnd+this.rateLimitIntervalMs,this.#profile.actions[job.action].mutates?this.#lastWrite+this.minimumWriteIntervalMs:-Infinity);
+    const due=Math.max(this.#lastRateEnd+this.rateLimitIntervalMs,this.#profile.actions[job.action].mutates?this.#lastWrite+this.#nextWriteGapMs:-Infinity);
     // Capacity release wakes this scheduler in dispatch.finally. When occupied,
     // only the absolute queue deadline needs a timer; there is no busy polling.
     const delay=Math.max(0,Math.min(job.deadline-now,busy?job.deadline-now:due-now));
@@ -256,7 +407,7 @@ export class OneBotCore extends EventEmitter {
     }
     const job=this.#rateQueue[0];if(!job)return;
     const now=this.clock(),mutation=this.#profile.actions[job.action].mutates;
-    if(this.#active>=this.maxConcurrent||(mutation&&this.#mutatingChats.has(this.#writeKey(job.action,job.params)))||now-this.#lastRateEnd<this.rateLimitIntervalMs||(mutation&&now-this.#lastWrite<this.minimumWriteIntervalMs)){this.#scheduleRate();return;}
+    if(this.#active>=this.maxConcurrent||(mutation&&this.#mutatingChats.has(this.#writeKey(job.action,job.params)))||now-this.#lastRateEnd<this.rateLimitIntervalMs||(mutation&&now-this.#lastWrite<this.#nextWriteGapMs)){this.#scheduleRate();return;}
     this.#rateQueue.shift();this.#rateRunning=true;
     try{
       if(job.epoch!==this.#epoch||this.#closed){this.metrics.rateCancelled++;return;}
@@ -407,7 +558,12 @@ export class OneBotCore extends EventEmitter {
     //   原来是 `#mutating` 一个布尔：A 群在等 QQ 回执时，B/C/D 群的所有写都被 1429 挡掉，
     //   最长挡满整个等待窗口 ⇒ 多群同时活跃就像卡死。同群仍然串行（保序 + 防重复），跨群并行。
     const writeKey = mutation ? this.#writeKey(action, params) : '';
-    if (this.#active>=this.maxConcurrent || (mutation && (this.#mutatingChats.has(writeKey) || this.clock()-this.#lastWrite<this.minimumWriteIntervalMs))) return result(1429,null,'Busy; action not submitted');
+    const dispatchNow = this.clock();
+    if (this.#active>=this.maxConcurrent || (mutation && (this.#mutatingChats.has(writeKey) || dispatchNow-this.#lastWrite<this.#nextWriteGapMs))) return result(1429,null,'Busy; action not submitted');
+    if (mutation) {
+      const antiRisk = this.#checkAntiRiskWrite(action, params, writeKey, dispatchNow);
+      if (antiRisk.blocked) return result(antiRisk.retcode, null, antiRisk.wording);
+    }
     this.#active++; if(mutation) this.#mutatingChats.add(writeKey);
     const controller=new AbortController();
     this.#controllers.add(controller);
@@ -441,7 +597,11 @@ export class OneBotCore extends EventEmitter {
               this.metrics.outcomeRecordFailed = (this.metrics.outcomeRecordFailed ?? 0) + 1;
             }
           }
-          submitted=true;this.#lastWrite=this.clock();
+          submitted=true;
+          const writeTs = this.clock();
+          this.#lastWrite=writeTs;
+          this.#rollNextWriteGap();
+          this.#recordAntiRiskWrite(action, params, writeKey, writeTs);
         }
         else reading=true;
         // ★ D290：提交前打点 OUTBOUND_ATTEMPT；「发送类」判定复用 ACCEPT_WITHOUT_RECEIPT 集合语义。

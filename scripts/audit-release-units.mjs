@@ -71,16 +71,16 @@ const VERIFIED_NO_RELEASE = {};
  *   又算成需发（假阳性），脚本就失去闸门意义。
  */
 const UNITS = [
-  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.37',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
+  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.38',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
-  { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.2.37',        paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
-  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.37',            paths: ['src/platforms', 'src/bridge'] },
-  { id: 5,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'shell-desktop-v1.3.3',       paths: ['src'] },
-  { id: 6,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.3',            paths: ['src', 'protocol'] },
-  { id: 7,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.3',         paths: ['linux', 'package.json'] },
-  { id: 8,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.3',       paths: ['windows', 'package.json'] },
-  { id: 9,  key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.3',       paths: ['desktop'] },
-  { id: 10, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.3',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
+  { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.2.38',        paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
+  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.38',            paths: ['src/platforms', 'src/bridge'] },
+  { id: 5,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'shell-desktop-v1.3.4',       paths: ['src'] },
+  { id: 6,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.4',            paths: ['src', 'protocol'] },
+  { id: 7,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.4',         paths: ['linux', 'package.json'] },
+  { id: 8,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.4',       paths: ['windows', 'package.json'] },
+  { id: 9,  key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.4',       paths: ['desktop'] },
+  { id: 10, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.4',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
 ];
 
 function commitsSince(rev, paths) {

@@ -91,9 +91,13 @@ export default function AllBotsPage({ peers = [], allBots = [], onRefresh, onOpe
                       </span>
                     </div>
                   </div>
-                  <span className={`f-pill ${offline ? '' : (bot.qqOnline || bot.agentRunning || bot.runtime?.agent?.running ? 'ok' : (bot.qqTone === 'err' ? 'err' : 'warn'))}`}>
-                    {offline ? '缓存' : (bot.qqOnline || bot.agentRunning || bot.runtime?.agent?.running ? '运行中' : (bot.qqBadge || '未启动'))}
-                  </span>
+                  {(() => {
+                    const anyUp = Boolean(bot.qqOnline || bot.biliRunning || bot.douyinVerified || bot.agentRunning || bot.runtime?.agent?.running);
+                    const hasErr = Boolean((plats.includes('qq') && bot.qqTone === 'err') || (plats.includes('bilibili') && bot.biliTone === 'err') || (plats.includes('douyin') && bot.douyinTone === 'err'));
+                    const pillCls = offline ? '' : (anyUp ? 'ok' : (hasErr ? 'err' : 'warn'));
+                    const pillText = offline ? '缓存' : (anyUp ? '运行中' : (plats.includes('qq') && bot.qqBadge ? bot.qqBadge : '未启动'));
+                    return <span className={`f-pill ${pillCls}`}>{pillText}</span>;
+                  })()}
                 </div>
 
                 {/* 几大平台主要状态 */}
@@ -110,13 +114,17 @@ export default function AllBotsPage({ peers = [], allBots = [], onRefresh, onOpe
                       );
                     }
                     if (pl === 'bilibili') {
-                      const on = Boolean(bot.runtime?.bili?.running);
-                      return <span key={pl} className={`f-pill ${on ? 'ok' : ''}`}>📺 bilibili：{on ? '在线' : '未启动'}</span>;
+                      const on = Boolean(bot.biliRunning || bot.runtime?.bili?.running);
+                      const tone = offline ? '' : (on ? 'ok' : (bot.biliTone === 'err' ? 'err' : ''));
+                      const label = bot.biliBadge || (on ? '运行中' : '未启动');
+                      return <span key={pl} className={`f-pill ${tone}`}>📺 bilibili：{label}</span>;
                     }
                     if (pl === 'douyin') {
-                      return <span key={pl} className="f-pill">🎵 抖音：已启用</span>;
+                      const tone = offline ? '' : (bot.douyinVerified ? 'ok' : (bot.douyinTone === 'err' ? 'err' : ''));
+                      const label = bot.douyinBadge || (bot.douyinSaved ? '已存待核验' : '未登录');
+                      return <span key={pl} className={`f-pill ${tone}`}>🎵 抖音：{label}</span>;
                     }
-                    return <span key={pl} className="f-pill">{pl}</span>;
+                    return <span key={pl} className={`f-pill`}>{pl}</span>;
                   })}
                 </div>
 

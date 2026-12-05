@@ -37,7 +37,14 @@ function tmpDir(prefix) {
 
 /** 造一份最小但形状正确的全量索引。 */
 function fullIndex() {
-  const core = (v) => ({ version: v, file: `bot-core-${v}.zip`, sha256: 'a'.repeat(64), bytes: 100 });
+  const core = (v) => ({
+    version: v,
+    file: `bot-core-${v}.zip`,
+    url: `https://github.com/18477514055/whale-onebot/releases/download/core-v${v}/bot-core-${v}.zip`,
+    sha256: 'a'.repeat(64),
+    manifestSha256: 'b'.repeat(64),
+    bytes: 100,
+  });
   return {
     schemaVersion: 2,
     current: '1.2.31',

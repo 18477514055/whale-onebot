@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('whaleDesktop', {
   getDesktopInfo: () => ipcRenderer.invoke('whale:get-desktop-info'),
   getDesktopSettings: () => ipcRenderer.invoke('whale:get-desktop-settings'),
   setDesktopSettings: (patch) => ipcRenderer.invoke('whale:set-desktop-settings', patch),
+  pickMediaFile: (opts) => ipcRenderer.invoke('whale:pick-media-file', opts),
   openDataDir: () => ipcRenderer.invoke('whale:open-data-dir'),
   openExternal: (url) => ipcRenderer.invoke('whale:open-external', url),
   exportDesktopLogs: () => ipcRenderer.invoke('whale:export-desktop-logs'),

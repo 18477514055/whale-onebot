@@ -707,6 +707,11 @@ function buildApp({
     onSent: ({ chatKey, text }) => log(`[发送 -> ${chatKey}] ${String(text).slice(0, 60)}`),
     onIncident: (error, context) => incidentPilot?.capture(error, context)
   });
+  // P1 防风控作息在线状态同步：每 10 分钟检查一次，仅在跨越 00:00–07:00 边界时低频切离开/在线
+  const sleepPresenceTimer = setInterval(() => {
+    sender.syncSleepPresence().catch(() => {});
+  }, 10 * 60_000);
+  sleepPresenceTimer.unref?.();
   // 固定回复（爱发电链接/群规这类）：命中就原样发出，完全不经过模型。
   // 内容从不进入提示词 ⇒ 模型不知道它存在，平时不可能主动提起。
   // intimacy：给「亲密度」这类**动态**固定回复提供按人查询（带 5 分钟缓存，不会每条消息都扫库）。

@@ -1962,9 +1962,19 @@ export class Orchestrator {
           chatKey, triggerEntries, handoff, conversation, runResult
         });
       }
-      // 已读回执（platform.readReceipts，默认关）：这批处理完就在 QQ 里标已读，
-      // 各端未读数不再堆积；默认关是因为它会改变"你自己打开机器人 QQ 时的未读观感"。
-      if (getConfig().platform?.readReceipts === true) this.#markBatchRead(chatKey, triggerEntries);
+      // 已读回执：若显式开启 platform.readReceipts 则立刻标已读；否则走 P1 防风控拟人延迟标已读（1.2~3.8s，按私聊/群聊/静默吸收概率）
+      const cfgAfterRun = getConfig();
+      if (cfgAfterRun.platform?.readReceipts === true) {
+        this.#markBatchRead(chatKey, triggerEntries);
+      } else if (cfgAfterRun.antiRisk?.enabled !== false && cfgAfterRun.antiRisk?.autoReadReceipt?.enabled !== false) {
+        const mids = (Array.isArray(triggerEntries) ? triggerEntries : [])
+          .map((m) => m?.mid)
+          .filter((v) => v !== null && v !== undefined && String(v) !== '');
+        const lastMid = mids[mids.length - 1];
+        if (lastMid !== undefined && typeof this.sender?.scheduleAutoReadReceipt === 'function') {
+          this.sender.scheduleAutoReadReceipt(chatKey, lastMid, { silentAbsorb: session.sent.length === 0 });
+        }
+      }
       const status = session.sent.length > 0 ? 'done' : 'noreply';
       this.sessions.finish(session.id, status);
       // 写入走异步缓冲；总结、Embedding 或记忆服务失败绝不能拖慢/打断当前聊天回合。

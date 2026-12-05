@@ -1084,7 +1084,9 @@ public class ContainerService extends Service {
                         }
                         final boolean isManagedEnv = new File(files, "rootfs/.whale-public-environment").isFile();
                         np = spawnInContainerTo(files,
-                                "cd /opt/whale && WHALE_FAKE_HOSTNAME=" + fakeHostname(files) + " LD_PRELOAD=/opt/whale/native/libwhale-device.so:/usr/lib/aarch64-linux-gnu/libgnutls.so.30 "
+                                "cd /opt/whale && WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
+                                + " WHALE_FAKE_MAC=" + fakeMac(files)
+                                + " LD_PRELOAD=/opt/whale/native/libwhale-device.so:/usr/lib/aarch64-linux-gnu/libgnutls.so.30 "
                                 + "exec node container-bot.mjs" + (isManagedEnv ? "" : " --with-agent"),
                                 new File(files, "rootfs/opt/whale/qq-state/bot.log"));
                         botProc = np;
@@ -2147,9 +2149,15 @@ public class ContainerService extends Service {
             File dir = new File(files, "rootfs/opt/whale/device");
             if (!dir.isDirectory() && !dir.mkdirs()) return;
             File hostFile = new File(dir, "hostname");
+            File macFile = new File(dir, "mac");
             File midFile = new File(dir, "machine-id");
             File mountsFile = new File(dir, "mounts");
-            if (hostFile.isFile() && midFile.isFile() && mountsFile.isFile()) { syncEtcIdentity(files); return; }
+            String existingHost = hostFile.isFile() ? readFirstLine(hostFile) : "";
+            boolean legacyTemplate = existingHost.startsWith("deb-arm64-") || existingHost.startsWith("deb-x64-");
+            if (hostFile.isFile() && !legacyTemplate && macFile.isFile() && midFile.isFile() && mountsFile.isFile()) {
+                syncEtcIdentity(files);
+                return;
+            }
             String seed = null;
             try {
                 seed = android.provider.Settings.Secure.getString(getContentResolver(),
@@ -2158,25 +2166,55 @@ public class ContainerService extends Service {
             if (seed == null || seed.length() < 8) {
                 seed = android.os.Build.FINGERPRINT + "|" + android.os.Build.SERIAL + "|" + files.getAbsolutePath();
             }
-            String hs = deviceHash(seed, "whale-host");
+            String hs = deviceHash(seed, "whale-host-v2");
             String mid = deviceHash(seed, "whale-mid");
-            writeUtf8(hostFile, "deb-arm64-" + hs.substring(0, 8) + "\n");
-            writeUtf8(midFile, mid + "\n");
+            String macHash = deviceHash(seed, "whale-mac-v1");
+            String[] hostPool = new String[]{
+                "thinkpad-x1", "ubuntu-workstation", "dell-optiplex", "debian-desktop",
+                "matebook-pro", "rog-desktop", "hp-elitebook", "lenovo-yoga"
+            };
+            int poolIdx = Integer.parseInt(hs.substring(0, 2), 16) % hostPool.length;
+            String naturalHost = hostPool[poolIdx] + "-" + hs.substring(2, 6);
+            int b0 = (Integer.parseInt(macHash.substring(0, 2), 16) & 0xFE) | 0x02;
+            String fixedMac = String.format(java.util.Locale.ROOT, "%02x:%s:%s:%s:%s:%s",
+                    b0, macHash.substring(2, 4), macHash.substring(4, 6),
+                    macHash.substring(6, 8), macHash.substring(8, 10), macHash.substring(10, 12));
+            if (!hostFile.isFile() || legacyTemplate) {
+                writeUtf8(hostFile, naturalHost + "\n");
+            }
+            if (!macFile.isFile()) {
+                writeUtf8(macFile, fixedMac + "\n");
+            }
+            if (!midFile.isFile()) {
+                writeUtf8(midFile, mid + "\n");
+            }
             // ★ machine-id 必须落在 rootfs 的 /etc 下（那才是程序实际读的路径），device/ 里那份只是留档。
             File etcDir = new File(files, "rootfs/etc");
             if (etcDir.isDirectory() || etcDir.mkdirs()) {
                 File realMid = new File(etcDir, "machine-id");
                 if (!realMid.isFile()) writeUtf8(realMid, mid + "\n");
             }
-            // Android 的根分区是 /dev/block/dm-N + erofs，桌面 Linux 是 /dev/vda1 或 /dev/mmcblk0pN + ext4。
+            // Android 的根分区是 /dev/block/dm-N + erofs，桌面 Linux 是 /dev/sda1 + ext4。
             writeUtf8(mountsFile,
                       "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n"
                     + "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
-                    + "/dev/vda1 / ext4 rw,relatime,errors=remount-ro 0 0\n"
+                    + "/dev/sda1 / ext4 rw,relatime,errors=remount-ro 0 0\n"
                     + "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n");
             syncEtcIdentity(files);
-            logLine("device identity: ready (host=" + "deb-arm64-" + hs.substring(0, 8) + ")");
+            logLine("device identity: ready (host=" + fakeHostname(files) + " mac=" + fakeMac(files) + ")");
         } catch (Throwable t) { logLine("device identity FAIL: " + t); }
+    }
+
+    /** 读 ensureDeviceIdentity() 持久化的固定本地单播 MAC（防 Linux QQ NT GUID 随网络切换漂移）。 */
+    static String fakeMac(File files) {
+        try {
+            File f = new File(files, "rootfs/opt/whale/device/mac");
+            if (f.isFile()) {
+                String s = readFirstLine(f);
+                if (s.matches("[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}")) return s.toLowerCase(java.util.Locale.ROOT);
+            }
+        } catch (Throwable ignored) {}
+        return "02:77:68:61:6c:65";
     }
 
     /** 读 ensureDeviceIdentity() 生成的设备名；没有就退回 debian（不阻塞启动）。 */

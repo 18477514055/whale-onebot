@@ -92,11 +92,13 @@ export function selectOfficialDebUrl(config, arch = process.arch) {
   return url;
 }
 
+const BROWSER_DL_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+
 function httpGetBuffer(url, redirects = 0) {
   if (redirects > 5) return Promise.reject(new Error('Too many redirects'));
   return new Promise((resolve, reject) => {
     const client = url.startsWith('https:') ? https : http;
-    const req = client.get(url, { headers: { 'User-Agent': 'WhaleOneBot-Linux/1.0' }, timeout: 20000 }, (res) => {
+    const req = client.get(url, { headers: { 'User-Agent': BROWSER_DL_UA }, timeout: 20000 }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
         const next = new URL(res.headers.location, url).toString();
@@ -119,7 +121,7 @@ function httpDownloadFile(url, destFile, onProgress, redirects = 0) {
   if (redirects > 5) return Promise.reject(new Error('Too many redirects'));
   return new Promise((resolve, reject) => {
     const client = url.startsWith('https:') ? https : http;
-    const req = client.get(url, { headers: { 'User-Agent': 'WhaleOneBot-Linux/1.0' }, timeout: 30000 }, (res) => {
+    const req = client.get(url, { headers: { 'User-Agent': BROWSER_DL_UA }, timeout: 30000 }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
         const next = new URL(res.headers.location, url).toString();

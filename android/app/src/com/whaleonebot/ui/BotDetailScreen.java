@@ -99,8 +99,10 @@ final class BotDetailScreen extends Screen {
             });
             bindCard.addView(row, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
         }
-        bindCard.addView(Ui.divider(activity, t));
-        cardButton(bindCard, "高级接入 · 外部 OneBot 服务", false, v -> edit(null));
+        if (bot.platforms != null && bot.platforms.contains(BotRegistry.P_QQ)) {
+            bindCard.addView(Ui.divider(activity, t));
+            cardButton(bindCard, "高级接入 · 外部 OneBot 服务", false, v -> edit(null));
+        }
 
         // 卡 3：配置与部件维护
         col.addView(sectionLabel("配置与部件维护"));

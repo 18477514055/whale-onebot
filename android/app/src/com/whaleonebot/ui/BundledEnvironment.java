@@ -18,12 +18,58 @@ public final class BundledEnvironment {
 
     private BundledEnvironment() {}
 
+    /**
+     * 将 APK 内置三件离线资产（release-index.json / core.zip / environment.bin）预埋进 core-release-cache。
+     * 按 APK 安装版本+时间戳做轻量幂等标记，首次预埋后再次调用 <1ms 直接返回，确保首装 100% 离线可用。
+     */
+    public static synchronized void seedBundledCache(android.content.Context ctx) {
+        if (ctx == null) return;
+        File files = ctx.getFilesDir();
+        File cacheDir = new File(files, "core-release-cache");
+        String stamp = apkStamp(ctx);
+        File marker = new File(cacheDir, ".bundled-seeded");
+        if (stamp != null && marker.isFile()) {
+            try {
+                String saved = new String(java.nio.file.Files.readAllBytes(marker.toPath()), java.nio.charset.StandardCharsets.UTF_8).trim();
+                String[] parts = saved.split("\\|");
+                if (parts.length >= 2 && stamp.equals(parts[0])) {
+                    boolean allPresent = true;
+                    for (int i = 1; i < parts.length; i++) {
+                        if (!parts[i].isEmpty() && !new File(cacheDir, parts[i]).isFile()) {
+                            allPresent = false;
+                            break;
+                        }
+                    }
+                    if (allPresent) return;
+                }
+            } catch (Throwable ignored) {}
+        }
+        String sIdx = seedAssetToCache(ctx, files, "bundled/release-index.json");
+        String sCore = seedAssetToCache(ctx, files, "bundled/core.zip");
+        String sEnv = seedAssetToCache(ctx, files, "bundled/environment.bin");
+        if (stamp != null && (sIdx != null || sCore != null || sEnv != null)) {
+            try {
+                if (!cacheDir.isDirectory()) cacheDir.mkdirs();
+                String val = stamp + "|" + (sIdx == null ? "" : sIdx) + "|" + (sCore == null ? "" : sCore) + "|" + (sEnv == null ? "" : sEnv);
+                java.nio.file.Files.write(marker.toPath(), val.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static String apkStamp(android.content.Context ctx) {
+        try {
+            android.content.pm.PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            return pi.versionCode + ":" + pi.lastUpdateTime;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     /** 主线程调用会被 IO 卡住 —— 调用方自己放到后台线程。 */
     public static boolean ensure(android.content.Context ctx) {
         File files = ctx.getFilesDir();
-        // ★ 进门先留一条日志：这一段以前"静默什么都不做"，导致真机上完全看不出它有没有被调用。
-        // 同时把内置的 core.zip 预埋进 core-release-cache，避免新建核心时重复联网下载
-        seedAssetToCache(ctx, files, "bundled/core.zip");
+        // 进门先将内置 release-index.json / core.zip / environment.bin 全部预埋进离线缓存，确保首装零联网
+        seedBundledCache(ctx);
 
         // ★ 2026-11-25 主力机事故：这里原先用 QqClientInstaller.resolveRootfs(files) 判断「已就绪」，
         //   而那个方法会扫 files/core-environments/*/rootfs。于是「装过核心」的机器会出现
@@ -156,7 +202,9 @@ public final class BundledEnvironment {
                 String name = entry.getName();
                 if (name == null || name.isEmpty() || name.contains("..")) continue;
                 name = name.replace('\\', '/');
-                if (name.startsWith("agent-app/")) name = name.substring("agent-app/".length());
+                // pack-core.mjs 打出的 bot-core-*.zip 载荷前缀为 payload/（兼容历史 agent-app/）
+                if (name.startsWith("payload/")) name = name.substring("payload/".length());
+                else if (name.startsWith("agent-app/")) name = name.substring("agent-app/".length());
                 if (name.isEmpty() || name.startsWith("/") || name.equals("manifest.json") || name.equals(".bot-module.json")) continue;
                 // P13 禁改区保护：绝不写入/覆盖核心运行期数据目录与用户配置
                 if (name.equals("data") || name.startsWith("data/") || name.endsWith("/config.json") || name.equals("config.json")) continue;
@@ -193,9 +241,9 @@ public final class BundledEnvironment {
     }
 
     /** 将 APK 内置资产按内容哈希（SHA-256）预埋进 core-release-cache，命中时免下载。 */
-    private static void seedAssetToCache(android.content.Context ctx, File files, String assetPath) {
+    private static String seedAssetToCache(android.content.Context ctx, File files, String assetPath) {
         File tmp = new File(files, "tmp");
-        if (!tmp.isDirectory() && !tmp.mkdirs()) return;
+        if (!tmp.isDirectory() && !tmp.mkdirs()) return null;
         File stage = new File(tmp, "seed-" + Math.abs(assetPath.hashCode()) + ".tmp");
         try (java.io.InputStream in = ctx.getAssets().open(assetPath);
              java.io.FileOutputStream os = new java.io.FileOutputStream(stage)) {
@@ -208,9 +256,12 @@ public final class BundledEnvironment {
             }
             StringBuilder hex = new StringBuilder();
             for (byte b : md.digest()) hex.append(String.format(java.util.Locale.ROOT, "%02x", b & 255));
-            seedFileToCache(files, stage, hex.toString());
+            String sha = hex.toString();
+            seedFileToCache(files, stage, sha);
+            return sha;
         } catch (Throwable e) {
             android.util.Log.w("WhaleEnv", "预埋内置资产到缓存跳过: " + assetPath, e);
+            return null;
         } finally {
             stage.delete();
         }

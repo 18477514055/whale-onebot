@@ -84,7 +84,7 @@ export default function HomeDevicesPage({ peers = [], allBots = [], onOpenDevice
           const b = osBadge(peer.os);
           const peerBots = allBots.filter((bot) => bot.peerId === peer.peerId);
           const botCount = peerBots.length || Number(peer.botCount || 0);
-          const onlineBotCount = peerBots.filter((bot) => bot.qqOnline || bot.agentRunning || bot.runtime?.agent?.running).length;
+          const onlineBotCount = peerBots.filter((bot) => bot.qqOnline || bot.biliRunning || bot.douyinVerified || bot.agentRunning || bot.runtime?.agent?.running).length;
           return (
             <div
               key={peer.peerId}

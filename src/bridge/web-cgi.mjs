@@ -8,7 +8,19 @@ const COOKIE_CACHE_TTL_MS = 15 * 60 * 1000;
 const PSKEY_CACHE_TTL_MS = 60 * 1000;
 const GROUP_LIST_CACHE_TTL_MS = 60 * 1000;
 const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024;
-const DEFAULT_UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+// P0-3 防风控：Web CGI 必须与 NTQQ 桌面协议端平台一致（彻底消除桌面票据配 Android 13 Mobile UA 跨端穿帮）
+const DEFAULT_UA = process.platform === 'win32'
+  ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) QQ/9.9.37-54395 Chrome/128.0.6613.186 Electron/32.2.5 Safari/537.36'
+  : 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) QQ/3.2.35-54395 Chrome/128.0.6613.186 Electron/32.2.5 Safari/537.36';
+const CGI_MIN_INTERVAL_MS = 1200;
+const CGI_MAX_PER_MINUTE = 20;
+
+function refererForDomain(domain) {
+  const d = String(domain || '').toLowerCase();
+  if (d.includes('qzone.qq.com')) return 'https://user.qzone.qq.com/';
+  if (d.includes('qun.qq.com')) return 'https://qun.qq.com/member.html';
+  return `https://${d || 'qun.qq.com'}/`;
+}
 
 export function isValidQqDomain(domain) {
   if (typeof domain !== 'string') return false;
@@ -78,12 +90,35 @@ export class WebCgiClient {
   #cookies = new Map();
   #pskeyCache = new Map();
   #groupListCache = null;
+  #cgiRecent = [];
+  #lastCgiAt = 0;
 
-  constructor({ getUin, getTipOff, getTicketService, fetchImpl = globalThis.fetch } = {}) {
+  constructor({ getUin, getTipOff, getTicketService, fetchImpl = globalThis.fetch, minIntervalMs = CGI_MIN_INTERVAL_MS, maxPerMinute = CGI_MAX_PER_MINUTE } = {}) {
     this.#getUin = getUin;
     this.#getTipOff = getTipOff;
     this.#getTicketService = getTicketService;
     this.#fetchImpl = fetchImpl;
+    this.minIntervalMs = Number.isFinite(Number(minIntervalMs)) && Number(minIntervalMs) >= 0 ? Number(minIntervalMs) : CGI_MIN_INTERVAL_MS;
+    this.maxPerMinute = Number.isFinite(Number(maxPerMinute)) && Number(maxPerMinute) >= 0 ? Number(maxPerMinute) : CGI_MAX_PER_MINUTE;
+  }
+
+  async #throttleCgi() {
+    const now = Date.now();
+    if (this.maxPerMinute > 0) {
+      this.#cgiRecent = this.#cgiRecent.filter((t) => now - t < 60_000);
+      if (this.#cgiRecent.length >= this.maxPerMinute) {
+        throw new BridgeError('CGI_RATE_LIMITED', `Web CGI rate cap reached (${this.maxPerMinute}/min)`, { retcode: 1429 });
+      }
+    }
+    if (this.minIntervalMs > 0 && this.#lastCgiAt > 0) {
+      const wait = this.minIntervalMs - (now - this.#lastCgiAt);
+      if (wait > 0 && wait <= 10_000) {
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
+    const ts = Date.now();
+    this.#lastCgiAt = ts;
+    if (this.maxPerMinute > 0) this.#cgiRecent.push(ts);
   }
 
   clear() {
@@ -179,7 +214,7 @@ export class WebCgiClient {
 
     const r1 = await this.#fetchImpl(jumpUrl, {
       redirect: 'manual',
-      headers: { 'user-agent': DEFAULT_UA },
+      headers: { 'user-agent': DEFAULT_UA, referer: refererForDomain(domain) },
       signal: AbortSignal.timeout(8000),
     });
     parseSetCookiePairs(extractSetCookies(r1), jar);
@@ -192,7 +227,7 @@ export class WebCgiClient {
       }
       const r2 = await this.#fetchImpl(loc, {
         redirect: 'manual',
-        headers: { 'user-agent': DEFAULT_UA },
+        headers: { 'user-agent': DEFAULT_UA, referer: refererForDomain(domain) },
         signal: AbortSignal.timeout(8000),
       });
       parseSetCookiePairs(extractSetCookies(r2), jar);
@@ -261,12 +296,14 @@ export class WebCgiClient {
 
     for (let attempt = 0; attempt < (retryOnAuth ? 2 : 1); attempt += 1) {
       const auth = await this.getCookies(domain, { noCache: attempt > 0 });
+      await this.#throttleCgi();
       const finalUrl = url.replaceAll('__BKN__', String(auth.bkn));
       const finalBody = typeof body === 'string' ? body.replaceAll('__BKN__', String(auth.bkn)) : body;
       const resp = await this.#fetchImpl(finalUrl, {
         method,
         headers: {
           'user-agent': DEFAULT_UA,
+          referer: refererForDomain(domain),
           cookie: auth.cookies,
           ...headers,
         },

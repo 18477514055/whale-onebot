@@ -5,7 +5,7 @@
 
 FROM debian:trixie-slim AS stage
 ARG TARGETARCH
-ARG WHALE_VERSION=1.3.0
+ARG WHALE_VERSION=1.3.5
 
 WORKDIR /build
 COPY dist/whale-onebot-linux-*.tar.gz /tmp/bundles/
@@ -22,7 +22,7 @@ RUN set -eux; \
     chmod 0755 /opt/whale-onebot/bin/whale /opt/whale-onebot/runtime/bin/node /opt/whale-onebot/install.sh
 
 FROM debian:trixie-slim
-ARG WHALE_VERSION=1.3.0
+ARG WHALE_VERSION=1.3.5
 
 LABEL org.opencontainers.image.title="Whale OneBot" \
       org.opencontainers.image.description="Self-contained Whale OneBot Linux Host Daemon, OneBot 11 Protocol & Builtin Core (no Tencent binaries bundled)" \
@@ -40,10 +40,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=stage /opt/whale-onebot /opt/whale-onebot
 COPY docker/entrypoint.sh /usr/local/bin/whale-entrypoint.sh
-RUN sed -i 's/\r$//' /usr/local/bin/whale-entrypoint.sh \
+RUN groupadd -g 1000 whale && useradd -u 1000 -g 1000 -m -s /bin/bash whale \
+    && sed -i 's/\r$//' /usr/local/bin/whale-entrypoint.sh \
     && chmod 0755 /usr/local/bin/whale-entrypoint.sh \
     && ln -sf /opt/whale-onebot/bin/whale /usr/local/bin/whale \
-    && mkdir -p /data
+    && mkdir -p /data \
+    && chown -R whale:whale /data /opt/whale-onebot
+
+USER whale
 
 ENV WHALE_RUNTIME=linux \
     WHALE_HOME=/data \

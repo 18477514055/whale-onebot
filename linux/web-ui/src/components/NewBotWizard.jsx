@@ -211,7 +211,9 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
               <div className="col" style={{ gap: 6 }}>
                 <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
                   <span className={`f-pill ${peerEnv.envReady ? 'ok' : 'warn'}`}>运行环境：{peerEnv.envReady ? '就绪' : '待铺开'}</span>
-                  <span className={`f-pill ${peerEnv.qqReady ? 'ok' : 'warn'}`}>QQ 客户端：{peerEnv.qqReady ? `就绪 ${peerEnv.qqVersion}` : '未安装'}</span>
+                  {platforms.includes('qq') && (
+                    <span className={`f-pill ${peerEnv.qqReady ? 'ok' : 'warn'}`}>QQ 客户端：{peerEnv.qqReady ? `就绪 ${peerEnv.qqVersion}` : '未安装'}</span>
+                  )}
                   {targetKind === 'remote-android' && (
                     <span className={`f-pill ${peerEnv.freeCores > 0 ? 'ok' : 'warn'}`}>空闲核心：{peerEnv.freeCores} / {peerEnv.totalCores}</span>
                   )}

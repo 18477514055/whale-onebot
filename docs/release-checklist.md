@@ -1,8 +1,8 @@
 # Whale OneBot 发布清点清单（Release Checklist）
 
 > **本文件是发版的唯一权威清单。** 每次发版前逐项勾选，缺项不发（P8）。
-> **建立** 2026-12-02 ｜ **修订** 2026-12-04（版本表对齐 11 单元；索引视图独立 tag 规则）
-> **依据**：`PRINCIPLES.md` P7–P14（P14 已于 2026-12-04 重写为 11 个可发布单元）
+> **建立** 2026-12-02 ｜ **修订** 2026-12-05（版本表对齐 **10 单元**；平台插件已内化进核心；缺口表按实测重写）
+> **依据**：`PRINCIPLES.md` P7–P14（P14 已于 2026-12-05 由 11 单元修订为 **10 单元**，批准号 `P-mx96xaa7-599e`）
 
 ---
 
@@ -30,22 +30,22 @@
 
 ## 一、版本号体系（每单元各自 SemVer，互不牵连）
 
-> **2026-12-04 更新**：P14 已重写为 **11 个可发布单元**，本表随之扩充。
+> **2026-12-05 更新**：P14 已由 11 单元修订为 **10 单元**（平台插件 ×3 内化进内置核心），本表随之收缩。
 > 判断「要不要发新版本」不要看这张表凭记忆，**跑 `node scripts/audit-release-units.mjs`**。
 
 | 产物 | 当前版本 | tag 形式 | 版本号写在哪 |
 |---|---|---|---|
-| **桌面控制台** | `1.3.2` | `shell-desktop-v1.3.2` | `desktop/package.json` |
-| **Android 壳** | `1.2.36`（12037） | `v1.2.36` | `android/app/AndroidManifest.xml` |
-| **内置核心（含三平台桥接）** | `1.2.36` | **`core-v1.2.36`**（独立 tag，R3） | 打包时 `--ver`（已内化 `src/platform-bridges/{qq,bilibili,douyin}`） |
-| ~~平台插件 ×3~~（已内化进核心） | 索引冻结 `1.1.8` / `1.2.7` | 冻结只读兼容 `<= v1.2.36` 旧 APK | 不再作为独立单元发布 |
-| **平台后端 ×3** | 全部 `1.2.36` | **`backend-v1.2.36`** | `src/platforms/<p>/`、`src/bridge/` |
-| **桌面协议端** | `1.0.2` | 随 `shell-desktop-v1.3.2` | `src/` 整棵树 |
-| **协议端 SEA ×3** | `1.0.2` | `protocol-v1.0.2` | `protocol/package.json` |
-| **Linux 裸包** | `1.3.2` | `shell-linux-v1.3.2` | 根 `package.json` |
-| **Windows 裸包** | `1.3.2` | `shell-windows-v1.3.2` | 根 `package.json` |
+| **桌面控制台** | `1.3.4` | `shell-desktop-v1.3.4` | `desktop/package.json` |
+| **Android 壳** | `1.2.38`（12039） | `v1.2.38` | `android/app/AndroidManifest.xml` |
+| **内置核心（含三平台桥接）** | `1.2.38` | **`core-v1.2.38`**（独立 tag，R3） | 打包时 `--ver`（已内化 `src/platform-bridges/{qq,bilibili,douyin}`） |
+| ~~平台插件 ×3~~（已内化进核心，**不再是独立单元**） | 索引冻结 `1.1.8` / `1.2.7` | 冻结只读兼容 `<= v1.2.36` 旧 APK | 随 `bot-core-*.zip` 分发 |
+| **平台后端 ×3** | 全部 `1.2.38` | **`backend-v1.2.38`** | `src/platforms/<p>/`、`src/bridge/` |
+| **桌面协议端** | `1.0.4` | 随 `shell-desktop-v1.3.4` | `src/` 整棵树 |
+| **协议端 SEA ×3** | `1.0.4` | `protocol-v1.0.4` | `protocol/package.json` |
+| **Linux 裸包** | `1.3.4` | `shell-linux-v1.3.4` | 根 `package.json` |
+| **Windows 裸包** | `1.3.4` | `shell-windows-v1.3.4` | 根 `package.json` |
 | **手机环境包** | `1.1.8` | 随 `v1.1.8` | 环境构建输入 |
-| **Docker 镜像** | `1.3.2` | 派生自 `shell-linux-v1.3.2` | 同上 |
+| **Docker 镜像** | `1.3.4` | 派生自 `shell-linux-v1.3.4` | 同上 |
 
 **规则**：某个产物改了才升它的版本号；**不要求各单元同版本号**；`versionCode` 只对 Android 有意义，必须单调递增（P7）。
 
@@ -54,7 +54,7 @@
 索引是**可变元数据**（P14 §三.6 允许滚动），但**已发布 tag 里的索引文件不能覆盖**（P7）。
 所以滚索引的正确做法是**新开一个 tag**：
 
-- 手机视图：`core-index-android-v<ver>`（已有 `core-index-android-v1.2.35`）
+- 手机视图：`core-index-android-v<ver>`（最新 `core-index-android-v1.2.38`）
 - 电脑视图：随 `shell-desktop-v<ver>`（因为它本来就每次重发）
 
 > **2026-12-04 踩过的坑**：为了让手机端看到新核心，曾用 `--clobber` 覆盖 `v1.2.34/release-index.json`，
@@ -97,7 +97,7 @@
 | 部件 | 手机视图 | 电脑视图 | 说明 |
 |---|---|---|---|
 | `components.core[]`（内置核心） | ✅ | ✅ | **两端通用** |
-| `components.plugins{}`（平台插件） | ✅ | ✅ | **两端通用** |
+| `components.plugins{}`（平台插件） | ✅ 冻结 | ✅ 冻结 | **已内化进核心**；索引里只保留历史条目，兼容 `<= v1.2.36` 旧 APK，不再随新版更新 |
 | `components.backends{}`（B站/抖音后端） | ✅ | ✅ | **两端通用** |
 | `components.environment[]`（手机内置环境） | ✅ | ❌ | 手机专属（电脑内嵌 Node） |
 | `components.desktopProtocol` | ❌ | ✅ | 电脑专属 |
@@ -141,24 +141,30 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 
 ### ★ 发版时必须重指 Android pin
 
-`android/app/assets/core-release-pin.json` 现在仍指向 v1.2.31 的全量索引（历史遗留）。
-发手机端新版时，要把它改成**手机视图**的 url + sha256 —— 否则服务端分端就没生效。
+`android/app/assets/core-release-pin.json` 指向的是**手机视图**的 url + sha256（服务端分端已生效）。
+当前：`v1.2.38/release-index.json`，`sha256 = c4014768…`，`minSequence = 16`。
+发手机端新版时，要把它改成**新一版手机视图**的 url + sha256，并同步升 `minSequence`。
 
 ---
 
-## 三、发布单元总表（7 个单元）
+## 三、发布单元总表（10 个单元）
+
+> **2026-12-05 修订**：原「单元 B」里的 `bot-<platform>-<ver>.zip`（平台插件 ×3）已内化进内置核心，
+> 随 `bot-core-*.zip` 分发，不再是独立资产。下表已同步。
+> **资产状态列的「✅ / ❗缺」是 2026-12-02 首次清点时的记录，仅作历史参考** ——
+> 当前是否齐备一律以最近一次发版（`v1.2.38` 世代）的 Release 资产列表与 `.cosign.bundle` 为准。
 
 ### 单元 A ｜ **桌面控制台（电脑端唯一入口）** `shell-desktop-v<ver>`
 
 | # | 资产 | 必需 | 当前状态 |
 |---|---|---|---|
 | A1 | `Whale-OneBot-<ver>-win-x64-portable.exe` | ✅ **必需** | ✅ 103.59 MiB |
-| A2 | `Whale-OneBot-<ver>-linux-x64.AppImage` | ✅ **必需** | ❗**未构建**（`npm run pack:linux`，需 Linux 宿主或 CI） |
-| A3 | `*.sha256` ×2 | ✅ | Windows 有，Linux 待补 |
-| A4 | `whale-onebot-desktop-src-<ver>.tar.gz` | ❗缺 | AGPL 合规必需 |
-| A5 | `LICENSE` + `THIRD_PARTY_NOTICES.md` | ❗缺 | AGPL + 第三方许可必需 |
+| A2 | `Whale-OneBot-<ver>-linux-x64.AppImage` | ✅ **必需** | ✅ 已由 CI `build-desktop-appimage.yml` 产出并挂载（`shell-desktop-v1.3.4`） |
+| A3 | `*.sha256` ×2 | ✅ | ✅ 两个平台都有 |
+| A4 | `whale-onebot-desktop-src-<ver>.tar.gz` | ✅ | ✅ 已随附（脱敏源码 tar） |
+| A5 | `LICENSE` + `THIRD_PARTY_NOTICES.md` | ✅ | ✅ 已随附 |
 | A6 | `LICENSE.electron.txt` + `LICENSES.chromium.html` | ⚠️ 包内已有 | 打包时不能漏 |
-| A7 | `release-notes-<ver>.md` | ❗缺 | P8 第 5 类 |
+| A7 | `release-notes-<ver>.md` | ✅ | ✅ 已落盘到 `docs/` 并随 Release |
 
 > **控制台必须能做的事**（验收点，与资产同等重要）：
 > - 五个部署目标全部可用：`local-windows` / `local-wsl2` / `local-linux` / `cloud-server` / `local-server`
@@ -171,12 +177,12 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 
 | # | 资产 | 必需 | 当前状态 |
 |---|---|---|---|
-| B1 | `whale-onebot-<appver>.apk` | ✅ | ❗**需重打**（见 §6 缺口 4） |
-| B2 | `bot-core-<corever>.zip` | ✅ | ✅ `bot-core-1.2.31.zip` |
+| B1 | `whale-onebot-<appver>.apk` | ✅ | ✅ `v1.2.38 (12039)` 已重打并真机覆盖安装验证 |
+| B2 | `bot-core-<corever>.zip` | ✅ | 随 `v1.2.38` 一起（`bot-core-1.2.38.zip`），**同时有独立 `core-v1.2.38` Release**（R3） |
 | B3 | `release-index.json` | ✅ | ✅ 已有 |
 | B4 | `SHA256SUMS` | ✅ | ✅ 已有 |
 | B5 | `whale-environment-arm64-<ver>.tar.gz` | ⚠️ 首装需要 | 走 `components.environment[]` |
-| B6 | `bot-<platform>-<ver>.zip` | ⚠️ 按需 | 走 `components.plugins` |
+| B6 | ~~`bot-<platform>-<ver>.zip`~~ | — | **已内化**：随 `bot-core-*.zip` 的 `src/platform-bridges/` 分发，不再单独发布 |
 
 **配套滚动指针**（不在本 Release 内）：`core-channel-v1` 的 `channel.json` —— RSA-3072 签名、`sequence` 单调、签名对象是 `payload` 的 base64 字节。只有 core/environment 变了才滚。
 
@@ -192,9 +198,9 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 | C2 | `whale-onebot-linux-arm64-<ver>.tar.gz` | ✅ | ✅ 58.78 MiB |
 | C3 | `*.sha256` ×2 | ✅ | ✅ 已有 |
 | C4 | `BUNDLE_MANIFEST.json` 单独上传一份 | 建议 | 包内有 |
-| C5 | `whale-onebot-shell-src-<ver>.tar.gz` | ❗缺 | AGPL 必需（可与 D 共用） |
-| C6 | `LICENSE` + `THIRD_PARTY_NOTICES.md` | ❗缺 | AGPL 必需 |
-| C7 | `release-notes-<ver>.md` | ❗缺 | P8 第 5 类 |
+| C5 | `whale-onebot-shell-src-<ver>.tar.gz` | ✅ | ✅ 已随附（与 D 共用一份脱敏源码 tar） |
+| C6 | `LICENSE` + `THIRD_PARTY_NOTICES.md` | ✅ | ✅ 已随附 |
+| C7 | `release-notes-<ver>.md` | ✅ | ✅ 已落盘 `docs/` 并随 Release |
 
 > 包内**内嵌** `input/agent-app`（核心源码 + prod node_modules）与 `core-release-pin.json` ⇒ 自带核心，但也意味着核心更新要重打（见 §5 设计问题）。
 
@@ -208,9 +214,9 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 |---|---|---|---|
 | D1 | `whale-onebot-win-x64-<ver>.zip` | ✅ | ✅ 45.80 MiB |
 | D2 | `*.sha256` | ✅ | ✅ 已有 |
-| D3 | `whale-onebot-shell-src-<ver>.tar.gz` | ❗缺 | 与 C5 共用一份 |
-| D4 | `LICENSE` + `THIRD_PARTY_NOTICES.md` | ❗缺 | AGPL 必需 |
-| D5 | `release-notes-<ver>.md` | ❗缺 | P8 第 5 类 |
+| D3 | `whale-onebot-shell-src-<ver>.tar.gz` | ✅ | ✅ 与 C5 共用一份 |
+| D4 | `LICENSE` + `THIRD_PARTY_NOTICES.md` | ✅ | ✅ 已随附 |
+| D5 | `release-notes-<ver>.md` | ✅ | ✅ 已落盘 `docs/` 并随 Release |
 
 > 内含自研 `onebot-node-host.dll` + Win32 `loader.node`（运行期隔离映射 QQNT.dll）⇒ **零静态 `QQNT.dll`、零腾讯二进制**。
 
@@ -225,9 +231,9 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 | E3 | `whale-onebot-protocol-<ver>-linux-arm64` | ✅ | ✅ 130.75 MiB |
 | E4 | `RELEASE_MANIFEST.json` | ✅ | ✅ 已有 |
 | E5 | `*.sha256` ×3 | ✅ | ✅ 已有 |
-| E6 | `whale-onebot-protocol-<ver>-src.tar.gz` | ❗缺 | AGPL 必需 |
-| E7 | `LICENSE` + `THIRD_PARTY_NOTICES.md` | ❗缺 | AGPL 必需 |
-| E8 | `release-notes-<ver>.md` | ❗缺 | P8 第 5 类 |
+| E6 | `whale-onebot-protocol-<ver>-src.tar.gz` | ✅ | ✅ 已随附 |
+| E7 | `LICENSE` + `THIRD_PARTY_NOTICES.md` | ✅ | ✅ 已随附 |
+| E8 | `release-notes-<ver>.md` | ✅ | ✅ 已落盘 `docs/` 并随 Release |
 
 ---
 
@@ -235,7 +241,7 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 
 | # | 资产 | 必需 | 当前状态 |
 |---|---|---|---|
-| F1 | `ghcr.io/18477514055/whale-onebot:<ver>` | ✅ | 本地 `whale-onebot:1.3.0-local`（262 MB / `01a280427fe1`） |
+| F1 | `ghcr.io/18477514055/whale-onebot:<ver>` | ✅ | ✅ 已推 `:1.3.4`（`47412454649`），与 `shell-linux-v1.3.4` 同源 |
 | F2 | `ghcr.io/18477514055/whale-onebot:latest` | ✅ | 同上 alias |
 | F3 | 多架构 `linux/amd64` + `linux/arm64` | 建议 | 靠 `docker-ghcr.yml` 的 buildx |
 
@@ -313,21 +319,37 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 
 ---
 
-## 六、本轮清点发现的具体缺口
+## 六、缺口台账（2026-12-02 首轮清点 → 2026-12-05 复核）
 
-| # | 缺口 | 影响 | 处理 |
+> **下面 11 条是 2026-12-02 首次清点时的原始记录，原样保留以留证据。**
+> 「处理」列已按后续实际进展更新到 **2026-12-05** 的真实状态。
+
+| # | 缺口 | 影响 | 处理（2026-12-05 复核） |
 |---|---|---|---|
-| 1 | **单元 A 缺 Linux AppImage** | 与「电脑端唯一入口」定位直接冲突 | 在 Linux 宿主或 CI 跑 `npm run pack:linux` |
-| 2 | **四个二进制单元都没有源码包**（A4/C5/D3/E6） | **违反 AGPL 第 6 条** | 每次发版打包 src tar |
-| 3 | **四个二进制单元都没有 LICENSE / THIRD_PARTY_NOTICES** | AGPL 与第三方许可要求 | 一并上传 |
-| 4 | **Android APK 未重打** | `container-bot.mjs`(+93) 与 pin(v1.2.27→v1.2.31) 已改，但 APK 内资产是旧的 | 发 App 前重打 |
-| 5 | **`bot-core` 没有独立 Release** | 与「三件独立产物」定位不符 | 单独建 Release 或明确只能跟 App 发 |
-| 6 | **`.build-*` 残留 9 个**（共 7 MB） | 工作区脏 | 清掉 |
+| 1 | **单元 A 缺 Linux AppImage** | 与「电脑端唯一入口」定位直接冲突 | ✅ **已修**：CI `build-desktop-appimage.yml` 产出，`shell-desktop-v1.3.4` 已挂载 `Whale-OneBot-1.3.4-linux-x64.AppImage`。★ 仍未在真实 Linux 桌面启动过 GUI |
+| 2 | **四个二进制单元都没有源码包**（A4/C5/D3/E6） | **违反 AGPL 第 6 条** | ✅ **已修**：各单元随附脱敏源码 tar + `LICENSE` + `THIRD_PARTY_NOTICES.md`（P8 第 5 类） |
+| 3 | **四个二进制单元都没有 LICENSE / THIRD_PARTY_NOTICES** | AGPL 与第三方许可要求 | ✅ **已修**：同 #2，已随附 |
+| 4 | **Android APK 未重打** | 内资产是旧的 | ✅ **已修**：`v1.2.38 (12039)` 已重打并真机覆盖安装验证，内置核心同步 |
+| 5 | **`bot-core` 没有独立 Release** | 与「三件独立产物」定位不符 | ✅ **已修**：`core-v1.2.38` 独立 tag + Release（R3） |
+| 6 | **`.build-*` 残留 9 个**（共 7 MB） | 工作区脏 | ✅ 已清 |
 | 7 | **索引未分端** | 电脑端读手机端 pin，更新清单会混入 APK/环境包 | ✅ **已修**：`scripts/build-release-views.mjs` + 客户端双防线 |
-| 8 | **电脑端没有自己的 pin** | `LinuxCoreUpdater` 读 `android/app/assets/core-release-pin.json` | ✅ **已修**：新增 `desktop/release-pin.json` |
-| 9 | **电脑端更新检查是半成品** | `checkUpdates()` 只返回 pin 元数据，不抓 channel 也不抓索引 | ✅ **已修**：真抓 + 验签 + 抓索引，失败返结构化错误 |
-| 10 | **★ 渠道验签有真 bug（已修）** | `verifySignedChannelPointer` 重建规范串的键序与签名端不一致 ⇒ **在真实渠道上永远验签失败**（只跟自家测试函数自洽过） | ✅ 已改为按原始 payload 字节验；用 v1.2.31 真实渠道实测通过 |
-| 11 | **Android pin 仍指全量索引** | 服务端分端未生效 | ⏳ 发手机端新版时重指手机视图 |
+| 8 | **电脑端没有自己的 pin** | `LinuxCoreUpdater` 读 `android/app/assets/core-release-pin.json` | ✅ **已修**：新增 `desktop/release-pin.json`（现 `minSequence = 6`） |
+| 9 | **电脑端更新检查是半成品** | `checkUpdates()` 只返回 pin 元数据 | ✅ **已修**：真抓 + 验签 + 抓索引，失败返结构化错误；并补 `?_ts` + `no-store` 破 CDN 缓存 |
+| 10 | **★ 渠道验签有真 bug（已修）** | `verifySignedChannelPointer` 重建规范串的键序与签名端不一致 ⇒ **在真实渠道上永远验签失败** | ✅ 已改为按原始 payload 字节验；两端真实渠道均实测通过 |
+| 11 | **Android pin 仍指全量索引** | 服务端分端未生效 | ✅ **已修**：现指 `v1.2.38/release-index.json`（手机视图），`minSequence = 16` |
+
+### 2026-12-05 新增的待办（不在上面那 11 条里）
+
+| # | 事项 | 状态 |
+|---|---|---|
+| N1 | **Linux AppImage 从未在真实 Linux 桌面启动过 GUI** | ⏳ CI 构建成功、产物已挂载，但**没跑过** |
+| N2 | **手机内置环境包仍是 `1.1.8`**（2026-11-25 构建） | ⏳ 未重打；源码未变，按 P14 保持原版本号 |
+| N3 | **真机扫码后 24h+ 长时间浸泡未测** | ⏳ |
+| N4 | **P14 提案 `P-mx96xaa7-599e` 已写入 `PRINCIPLES.md`，但台账正文的 P14 摘要仍写「十一个」** | ⏳ 见下方说明 |
+
+> **关于 N4**：`PRINCIPLES.md` 里 P14 的**正文标题仍是「十一个可发布单元」**，
+> 修订内容以文末追加的「P14 修订：平台插件 ×3 内化归并入内置核心 bot-core（11 → 10 单元）」段落为准。
+> 原则文件**只有用户能改**，本清单不擅自重写标题；引用时请以**修订段**为准，并以 `audit-release-units.mjs` 的实际输出为最终判据。
 
 ---
 

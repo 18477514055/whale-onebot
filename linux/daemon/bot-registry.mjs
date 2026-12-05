@@ -21,10 +21,21 @@ import { findInstalledQqAppDir } from './qq-client.mjs';
 
 const DEFAULT_KEEPALIVE = 'standard'; // 'standard' | 'enhanced' | 'extreme'
 
-function stableDeviceHostname(seed, arch = process.arch) {
-  const tag = arch === 'arm64' ? 'arm64' : 'x64';
-  const hash = crypto.createHash('sha256').update(`whale-host:${seed}`).digest('hex').slice(0, 8);
-  return `deb-${tag}-${hash}`;
+const NATURAL_HOST_POOL = [
+  'thinkpad-x1', 'ubuntu-workstation', 'dell-optiplex', 'debian-desktop',
+  'matebook-pro', 'rog-desktop', 'hp-elitebook', 'lenovo-yoga'
+];
+
+function stableDeviceHostname(seed) {
+  const hash = crypto.createHash('sha256').update(`whale-host-v2:${seed}`).digest('hex');
+  const idx = parseInt(hash.slice(0, 2), 16) % NATURAL_HOST_POOL.length;
+  return `${NATURAL_HOST_POOL[idx]}-${hash.slice(2, 6)}`;
+}
+
+function stableDeviceMac(seed) {
+  const buf = crypto.createHash('sha256').update(`whale-mac-v1:${seed}`).digest();
+  const b0 = (buf[0] & 0xfe) | 0x02;
+  return [b0, buf[1], buf[2], buf[3], buf[4], buf[5]].map((b) => b.toString(16).padStart(2, '0')).join(':');
 }
 
 function readJsonSafe(filePath, fallback = null) {
@@ -208,6 +219,7 @@ export class BotSupervisor {
       ...(typeof onebotToken === 'string' && onebotToken.trim().length >= 16 ? { onebotToken: onebotToken.trim() } : {}),
       autoStart: false,
       fakeHostname: stableDeviceHostname(`${os.hostname()}:${id}`),
+      fakeMac: stableDeviceMac(`${os.hostname()}:${id}`),
       createdAt: Date.now()
     };
     if (!reg.cores.some((c) => c.id === resolvedCoreId)) {
@@ -442,11 +454,32 @@ export class BotSupervisor {
     return this._spawnManaged(bot.id, 'agent', this.nodeBin, [entryJs], env, bp.agentLog);
   }
 
+  /** 统计当前正在运行的 QQ 协议端实例数（P2-4 防风控同机多号密度告警）。 */
+  countRunningQq(excludeBotId = '') {
+    let count = 0;
+    for (const [key, entry] of this.procs.entries()) {
+      if (!key.endsWith(':qq')) continue;
+      if (excludeBotId && entry?.botId === excludeBotId) continue;
+      if (entry?.child && !entry.child.killed && entry.child.exitCode === null) count += 1;
+    }
+    return count;
+  }
+
   /** 启动 QQ 协议端（复用共享 android/container-bot.mjs；Linux 下附加 LD_PRELOAD=libwhale-device.so，严禁全机 /proc 扫杀）。 */
-  startQq(botId, { autoLogin = false } = {}) {
+  startQq(botId, { autoLogin = false, staggerDelayMs = 0 } = {}) {
     const bot = this.getBot(botId);
     if (!bot) throw new Error(`Bot not found: ${botId}`);
     const bp = this.botPaths(bot);
+    // P2-4 防风控：同机同 IP 同时在线 QQ > 2 时发出密度告警，提醒错峰启动
+    const concurrentQq = this.countRunningQq(bot.id) + 1;
+    const densityWarning = concurrentQq > 2
+      ? `当前宿主机同时运行 ${concurrentQq} 个 QQ 实例（建议 ≤2 个/IP 并错峰启动以降低连坐风控风险）`
+      : '';
+    if (densityWarning) {
+      try {
+        fs.appendFileSync(bp.botLog, `[${new Date().toISOString()}] ANTI_RISK_DENSITY_WARN ${densityWarning}\n`);
+      } catch {}
+    }
     const qqInfo = findInstalledQqAppDir(this.paths.home);
     const deviceSo = path.join(this.nativeDir, 'libwhale-device.so');
     const loaderPath = path.join(this.nativeDir, 'loader.node');
@@ -474,7 +507,10 @@ export class BotSupervisor {
       WHALE_AGENT_APP_DIR: this.agentAppDir,
       WHALE_AGENT_DATA_DIR: bp.dataDir,
       WHALE_INSTANCE_LOCK_ONLY: '1',
-      WHALE_FAKE_HOSTNAME: bot.fakeHostname || stableDeviceHostname(bot.id),
+      WHALE_FAKE_HOSTNAME: (bot.fakeHostname && !/^deb-(arm64|x64)-/.test(bot.fakeHostname))
+        ? bot.fakeHostname
+        : stableDeviceHostname(bot.id),
+      WHALE_FAKE_MAC: bot.fakeMac || stableDeviceMac(bot.id),
       WHALE_AUTO_LOGIN: autoLogin ? '1' : '0',
       ...(bot.onebotToken ? { WHALE_ONEBOT_TOKEN: bot.onebotToken } : {})
     };
@@ -499,7 +535,16 @@ export class BotSupervisor {
       env.LD_PRELOAD = [ ...preloadList, env.LD_PRELOAD ].filter(Boolean).join(':');
     }
     const script = path.join(this.repoRoot, 'android', 'container-bot.mjs');
-    return this._spawnManaged(bot.id, 'qq', this.nodeBin, [script], env, bp.botLog);
+    if (staggerDelayMs > 0) {
+      const clampedDelay = Math.min(120_000, Math.max(0, Math.round(Number(staggerDelayMs) || 0)));
+      const timer = setTimeout(() => {
+        try { this._spawnManaged(bot.id, 'qq', this.nodeBin, [script], env, bp.botLog); } catch {}
+      }, clampedDelay);
+      timer.unref?.();
+      return { alreadyRunning: false, scheduled: true, staggerDelayMs: clampedDelay, concurrentQq, ...(densityWarning ? { densityWarning } : {}) };
+    }
+    const spawned = this._spawnManaged(bot.id, 'qq', this.nodeBin, [script], env, bp.botLog);
+    return { ...spawned, concurrentQq, ...(densityWarning ? { densityWarning } : {}) };
   }
 
   startBili(botId) {
@@ -654,7 +699,14 @@ export class BotSupervisor {
     const bot = this.getBot(botId);
     if (!bot) return [];
     const bp = this.botPaths(bot);
-    const file = role === 'qq' ? bp.botLog : role === 'bili' ? bp.biliLog : bp.agentLog;
+    const douyinLog = path.join(bp.logDir, 'douyin.log');
+    const file = role === 'qq'
+      ? bp.botLog
+      : role === 'bili'
+        ? bp.biliLog
+        : role === 'douyin'
+          ? douyinLog
+          : bp.agentLog;
     return tailLines(file, maxLines);
   }
 }

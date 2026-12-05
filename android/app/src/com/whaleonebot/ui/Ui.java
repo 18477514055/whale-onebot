@@ -54,7 +54,44 @@ final class Ui {
         return mix(fill, t.dark ? 0xFFFFFFFF : 0xFF000000, 0.12f);
     }
 
-    // ------------------------------------------------------------ 文本
+    // ------------------------------------------------------------ 文本与全局字体/卡片不透明度
+
+    static volatile Typeface activeFontRegular = null;
+    static volatile Typeface activeFontBold = null;
+    static volatile int activeCardOpacity = 82;
+    static volatile boolean customBgActive = false;
+
+    static void applyAppearance(ThemeStore store) {
+        if (store == null) return;
+        Typeface tf = store.loadActiveTypeface();
+        activeFontRegular = tf;
+        activeFontBold = tf == null ? null : Typeface.create(tf, Typeface.BOLD);
+        activeCardOpacity = store.cardOpacity();
+        customBgActive = store.hasCustomBg();
+    }
+
+    /** 递归为整棵页面 View 树应用当前用户所选字体（保留 BOLD 样式，跳过等宽日志框）。 */
+    static void applyFontTree(View root) {
+        if (root == null) return;
+        if (root instanceof TextView) {
+            TextView tv = (TextView) root;
+            Typeface cur = tv.getTypeface();
+            if (cur != Typeface.MONOSPACE) {
+                boolean isBold = cur != null && cur.isBold();
+                if (activeFontRegular != null) {
+                    tv.setTypeface(isBold ? (activeFontBold != null ? activeFontBold : activeFontRegular) : activeFontRegular);
+                } else {
+                    tv.setTypeface(isBold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                }
+            }
+        }
+        if (root instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) root;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                applyFontTree(vg.getChildAt(i));
+            }
+        }
+    }
 
     static TextView text(Context c, CharSequence s, int sizeSp, int color) {
         TextView v = new TextView(c);
@@ -62,12 +99,13 @@ final class Ui {
         v.setTextSize(sizeSp);
         v.setTextColor(color);
         v.setIncludeFontPadding(false);
+        if (activeFontRegular != null) v.setTypeface(activeFontRegular);
         return v;
     }
 
     static TextView strong(Context c, CharSequence s, int sizeSp, int color) {
         TextView v = text(c, s, sizeSp, color);
-        v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setTypeface(activeFontBold != null ? activeFontBold : Typeface.DEFAULT_BOLD);
         return v;
     }
 
@@ -97,10 +135,16 @@ final class Ui {
         return l;
     }
 
-    /** 玻璃卡片：半透明填充 + 极淡描边 + 一点点 elevation，才有「浮在渐变之上」的感觉。 */
+    /** 玻璃卡片：半透明填充 + 极淡描边 + 一点点 elevation；启用自定义背景时按用户调节的不透明度着色。 */
     static FrameLayout card(Context c, Theme t) {
         FrameLayout f = new FrameLayout(c);
-        f.setBackground(Drawables.round(t.cardFill, t.cardStroke,
+        int fill = t.cardFill;
+        if (customBgActive) {
+            int baseRgb = t.dark ? (t.g1 & 0x00FFFFFF) : 0x00FFFFFF;
+            int a = Math.round(activeCardOpacity * 255f / 100f);
+            fill = (a << 24) | baseRgb;
+        }
+        f.setBackground(Drawables.round(fill, t.cardStroke,
                 dp(c, 1), dp(c, Theme.R_CARD)));
         elevate(f, 3f, t);
         f.setClipChildren(false);

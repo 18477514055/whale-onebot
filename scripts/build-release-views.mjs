@@ -109,6 +109,20 @@ function verify(views) {
       if (g in (v.components || {})) problems.push(`${p} 视图泄漏了不该有的 ${g}`);
     }
     if (typeof v.platform !== 'string' || v.platform !== p) problems.push(`${p} 视图的 platform 字段不对`);
+    // 强校验 components.core[] 每条必含 file + 64-hex sha256 + 64-hex manifestSha256 + url + bytes（防 Android CoreInstaller 崩溃）
+    const coreArr = v.components?.core;
+    if (!Array.isArray(coreArr) || coreArr.length === 0) {
+      problems.push(`${p} 视图缺少 components.core[]`);
+    } else {
+      for (const row of coreArr) {
+        const ver = row?.version || '(unknown)';
+        if (typeof row?.file !== 'string' || !row.file.trim()) problems.push(`${p} 视图 core[${ver}] 缺少 file 字段`);
+        if (typeof row?.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(row.sha256)) problems.push(`${p} 视图 core[${ver}] sha256 非法`);
+        if (typeof row?.manifestSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(row.manifestSha256)) problems.push(`${p} 视图 core[${ver}] 缺少或非法 manifestSha256`);
+        if (typeof row?.url !== 'string' || !row.url.startsWith('https://')) problems.push(`${p} 视图 core[${ver}] url 非法`);
+        if (typeof row?.bytes !== 'number' || row.bytes <= 0) problems.push(`${p} 视图 core[${ver}] bytes 非法`);
+      }
+    }
   }
 
   // releases[] 必须两端完全一致
