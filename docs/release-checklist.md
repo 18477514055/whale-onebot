@@ -31,21 +31,24 @@
 ## 一、版本号体系（每单元各自 SemVer，互不牵连）
 
 > **2026-12-05 更新**：P14 已由 11 单元修订为 **10 单元**（平台插件 ×3 内化进内置核心），本表随之收缩。
+> **2026-12-06 全量重指**：本表统一指向最近一次已发布世代（APK `v1.2.41` / 壳 `v1.3.7` / 核心 `1.2.40` /
+> 协议端 `1.0.7` / 后端 `1.2.40`）；新增「桌面协议端」独立 tag 与「下载中心入口 Release」两行。
 > 判断「要不要发新版本」不要看这张表凭记忆，**跑 `node scripts/audit-release-units.mjs`**。
 
 | 产物 | 当前版本 | tag 形式 | 版本号写在哪 |
 |---|---|---|---|
-| **桌面控制台** | `1.3.6` | `shell-desktop-v1.3.6` | `desktop/package.json` |
-| **Android 壳** | `1.2.40`（12041） | `v1.2.40` | `android/app/AndroidManifest.xml` |
-| **内置核心（含三平台桥接）** | `1.2.39` | **`core-v1.2.39`**（独立 tag，R3） | 打包时 `--ver`（已内化 `src/platform-bridges/{qq,bilibili,douyin}`） |
+| **桌面控制台** | `1.3.7` | `shell-desktop-v1.3.7` | `desktop/package.json` |
+| **Android 壳** | `1.2.41`（12042） | `v1.2.41` | `android/app/AndroidManifest.xml` |
+| **内置核心（含三平台桥接）** | `1.2.40` | **`core-v1.2.40`**（独立 tag，R3） | 打包时 `--ver`（已内化 `src/platform-bridges/{qq,bilibili,douyin}`） |
 | ~~平台插件 ×3~~（已内化进核心，**不再是独立单元**） | 索引冻结 `1.1.8` / `1.2.7` | 冻结只读兼容 `<= v1.2.36` 旧 APK | 随 `bot-core-*.zip` 分发 |
-| **平台后端 ×3** | 全部 `1.2.39` | **`backend-v1.2.39`** | `src/platforms/<p>/`、`src/bridge/` |
-| **桌面协议端** | `1.0.6` | 随 `shell-desktop-v1.3.6` | `src/` 整棵树 |
-| **协议端 SEA ×3** | `1.0.6` | `protocol-v1.0.6` | `protocol/package.json` |
-| **Linux 裸包** | `1.3.6` | `shell-linux-v1.3.6` | 根 `package.json` |
-| **Windows 裸包** | `1.3.6` | `shell-windows-v1.3.6` | 根 `package.json` |
+| **平台后端 ×3** | 全部 `1.2.40` | **`backend-v1.2.40`** | `src/platforms/<p>/`、`src/bridge/`；打包用 `scripts/pack-platform-backend.mjs` |
+| **桌面协议端** | `1.0.7` | **`desktop-protocol-v1.0.7`**（独立 tag，R3） | 打包用 `scripts/pack-desktop-protocol.mjs` |
+| **协议端 SEA ×3** | `1.0.7` | `protocol-v1.0.7` | `protocol/package.json` |
+| **Linux 裸包** | `1.3.7` | `shell-linux-v1.3.7` | 根 `package.json`；打包用 `--version`（**不是 `--ver`**） |
+| **Windows 裸包** | `1.3.7` | `shell-windows-v1.3.7` | 根 `package.json`；打包用 `--version` |
 | **手机环境包** | `1.1.8` | 随 `v1.1.8` | 环境构建输入 |
-| **Docker 镜像** | `1.3.6` | 派生自 `shell-linux-v1.3.6` | 同上 |
+| **Docker 镜像** | `1.3.7` | `ghcr.io/18477514055/whale-onebot:1.3.7`（派生于 Linux 壳） | 同上；须**带 `version` 输入**手动触发 `docker-ghcr.yml` |
+| **下载中心（入口 Release）** | —（无资产） | **`downloads`**（永久 tag，占据 Latest） | `docs/download-center.md`，随发版更新正文 |
 
 **规则**：某个产物改了才升它的版本号；**不要求各单元同版本号**；`versionCode` 只对 Android 有意义，必须单调递增（P7）。
 
@@ -54,8 +57,8 @@
 索引是**可变元数据**（P14 §三.6 允许滚动），但**已发布 tag 里的索引文件不能覆盖**（P7）。
 所以滚索引的正确做法是**新开一个 tag**：
 
-- 手机视图：`v<ver>/release-index.json`（或滚动独立 tag `core-index-android-v<ver>`，最新 `v1.2.40`）
-- 电脑视图：随 `shell-desktop-v<ver>`（最新 `shell-desktop-v1.3.6`）
+- 手机视图：`v<ver>/release-index.json`（或滚动独立 tag `core-index-android-v<ver>`，最新 `core-index-android-v1.2.41`）
+- 电脑视图：随 `shell-desktop-v<ver>`（最新 `shell-desktop-v1.3.7`）
 
 > **2026-12-04 踩过的坑**：为了让手机端看到新核心，曾用 `--clobber` 覆盖 `v1.2.34/release-index.json`，
 > 导致已装 APK 的 pin 与渠道记录的 sha 同时失效。已用原字节恢复。**以后一律新开 tag。**
@@ -142,7 +145,8 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 ### ★ 发版时必须重指 Android pin
 
 `android/app/assets/core-release-pin.json` 指向的是**手机视图**的 url + sha256（服务端分端已生效）。
-当前：`v1.2.40/release-index.json`，`minSequence = 19`（电脑端 `desktop/release-pin.json` 指向 `shell-desktop-v1.3.6/release-index.json`，`minSequence = 8`）。
+当前：手机 `core-index-android-v1.2.41/release-index.json`，`minSequence = 20`；电脑端 `desktop/release-pin.json`
+指向 `shell-desktop-v1.3.7/release-index.json`，`minSequence = 8`（电脑渠道本轮未前进）。
 发手机端新版时，要把它改成**新一版手机视图**的 url + sha256，并同步升 `minSequence`。
 
 ---
@@ -152,7 +156,15 @@ node scripts/build-release-views.mjs --full <全量> --out <dir> --check
 > **2026-12-05 修订**：原「单元 B」里的 `bot-<platform>-<ver>.zip`（平台插件 ×3）已内化进内置核心，
 > 随 `bot-core-*.zip` 分发，不再是独立资产。下表已同步。
 > **资产状态列的「✅ / ❗缺」是 2026-12-02 首次清点时的记录，仅作历史参考** ——
-> 当前是否齐备一律以最近一次发版（`v1.2.40` / `v1.3.6` / `v1.0.6` 世代）的 Release 资产列表与 `.cosign.bundle` 为准。
+> 当前是否齐备一律以最近一次发版（`v1.2.41` / `v1.3.7` / `v1.0.7` / core `1.2.40` / backend `1.2.40` 世代）
+> 的 Release 资产列表与 `.cosign.bundle` 为准。
+>
+> **★ 2026-12-06 实测已知缺口（记在案，未修）**：
+> ① `shell-linux-v1.3.7` 只有两个 `.tar.gz` + 各自 sha256/bundle + `receipt.md`，**缺 `LICENSE`、`THIRD_PARTY_NOTICES.md` 与源码 tar**（P8 第 5 类）⇒ 按 R2/P8 该版本严格意义未完成；
+> ② `shell-windows-v1.3.6` 缺源码 tar（`shell-windows-v1.3.7` 已补齐七类）；
+> ③ `desktop/deploy/ssh-deployer.mjs` 的 `DEFAULT_LINUX_RELEASE_BASE` 用的是 `releases/latest/download`，
+>    且版本号**写死 `1.3.0`** —— 从 `v1.2.40` 成为 Latest 起这条单行安装命令就已取不到包（现 Latest 是 `downloads`，同样无该资产）。
+>    修它需要改成具体 tag + 参数化版本号，并**连带重打桌面端**。
 
 ### 单元 A ｜ **桌面控制台（电脑端唯一入口）** `shell-desktop-v<ver>`
 

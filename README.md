@@ -6,6 +6,23 @@
 
 ---
 
+## ⬇️ 直接下载
+
+**手机端与电脑端都在这个仓库发版，但版本号各自独立** —— 所以 `/releases` 首页只会按时间排，谁刚发谁在最上面。
+下面这个入口是固定的，**永远是两端最新**：
+
+| 你要装在哪 | 点这里 |
+|---|---|
+| 📱 **手机**（Android arm64） | [**下载中心 → 手机端**](https://github.com/18477514055/whale-onebot/releases/tag/downloads) |
+| 🖥️ **电脑**（Windows / Linux） | [**下载中心 → 电脑端**](https://github.com/18477514055/whale-onebot/releases/tag/downloads) |
+| 🐧 只有 SSH 的服务器 / 🐳 容器 | [**下载中心 → 服务器端**](https://github.com/18477514055/whale-onebot/releases/tag/downloads) |
+
+> 下载中心是一个**永不换 tag 的入口 Release**：每次发版只更新里面的内容，不改地址。
+> 所以这个链接永远有效，也不会出现「首页只看得见最近发的那一端」的问题。
+> 逐个单元的历史版本与签名资产，在各单元自己的 Release 里（如 `v1.2.41`、`shell-desktop-v1.3.7`）。
+
+---
+
 ## 一、框架是什么
 
 ### 三层结构
@@ -36,9 +53,11 @@
 
 | 产物 | 当前版本 | 形态 |
 |---|---|---|
-| **协议端** `whale-onebot-protocol` | `v1.0.6` | Linux x64/arm64、Windows x64 **单可执行文件**，下载即跑，免装 Node |
-| **机器人核心** `whale-core` | `v1.2.39` | `bot-core-*.zip`（内置三平台桥接层），独立升级与签名校验 |
-| **外壳** Android / Linux / Windows / 桌面 | Android `v1.2.40`、PC `v1.3.6` | APK / `.tar.gz` / `.zip` / `.exe` / `.AppImage` / Docker 镜像 |
+| **协议端** `whale-onebot-protocol` | `v1.0.7` | Linux x64/arm64、Windows x64 **单可执行文件**，下载即跑，免装 Node |
+| **机器人核心** `whale-core` | `v1.2.40` | `bot-core-*.zip`（内置三平台桥接层），独立升级与签名校验 |
+| **平台后端** `platform-*` | `v1.2.40` | QQ / B站 / 抖音 各一个 zip，不换 App 也能单独更新 |
+| **桌面协议端** | `v1.0.7` | `whale-desktop-protocol-*.zip`，电脑端不换控制台也能更新协议层 |
+| **外壳** Android / Linux / Windows / 桌面 | Android `v1.2.41`、PC `v1.3.7` | APK / `.tar.gz` / `.zip` / `.exe` / `.AppImage` / Docker 镜像 |
 
 ### 覆盖范围
 

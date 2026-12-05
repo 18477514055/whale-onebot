@@ -70,6 +70,29 @@ const VERIFIED_NO_RELEASE = {};
  * ★ 发版后必须回来更新这里的 base，否则下次遍历会把「刚发过的那批提交」
  *   又算成需发（假阳性），脚本就失去闸门意义。
  */
+/**
+ * ★ P14 §五「内嵌依赖矩阵」的落地：壳把别人的代码打进自己包里，
+ * 所以「那个单元自己的目录没改」≠「不用重打」。
+ * 2026-12-05 实测踩过：linux/*、src/**、android/container-*、input/agent-app 都改了，
+ * 但审计只盯 desktop/ 目录 ⇒ 报「无需发布」，而 1.3.6 包里装的还是旧代码（假绿）。
+ * 下面这份常量就是 §五 那张表的可执行形态 —— 改内嵌关系时**这张表和这里必须一起改**。
+ */
+const SHELL_EMBEDDED_PATHS = [
+  'linux',
+  'src',
+  'runtime-core',
+  'input/agent-app',
+  'package.json',
+  'android/container-bot.mjs',
+  'android/container-login.mjs',
+  'android/container-watchdog.mjs',
+  'android/container-health-writer.mjs',
+  'android/binding-host.mjs',
+  'android/bili-protocol-host.mjs',
+  'android/health',
+  'android/app/assets/core-release-pin.json',
+];
+
 const UNITS = [
   { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.41',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
@@ -77,10 +100,11 @@ const UNITS = [
   { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.40',            paths: ['src/platforms', 'src/bridge'] },
   { id: 5,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'desktop-protocol-v1.0.7',     paths: ['src'] },
   { id: 6,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.7',            paths: ['src', 'protocol'] },
-  { id: 7,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.7',         paths: ['linux', 'package.json'] },
-  { id: 8,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.6',       paths: ['windows', 'package.json'] },
-  { id: 9,  key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.6',       paths: ['desktop'] },
-  { id: 10, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.6',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
+  // ★ 三个壳类单元都把内嵌目录并进判据（§五）
+  { id: 7,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.7',         paths: [...SHELL_EMBEDDED_PATHS] },
+  { id: 8,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.7',       paths: [...SHELL_EMBEDDED_PATHS, 'windows'] },
+  { id: 9,  key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.7',       paths: [...SHELL_EMBEDDED_PATHS, 'desktop', 'windows/native'] },
+  { id: 10, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.7',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
 ];
 
 function commitsSince(rev, paths) {
