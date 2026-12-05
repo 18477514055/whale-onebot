@@ -40,7 +40,14 @@ jobs:
           set -euo pipefail
           TAG="${EVENT_TAG:-${INPUT_TAG:-}}"
           if [ -z "$TAG" ]; then
-            TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName')"
+            # ★ 不能再用「列表第一条」：Latest 现在恒定是 `downloads`（无资产的目录型入口 Release），
+            #   取第一条会永远拿到一个没有资产可签的 tag。改为取**第一条有资产**的非 draft Release。
+            TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+                  --jq '[.[] | select(.draft == false) | select((.assets | length) > 0) | .tag_name] | .[0]')"
+            if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+              echo "::error::找不到任何带资产的 Release 可签"
+              exit 1
+            fi
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "目标 Release：$TAG"
@@ -50,7 +57,31 @@ jobs:
         with:
           cosign-release: 'v2.4.1'
 
+      # ★ 目录型 Release（正文就是交付物、刻意没有资产）不该让这个工作流变红。
+      #   目前只有一个：`downloads` —— 永久下载中心（P14 §四 的入口页，正文即交付物）。
+      #   ⇒ 2026-12-06 实测：`gh release download` 对零资产 Release 会打印
+      #   「no assets to download」并 **exit 1**，于是整条工作流在第一步就失败，
+      #   每天给维护者发一封失败邮件（`downloads (e18038a)`）。
+      #   ★ 但零资产对**普通** Release 仍然是错误（P8 缺少材料），所以只放行白名单里的 tag，
+      #   绝不写成「零资产一律跳过」——那会把「忘了传资产」也一起放过。
+      - name: Guard against asset-less catalog releases
+        id: guard
+        env:
+          TAG: ${{ steps.t.outputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            downloads)
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::$TAG 是无资产的目录型 Release（下载中心），本工作流跳过"
+              ;;
+            *)
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
       - name: Download release assets
+        if: steps.guard.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.t.outputs.tag }}
@@ -65,6 +96,7 @@ jobs:
           ls -la assets
 
       - name: Sign every asset (keyless, bundle format)
+        if: steps.guard.outputs.skip != 'true'
         env:
           TAG: ${{ steps.t.outputs.tag }}
         run: |
@@ -84,6 +116,7 @@ jobs:
           done
 
       - name: Verify our own signatures before uploading
+        if: steps.guard.outputs.skip != 'true'
         run: |
           set -euo pipefail
           for b in assets/*.cosign.bundle; do
@@ -97,6 +130,7 @@ jobs:
           echo "本批签名自验通过"
 
       - name: Upload bundles back to the release
+        if: steps.guard.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.t.outputs.tag }}
@@ -108,6 +142,7 @@ jobs:
           echo "已上传 ${#bundles[@]} 个 .cosign.bundle 到 $TAG"
 
       - name: Write a human-readable receipt
+        if: steps.guard.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.t.outputs.tag }}
