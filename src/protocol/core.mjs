@@ -9,7 +9,7 @@ function resolveAppVersion() {
     const pkg = JSON.parse(fs.readFileSync(new URL('../../protocol/package.json', import.meta.url), 'utf8'));
     if (pkg?.version) return String(pkg.version).trim();
   } catch {}
-  return '1.0.9';
+  return '1.0.10';
 }
 // 对外报的版本号（优先同步读取 protocol/package.json，兜底与最新协议端版本一致）
 const APP_VERSION = resolveAppVersion();
@@ -40,11 +40,14 @@ const HIGH_RISK_WRITE_ACTIONS = new Set([
   'set_group_admin', 'set_group_special_title', 'set_group_leave',
   'set_group_add_request', 'set_friend_add_request', 'delete_friend'
 ]);
-// 轻状态同步类写动作：不计入全局发信配额，不刷新发信抖动间隔锁，单独走轻量限频（防止自动标已读饿死正常发信）
+// 轻状态同步类写动作：不计入全局发信配额，不刷新发信抖动间隔锁，单独走轻量限频（防止自动标已读/贴表情饿死正常发信）
 const LIGHT_STATE_ACTIONS = new Set([
   'mark_msg_as_read', 'mark_group_msg_as_read', 'mark_private_msg_as_read',
-  'set_online_status', 'set_input_status'
+  'set_online_status', 'set_input_status', 'set_msg_emoji_like'
 ]);
+// 读侧媒体下载/重取动作：需要触发 NTQQ 原生 downloadRichMedia 落盘，默认 10s 超时容易把稍大图/视频直接截杀
+const MEDIA_VIDEO_READ_ACTIONS = new Set(['get_message_videos']);
+const MEDIA_READ_ACTIONS = new Set(['get_message_images', 'get_msg', 'get_image', 'get_record', 'get_file']);
 const SEND_DEDUP_ACTIONS = new Set([
   'send_msg', 'send_private_msg', 'send_group_msg',
   'send_group_forward_msg', 'send_private_forward_msg', 'send_forward_msg'
@@ -761,7 +764,12 @@ export class OneBotCore extends EventEmitter {
         if(controller.signal.aborted || epoch!==this.#epoch) throw new Error('Session changed');
         return data;
       };
-      const baseTimeout = hasMediaSegment ? Math.max(this.timeoutMs, 35000) : this.timeoutMs;
+      const mediaReadTimeout = this.timeoutMs >= 5000
+        ? (MEDIA_VIDEO_READ_ACTIONS.has(action)
+          ? Math.max(this.timeoutMs, 45000)
+          : (MEDIA_READ_ACTIONS.has(action) ? Math.max(this.timeoutMs, 25000) : this.timeoutMs))
+        : this.timeoutMs;
+      const baseTimeout = hasMediaSegment ? Math.max(this.timeoutMs, 35000) : mediaReadTimeout;
       const operationTimeout=quickGuard?Math.max(1,Math.min(baseTimeout,quickGuard.deadline-this.clock())):baseTimeout;
       operationPromise=operation();
       const data=await Promise.race([operationPromise,new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;controller.abort();reject(new Error('Deadline'));},operationTimeout);})]);

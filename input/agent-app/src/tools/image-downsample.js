@@ -65,18 +65,10 @@ export async function resolveFfmpeg() {
   return probeCache.path;
 }
 
-async function runFfmpegOnce(ffmpegPath, buffer, vf, signal) {
-  signal?.throwIfAborted(); // 入口即中止：别让 ffmpeg 白跑 30 秒才被超时杀掉
-  // 输入必须走临时文件：部分 Linux 发行版的 ffmpeg（如 Ubuntu 22.04 的 4.4.2）
-  // 解 GIF 需要可 seek 的输入，从管道直读报 "pipe:0: Input/output error"
-  // （Windows 的 ffmpeg 无此问题——这正是测试全绿、服务器翻车的根因）。
-  // 输出保持 pipe:1（JPEG 顺序写，无需 seek）。
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-ffmpeg-'));
-  const inputPath = path.join(workDir, 'input');
-  const cleanup = () => { try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* 尽力清理 */ } };
+async function runFfmpegOnFileOnce(ffmpegPath, inputPath, vf, signal, { timeoutMs = 45000 } = {}) {
+  signal?.throwIfAborted();
   let child;
   try {
-    fs.writeFileSync(inputPath, buffer);
     child = spawn(ffmpegPath, [
       '-hide_banner', '-loglevel', 'error',
       '-i', inputPath,
@@ -88,9 +80,6 @@ async function runFfmpegOnce(ffmpegPath, buffer, vf, signal) {
       'pipe:1'
     ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (error) {
-    // 写入失败（磁盘满/权限）或 spawn 同步抛出（EINVAL 类）：清理后原样传播，
-    // 错误信息不含"启动失败"，不会被 runFfmpeg 误判成 EBUSY 重试。
-    cleanup();
     throw error;
   }
   return new Promise((resolve, reject) => {
@@ -105,10 +94,9 @@ async function runFfmpegOnce(ffmpegPath, buffer, vf, signal) {
       if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       try { child.kill(); } catch { /* 已退出 */ }
-      cleanup();
       fn(value);
     };
-    timer = setTimeout(() => settle(reject, new Error('ffmpeg 降采样超时（45 秒）')), 45000);
+    timer = setTimeout(() => settle(reject, new Error(`ffmpeg 降采样超时（${Math.round(timeoutMs / 1000)} 秒）`)), timeoutMs);
     timer.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.on('data', (chunk) => chunks.push(chunk));
@@ -124,6 +112,33 @@ async function runFfmpegOnce(ffmpegPath, buffer, vf, signal) {
       else settle(reject, new Error(`ffmpeg 降采样失败（exit ${code}）：${stderr.trim().split('\n').pop() || '无错误输出'}`));
     });
   });
+}
+
+async function runFfmpegOnFile(ffmpegPath, inputPath, vf, signal, opts) {
+  try {
+    return await runFfmpegOnFileOnce(ffmpegPath, inputPath, vf, signal, opts);
+  } catch (error) {
+    if (!/启动失败/.test(String(error?.message ?? ''))) throw error;
+    await sleep(250);
+    return runFfmpegOnFileOnce(ffmpegPath, inputPath, vf, signal, opts);
+  }
+}
+
+async function runFfmpegOnce(ffmpegPath, buffer, vf, signal) {
+  signal?.throwIfAborted(); // 入口即中止：别让 ffmpeg 白跑 30 秒才被超时杀掉
+  // 输入必须走临时文件：部分 Linux 发行版的 ffmpeg（如 Ubuntu 22.04 的 4.4.2）
+  // 解 GIF 需要可 seek 的输入，从管道直读报 "pipe:0: Input/output error"
+  // （Windows 的 ffmpeg 无此问题——这正是测试全绿、服务器翻车的根因）。
+  // 输出保持 pipe:1（JPEG 顺序写，无需 seek）。
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-ffmpeg-'));
+  const inputPath = path.join(workDir, 'input');
+  const cleanup = () => { try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* 尽力清理 */ } };
+  try {
+    fs.writeFileSync(inputPath, buffer);
+    return await runFfmpegOnFileOnce(ffmpegPath, inputPath, vf, signal);
+  } finally {
+    cleanup();
+  }
 }
 
 /** runFfmpegOnce 的重试壳：Windows 瞬态 EBUSY 重试一次，其他错误直接抛。 */
@@ -259,14 +274,11 @@ function gifStripVf(frameCount) {
  * 视频时长（秒）：ffprobe 拿不到就按 10 秒估 —— 只影响抽帧间隔，不影响"能不能看"。
  * ffprobe 与 ffmpeg 同目录（resolveFfmpeg 返回的路径直接换名字）。
  */
-async function probeVideoSeconds(ffmpegPath, buffer, signal) {
+async function probeVideoSecondsFromFile(ffmpegPath, inputPath, signal) {
   signal?.throwIfAborted();
   // ffprobe 与 ffmpeg 同目录；resolveFfmpeg 可能给裸名字（靠 PATH 找），dirname 之后仍是裸名字 ✓
   const probePath = path.join(path.dirname(String(ffmpegPath) || ''), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-ffprobe-'));
-  const inputPath = path.join(workDir, 'input');
   try {
-    fs.writeFileSync(inputPath, buffer);
     const out = await new Promise((resolve) => {
       const child = spawn(probePath, [
         '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', inputPath
@@ -293,99 +305,117 @@ async function probeVideoSeconds(ffmpegPath, buffer, signal) {
     return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
   } catch {
     return 0;
-  } finally {
-    try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* 尽力清理 */ }
   }
 }
 
 /**
- * 极速 4 点关键帧抽帧拼 2×2：用 input-side `-ss` 直接跳到 4 个时间点各解 1 帧并 xstack，
- * 彻底避免在手机 ARM64/proot 下把整条 1080p 视频逐帧软解一遍导致 30s 超时失败。
+ * 极速 4 点关键帧抽帧拼 2×2：直接从本地文件 inputPath 用 input-side `-ss` 跳到 4 个时间点各解 1 帧并 xstack，
+ * 彻底避免重复写盘与整条 1080p 视频逐帧软解导致手机 ARM64/proot 下 30s 超时。
  */
-async function runFastVideoFrameStrip(ffmpegPath, buffer, seconds, signal) {
+async function runFastVideoFrameStripFromFile(ffmpegPath, inputPath, seconds, signal) {
   signal?.throwIfAborted();
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-vfast-'));
-  const inputPath = path.join(workDir, 'input');
-  const cleanup = () => { try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* 尽力清理 */ } };
-  try {
-    fs.writeFileSync(inputPath, buffer);
-    const dur = Math.max(2, Math.min(600, seconds));
-    const pts = [0.10, 0.35, 0.65, 0.88].map((r) => Math.max(0, (dur * r)).toFixed(2));
-    const args = ['-hide_banner', '-loglevel', 'error'];
-    for (const t of pts) args.push('-ss', t, '-i', inputPath);
-    args.push(
-      '-filter_complex',
-      '[0:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v0];'
-        + '[1:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v1];'
-        + '[2:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v2];'
-        + '[3:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v3];'
-        + '[v0][v1][v2][v3]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[out]',
-      '-map', '[out]',
-      '-frames:v', '1',
-      '-q:v', '5',
-      '-f', 'image2pipe',
-      '-vcodec', 'mjpeg',
-      'pipe:1'
-    );
-    const child = spawn(ffmpegPath, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    return await new Promise((resolve, reject) => {
-      const chunks = [];
-      let stderr = '';
-      let settled = false;
-      const settle = (fn, value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        try { child.kill(); } catch { /* 已退出 */ }
-        cleanup();
-        fn(value);
-      };
-      const onAbort = () => settle(reject, new Error('已中止'));
-      const timer = setTimeout(() => settle(reject, new Error('ffmpeg 快速抽帧超时（25 秒）')), 25000);
-      timer.unref?.();
-      signal?.addEventListener('abort', onAbort, { once: true });
-      child.stdout.on('data', (c) => chunks.push(c));
-      child.stderr.on('data', (c) => { stderr = (stderr + c).slice(-2000); });
-      child.on('error', (err) => settle(reject, err));
-      child.on('close', (code) => {
-        const out = Buffer.concat(chunks);
-        if (code === 0 && out.length) settle(resolve, out);
-        else settle(reject, new Error(`fast-strip exit=${code} ${stderr.trim().split('\n').pop() || ''}`));
-      });
+  const dur = Math.max(2, Math.min(600, seconds));
+  const pts = [0.10, 0.35, 0.65, 0.88].map((r) => Math.max(0, (dur * r)).toFixed(2));
+  const args = ['-hide_banner', '-loglevel', 'error'];
+  for (const t of pts) args.push('-ss', t, '-i', inputPath);
+  args.push(
+    '-filter_complex',
+    '[0:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v0];'
+      + '[1:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v1];'
+      + '[2:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v2];'
+      + '[3:v]scale=320:-2:force_original_aspect_ratio=decrease,setsar=1[v3];'
+      + '[v0][v1][v2][v3]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[out]',
+    '-map', '[out]',
+    '-frames:v', '1',
+    '-q:v', '5',
+    '-f', 'image2pipe',
+    '-vcodec', 'mjpeg',
+    'pipe:1'
+  );
+  const child = spawn(ffmpegPath, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  return await new Promise((resolve, reject) => {
+    const chunks = [];
+    let stderr = '';
+    let settled = false;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      try { child.kill(); } catch { /* 已退出 */ }
+      fn(value);
+    };
+    const onAbort = () => settle(reject, new Error('已中止'));
+    const timer = setTimeout(() => settle(reject, new Error('ffmpeg 快速抽帧超时（25 秒）')), 25000);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child.stdout.on('data', (c) => chunks.push(c));
+    child.stderr.on('data', (c) => { stderr = (stderr + c).slice(-2000); });
+    child.on('error', (err) => settle(reject, err));
+    child.on('close', (code) => {
+      const out = Buffer.concat(chunks);
+      if (code === 0 && out.length) settle(resolve, out);
+      else settle(reject, new Error(`fast-strip exit=${code} ${stderr.trim().split('\n').pop() || ''}`));
     });
-  } catch (err) {
-    cleanup();
-    throw err;
-  }
+  });
 }
 
 /**
- * 视频 → JPEG 帧条（2×2 四宫格，与 GIF 同一口径）。
- * 优先走 4 点 input-side `-ss` 极速定位抽帧（手机 proot 提速 ~30 倍）；极短视频或定位失败时回退常规 fps 滤镜。
+ * 本地视频文件直接抽帧（零内存整包读入、零重复落盘）：
+ * 1) 仅当 ffprobe 实测时长 >= 2s 时才走 4 点快速 -ss 抽帧（杜绝时长未知时盲猜 10s 越界）；
+ * 2) 回退常规 fps 滤镜必带 tpad=stop_mode=clone:stop=3（彻底消灭短视频不足 4 帧时 tile=2x2 静默 exit 0 输出 0 字节）；
+ * 3) 最终单帧保底（scale=640:-2），宁可给模型看 1 帧清晰画面也绝不无故整条失败。
  */
-export async function convertVideoToFrameStrip(buffer, signal) {
+export async function convertLocalVideoToFrameStrip(inputPath, signal) {
   const ffmpegPath = await resolveFfmpeg();
   if (!ffmpegPath) return null;
   try {
-    const probed = await probeVideoSeconds(ffmpegPath, buffer, signal);
-    const seconds = probed > 0 ? probed : 10;
-    if (seconds >= 2) {
+    const probed = await probeVideoSecondsFromFile(ffmpegPath, inputPath, signal);
+    if (probed >= 2) {
       try {
-        const fastJpeg = await runFastVideoFrameStrip(ffmpegPath, buffer, seconds, signal);
+        const fastJpeg = await runFastVideoFrameStripFromFile(ffmpegPath, inputPath, probed, signal);
         if (fastJpeg?.length) return fastJpeg;
       } catch (fastErr) {
         if (signal?.aborted) throw fastErr;
+        try { console.warn('[video-strip] 快速4点抽帧失败，回退常规抽帧:', String(fastErr?.message ?? fastErr)); } catch {}
       }
     }
-    const rate = 4 / Math.max(1, Math.min(600, seconds));   // 整段均匀 4 帧；超长视频也只看开头这段里的 4 帧
-    const vf = `fps=${rate.toFixed(6)},scale=320:-2,tile=2x2`;
-    const jpeg = await runFfmpeg(ffmpegPath, buffer, vf, signal);
-    return jpeg?.length ? jpeg : null;
+    const seconds = probed > 0 ? probed : 8;
+    const rate = 4 / Math.max(1, Math.min(600, seconds));
+    const vf = `fps=${rate.toFixed(6)},scale=320:-2,tpad=stop_mode=clone:stop=3,tile=2x2`;
+    try {
+      const jpeg = await runFfmpegOnFile(ffmpegPath, inputPath, vf, signal);
+      if (jpeg?.length) return jpeg;
+    } catch (stripErr) {
+      if (signal?.aborted) throw stripErr;
+      try { console.warn('[video-strip] 常规4宫格抽帧失败，回退单帧保底:', String(stripErr?.message ?? stripErr)); } catch {}
+    }
+    const single = await runFfmpegOnFile(ffmpegPath, inputPath, "scale='min(640,iw)':-2", signal, { timeoutMs: 25000 });
+    return single?.length ? single : null;
   } catch (error) {
     if (signal?.aborted) throw error;
     try { console.warn('[video-strip] 抽帧失败:', String(error?.message ?? error)); } catch {}
     return null;
+  }
+}
+
+/**
+ * 内存视频 Buffer → JPEG 帧条（仅落盘一次到 os.tmpdir 供全流程复用，避免连续 3 次 writeFileSync）。
+ */
+export async function convertVideoToFrameStrip(buffer, signal) {
+  const ffmpegPath = await resolveFfmpeg();
+  if (!ffmpegPath) return null;
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-vbuf-'));
+  const inputPath = path.join(workDir, 'input');
+  try {
+    fs.writeFileSync(inputPath, buffer);
+    return await convertLocalVideoToFrameStrip(inputPath, signal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    try { console.warn('[video-strip] 抽帧失败:', String(error?.message ?? error)); } catch {}
+    return null;
+  } finally {
+    try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* 尽力清理 */ }
   }
 }
 

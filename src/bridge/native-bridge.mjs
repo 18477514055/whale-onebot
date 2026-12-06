@@ -559,7 +559,7 @@ function findMessageReadback(response, peer, msgId) {
 
 const mediaReadbackFields = {
   2: ['picElement', ['fileName', 'md5HexStr', 'picUrl', 'originImageUrl', 'summary', 'sourcePath']],
-  3: ['fileElement', ['fileName', 'fileSize', 'fileUuid']],
+  3: ['fileElement', ['fileName', 'fileSize', 'fileUuid', 'filePath']],
   4: ['pttElement', ['fileName']],
   // 视频（elementType 5）：投影文件名与已落盘本地路径（不采信过期 url）。
   5: ['videoElement', ['fileName', 'filePath']],
@@ -3110,9 +3110,9 @@ export class NativeBridge extends EventEmitter {
     const matches = locate(await this.readIndexedMediaElements(indexed, 2, options));
     const image = matches[0];
     if (matches.length !== 1 || (original.elementId !== undefined && image.elementId !== original.elementId)) throw notFound();
-    const { url } = mediaSegment(image).data;
-    if (!url) throw notFound();
-    return { file, file_name: file, url };
+    const { url, path: localPath } = mediaSegment(image).data;
+    if (!url && !localPath) throw notFound();
+    return { file, file_name: file, ...(url ? { url } : {}), ...(localPath ? { path: localPath } : {}) };
   }
 
   async readIndexedFile({ message_id: messageId, file_id: fileId }, options) {
@@ -3214,18 +3214,23 @@ export class NativeBridge extends EventEmitter {
     let total = 0;
     const isAbsPath = (p) => typeof p === 'string' && p.length > 0 && p.length <= 4096 && /^([/\\]|[A-Za-z]:[\\/])/.test(p);
 
-    for (let index = 0; index < elements.length && targets.length + paths.size < 4; index++) {
+    for (let index = 0; index < elements.length && targets.length + paths.size < 8; index++) {
       const element = elements[index];
       if (!element || element.elementType !== 2 || !element.picElement) continue;
       const { picUrl, originImageUrl, sourcePath, thumbPath } = element.picElement;
       if (qqMediaUrl(picUrl) !== undefined) continue;
       if (qqImageOrigin(originImageUrl) !== undefined) continue;
-      // 优先读取本地已落盘的缓存文件（sourcePath / thumbPath），0ms 命中避免走下载竞态
+      // 优先读取本地已落盘的缓存文件（sourcePath / thumbPath / 已到达的下载完成回调），0ms 命中避免走下载竞态
       const localCandidates = [];
       if (isAbsPath(sourcePath)) localCandidates.push(sourcePath);
       if (thumbPath && typeof thumbPath === 'object') {
         const vals = thumbPath instanceof Map ? [...thumbPath.values()] : Object.values(thumbPath);
         for (const p of vals) if (isAbsPath(p) && !localCandidates.includes(p)) localCandidates.push(p);
+      }
+      const preKey = `${message.msgId}:${String(element.elementId ?? '')}`;
+      const preDone = this.richMediaCompletions.get(preKey);
+      if (isAbsPath(preDone?.filePath) && !localCandidates.includes(preDone.filePath)) {
+        localCandidates.push(preDone.filePath);
       }
       let hitLocal = false;
       for (const p of localCandidates) {
@@ -3290,7 +3295,8 @@ export class NativeBridge extends EventEmitter {
           let matchKey = key;
           let done = completions.get(key);
           // 兜底匹配：部分内核版本回调里的 msgElementId 与读取时不一致（如空串 vs 数字串）
-          if (!done && targets.length === 1) {
+          const remaining = targets.filter(t => !paths.has(t.index)).length;
+          if (!done && remaining === 1) {
             const prefix = `${message.msgId}:`;
             for (const [k, v] of completions.entries()) {
               if (k.startsWith(prefix)) { matchKey = k; done = v; break; }
@@ -3318,8 +3324,10 @@ export class NativeBridge extends EventEmitter {
       }
     };
     // 阶 1：优先下载原图（downloadType=1）；若前 65% 时间未完成，补发 720p 缩略图兜底（downloadType=2）
-    // 严格遵守 this.timeoutMs 预算（留出兜底余量），绝不反超调用方超时导致整条 get_message_images 变成 1502
-    const totalWaitMs = Math.max(120, Math.min(Math.floor(this.timeoutMs * 0.75), 15000));
+    // 生产默认（OneBotCore 25s 预算）给足 18s，短 timeoutMs 单测仍按 0.75 倍缩放绝不反超调用方超时
+    const totalWaitMs = this.timeoutMs >= 5000
+      ? Math.max(120, Math.min(Math.floor(Math.max(this.timeoutMs, 24000) * 0.75), 18000))
+      : Math.max(120, Math.floor(this.timeoutMs * 0.75));
     await triggerDownload(PICTURE_DOWNLOAD_TYPE, 0);
     await pollUntil(Date.now() + Math.floor(totalWaitMs * 0.65));
     if (targets.some(t => !paths.has(t.index)) && !options?.signal?.aborted && totalWaitMs >= 1500) {
@@ -3461,8 +3469,18 @@ export class NativeBridge extends EventEmitter {
       const elementId = element.elementId ?? '';
       const key = `${msgId}:${String(elementId)}`;
       let resolvedPath = null;
-      // NTQQ 原生视频优先 downloadType=2（原文件），若无响应再退 downloadType=1
-      for (const dlType of [2, PICTURE_DOWNLOAD_TYPE]) {
+      const isCoverImagePath = (p) => /\.(?:jpe?g|png|webp|gif|bmp)$/i.test(String(p || ''));
+      // 先复用内核可能已经提前落盘完成的回调，避免白等一轮
+      const preDone = completions.get(key);
+      if (isAbsPath(preDone?.filePath) && !isCoverImagePath(preDone.filePath)) {
+        const st = await stat(preDone.filePath).catch(() => null);
+        if (st?.isFile() && st.size > 0) {
+          resolvedPath = preDone.filePath;
+          completions.delete(key);
+        }
+      }
+      // NTQQ 原生视频优先 downloadType=1（原文件，60% 预算），若无响应再退 downloadType=2（40% 预算）
+      for (const dlType of [PICTURE_DOWNLOAD_TYPE, 2]) {
         if (resolvedPath || options?.signal?.aborted) break;
         completions.delete(key);
         try {
@@ -3472,7 +3490,7 @@ export class NativeBridge extends EventEmitter {
             elementId, thumbSize: 0, downloadType: dlType, filePath: '',
           });
         } catch { continue; }
-        const stepDeadline = Date.now() + (dlType === 2 ? Math.floor(videoTimeoutMs * 0.65) : Math.floor(videoTimeoutMs * 0.35));
+        const stepDeadline = Date.now() + (dlType === PICTURE_DOWNLOAD_TYPE ? Math.floor(videoTimeoutMs * 0.6) : Math.floor(videoTimeoutMs * 0.4));
         while (Date.now() < stepDeadline) {
           if (options?.signal?.aborted) break;
           let matchKey = key;
@@ -3486,14 +3504,23 @@ export class NativeBridge extends EventEmitter {
           if (!done) { await delay(RECORD_DOWNLOAD_POLL_MS, undefined, { signal: options?.signal }).catch(() => {}); continue; }
           completions.delete(matchKey);
           const p = done.filePath;
-          if (isAbsPath(p)) {
-            const st = await stat(p).catch(() => null);
-            if (st?.isFile() && st.size > 0) {
-              resolvedPath = p;
-              break;
-            }
+          // 跳过 NTQQ 先推的视频封面图（.jpg/.png/.webp），继续等真正的视频主体回调
+          if (!isAbsPath(p) || isCoverImagePath(p)) {
+            await delay(RECORD_DOWNLOAD_POLL_MS, undefined, { signal: options?.signal }).catch(() => {});
+            continue;
           }
-          break;
+          const st = await stat(p).catch(() => null);
+          if (st?.isFile() && st.size > 0) {
+            resolvedPath = p;
+            break;
+          }
+          // 文件刚创建尚未 flush 完时不要立即放弃本轮，短等后再查一次
+          await delay(RECORD_DOWNLOAD_POLL_MS, undefined, { signal: options?.signal }).catch(() => {});
+          const stRetry = await stat(p).catch(() => null);
+          if (stRetry?.isFile() && stRetry.size > 0) {
+            resolvedPath = p;
+            break;
+          }
         }
       }
       if (resolvedPath) {
@@ -3505,6 +3532,8 @@ export class NativeBridge extends EventEmitter {
 
   rememberRichMediaDownload(done) {
     if (!done || typeof done !== 'object') return;
+    // 明确携带失败状态码（如 result !== 0）的回调绝不覆盖正常路径
+    if (typeof done.result === 'number' && done.result !== 0) return;
     const msgId = done.msgId;
     const rawElementId = done.msgElementId ?? done.elementId ?? '';
     const filePath = done.filePath;
@@ -3512,7 +3541,13 @@ export class NativeBridge extends EventEmitter {
     // Native may report msgElementId as a number or string; normalise to string so
     // the key matches inlinePictureData's `${msgId}:${String(elementId ?? '')}`.
     const elementId = String(rawElementId);
-    this.richMediaCompletions.set(`${msgId}:${elementId}`, { filePath });
+    const key = `${msgId}:${elementId}`;
+    const prev = this.richMediaCompletions.get(key);
+    // 防止视频缩略图封面覆盖已经到位的视频主体文件
+    const isImg = (p) => /\.(?:jpe?g|png|webp|gif|bmp)$/i.test(String(p || ''));
+    const isVid = (p) => /\.(?:mp4|mov|mkv|webm|avi|m4v)$/i.test(String(p || ''));
+    if (prev?.filePath && isVid(prev.filePath) && isImg(filePath)) return;
+    this.richMediaCompletions.set(key, { filePath, downloadType: done.downloadType, fileSize: done.fileSize });
   }
 
 
@@ -5308,7 +5343,7 @@ export class NativeBridge extends EventEmitter {
       [reply.senderUin, source.senderUin], [reply.senderUinStr, source.senderUin],
       [reply.senderUidStr, source.senderUid], [reply.replayMsgSeq, source.msgSeq],
     ];
-    if (checks.some(([supplied, expected]) => !absentReplyId(supplied) && supplied !== String(expected ?? '')))
+    if (checks.some(([supplied, expected]) => !absentReplyId(supplied) && String(supplied) !== String(expected ?? '')))
       return undefined;
     return id;
   }

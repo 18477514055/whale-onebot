@@ -200,7 +200,7 @@ import { assertPublicUrlLiteral, validateImageUrl } from '../llm/safe-fetch.js';
 import { webSearch, webFetch } from '../llm/web-search.js';
 import { expandForwardNodes, extractMediaFromSegments } from '../onebot/onebot.js';
 import { readForwardMessages, readForwardNodesById } from '../onebot/forward-reader.js';
-import { convertGifToStillStrip, convertVideoToFrameStrip, convertStillImageToJpeg, fetchOversizedImageAsJpeg } from './image-downsample.js';
+import { convertGifToStillStrip, convertLocalVideoToFrameStrip, convertVideoToFrameStrip, convertStillImageToJpeg, fetchOversizedImageAsJpeg } from './image-downsample.js';
 import { transcribeMessageAudio } from './audio-transcribe.js';
 import { memoryVisibilityOf } from '../core/memory-visibility.js';
 
@@ -226,6 +226,18 @@ export async function toVisionDataUrl(buffer, mime, signal) {
     } catch (error) {
       if (signal?.aborted) throw signal.reason || error;
       throw new Error(`图片格式 ${mime || '未知'} 视觉接口不支持，转成 JPEG 也失败：${error?.message ?? error}`);
+    }
+  }
+  // 4MB~12MB 的高分辨率原图/长截图若原样转 base64 会膨胀到 5.3~16MB，极易触发视觉网关 413/400：
+  // 尽力用 ffmpeg 降采样到 2048px JPEG；无 ffmpeg 或失败时无损回退原图，不阻断常规看图。
+  if (mime !== 'image/gif' && buffer.length > 4 * 1024 * 1024) {
+    try {
+      const jpeg = await convertStillImageToJpeg(buffer, signal, { maxDimension: 2048 });
+      if (jpeg?.length && jpeg.length < buffer.length) {
+        return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+      }
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason || error;
     }
   }
   return `data:${mime};base64,${buffer.toString('base64')}`;
@@ -386,9 +398,10 @@ export async function framesFromLocalVideo(path, signal) {
   if (!stat?.isFile()) throw new Error('本地视频文件不存在');
   if (stat.size <= 0) throw new Error('本地视频内容为空');
   if (stat.size > 64 * 1024 * 1024) throw new Error('本地视频超过 64MB，跳过抽帧');
-  const buffer = await fsp.readFile(file).catch(() => null);
-  if (!buffer?.length) throw new Error('本地视频读取失败');
-  return framesFromVideoBuffer(buffer, signal);
+  // 直接把本地绝对路径交给 ffmpeg/ffprobe，避免 64MB 整包进内存再连续多次 writeFileSync 写 /tmp
+  const strip = await convertLocalVideoToFrameStrip(file, signal);
+  if (!strip?.length) throw new Error('视频抽帧失败（服务器上需要可用的 ffmpeg/ffprobe）');
+  return `data:image/jpeg;base64,${strip.toString('base64')}`;
 }
 
 async function framesFromVideoBuffer(buffer, signal) {
@@ -825,7 +838,7 @@ async function currentMessageImageUrls(ctx, entry) {
       const data = await ctx.onebot.getMsg(entry.mid);
       const segments = Array.isArray(data?.message) ? data.message : [];
       const fresh = extractMediaFromSegments(segments)
-        .filter((item) => (item.kind === 'image' || item.kind === 'video') && (item.url || item.file));
+        .filter((item) => (item.kind === 'image' || item.kind === 'video') && (item.path || item.url || item.file));
       if (fresh.length) {
         media = fresh;
         ctx.store?.updateByMid?.(ctx.chatKey, entry.mid, { appendMedia: fresh });
@@ -836,9 +849,13 @@ async function currentMessageImageUrls(ctx, entry) {
   }
   return media
     .filter((item) => item.kind === 'image' || item.kind === 'video')
-    .map((item) => ({ kind: item.kind, url: String(item.url || item.file || '').trim() }))
-    .filter((item) => item.url)
-    .slice(0, 4);
+    .map((item) => ({
+      kind: item.kind,
+      path: String(item.path || '').trim(),
+      url: String(item.url || item.file || '').trim()
+    }))
+    .filter((item) => item.path || item.url)
+    .slice(0, 8);
 }
 
 function imageParts(text, dataUrls) {
@@ -3413,36 +3430,55 @@ export function buildToolDefs() {
           const failed = [];
           let videoCount = 0;
           let skippedVideo = 0;
+          let needsProtocolVideo = false;
+          const isAbsLocal = (p) => Boolean(p && (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)));
           for (const item of viewables) {
             ctx.signal?.throwIfAborted();
             if (item.kind === 'video' && !videoFrames) { skippedVideo += 1; continue; }
             try {
               if (item.kind === 'video') {
-                // 视频仅携带文件名时直接交给下方协议端原生落盘（get_message_videos），避免白撞 URL 校验错误
-                if (!/^https?:\/\//i.test(item.url)) {
-                  if (item.url.startsWith('/') || /^[A-Za-z]:[\\/]/.test(item.url)) {
-                    dataUrls.push(await framesFromLocalVideo(item.url, ctx.signal));
-                    videoCount += 1;
-                  }
-                  continue;
+                const localVideoPath = isAbsLocal(item.path) ? item.path : (isAbsLocal(item.url) ? item.url : '');
+                if (localVideoPath) {
+                  dataUrls.push(await framesFromLocalVideo(localVideoPath, ctx.signal));
+                  videoCount += 1;
+                } else if (/^https?:\/\//i.test(item.url)) {
+                  dataUrls.push(await downloadVideoAsFrameStrip(item.url, ctx.signal));
+                  videoCount += 1;
+                } else {
+                  // 视频仅携带文件名时交给下方协议端原生落盘（get_message_videos），即使同消息里图片已成功也绝不静默跳过
+                  needsProtocolVideo = true;
                 }
-                dataUrls.push(await downloadVideoAsFrameStrip(item.url, ctx.signal));
-                videoCount += 1;
+              } else if (isAbsLocal(item.path)) {
+                try {
+                  dataUrls.push(await readLocalImageAsDataUrl(item.path, ctx.signal));
+                } catch (localErr) {
+                  if (item.url) dataUrls.push(await downloadImageAsDataUrl(item.url, ctx.signal));
+                  else throw localErr;
+                }
               } else {
                 dataUrls.push(await downloadImageAsDataUrl(item.url, ctx.signal));
               }
             } catch (e) { failed.push(String(e?.message ?? e)); }
           }
-          if (!dataUrls.length) {
-            // ★ 直连失败时先让协议端从原生缓存再取一次（2026-11-23 真机 404 的兜底）：
-            //   QQ 的图片/视频 url 带 rkey 会过期，库里的旧地址直接 404；协议端能按 message_id
-            //   重新读原生消息元素并给出**新**地址（或本地文件名）。不试这一步就直接认输，
-            //   用户看到的就是「看不了视频/图片」。
+          if (!dataUrls.length || failed.length > 0 || needsProtocolVideo) {
+            // ★ 首轮任一图/视频缺失时，均允许向协议端原生落盘补齐（修复多图里 >2MB 大图丢图、图文+视频混发丢视频）
             const retried = await retryMediaViaProtocol(ctx, entry, videoFrames);
-            dataUrls.push(...retried.dataUrls);
-            videoCount += retried.videoCount;
-            skippedVideo += retried.skippedVideo;
-            failed.push(...retried.failed);
+            const seenDataUrls = new Set(dataUrls);
+            let addedFromRetry = 0;
+            for (const url of retried.dataUrls) {
+              if (!seenDataUrls.has(url)) {
+                seenDataUrls.add(url);
+                dataUrls.push(url);
+                addedFromRetry += 1;
+              }
+            }
+            if (retried.videoCount > 0) videoCount += retried.videoCount;
+            if (retried.skippedVideo > 0 && skippedVideo === 0) skippedVideo += retried.skippedVideo;
+            if (addedFromRetry > 0 && dataUrls.length >= viewables.length) {
+              failed.length = 0;
+            } else if (!addedFromRetry) {
+              failed.push(...retried.failed);
+            }
             if (!dataUrls.length) {
               const failedText = failed.length ? `；另有 ${failed.length} 张图片获取失败` : '';
               if (skippedVideo) {

@@ -5,7 +5,7 @@
 
 FROM debian:trixie-slim AS stage
 ARG TARGETARCH
-ARG WHALE_VERSION=1.3.9
+ARG WHALE_VERSION=1.3.10
 
 WORKDIR /build
 COPY dist/whale-onebot-linux-*.tar.gz /tmp/bundles/
@@ -22,7 +22,7 @@ RUN set -eux; \
     chmod 0755 /opt/whale-onebot/bin/whale /opt/whale-onebot/runtime/bin/node /opt/whale-onebot/install.sh
 
 FROM debian:trixie-slim
-ARG WHALE_VERSION=1.3.9
+ARG WHALE_VERSION=1.3.10
 
 LABEL org.opencontainers.image.title="Whale OneBot" \
       org.opencontainers.image.description="Self-contained Whale OneBot Linux Host Daemon, OneBot 11 Protocol & Builtin Core (no Tencent binaries bundled)" \
@@ -31,6 +31,7 @@ LABEL org.opencontainers.image.title="Whale OneBot" \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
+      ffmpeg \
       libgnutls30t64 \
       libgssapi-krb5-2 \
       xz-utils \

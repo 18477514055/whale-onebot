@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 // 在 ops scan --strict 里会被判成"调用点有、定义没有"（CI 硬门禁），
 // 而且这里也没有延迟加载的必要。
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { safeFetchBinary } from '../llm/safe-fetch.js';
@@ -154,13 +155,33 @@ export async function currentMessageAudioUrl(ctx, entry) {
  * 实测（2026-09-26，用户服务器上的 NapCat）：`get_record?file=<文件名>` 会返回同一个 CDN URL
  * （它不做转码，但换地址这一步是有效的）—— 所以这条不写死成"拿不到地址"。
  */
-export async function resolveRecordUrl(ctx, { name }, { signal } = {}) {
+function isAbsLocalPath(p) {
+  const s = String(p || '').trim();
+  return Boolean(s && (s.startsWith('/') || /^[A-Za-z]:[\\/]/.test(s)));
+}
+
+export async function resolveRecordUrl(ctx, { name, messageId }, { signal } = {}) {
   const file = String(name || '').trim();
-  if (!file || typeof ctx?.onebot?.call !== 'function') return '';
+  if ((!file && messageId == null) || typeof ctx?.onebot?.call !== 'function') return '';
   try {
-    const data = await ctx.onebot.call('get_record', { file }, 15000, signal);
-    const url = String(data?.file || data?.url || '');
-    return isFetchableUrl(url) ? url : '';
+    const params = file ? { file } : { message_id: Number(messageId) };
+    const data = await ctx.onebot.call('get_record', params, 25000, signal);
+    const candidate = String(data?.file || data?.path || data?.url || '').trim();
+    if (isFetchableUrl(candidate) || isAbsLocalPath(candidate)) return candidate;
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export async function resolveVideoLocalPath(ctx, messageId, { signal } = {}) {
+  const mid = Number(String(messageId ?? '').replace(/^#+/, ''));
+  if (!Number.isFinite(mid) || mid === 0 || typeof ctx?.onebot?.call !== 'function') return '';
+  try {
+    const reply = await ctx.onebot.call('get_message_videos', { message_id: mid }, 60000, signal);
+    const videos = Array.isArray(reply?.videos) ? reply.videos : [];
+    const hit = videos.find((v) => isAbsLocalPath(v?.path));
+    return hit ? String(hit.path).trim() : '';
   } catch {
     return '';
   }
@@ -443,11 +464,16 @@ export async function transcribeMessageAudio(ctx, entry) {
     }
   }
   {
-    if (!target.url && !target.fileSegId && target.name
+    if (!target.url && !target.fileSegId && (target.name || entry?.mid != null)
       && (target.segment === 'record' || target.segment === 'voice')) {
-      // 语音只存在协议端本地缓存时（段里只有文件名）：试着用 get_record 换地址
-      const resolved = await resolveRecordUrl(ctx, target, { signal: ctx.signal });
+      // 语音只存在协议端本地缓存时（段里只有文件名）：试着用 get_record 换地址或同容器本地路径
+      const resolved = await resolveRecordUrl(ctx, { name: target.name, messageId: entry?.mid }, { signal: ctx.signal });
       if (resolved) target.url = resolved;
+    }
+    if (!target.url && target.segment === 'video' && entry?.mid != null) {
+      // 视频音轨：通过协议端原生落盘 get_message_videos 拿同容器绝对路径直接提取音轨
+      const localVideo = await resolveVideoLocalPath(ctx, entry.mid, { signal: ctx.signal });
+      if (localVideo) target.url = localVideo;
     }
     if (!target.url && target.fileSegId) {
       // 群文件/私聊文件的段里常常只有 file_id：用 OneBot 的取地址接口换一个
@@ -482,7 +508,14 @@ export async function transcribeMessageAudio(ctx, entry) {
     }
     let buffer;
     try {
-      ({ buffer } = await safeFetchBinary(target.url, AUDIO_MAX_BYTES, ctx.signal));
+      if (isAbsLocalPath(target.url)) {
+        const st = await fsp.stat(target.url);
+        if (!st.isFile() || st.size <= 0) throw new Error('本地媒体文件不存在或为空');
+        if (st.size > AUDIO_MAX_BYTES) throw new Error('本地媒体文件超过 64MB 上限');
+        buffer = await fsp.readFile(target.url);
+      } else {
+        ({ buffer } = await safeFetchBinary(target.url, AUDIO_MAX_BYTES, ctx.signal));
+      }
     } catch (e) {
       refundAsrQuota(ctx.chatKey, quota.at);
       return { ok: false, error: `音频下载失败：${String(e?.message ?? e)}` };

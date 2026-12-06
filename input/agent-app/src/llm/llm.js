@@ -10,6 +10,7 @@ import { readJsonBounded, readTextBounded } from '../core/http-body.js';
 import { createLogger } from '../core/logger.js';
 import { reportAgentHealthError } from '../core/health-reporter.js';
 import { buildAutoRoutePlan } from './auto-router.js';
+import { modelImageVerdict } from './vision-scan.js';
 
 const log = createLogger('llm');
 
@@ -329,6 +330,29 @@ function pickFallback(args) {
   };
 }
 
+function messagesHaveImage(messages) {
+  return Array.isArray(messages) && messages.some((m) => Array.isArray(m?.content)
+    && m.content.some((p) => p && (p.type === 'image_url' || p.image_url)));
+}
+
+/** 切到纯文本模型（如 deepseek-chat）前安全剥离 image_url 段，避免上游网关 400 硬炸。 */
+function downgradeImagesForTextOnlyModel(messages, providerId, modelId) {
+  if (!messagesHaveImage(messages)) return messages;
+  const verdict = modelImageVerdict(providerId, modelId);
+  if (verdict !== 'no-vision') return messages;
+  log.warn(`[llm] 兜底/候选模型 ${modelId} 不支持图片输入，已将本次请求中的图片段安全降级为文字占位`);
+  return messages.map((m) => {
+    if (!Array.isArray(m?.content)) return m;
+    const textParts = m.content.map((p) => {
+      if (p && (p.type === 'image_url' || p.image_url)) {
+        return '[图片：主视觉模型临时不可用，已切换纯文本兜底模型，暂无法直接查看该图片画面]';
+      }
+      return typeof p?.text === 'string' ? p.text : '';
+    }).filter(Boolean);
+    return { ...m, content: textParts.join('\n') || '[图片]' };
+  });
+}
+
 /**
  * 带重试 + 兜底模型的对话请求。
  * 主模型彻底失败（重试耗尽 / 认证欠费类错误），或两轮都被服务商审核拦下时，
@@ -354,7 +378,8 @@ export async function chatCompletionWithRetry(args, retries = 2) {
         ...(cand.thinking ? { thinking: cand.thinking } : {})
       };
       try {
-        const res = await runCompletionWithRetries({ ...args, overrides: ov }, i === 0 ? retries : 1);
+        const routedMessages = downgradeImagesForTextOnlyModel(args.messages, cand.provider || '', cand.model);
+        const res = await runCompletionWithRetries({ ...args, messages: routedMessages, overrides: ov }, i === 0 ? retries : 1);
         if (!isModerationRefusal(res) || i === routePlan.candidates.length - 1) {
           const channelChanged = Boolean(res.originBaseUrl) && hostOf(res.originBaseUrl) !== hostOf(String(baseApi.baseUrl || ''));
           return { ...res, viaRoute: routePlan.scenario, viaFallback: i > 0, channelChanged };
@@ -415,7 +440,8 @@ export async function chatCompletionWithRetry(args, retries = 2) {
   log.warn(`[llm] 主模型${why}，改用兜底模型 ${fb.model}`);
   llmRuntimeStats.fallbackUses += 1;
   try {
-    const fbResponse = await runCompletionWithRetries({ ...args, overrides: fb }, 1);
+    const fbMessages = downgradeImagesForTextOnlyModel(args.messages, fb.provider || '', fb.model);
+    const fbResponse = await runCompletionWithRetries({ ...args, messages: fbMessages, overrides: fb }, 1);
     // 2026-10-06 复审 P3：标记本次是否真的换了渠道（兜底端点与主渠道 host 不同）。
     // 同渠道换模型不算换渠道 —— vendor 不变；跨渠道时调用方把成本记到实际渠道名下。
     const primaryBase = String(effectiveApi().baseUrl || '');

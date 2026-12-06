@@ -11,7 +11,9 @@ import { forwardIdFromData } from './onebot.js';
 
 function nodes(result) {
   return Array.isArray(result?.messages) ? result.messages
-    : Array.isArray(result?.data?.messages) ? result.data.messages : [];
+    : Array.isArray(result?.data?.messages) ? result.data.messages
+    : Array.isArray(result?.message) ? result.message
+    : Array.isArray(result?.data?.message) ? result.data.message : [];
 }
 
 /**

@@ -103,7 +103,7 @@ test('CLI configures reverse API and Event roles with independent tokens', async
   let tcpConnections = 0;
   http.on('connection', () => { tcpConnections++; });
   await assert.rejects(main({ env: { ...env, WHALE_ONEBOT_REVERSE_WS_EVENT_TOKEN: eventToken + '\0' } }), /token header/);
-  await assert.rejects(main({ env: { ...env, WHALE_ONEBOT_REVERSE_WS_EVENT_URL: url + '/event?invalid=1' } }), /loopback endpoint/);
+  await assert.rejects(main({ env: { ...env, WHALE_ONEBOT_REVERSE_WS_EVENT_URL: url + '/event?invalid=1' } }), /loopback or private-network endpoint/);
   await delay(50);
   assert.equal(tcpConnections, 0);
   app = await main({ env, log() {} });

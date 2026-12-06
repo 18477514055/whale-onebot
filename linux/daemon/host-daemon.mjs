@@ -328,7 +328,7 @@ export class WhaleLinuxDaemon {
     return false;
   }
 
-  _readRepoVersion(fallback = '1.3.9') {
+  _readRepoVersion(fallback = '1.3.10') {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(this.repoRoot, 'package.json'), 'utf8'));
       if (pkg?.version) return String(pkg.version).trim();
@@ -347,7 +347,7 @@ export class WhaleLinuxDaemon {
       platform: process.platform,
       arch: process.arch,
       nodeVersion: process.version,
-      version: this._readRepoVersion('1.3.9'),
+      version: this._readRepoVersion('1.3.10'),
       whaleHome: this.supervisor.paths.home,
       host: this.host,
       port: this.port,

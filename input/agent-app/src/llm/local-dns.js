@@ -68,9 +68,11 @@ export function createLocalDnsLookup({
     let addresses;
     try {
       addresses = validAddresses(await bounded(
-        Promise.resolve().then(() => lookup(hostname, { all: true, verbatim: true })),
+        Promise.resolve().then(() => lookup(hostname, { all: true, verbatim: false })),
         policy.timeoutMs
       ));
+      // 显式按 IPv4 优先排序（避免运营商/手机 IPv6 黑洞拖死 gchat.qpic.cn 等图床 20s 超时）
+      addresses.sort((a, b) => (a.family === b.family ? 0 : (a.family === 4 ? -1 : 1)));
     } catch (originalError) {
       addresses = await fallback(hostname);
       if (!addresses) throw originalError;

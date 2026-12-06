@@ -670,7 +670,9 @@ export class StickerManager {
         })
       ]);
       const segments = Array.isArray(data?.message) ? data.message : [];
-      const item = extractMediaFromSegments(segments).find((x) => x.kind === 'image' && x.url);
+      const item = extractMediaFromSegments(segments).find((x) => x.kind === 'image' && (x.path || x.url));
+      // 同容器落盘绝对路径零网络且不会 404，优先于易过期的 gchat.qpic.cn URL
+      if (item?.path && (item.path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(item.path))) return item.path;
       return item?.url ? item.url : fallback;
     } catch {
       return fallback;
@@ -679,10 +681,11 @@ export class StickerManager {
 
   /** 把图片转成 data URL（视觉模型看的就是它）。 */
   async #stickerDataUrl(url, signal) {
+    const raw = String(url || '').trim();
     // 图片可能已经是 base64:// 内联数据（协议端 get_msg 成功下载后内联返回），
     // 直接解码，不过 validateImageUrl（它只收 http(s)，见 downloadImageAsDataUrl 同款分支）。
-    if (String(url || '').startsWith('base64://')) {
-      const buffer = Buffer.from(String(url).slice('base64://'.length), 'base64');
+    if (raw.startsWith('base64://')) {
+      const buffer = Buffer.from(raw.slice('base64://'.length), 'base64');
       if (!buffer.length || buffer.length > 12 * 1024 * 1024) {
         throw new Error('本地表情图片为空或超过 12 MiB');
       }
@@ -690,7 +693,17 @@ export class StickerManager {
       if (!mime) throw new Error('本地表情图片格式无效');
       return `data:${mime};base64,${buffer.toString('base64')}`;
     }
-    const safeUrl = await validateImageUrl(url);
+    // 同容器协议端落盘的本地绝对路径直读（彻底绕开 404 / gchat 超时）
+    if (raw.startsWith('/') || /^[A-Za-z]:[\\/]/.test(raw)) {
+      const stat = await fs.promises.stat(raw).catch(() => null);
+      if (!stat?.isFile() || stat.size <= 0 || stat.size > 12 * 1024 * 1024) {
+        throw new Error('本地表情图片不存在、为空或超过 12 MiB');
+      }
+      const buffer = await fs.promises.readFile(raw);
+      const mime = imageType(buffer) || 'image/jpeg';
+      return `data:${mime};base64,${buffer.toString('base64')}`;
+    }
+    const safeUrl = await validateImageUrl(raw);
     const { buffer, contentType } = await safeFetchBinary(safeUrl, 4 * 1024 * 1024, signal);
     if (!buffer?.length) throw new Error('图片内容为空');
     const mime = /^image\//.test(String(contentType || '')) ? String(contentType) : 'image/jpeg';
