@@ -178,9 +178,11 @@ test('Full-stack Web SPA dist + /api/host/schema + multi-device /api/peers HTTP 
     assert.match(html, /\/assets\/index-.*\.js/);
 
     const schemaRes = await (await fetch(`${addr.url}/api/host/schema`)).json();
+    const expectedSchema = JSON.parse(fs.readFileSync(new URL('../runtime-core/config-schema.json', import.meta.url), 'utf8'));
     assert.equal(schemaRes.ok, true);
-    assert.equal(schemaRes.schema.groupCount, 20);
-    assert.equal(schemaRes.schema.totalItems, 373);
+    assert.equal(schemaRes.schema.groupCount, expectedSchema.groupCount);
+    assert.equal(schemaRes.schema.totalItems, expectedSchema.totalItems);
+    assert.ok(schemaRes.schema.groupCount >= 21 && schemaRes.schema.totalItems >= 390);
     assert.equal(schemaRes.themes.defaultTheme, 'dawn');
     assert.equal(schemaRes.themes.themes.length, 6);
 

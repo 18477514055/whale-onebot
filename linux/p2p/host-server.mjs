@@ -219,7 +219,7 @@ export class P2pHostServer {
               name: b.name,
               coreInstanceId: b.coreId || `core-${b.id}`,
               runtimeKind: 'builtin',
-              runtimeRef: '1.2.30',
+              runtimeRef: '1.2.42',
               platforms: plats,
               enabled: true,
               activePlatforms: plats,
@@ -239,7 +239,7 @@ export class P2pHostServer {
           coreInstances: (reg.cores || []).map((c) => ({
             id: c.id,
             kind: c.kind === 'custom' ? 'custom' : 'builtin',
-            version: c.version || '1.2.30',
+            version: c.version || '1.2.42',
             legacy: false,
             platforms: ['qq', 'bilibili', 'douyin'],
             pages: []
@@ -248,7 +248,7 @@ export class P2pHostServer {
         const androidCoresJson = JSON.stringify((reg.cores || []).map((c) => ({
           id: c.id,
           kind: c.kind || 'builtin',
-          version: c.version || '1.2.30',
+          version: c.version || '1.2.42',
           ownerId: c.ownerId || '',
           platforms: ['qq', 'bilibili', 'douyin']
         })));
@@ -263,6 +263,8 @@ export class P2pHostServer {
           agentRunning: Boolean(st?.runtime?.agent?.running),
           loginUin: qq.uin || '',
           botStateJson: JSON.stringify(rawBotState),
+          botStateAgeMs: typeof qq.snapshotAgeMs === 'number' ? qq.snapshotAgeMs : -1,
+          snapshotStale: Boolean(qq.snapshotStale),
           qrLive: Boolean(qq.qrLive),
           qrUrl: qq.qrUrl || '',
           qrPngB64: qq.qrBase64 || '',

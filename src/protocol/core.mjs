@@ -1,8 +1,18 @@
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { BridgeError } from '../bridge/error.mjs';
-// 对外报的版本号（唯一来源，改版本只改这里）
-const APP_VERSION = '1.0.0';
+
+function resolveAppVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../../protocol/package.json', import.meta.url), 'utf8'));
+    if (pkg?.version) return String(pkg.version).trim();
+  } catch {}
+  return '1.0.9';
+}
+// 对外报的版本号（优先同步读取 protocol/package.json，兜底与最新协议端版本一致）
+const APP_VERSION = resolveAppVersion();
 const LOCAL_ACTIONS=['get_login_info','get_status','get_version_info','get_supported_actions','can_send_image','can_send_record'];
 const READ_FAILURES = new Map([
   [1400, 'Invalid query parameters or response'],
@@ -26,25 +36,66 @@ const ACCEPT_WITHOUT_RECEIPT = action => typeof action === 'string' &&
 
 // 高危写动作（群管/加好友/删人等）：需要比普通聊天更长的随机抖动间隔（3~8s）与每日安全配额
 const HIGH_RISK_WRITE_ACTIONS = new Set([
-  'set_group_kick', 'set_group_ban', 'set_group_whole_ban', 'set_group_admin',
-  'set_group_leave', 'set_group_add_request', 'set_friend_add_request', 'delete_friend'
+  'set_group_kick', 'set_group_kick_members', 'set_group_ban', 'set_group_whole_ban',
+  'set_group_admin', 'set_group_special_title', 'set_group_leave',
+  'set_group_add_request', 'set_friend_add_request', 'delete_friend'
 ]);
-const SEND_DEDUP_ACTIONS = new Set(['send_msg', 'send_private_msg', 'send_group_msg']);
+// 轻状态同步类写动作：不计入全局发信配额，不刷新发信抖动间隔锁，单独走轻量限频（防止自动标已读饿死正常发信）
+const LIGHT_STATE_ACTIONS = new Set([
+  'mark_msg_as_read', 'mark_group_msg_as_read', 'mark_private_msg_as_read',
+  'set_online_status', 'set_input_status'
+]);
+const SEND_DEDUP_ACTIONS = new Set([
+  'send_msg', 'send_private_msg', 'send_group_msg',
+  'send_group_forward_msg', 'send_private_forward_msg', 'send_forward_msg'
+]);
 const RISK_DEFENSE_LEVELS = new Set(['green', 'yellow', 'red']);
 
-function extractMessageTextForDedup(params) {
+function shanghaiDayKey(nowMs = Date.now()) {
+  // 统一按北京时间（UTC+8）切日，避免海外/UTC 宿主机在早上 08:00 误清零高危写日配额
+  return new Date(nowMs + 8 * 3_600_000).toISOString().slice(0, 10);
+}
+
+function shortHash(value) {
+  return createHash('sha256').update(String(value)).digest('hex').slice(0, 16);
+}
+
+function extractMessageFingerprintForDedup(params) {
   if (!params || typeof params !== 'object') return '';
-  const msg = params.message;
-  let text = '';
-  if (typeof msg === 'string') {
-    text = msg;
-  } else if (Array.isArray(msg)) {
-    text = msg
-      .filter((seg) => seg && seg.type === 'text' && typeof seg.data?.text === 'string')
-      .map((seg) => seg.data.text)
-      .join('');
+  if (Array.isArray(params.messages) && params.messages.length > 0) {
+    try {
+      return `fwd:${shortHash(JSON.stringify(params.messages))}`;
+    } catch {
+      return '';
+    }
   }
-  return text.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 240);
+  const msg = params.message;
+  if (typeof msg === 'string') {
+    const text = msg.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 240);
+    return text.length >= 6 ? text : '';
+  }
+  if (!Array.isArray(msg)) return '';
+  const textParts = [];
+  const mediaParts = [];
+  for (const seg of msg) {
+    if (!seg || typeof seg !== 'object') continue;
+    const type = String(seg.type || '');
+    const data = seg.data && typeof seg.data === 'object' ? seg.data : {};
+    if (type === 'text' && typeof data.text === 'string') {
+      textParts.push(data.text);
+    } else if (type === 'image' || type === 'video' || type === 'record') {
+      const ref = String(data.md5 || data.url || data.file || '').trim();
+      if (ref) mediaParts.push(`${type}:${ref.length > 48 ? shortHash(ref) : ref}`);
+    } else if (type === 'json' || type === 'xml' || type === 'share' || type === 'forward') {
+      const payload = String(data.data || data.url || data.id || data.title || '').trim();
+      if (payload) mediaParts.push(`${type}:${shortHash(payload)}`);
+    }
+  }
+  const normText = textParts.join('').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 240);
+  if (mediaParts.length > 0) {
+    return `${normText ? `${normText}|` : ''}${mediaParts.join(',')}`.slice(0, 280);
+  }
+  return normText.length >= 6 ? normText : '';
 }
 
 export class OfflineBridge extends EventEmitter {
@@ -64,16 +115,22 @@ export class OneBotCore extends EventEmitter {
   #refreshPending = 0;
   #probeSequence = 0;
   #acceptedProbe = 0;
-  // P1/P3 防风控：全局出站速率桶、跨会话 10 分钟相似文案去重闸门、高危写动作限流、三级自动降级状态机
+  // P1/P3 防风控：全局出站速率桶、轻状态同步独立速率桶、跨会话 10 分钟相似内容去重闸门、高危写动作限流、三级自动降级状态机与冷启动速率倍率
   #globalWriteMinute = [];
   #globalWriteHour = [];
-  #dedupRecords = new Map(); // normalizedText -> Map<chatKey, lastTs>
+  #lightStateMinute = [];
+  #dedupRecords = new Map(); // fingerprint -> Map<chatKey, lastTs>
   #lastHighRiskWrite = -Infinity;
   #highRiskDayKey = '';
   #highRiskDayCount = 0;
   #riskDefenseLevel = 'green';
-  constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 850, writeJitterMaxMs, globalMaxPerMinute, globalMaxPerHour, dedupWindowMs = 600000, dedupMaxTargets, highRiskWriteMinGapMs, highRiskDailyCap, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock = () => performance.now(), outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected', onOutbound, onHealthEvent} = {}) {
+  #rateScale = 1.0;
+  #writePaceChain = Promise.resolve();
+  #lastPaceAt = -Infinity;
+  constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 850, writeJitterMaxMs, maxWritePaceWaitMs, globalMaxPerMinute, globalMaxPerHour, lightStateMaxPerMinute, dedupWindowMs = 600000, dedupMaxTargets, highRiskWriteMinGapMs, highRiskDailyCap, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock, outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected', onOutbound, onHealthEvent} = {}) {
     super();
+    const hasCustomClock = typeof clock === 'function';
+    const resolvedClock = hasCustomClock ? clock : () => performance.now();
     if (!profile?.actions || typeof profile.validateParams !== 'function' || typeof profile.acceptIdentity !== 'function')
       throw new TypeError('A OneBot 11 adapter profile is required');
     this.#profile = profile;
@@ -91,15 +148,22 @@ export class OneBotCore extends EventEmitter {
     this.maxAsyncPending=maxAsyncPending; this.maxAsyncBytes=maxAsyncBytes;
     if(!Number.isSafeInteger(rateLimitIntervalMs)||rateLimitIntervalMs<0||rateLimitIntervalMs>3600000||!Number.isSafeInteger(maxRatePending)||maxRatePending<1||maxRatePending>1024||!Number.isSafeInteger(maxRateBytes)||maxRateBytes<1||maxRateBytes>32*1024*1024||!Number.isSafeInteger(maxRateWaitMs)||maxRateWaitMs<1||maxRateWaitMs>3600000)throw new TypeError('Invalid rate queue limit');
     Object.assign(this,{rateLimitIntervalMs,maxRatePending,maxRateBytes,maxRateWaitMs});
-    this.#bridge = bridge; this.timeoutMs = timeoutMs; this.minimumWriteIntervalMs = minimumWriteIntervalMs; this.maxConcurrent = maxConcurrent; this.clock = clock; this.proofMaxAgeMs = proofMaxAgeMs;
+    this.#bridge = bridge; this.timeoutMs = timeoutMs; this.minimumWriteIntervalMs = minimumWriteIntervalMs; this.maxConcurrent = maxConcurrent; this.clock = resolvedClock; this.proofMaxAgeMs = proofMaxAgeMs;
     // P1 防风控默认参数：writeJitterMaxMs 默认为 0 保持确定性单测行为；生产入口（container-bot / protocol-standalone）显式传入 950ms（850~1800ms 抖动）。
     this.writeJitterMaxMs = Number.isSafeInteger(writeJitterMaxMs) && writeJitterMaxMs >= 0 ? writeJitterMaxMs : 0;
+    // 跨群发信撞抖动窗时平滑排队等待上限：真实时钟默认 5000ms（不再因 1.5s 跨群并发直接 1429 拒发）；虚拟时钟单测默认 0 保持确定性同步返回。
+    this.maxWritePaceWaitMs = Number.isSafeInteger(maxWritePaceWaitMs) && maxWritePaceWaitMs >= 0
+      ? maxWritePaceWaitMs
+      : (!hasCustomClock && minimumWriteIntervalMs > 0 ? 5000 : 0);
     this.globalMaxPerMinute = Number.isSafeInteger(globalMaxPerMinute) && globalMaxPerMinute >= 0
       ? globalMaxPerMinute
       : (minimumWriteIntervalMs > 0 ? 12 : 0);
     this.globalMaxPerHour = Number.isSafeInteger(globalMaxPerHour) && globalMaxPerHour >= 0
       ? globalMaxPerHour
       : (minimumWriteIntervalMs > 0 ? 120 : 0);
+    this.lightStateMaxPerMinute = Number.isSafeInteger(lightStateMaxPerMinute) && lightStateMaxPerMinute >= 0
+      ? lightStateMaxPerMinute
+      : (minimumWriteIntervalMs > 0 ? 60 : 0);
     this.dedupWindowMs = Number.isSafeInteger(dedupWindowMs) && dedupWindowMs >= 0 ? dedupWindowMs : 600000;
     this.dedupMaxTargets = Number.isSafeInteger(dedupMaxTargets) && dedupMaxTargets >= 0
       ? dedupMaxTargets
@@ -137,18 +201,43 @@ export class OneBotCore extends EventEmitter {
   getRiskDefenseLevel() {
     return this.#riskDefenseLevel;
   }
+  /** 冷启动预热或外部策略动态缩放发信配额与抖动间隔（0.1 ~ 1.0）。 */
+  setRateScale(scale) {
+    const n = Number(scale);
+    if (!Number.isFinite(n) || n <= 0) return this.#rateScale;
+    this.#rateScale = Math.max(0.1, Math.min(1.0, n));
+    return this.#rateScale;
+  }
+  getRateScale() {
+    return this.#rateScale;
+  }
+  #effectiveRateScale() {
+    const riskScale = this.#riskDefenseLevel === 'yellow' ? 0.5 : 1.0;
+    return Math.min(riskScale, this.#rateScale);
+  }
   #rollNextWriteGap() {
     const base = this.minimumWriteIntervalMs;
     const jitter = this.writeJitterMaxMs > 0 ? Math.floor(Math.random() * (this.writeJitterMaxMs + 1)) : 0;
-    const scale = this.#riskDefenseLevel === 'yellow' ? 2 : 1;
-    this.#nextWriteGapMs = (base + jitter) * scale;
+    const rateScale = this.#effectiveRateScale();
+    const gapScale = rateScale < 1 ? Math.min(2.5, 1 / rateScale) : 1;
+    this.#nextWriteGapMs = Math.round((base + jitter) * gapScale);
   }
   #checkAntiRiskWrite(action, params, writeKey, now) {
+    if (LIGHT_STATE_ACTIONS.has(action)) {
+      if (this.lightStateMaxPerMinute > 0) {
+        this.#lightStateMinute = this.#lightStateMinute.filter((t) => now - t < 60_000);
+        if (this.#lightStateMinute.length >= this.lightStateMaxPerMinute) {
+          this.metrics.riskBlocked++;
+          return { blocked: true, retcode: 1429, wording: `Light state sync rate cap reached (${this.lightStateMaxPerMinute}/min)` };
+        }
+      }
+      return { blocked: false };
+    }
     if (this.#riskDefenseLevel === 'red') {
       this.metrics.riskBlocked++;
       return { blocked: true, retcode: 1429, wording: 'Risk defense RED active; outbound writes paused to protect account' };
     }
-    const scale = this.#riskDefenseLevel === 'yellow' ? 0.5 : 1;
+    const scale = this.#effectiveRateScale();
     if (this.globalMaxPerMinute > 0) {
       const capMin = Math.max(1, Math.floor(this.globalMaxPerMinute * scale));
       this.#globalWriteMinute = this.#globalWriteMinute.filter((t) => now - t < 60_000);
@@ -172,7 +261,7 @@ export class OneBotCore extends EventEmitter {
         return { blocked: true, retcode: 1429, wording: 'High-risk moderation write throttled for anti-risk safety' };
       }
       if (this.highRiskDailyCap > 0) {
-        const dayKey = new Date().toISOString().slice(0, 10);
+        const dayKey = shanghaiDayKey();
         if (dayKey !== this.#highRiskDayKey) {
           this.#highRiskDayKey = dayKey;
           this.#highRiskDayCount = 0;
@@ -184,8 +273,8 @@ export class OneBotCore extends EventEmitter {
       }
     }
     if (this.dedupMaxTargets > 0 && this.dedupWindowMs > 0 && SEND_DEDUP_ACTIONS.has(action) && writeKey) {
-      const norm = extractMessageTextForDedup(params);
-      if (norm.length >= 6) {
+      const norm = extractMessageFingerprintForDedup(params);
+      if (norm) {
         let targets = this.#dedupRecords.get(norm);
         if (targets) {
           for (const [k, ts] of targets) {
@@ -202,11 +291,15 @@ export class OneBotCore extends EventEmitter {
     return { blocked: false };
   }
   #recordAntiRiskWrite(action, params, writeKey, now) {
+    if (LIGHT_STATE_ACTIONS.has(action)) {
+      if (this.lightStateMaxPerMinute > 0) this.#lightStateMinute.push(now);
+      return;
+    }
     if (this.globalMaxPerMinute > 0) this.#globalWriteMinute.push(now);
     if (this.globalMaxPerHour > 0) this.#globalWriteHour.push(now);
     if (HIGH_RISK_WRITE_ACTIONS.has(action)) {
       this.#lastHighRiskWrite = now;
-      const dayKey = new Date().toISOString().slice(0, 10);
+      const dayKey = shanghaiDayKey();
       if (dayKey !== this.#highRiskDayKey) {
         this.#highRiskDayKey = dayKey;
         this.#highRiskDayCount = 0;
@@ -214,8 +307,8 @@ export class OneBotCore extends EventEmitter {
       this.#highRiskDayCount += 1;
     }
     if (this.dedupMaxTargets > 0 && this.dedupWindowMs > 0 && SEND_DEDUP_ACTIONS.has(action) && writeKey) {
-      const norm = extractMessageTextForDedup(params);
-      if (norm.length >= 6) {
+      const norm = extractMessageFingerprintForDedup(params);
+      if (norm) {
         let targets = this.#dedupRecords.get(norm);
         if (!targets) {
           targets = new Map();
@@ -462,27 +555,38 @@ export class OneBotCore extends EventEmitter {
     return identity;
   }
   #receive(event) {
-    if (!this.#ingressReady() || !event || String(event.self_id) !== this.#selfId || Object.hasOwn(event,'echo') || !['message','message_sent','notice','request'].includes(event.post_type)) { this.metrics.droppedEvents++; return; }
-    const ingressEpoch=this.#epoch,deadline=this.clock()+this.proofMaxAgeMs;
+    const isLifecycleDisable = event?.post_type === 'meta_event'
+      && event.meta_event_type === 'lifecycle'
+      && event.sub_type === 'disable';
+    const isStandardEvent = ['message', 'message_sent', 'notice', 'request'].includes(event?.post_type);
+    if (!this.#ingressReady() || !event || String(event.self_id) !== this.#selfId || Object.hasOwn(event, 'echo') || (!isStandardEvent && !isLifecycleDisable)) {
+      this.metrics.droppedEvents++;
+      return;
+    }
+    const ingressEpoch = this.#epoch, deadline = this.clock() + this.proofMaxAgeMs;
     let incoming;
-    try{incoming=structuredClone(event);}catch{this.metrics.droppedEvents++;return;}
-    if (this.#profile.allowsEvent?.(incoming) === false) { this.metrics.droppedEvents++; return; }
+    try { incoming = structuredClone(event); } catch { this.metrics.droppedEvents++; return; }
+    if (!isLifecycleDisable && this.#profile.allowsEvent?.(incoming) === false) { this.metrics.droppedEvents++; return; }
     if ((event.post_type === 'message' || event.post_type === 'message_sent') && event.message_id !== undefined) {
       const key = `${this.#session}:${event.post_type}:${event.message_type}:${event.group_id ?? event.user_id}:${event.message_id}`;
       if (this.#seen.has(key)) { this.metrics.droppedEvents++; return; }
-      this.#seen.set(key,true); if (this.#seen.size > 4096) this.#seen.delete(this.#seen.keys().next().value);
+      this.#seen.set(key, true); if (this.#seen.size > 4096) this.#seen.delete(this.#seen.keys().next().value);
     }
     this.metrics.events++;
     // Isolate listeners: a broken subscriber must not break the native callback.
     for (const listener of this.rawListeners('event')) { try {
       // A preceding synchronous listener can invalidate the session. Never
       // relabel this older event with the new epoch or continue its delivery.
-      if(ingressEpoch!==this.#epoch||!this.#ingressReady())break;
-      const copy=structuredClone(incoming);
-      if(this.#profile.quickOperations && ['message','request'].includes(incoming.post_type))
-        this.#eventContexts.set(copy,{epoch:ingressEpoch,deadline,event:this.#profile.quickOperations.snapshot(incoming)});
-      listener.call(this,copy);
+      if (ingressEpoch !== this.#epoch || !this.#ingressReady()) break;
+      const copy = structuredClone(incoming);
+      if (this.#profile.quickOperations && ['message', 'request'].includes(incoming.post_type))
+        this.#eventContexts.set(copy, { epoch: ingressEpoch, deadline, event: this.#profile.quickOperations.snapshot(incoming) });
+      listener.call(this, copy);
     } catch { this.metrics.failures++; } }
+    // 被踢下线事件广播给所有下游（WS/Webhook/独立协议端）后，立即作废当前会话代际
+    if (isLifecycleDisable && incoming.reason === 'kicked_offline' && ingressEpoch === this.#epoch) {
+      this.invalidate();
+    }
   }
   dispatch = async request => { this.metrics.calls++; return this.#dispatch(request); };
   #dispatch = async (request,quickGuard) => {
@@ -561,13 +665,52 @@ export class OneBotCore extends EventEmitter {
     //   原来是 `#mutating` 一个布尔：A 群在等 QQ 回执时，B/C/D 群的所有写都被 1429 挡掉，
     //   最长挡满整个等待窗口 ⇒ 多群同时活跃就像卡死。同群仍然串行（保序 + 防重复），跨群并行。
     const writeKey = mutation ? this.#writeKey(action, params) : '';
-    const dispatchNow = this.clock();
-    if (this.#active>=this.maxConcurrent || (mutation && (this.#mutatingChats.has(writeKey) || dispatchNow-this.#lastWrite<this.#nextWriteGapMs))) return result(1429,null,'Busy; action not submitted');
+    const isLightState = mutation && LIGHT_STATE_ACTIONS.has(action);
+    if (this.#active >= this.maxConcurrent || (mutation && !isLightState && this.#mutatingChats.has(writeKey))) {
+      return result(1429, null, 'Busy; action not submitted');
+    }
+    let dispatchNow = this.clock();
+    if (mutation && !isLightState) {
+      const lastRef = Math.max(this.#lastWrite, this.#lastPaceAt);
+      if (this.maxWritePaceWaitMs > 0 && this.#nextWriteGapMs > 0) {
+        // 真实时钟并发发信时统一串行预约节拍槽位，防止 Promise.all 并发绕过间隔或撞窗 1429
+        const deadline = dispatchNow + this.maxWritePaceWaitMs;
+        let releasePace;
+        const prevPace = this.#writePaceChain;
+        this.#writePaceChain = new Promise((resolve) => { releasePace = resolve; });
+        try {
+          await prevPace;
+          while (!this.#closed) {
+            dispatchNow = this.clock();
+            const ref = Math.max(this.#lastWrite, this.#lastPaceAt);
+            const remain = Math.ceil(this.#nextWriteGapMs - (dispatchNow - ref));
+            if (remain <= 0) break;
+            if (dispatchNow + remain > deadline) {
+              return result(1429, null, 'Busy; action not submitted');
+            }
+            await new Promise((resolve) => {
+              const t = setTimeout(resolve, Math.min(remain, 500));
+              t.unref?.();
+            });
+          }
+          if (this.#closed) return result(1503, null, 'Service closed');
+          if (this.#active >= this.maxConcurrent || this.#mutatingChats.has(writeKey)) {
+            return result(1429, null, 'Busy; action not submitted');
+          }
+          dispatchNow = this.clock();
+          this.#lastPaceAt = dispatchNow;
+        } finally {
+          releasePace();
+        }
+      } else if (dispatchNow - lastRef < this.#nextWriteGapMs) {
+        return result(1429, null, 'Busy; action not submitted');
+      }
+    }
     if (mutation) {
       const antiRisk = this.#checkAntiRiskWrite(action, params, writeKey, dispatchNow);
       if (antiRisk.blocked) return result(antiRisk.retcode, null, antiRisk.wording);
     }
-    this.#active++; if(mutation) this.#mutatingChats.add(writeKey);
+    this.#active++; if (mutation && !isLightState) this.#mutatingChats.add(writeKey);
     const controller=new AbortController();
     this.#controllers.add(controller);
     const abortQuick=()=>controller.abort();
@@ -600,10 +743,12 @@ export class OneBotCore extends EventEmitter {
               this.metrics.outcomeRecordFailed = (this.metrics.outcomeRecordFailed ?? 0) + 1;
             }
           }
-          submitted=true;
+          submitted = true;
           const writeTs = this.clock();
-          this.#lastWrite=writeTs;
-          this.#rollNextWriteGap();
+          if (!isLightState) {
+            this.#lastWrite = writeTs;
+            this.#rollNextWriteGap();
+          }
           this.#recordAntiRiskWrite(action, params, writeKey, writeTs);
         }
         else reading=true;
@@ -713,8 +858,8 @@ export class OneBotCore extends EventEmitter {
       quickGuard?.signal?.removeEventListener('abort',abortQuick);
       controller.abort();
       this.#controllers.delete(controller);
-      if(mutation){
-        if(submitted)this.#lastWrite=this.clock();
+      if (mutation && !isLightState) {
+        if (submitted) this.#lastWrite = this.clock();
         this.#mutatingChats.delete(writeKey);
       }
       const release=()=>{

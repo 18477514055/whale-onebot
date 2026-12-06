@@ -4,13 +4,39 @@ import { WebSocket } from 'ws';
 import { attachActions, checkOptions, sendFrame } from './server.mjs';
 const identityHeader = id => id === undefined ? {} : { 'X-Self-ID': String(id) };
 
-// Outbound transports deliberately only accept numeric loopback destinations.
+// Outbound transports allow loopback, RFC1918/ULA private networks, and single-label Docker Compose service names.
+// Public internet domains/IPs and embedded credentials/query strings remain rejected.
 // Reconnection reconnects the transport; requests/events are never replayed.
+function isPrivateOrContainerHost(rawHostname) {
+  const host = String(rawHostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (host === '127.0.0.1' || host === '::1') return true;
+  // IPv4 私网段：10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m) {
+    const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return false;
+    if (a === 127 || a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    return false;
+  }
+  // IPv6 ULA / Link-Local（fc00::/7, fe80::/10）
+  if (host.includes(':')) {
+    return /^(?:fc|fd|fe[89ab])[0-9a-f:]*$/i.test(host);
+  }
+  // 无点号容器服务名（Docker Compose，例如 nonebot / koishi / agent-app）；排除含点公网域名与 localhost
+  if (!host.includes('.') && host !== 'localhost') {
+    return /^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$/i.test(host);
+  }
+  return false;
+}
+
 function endpoint(input, protocols) {
   let url;
   try { url = new URL(input); } catch { throw new Error('Invalid transport endpoint'); }
-  if (!protocols.includes(url.protocol) || !['127.0.0.1', '[::1]'].includes(url.hostname) || url.username || url.password || url.search || url.hash)
-    throw new Error('Explicit loopback endpoint without credentials or query required');
+  if (!protocols.includes(url.protocol) || !isPrivateOrContainerHost(url.hostname) || url.username || url.password || url.search || url.hash)
+    throw new Error('Explicit loopback or private-network endpoint without credentials or query required');
   return url;
 }
 export function createReverseWebSocket(options) {

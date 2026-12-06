@@ -489,7 +489,6 @@ export const DEFAULT_CONFIG = {
     },
     coldStartHours: 48,
     highRiskWriteMinGapMs: 3000,
-    highRiskWriteMaxGapMs: 8000,
     highRiskDailyCap: 20
   },
   // 人类化（按手机实机行为基线默认开启；仅作新实例与「一键恢复默认」基线，绝不覆写老用户已有字段）

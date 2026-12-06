@@ -758,6 +758,7 @@ export class NativeBridge extends EventEmitter {
       getUin: () => this.identity?.user_id ?? BOT,
       getTipOff: () => this.tipOff,
       getTicketService: () => this.ticket,
+      getClientVer: () => process.env.WHALE_QQ_CLIENT_VER || '',
     });
     this.forwardPrefix = randomBytes(16).toString('hex');
     this.nextForward = 1;
@@ -4738,6 +4739,14 @@ export class NativeBridge extends EventEmitter {
     const result = await this.wait(null, () => this.msg.setStatus({ status, extStatus, batteryStatus }),
       { ...options, sideEffect: true });
     checkResult(result, true);
+    // 夜间作息/离开态联动原生前后台切换，提升拟真度（静默容错，不影响 setStatus 成功语义）
+    try {
+      if (status === 30 || status === 40 || status === 70) {
+        if (typeof this.session?.switchToBackGround === 'function') this.session.switchToBackGround();
+      } else if (status === 10) {
+        if (typeof this.session?.switchToFront === 'function') this.session.switchToFront();
+      }
+    } catch {}
     try {
       await this.probe();
       if (this.generation !== generation || options.signal?.aborted) throw new Error('stale');

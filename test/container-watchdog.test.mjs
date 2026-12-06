@@ -12,9 +12,6 @@ import {
   isMsfTicketInvalidError,
   isMsfDisconnectedStatus,
   isMsfZeroStatus,
-  extractLoginChallengeFields,
-  resolvePasswordLoginPlan,
-  applyPasswordChallengeResult,
   classifyLoginError,
   sanitizeVerifyUrl,
   sanitizeQrUrl,
@@ -231,7 +228,7 @@ try {
     assert.equal(wd.recordFailure({ phase: 'agent-running', uptimeMs: 600_000, now: t0 + 270_000, canQuickLogin: true, msfTicketInvalid: false }), 'notify_offline');
   });
 
-  check('退避冷却调度 [2m,5m,15m] 与无登录态/被移除后绝不尝试；extractLoginChallengeFields 完整抽取多步字段', () => {
+  check('退避冷却调度 [2m,5m,15m] 与无登录态/被移除后绝不尝试', () => {
     const wd = createNativeWatchdogState({ allowQuickLoginRestart: true });
     const t0 = 1_700_000_000_000;
     assert.equal(wd.recordFailure({ phase: 'agent-running', uptimeMs: 600_000, now: t0, canQuickLogin: true, msfTicketInvalid: true }), 'none');
@@ -242,32 +239,6 @@ try {
     assert.equal(wd.recordFailure({ phase: 'agent-running', uptimeMs: 600_000, now: t0 + 270_000, canQuickLogin: true, msfTicketInvalid: true, recentRestarts: [t0 + 210_000] }), 'notify_offline');
     // 已有 1 次重启距今 3m (>= 2m 冷却) → 再次放行 quick_restart
     assert.equal(wd.recordFailure({ phase: 'agent-running', uptimeMs: 600_000, now: t0 + 390_000, canQuickLogin: true, msfTicketInvalid: true, recentRestarts: [t0 + 180_000] }), 'quick_restart');
-
-    // 提取多步新设备与防水墙验证字段（含 verifyUrl sid 自动兜底、errInfo.step 与 tipsTitle 兜底文案）
-    const ch = extractLoginChallengeFields({
-      result: 1,
-      loginErrorInfo: {
-        step: 2,
-        tipsTitle: '新设备安全验证',
-        tipsContent: '请完成一次验证后继续',
-        proofWaterUrl: 'https://ti.qq.com/safe/verify?sid=s1#extra=1',
-        proofWaterRand: 'r1',
-        newDeviceLoginSig: 'nd_sig_1',
-        newDeviceCheckSig: 'nd_chk_1',
-        unusualDeviceCheckSig: 'ud_sig_1',
-        deviceCheckSucceedSig: 'dev_ok_1',
-        unusualDeviceCheckSucceedSig: 'ud_ok_1'
-      }
-    });
-    assert.equal(ch.nextStep, 2);
-    assert.equal(ch.errMsg, '新设备安全验证 · 请完成一次验证后继续');
-    assert.equal(ch.verifyUrl, 'https://ti.qq.com/safe/verify?sid=s1#extra=1');
-    assert.equal(ch.proofWaterSid, 's1');
-    assert.equal(ch.newDeviceLoginSig, 'nd_sig_1');
-    assert.equal(ch.newDeviceCheckSig, 'nd_chk_1');
-    assert.equal(ch.unusualDeviceCheckSig, 'ud_sig_1');
-    assert.equal(ch.deviceCheckSucceedSig, 'dev_ok_1');
-    assert.equal(ch.unusualDeviceCheckSucceedSig, 'ud_ok_1');
   });
 
   check('MSF 长连接断链（status=2/disconnected）开启 allowMsfDisconnectRecovery 时先 wake 再限频 quick_restart，无快登绝不重启', () => {
@@ -555,90 +526,26 @@ try {
     assert.equal(anom.evaluate(t0 + 391_000).anyDegraded, false);
   });
 
-  check('账密登录多步验证状态机：杜绝 step 双重 +1（err=2）与重输账密继承旧 sid 死锁（140022012）', () => {
-    const uin = '100000001';
-    const md5 = '0123456789abcdef0123456789abcdef';
-
-    // 1) 首次全新提交：step 必为 0，所有滑块/设备签名字段必为空
-    const p0 = resolvePasswordLoginPlan({ uin, passwordMd5: md5, requestId: 'req-1', captchaExtra: null, prevPending: null });
-    assert.equal(p0.step, 0);
-    assert.equal(p0.req.step, 0);
-    assert.equal(p0.req.proofWaterSid, '');
-    assert.equal(p0.req.proofWaterSig, '');
-
-    // 2) 腾讯返 140022008 + errStep=1 + verifyUrl（携带 sid=s_fresh）
-    const ch1 = extractLoginChallengeFields({
-      result: 140022008,
-      loginErrorInfo: {
-        step: 1,
-        errMsg: '请完成滑块验证',
-        proofWaterUrl: 'https://ti.qq.com/safe/tools/?sid=s_fresh'
-      }
-    });
-    const pendingAfterChallenge = applyPasswordChallengeResult(p0.pending, uin, ch1);
-    assert.ok(pendingAfterChallenge);
-    assert.equal(pendingAfterChallenge.lastSentStep, 0);
-    assert.equal(pendingAfterChallenge.nextStep, 1);
-    assert.equal(pendingAfterChallenge.proofWaterSid, 's_fresh');
-
-    // 3) 用户提交滑块 ticket+randStr：step 必须严格等于 1（绝不可错加成 2！）
-    const p1 = resolvePasswordLoginPlan({
-      uin,
-      passwordMd5: md5,
-      requestId: 'req-1',
-      captchaExtra: { ticket: 'tkt_ok', randStr: '@abc', sid: 's_fresh' },
-      prevPending: pendingAfterChallenge
-    });
-    assert.equal(p1.step, 1);
-    assert.equal(p1.req.step, 1);
-    assert.equal(p1.req.proofWaterSig, 'tkt_ok');
-    assert.equal(p1.req.proofWaterRand, '@abc');
-    assert.equal(p1.req.proofWaterSid, 's_fresh');
-
-    // 4) 若服务端返回非验证类失败（如 result=2 或 140022012 且无 verifyUrl），必须立即清空 pendingPwdLogin
-    const chFail = extractLoginChallengeFields({
-      result: 2,
-      loginErrorInfo: { step: 0, errMsg: '你太久没有操作，请重新登录。' }
-    });
-    const cleared = applyPasswordChallengeResult(p1.pending, uin, chFail);
-    assert.equal(cleared, null);
-
-    // 5) 即使内存里仍有旧 pending（含过期 sid/rand/newDeviceSig），用户重输账密（captchaExtra=null）必须强制清空并回到 step=0
-    const pFresh = resolvePasswordLoginPlan({
-      uin,
-      passwordMd5: md5,
-      requestId: 'req-2',
-      captchaExtra: null,
-      prevPending: pendingAfterChallenge
-    });
-    assert.equal(pFresh.step, 0);
-    assert.equal(pFresh.req.step, 0);
-    assert.equal(pFresh.req.proofWaterSid, '');
-    assert.equal(pFresh.req.proofWaterRand, '');
-    assert.equal(pFresh.req.newDeviceLoginSig, '');
-    assert.equal(pFresh.pending.nextStep, null);
-
-    // 6) result=2 / 140022012 绝不误分类为 token_expired_140022015（快登过期）
+  check('错误码分类与温和唤醒后安静时段轻量确认 noteVerifiedAlive 解除假哑火', () => {
     const c2 = classifyLoginError('2', '你太久没有操作，请重新登录。');
     assert.equal(c2.phase, 'waiting-manual-login');
     assert.notEqual(c2.code, 'token_expired_140022015');
     const c12 = classifyLoginError('140022012', '验证已过期，请重新操作');
     assert.equal(c12.phase, 'waiting-manual-login');
     assert.notEqual(c12.code, 'token_expired_140022015');
-
-    // 7) 140022010 / accounts.qq.com/safe/verify（手机 QQ 私有 ECDH 设备锁页）：清空上下文且不下发死链，明确引导扫码
-    const chEcdh = extractLoginChallengeFields({
-      result: 140022010,
-      loginErrorInfo: {
-        step: 2,
-        proofWaterUrl: 'https://accounts.qq.com/safe/verify?_wv=2&_wwv=128&from=nt&sig=abc'
-      }
-    });
-    assert.equal(applyPasswordChallengeResult(p1.pending, uin, chEcdh), null);
-    const c10 = classifyLoginError(chEcdh.result, chEcdh.errMsg, chEcdh.verifyUrl);
+    const c10 = classifyLoginError('140022010', '', 'https://accounts.qq.com/safe/verify?_wv=2&sig=abc');
     assert.equal(c10.phase, 'waiting-manual-login');
     assert.equal(c10.code, 'qq_device_ecdh_verify_140022010');
     assert.equal(c10.verifyUrl, '');
+
+    // 安静时段温和唤醒 5 分钟无消息后触发 postWakeSilentSuspected，经轻量确认存活后清除滞留
+    const t0 = 1_700_100_000_000;
+    const anom = createHealthAnomalyTracker({ postWakeObserveMs: 300_000 });
+    anom.noteGentleWake(t0);
+    assert.equal(anom.evaluate(t0 + 301_000).postWakeSilentSuspected, true);
+    anom.noteVerifiedAlive(t0 + 302_000);
+    assert.equal(anom.evaluate(t0 + 303_000).postWakeSilentSuspected, false);
+    assert.equal(anom.evaluate(t0 + 303_000).anyDegraded, false);
   });
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

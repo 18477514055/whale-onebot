@@ -18,6 +18,11 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { resolveWhalePaths } from '../../runtime-core/paths.mjs';
 import { findInstalledQqAppDir } from './qq-client.mjs';
+import {
+  CLEAN_REINIT_EXIT,
+  MANUAL_QR_HANDOFF_EXIT,
+  openManualQrRequests
+} from '../../android/health/manual-qr-request.mjs';
 
 const DEFAULT_KEEPALIVE = 'limited'; // 'off' | 'limited' | 'full'
 
@@ -54,10 +59,28 @@ function writeJsonAtomic(filePath, data) {
   fs.renameSync(tmp, filePath);
 }
 
-function tailLines(filePath, maxLines = 120) {
+const SNAPSHOT_STALE_MS = 120_000;
+
+function tailLines(filePath, maxLines = 120, maxReadBytes = 256 * 1024) {
   try {
     if (!fs.existsSync(filePath)) return [];
-    const txt = fs.readFileSync(filePath, 'utf8');
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size === 0) return [];
+    const readLen = Math.min(st.size, maxReadBytes);
+    const startPos = Math.max(0, st.size - readLen);
+    const buf = Buffer.allocUnsafe(readLen);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      fs.readSync(fd, buf, 0, readLen, startPos);
+    } finally {
+      fs.closeSync(fd);
+    }
+    let txt = buf.toString('utf8');
+    // 非从文件头读取时丢弃第一条可能被截断的半行
+    if (startPos > 0) {
+      const firstNl = txt.indexOf('\n');
+      if (firstNl >= 0) txt = txt.slice(firstNl + 1);
+    }
     const lines = txt.split(/\r?\n/).filter(Boolean);
     return lines.slice(-maxLines);
   } catch {
@@ -394,12 +417,43 @@ export class BotSupervisor {
     child.stdout?.on('data', onData);
     child.stderr?.on('data', onData);
     child.on('exit', (code, signal) => {
+      const ownsGeneration = this.procs.get(key) === entry;
       entry.exitCode = code;
       entry.stoppedAt = Date.now();
       try {
         logStream.write(`\n[${new Date().toISOString()}] process ${role} exited code=${code} signal=${signal}\n`);
         logStream.end();
       } catch {}
+      if (role === 'qq' && ownsGeneration) {
+        if (code === 42) {
+          // 意向终端停机（被踢/票据风暴）：绝不自动重拉
+          this.onEvent({ type: 'qq-terminal-stop', botId, role, code, signal });
+          return;
+        }
+        if (code === MANUAL_QR_HANDOFF_EXIT) {
+          // 退出码 43：单 QR 跨代交接——校验仍存在未提交的有效手动扫码意图后拉起新一代 --manual-qr
+          const bot = this.getBot(botId);
+          if (bot) {
+            const bp = this.botPaths(bot);
+            const pending = openManualQrRequests(bp.stateDir, Date.now, 'qr').pending();
+            if (pending) {
+              this.onEvent({ type: 'qq-handoff', botId, role, code, mode: 'manual-qr' });
+              setTimeout(() => {
+                try { this.startQq(botId, { manualQr: true }); } catch {}
+              }, 200).unref?.();
+              return;
+            }
+          }
+        }
+        if (code === CLEAN_REINIT_EXIT) {
+          // 退出码 44：安全下线/切号释放旧 nt_1 单例，拉起干净待登录通道（绝不自动登录或刷码）
+          this.onEvent({ type: 'qq-handoff', botId, role, code, mode: 'clean-reinit' });
+          setTimeout(() => {
+            try { this.startQq(botId); } catch {}
+          }, 200).unref?.();
+          return;
+        }
+      }
       this.onEvent({ type: 'process-exit', botId, role, code, signal });
     });
     this.onEvent({ type: 'process-start', botId, role, pid: child.pid });
@@ -473,12 +527,18 @@ export class BotSupervisor {
 
   /** 启动 QQ 协议端（复用共享 android/container-bot.mjs；Linux 下附加 LD_PRELOAD=libwhale-device.so，严禁全机 /proc 扫杀）。 */
   /** 启动 QQ 协议端。只启动进程，不发起登录：登录由用户在界面点击后经手动请求触发。 */
-  startQq(botId, { staggerDelayMs = 0 } = {}) {
+  startQq(botId, { staggerDelayMs = 0, manualQr = false, autoStagger = false } = {}) {
     const bot = this.getBot(botId);
     if (!bot) throw new Error(`Bot not found: ${botId}`);
     const bp = this.botPaths(bot);
     // P2-4 防风控：同机同 IP 同时在线 QQ > 2 时发出密度告警，提醒错峰启动
-    const concurrentQq = this.countRunningQq(bot.id) + 1;
+    const otherRunningQq = this.countRunningQq(bot.id);
+    const concurrentQq = otherRunningQq + 1;
+    const effectiveStaggerMs = staggerDelayMs > 0
+      ? staggerDelayMs
+      : (autoStagger && !manualQr && otherRunningQq > 0
+        ? (30_000 + Math.floor(Math.random() * 60_000))
+        : 0);
     const densityWarning = concurrentQq > 2
       ? `当前宿主机同时运行 ${concurrentQq} 个 QQ 实例（建议 ≤2 个/IP 并错峰启动以降低连坐风控风险）`
       : '';
@@ -541,15 +601,16 @@ export class BotSupervisor {
       env.LD_PRELOAD = [ ...preloadList, env.LD_PRELOAD ].filter(Boolean).join(':');
     }
     const script = path.join(this.repoRoot, 'android', 'container-bot.mjs');
-    if (staggerDelayMs > 0) {
-      const clampedDelay = Math.min(120_000, Math.max(0, Math.round(Number(staggerDelayMs) || 0)));
+    const spawnArgs = manualQr ? [script, '--manual-qr'] : [script];
+    if (effectiveStaggerMs > 0) {
+      const clampedDelay = Math.min(120_000, Math.max(0, Math.round(Number(effectiveStaggerMs) || 0)));
       const timer = setTimeout(() => {
-        try { this._spawnManaged(bot.id, 'qq', this.nodeBin, [script], env, bp.botLog); } catch {}
+        try { this._spawnManaged(bot.id, 'qq', this.nodeBin, spawnArgs, env, bp.botLog); } catch {}
       }, clampedDelay);
       timer.unref?.();
       return { alreadyRunning: false, scheduled: true, staggerDelayMs: clampedDelay, concurrentQq, ...(densityWarning ? { densityWarning } : {}) };
     }
-    const spawned = this._spawnManaged(bot.id, 'qq', this.nodeBin, [script], env, bp.botLog);
+    const spawned = this._spawnManaged(bot.id, 'qq', this.nodeBin, spawnArgs, env, bp.botLog);
     return { ...spawned, concurrentQq, ...(densityWarning ? { densityWarning } : {}) };
   }
 
@@ -637,6 +698,13 @@ export class BotSupervisor {
 
     const qqPhase = String(qqState.phase || qqState.state || (qqRunning ? 'starting' : 'stopped')).trim();
     const qqUin = String(qqState.uin || '').trim();
+    let snapshotAgeMs = -1;
+    try {
+      if (fs.existsSync(bp.botJson)) {
+        snapshotAgeMs = Math.max(0, Date.now() - fs.statSync(bp.botJson).mtimeMs);
+      }
+    } catch {}
+    const snapshotStale = snapshotAgeMs > SNAPSHOT_STALE_MS;
     const msfLow = String(qqState.msfStatus ?? '').trim().toLowerCase();
     const msfDisconnected = ['2', 'disconnected', 'kdisconnected', 'login-disconnected'].includes(msfLow);
     const ssoTicketInvalid = Boolean(
@@ -653,7 +721,9 @@ export class BotSupervisor {
       || String(qqState.offlineReason || '').startsWith('msf_zero_')
     );
     const qqOnlinePhases = new Set(['onebot-ready', 'agent-started', 'agent-running']);
-    const qqLoggedIn = Boolean(qqUin) && qqOnlinePhases.has(qqPhase) && !msfDisconnected && !ssoTicketInvalid && !anomalyDegraded;
+    // 必须同时满足：QQ 进程真实存活 + 快照未超 120s 过期 + 在线阶段 + 无断链/风暴/异常，彻底杜绝尸体绿灯
+    const qqLoggedIn = qqRunning && !snapshotStale && Boolean(qqUin) && qqOnlinePhases.has(qqPhase)
+      && !msfDisconnected && !ssoTicketInvalid && !anomalyDegraded;
 
     return {
       ...bot,
@@ -664,6 +734,8 @@ export class BotSupervisor {
           state: qqPhase,
           phase: qqPhase,
           loggedIn: qqLoggedIn,
+          snapshotAgeMs,
+          snapshotStale,
           uin: qqUin,
           nick: qqState.nick || '',
           qrUrl,

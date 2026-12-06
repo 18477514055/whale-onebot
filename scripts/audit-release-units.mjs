@@ -97,20 +97,20 @@ const UNITS = [
   // ★ Android 壳也是「壳」：build.ps1 会把 container-*.mjs ×6、android/health/**、src/bridge/ ×5、
   //   **src/ 整棵协议树**（除 platforms/native/ops）与 bilibili 三件全部打进 APK assets。
   //   ⇒ 改了 src/** 就必须重打 APK，否则真机那份与仓库漂移（2026-12-06 实测：改 src/bridge 而审计报「无需发布」）。
-  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.41',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1',
+  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.43',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1',
                                                                                                                                  'android/container-bot.mjs', 'android/container-login.mjs', 'android/container-watchdog.mjs',
                                                                                                                                  'android/container-health-writer.mjs', 'android/binding-host.mjs', 'android/bili-protocol-host.mjs',
                                                                                                                                  'android/health', 'input/agent-app', 'src'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
-  { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.2.40',        paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
-  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.40',            paths: ['src/platforms', 'src/bridge'] },
-  { id: 5,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'desktop-protocol-v1.0.7',     paths: ['src'] },
-  { id: 6,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.7',            paths: ['src', 'protocol'] },
+  { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.2.42',        paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
+  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.42',            paths: ['src/platforms', 'src/bridge'] },
+  { id: 5,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'desktop-protocol-v1.0.9',     paths: ['src'] },
+  { id: 6,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.9',            paths: ['src', 'protocol'] },
   // ★ 三个壳类单元都把内嵌目录并进判据（§五）
-  { id: 7,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.7',         paths: [...SHELL_EMBEDDED_PATHS] },
-  { id: 8,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.7',       paths: [...SHELL_EMBEDDED_PATHS, 'windows'] },
-  { id: 9,  key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.7',       paths: [...SHELL_EMBEDDED_PATHS, 'desktop', 'windows/native'] },
-  { id: 10, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.7',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
+  { id: 7,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.9',         paths: [...SHELL_EMBEDDED_PATHS] },
+  { id: 8,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.9',       paths: [...SHELL_EMBEDDED_PATHS, 'windows'] },
+  { id: 9,  key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.9',       paths: [...SHELL_EMBEDDED_PATHS, 'desktop', 'windows/native'] },
+  { id: 10, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.9',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
 ];
 
 function commitsSince(rev, paths) {
@@ -196,8 +196,47 @@ const rows = UNITS.map((u) => {
   };
 });
 
+function auditHygieneAndVersions() {
+  const issues = [];
+  try {
+    const rootVer = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+    const desktopVer = JSON.parse(fs.readFileSync(path.join(root, 'desktop/package.json'), 'utf8')).version;
+    if (rootVer !== desktopVer) {
+      issues.push(`壳版本失步：package.json(${rootVer}) !== desktop/package.json(${desktopVer})`);
+    }
+    const dockerfile = fs.readFileSync(path.join(root, 'Dockerfile'), 'utf8');
+    const dfVers = [...dockerfile.matchAll(/ARG\s+WHALE_VERSION=([^\s]+)/g)].map((m) => m[1]);
+    for (const v of dfVers) {
+      if (v !== rootVer) issues.push(`Dockerfile WHALE_VERSION(${v}) !== package.json(${rootVer})`);
+    }
+    const compose = fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8');
+    const compImg = /whale-onebot:([0-9]+\.[0-9]+\.[0-9]+[^\s]*)/.exec(compose)?.[1];
+    if (compImg && compImg !== rootVer) {
+      issues.push(`docker-compose.yml image(${compImg}) !== package.json(${rootVer})`);
+    }
+  } catch (e) {
+    issues.push(`版本一致性读取异常：${e.message}`);
+  }
+  const scanDirty = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (['node_modules', '.git', 'data', 'sessions', 'logs'].includes(ent.name)) continue;
+        scanDirty(full);
+      } else if (/_probe\.js$|\.new$/i.test(ent.name)) {
+        issues.push(`源码目录残留调试/临时文件：${path.relative(root, full).replace(/\\/g, '/')}`);
+      }
+    }
+  };
+  scanDirty(path.join(root, 'input/agent-app/src'));
+  return issues;
+}
+
+const hygieneIssues = auditHygieneAndVersions();
+
 if (asJson) {
-  console.log(JSON.stringify({ generatedAt: new Date().toISOString(), rows }, null, 2));
+  console.log(JSON.stringify({ generatedAt: new Date().toISOString(), rows, hygieneIssues }, null, 2));
 } else {
   console.log('P14 · 10 个可发布单元遍历（判据：该单元源码在基准之后是否有改动）\n');
   const pad = (s, n) => String(s).padEnd(n);
@@ -211,10 +250,14 @@ if (asJson) {
   const need = rows.filter((r) => r.needsRelease);
   console.log('-'.repeat(84));
   console.log(`需发 ${need.length} 个 / 共 ${rows.length} 个`);
+  if (hygieneIssues.length) {
+    console.log(`\n★ 版本一致性 / 工程卫生检查失败（${hygieneIssues.length} 项）：`);
+    for (const h of hygieneIssues) console.log(`   · ${h}`);
+  }
   if (need.length) {
     console.log(`\n★ 有「需发」未处理 ⇒ 按 P14 §三.4，本次推送视为未完成。`);
     console.log(`   需发单元：${need.map((r) => r.name).join('、')}`);
   }
 }
 
-process.exit(rows.some((r) => r.needsRelease) ? 1 : 0);
+process.exit(rows.some((r) => r.needsRelease) || hygieneIssues.length > 0 ? 1 : 0);

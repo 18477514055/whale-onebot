@@ -19,7 +19,16 @@ export function isSafeTencentUrl(raw) {
   }
 }
 
-export function parseRawQqHealth(raw = {}, { fallbackUin = '', containerRunning = false, botRunning = false } = {}) {
+export const SNAPSHOT_STALE_AFTER_MS = 120_000;
+
+export function parseRawQqHealth(raw = {}, {
+  fallbackUin = '',
+  containerRunning = false,
+  botRunning = false,
+  qqRunning,
+  snapshotAgeMs = -1,
+  snapshotStale: explicitStale = false
+} = {}) {
   const phase = String(raw.phase || raw.state || '').trim();
   const uin = String(raw.uin || fallbackUin || '').trim();
   const msfStatus = String(raw.msfStatus ?? '').trim();
@@ -44,10 +53,16 @@ export function parseRawQqHealth(raw = {}, { fallbackUin = '', containerRunning 
     || offlineReason.startsWith('outbound_fail_')
     || offlineReason.startsWith('msf_zero_');
 
+  const confirmedSessionEnd = ['kicked-offline', 'token-expired', 'waiting-manual-login'].includes(phase);
+  const hasQqProcessFlag = typeof qqRunning === 'boolean';
+  const qqAlive = hasQqProcessFlag ? qqRunning : true;
+  const ageMs = Number.isFinite(Number(snapshotAgeMs)) ? Number(snapshotAgeMs) : -1;
+  const snapshotStale = Boolean(explicitStale) || (ageMs > SNAPSHOT_STALE_AFTER_MS);
+
   const silenceVerdict = String(raw.health?.silence?.lastVerdict || '').trim();
   const onlinePhases = new Set(['onebot-ready', 'agent-started', 'agent-running']);
   const initPhases = new Set(['starting', 'authenticated', 'initializing-session', 'starting-session', 'waiting-session-ready', 'session-ready']);
-  const online = Boolean(uin) && onlinePhases.has(phase) && !msfDisconnected && !ssoInvalid && !anomalyDegraded;
+  const online = qqAlive && !snapshotStale && Boolean(uin) && onlinePhases.has(phase) && !msfDisconnected && !ssoInvalid && !anomalyDegraded;
 
   const offlineAlert = ['kicked-offline', 'token-expired', 'waiting-manual-login', 'qr-ready'].includes(phase)
     || (Boolean(raw.needsManualLogin) && !online);
@@ -55,14 +70,23 @@ export function parseRawQqHealth(raw = {}, { fallbackUin = '', containerRunning 
   let badge = '未启动';
   let shortBadge = '未启动';
   let tone = 'warn';
-  if (containerRunning || botRunning || phase) {
+  if (confirmedSessionEnd) {
+    if (phase === 'kicked-offline') { badge = '已掉线 · 被踢下线'; shortBadge = '已掉线'; tone = 'err'; }
+    else if (phase === 'token-expired') { badge = '已掉线 · 票据过期'; shortBadge = '已掉线'; tone = 'err'; }
+    else { badge = '已掉线 · 待重新扫码'; shortBadge = '已掉线'; tone = 'err'; }
+  } else if (hasQqProcessFlag && !qqRunning) {
+    badge = '未启动';
+    shortBadge = '未启动';
+    tone = 'warn';
+  } else if (snapshotStale) {
+    badge = '状态已过期 · 未知';
+    shortBadge = '状态未知';
+    tone = 'warn';
+  } else if (containerRunning || botRunning || phase) {
     if (online) { badge = `在线 · ${uin}`; shortBadge = `在线 (${uin})`; tone = 'ok'; }
     else if (initPhases.has(phase)) { badge = '初始化中…'; shortBadge = '初始化中'; tone = 'warn'; }
-    else if (phase === 'kicked-offline') { badge = '已掉线 · 被踢下线'; shortBadge = '已掉线'; tone = 'err'; }
-    else if (phase === 'token-expired') { badge = '已掉线 · 票据过期'; shortBadge = '已掉线'; tone = 'err'; }
     else if (phase === 'qr-ready') { badge = '待扫码确认'; shortBadge = '待扫码'; tone = 'warn'; }
     else if (phase === 'scanned') { badge = '已扫码 · 待确认'; shortBadge = '已扫码待确认'; tone = 'warn'; }
-    else if (phase === 'waiting-manual-login') { badge = '已掉线 · 待重新扫码'; shortBadge = '已掉线'; tone = 'err'; }
     else if (msfDisconnected) { badge = '已掉线 · 长连接断开'; shortBadge = '已掉线'; tone = 'err'; }
     else if (ssoInvalid) { badge = `已掉线 · 票据异常 ${lastMsfError || '-10003'}`; shortBadge = '已掉线'; tone = 'err'; }
     else if (postWakeSilent) { badge = '疑似哑火 · 唤醒后零入站'; shortBadge = '已掉线'; tone = 'err'; }
@@ -96,11 +120,11 @@ export function parseRawQqHealth(raw = {}, { fallbackUin = '', containerRunning 
     active: Boolean(warmupRaw.active),
     ageHours: Number(warmupRaw.ageHours || 0),
     totalHours: Number(warmupRaw.totalHours || 48),
-    rateFactor: Number(warmupRaw.rateFactor || 1)
+    rateFactor: Number(warmupRaw.rateFactor ?? warmupRaw.rateScale ?? 1)
   };
 
   return {
-    raw, phase, uin, online, offlineAlert,
+    raw, phase, uin, online, offlineAlert, snapshotStale, snapshotAgeMs: ageMs,
     hostname: String(raw.hostname || '').trim(),
     msfStatus, msfDisconnected, ssoInvalid, ssoErrCount, lastMsfError,
     offlineReason, offlineMessage,
@@ -120,14 +144,27 @@ export function parseQqHealth(snapshot) {
   try {
     if (snapshot?.botStateJson) raw = JSON.parse(snapshot.botStateJson);
   } catch {}
-  if ((!raw || !Object.keys(raw).length) && snapshot?.bots?.length) {
-    const active = snapshot.bots.find((b) => b.id === snapshot.activeBotId) || snapshot.bots[0];
-    raw = active?.runtime?.qq?.raw || active?.runtime?.qq || {};
+  let active = null;
+  if (snapshot?.bots?.length) {
+    active = snapshot.bots.find((b) => b.id === snapshot.activeBotId) || snapshot.bots[0];
+    if (!raw || !Object.keys(raw).length) {
+      raw = active?.runtime?.qq?.raw || active?.runtime?.qq || {};
+    }
   }
+  const hasQqRun = typeof active?.runtime?.qq?.running === 'boolean' || typeof snapshot?.botRunning === 'boolean';
+  const qqRun = typeof active?.runtime?.qq?.running === 'boolean'
+    ? active.runtime.qq.running
+    : (typeof snapshot?.botRunning === 'boolean' ? snapshot.botRunning : undefined);
+  const ageMs = typeof active?.runtime?.qq?.snapshotAgeMs === 'number'
+    ? active.runtime.qq.snapshotAgeMs
+    : (typeof snapshot?.botStateAgeMs === 'number' ? snapshot.botStateAgeMs : -1);
   return parseRawQqHealth(raw, {
     fallbackUin: snapshot?.loginUin || '',
     containerRunning: Boolean(snapshot?.containerRunning),
-    botRunning: Boolean(snapshot?.botRunning)
+    botRunning: Boolean(snapshot?.botRunning),
+    qqRunning: hasQqRun ? qqRun : undefined,
+    snapshotAgeMs: ageMs,
+    snapshotStale: Boolean(active?.runtime?.qq?.snapshotStale || snapshot?.snapshotStale)
   });
 }
 
@@ -137,10 +174,20 @@ export function parseBotQqHealth(bot, snapshot) {
   const isActive = Boolean(bot?.id && bot.id === activeId);
   const botRaw = bot?.runtime?.qq?.raw || bot?.runtime?.qq;
   if (botRaw && Object.keys(botRaw).length) {
+    const hasQqRun = typeof bot?.runtime?.qq?.running === 'boolean' || (isActive && typeof snapshot?.botRunning === 'boolean');
+    const qqRun = typeof bot?.runtime?.qq?.running === 'boolean'
+      ? bot.runtime.qq.running
+      : (isActive && typeof snapshot?.botRunning === 'boolean' ? snapshot.botRunning : undefined);
+    const ageMs = typeof bot?.runtime?.qq?.snapshotAgeMs === 'number'
+      ? bot.runtime.qq.snapshotAgeMs
+      : (isActive && typeof snapshot?.botStateAgeMs === 'number' ? snapshot.botStateAgeMs : -1);
     return parseRawQqHealth(botRaw, {
       fallbackUin: bot?.runtime?.qq?.uin || (isActive ? snapshot?.loginUin : ''),
       containerRunning: Boolean(bot?.runtime?.qq?.running || (isActive && snapshot?.containerRunning)),
-      botRunning: Boolean(bot?.runtime?.agent?.running || (isActive && snapshot?.botRunning))
+      botRunning: Boolean(bot?.runtime?.agent?.running || (isActive && snapshot?.botRunning)),
+      qqRunning: hasQqRun ? qqRun : undefined,
+      snapshotAgeMs: ageMs,
+      snapshotStale: Boolean(bot?.runtime?.qq?.snapshotStale || (isActive && snapshot?.snapshotStale))
     });
   }
   if (isActive && snapshot) return parseQqHealth(snapshot);

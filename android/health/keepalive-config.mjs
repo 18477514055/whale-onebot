@@ -1,17 +1,17 @@
 /**
- * [layer: environment] 保活参数契约 v2（Android 移动省电约束分支）：三档全局模式（关闭 / 有限[默认] / 全面[锁定]）+ 详细精准调配 + 上下限防呆。
+ * [layer: environment] 保活参数契约 v2（Android 移动省电约束分支）：三档全局模式（关闭 / 有限[默认] / 全面[已开放]）+ 详细精准调配 + 上下限防呆。
  *
  * ★ 架构分叉声明（D292 / 2026-12-02 35 题对齐结论 6 / P4-6）：
  *   保活策略层按端**有意分叉**，不是遗漏：
- *   - Android 手机端：受 Doze/后台冻结/省电约束，走本模块（前台通知 + 温和唤醒 + 严格限频恢复）；
+ *   - Android 手机端：受 Doze/后台冻结/省电约束，走本模块（前台通知 + 温和唤醒 + 独立组件受控恢复）；
  *   - Linux / Windows PC 端：无移动省电限制，走 systemd --user / 宿主管家进程守护（见 linux/daemon/network-and-doctor.mjs）。
  *   共享跨端内核仅共享路径/锁/Schema，切勿把两套保活策略强行合并统一！
  *
- * 依据（2026-12-01 用户两轮 8 题对齐拍板）：
- *  - 全局三档模式：`off`（全面交人工）/ `limited`（默认：复用快登态 + 严格硬假死才动用克制三阶恢复）/ `full`（暂锁定不可选）；
+ * 当前生效口径（对齐零自动登录红线）：
+ *  - 全局三档模式：`off`（只观测）/ `limited`（默认：恢复确切已退出的独立辅助组件，QQ 仅做不掐网温和唤醒）/ `full`（已开放：需用户主动选择，额外恢复有确证挂起的独立组件）；
+ *  - 全路径零自动登录：三档均绝不自动发起 QQ 登录、绝不自动刷码；免扫码快登与扫码仅由用户显式点击触发；
  *  - 零风控原则：常态绝不向腾讯发主动 SSO 探活包（`probe.mode='passive'`）；本地 3s 文件心跳零网络包、零风控；
  *  - 严格硬假死判据：① 进程存活但本地文件心跳停更 ≥3 分钟；② 内核明确报 MSF 断链 + 入站静默持续 ≥3 分钟；
- *  - 克制三阶恢复：先 1 次纯安全温和唤醒（仅切前台 + startMsgSync，绝不掐网）→ 真硬冻结/进程退出才最多 1 次/24h 复用快登重拉 → 失败立刻停手弹高优告警转人工；
  *  - 老配置迁移：旧版 v1（缺少 keepaliveMode）升级后自动迁入 `limited`，保留原 `silenceThresholdMs`。
  *
  * 纯函数模块（不碰文件系统、不碰 proot），便于单测；读写由调用方负责。
@@ -55,9 +55,8 @@ export const DEFAULTS = Object.freeze({
     requireEvidence: 3,
   },
   relogin: {
-    // 机会层硬上限：24 小时内最多 1 次复用快登重拉，不可调大
+    // 历史兼容保留字段（当前零自动登录策略下绝不自动触发 QQ 重登，仅保留结构兼容旧配置读取）
     maxPerDay: 1,
-    // 两次自动快登重拉的最小冷却间隔
     cooldownMs: 86_400_000,
   },
   halfDead: {
@@ -69,13 +68,13 @@ export const DEFAULTS = Object.freeze({
     maxGentleAttempts: 1,
   },
   system: {
-    // 三档全局模式：off / limited（默认）/ full（锁定不可切）
+    // 三档全局模式：off / limited（默认）/ full（已开放，需用户主动选择）
     keepaliveMode: DEFAULT_MODE,
-    // 兼容派生键：off => false；limited => true
+    // 兼容派生键：off => false；limited/full => true
     selfHealEnabled: true,
-    // 容器/更新启动后自动拉起 QQ 复用快速登录态（失败即停人工态，绝不自动刷码）
+    // 启动/更新后拉起后台独立辅助组件（Agent/健康写入器）；QQ 登录一律等待用户手动触发
     autoStartOnBoot: true,
-    // 系统闹钟拉活（被杀后拉起 App/容器/Agent，若快登有效且非人工关闭则顺带拉 QQ）
+    // 系统闹钟保活（被杀后拉起 App/容器/独立辅助组件，绝不自动发起 QQ 登录）
     watchdogEnabled: true,
     // 每日闹钟拉活熔断次数上限
     watchdogFusePerDay: 5,
@@ -115,15 +114,15 @@ export const LIMITS = Object.freeze({
 /** 给人看的元数据：供 UI 精准调配与审计展示。 */
 export const DESCRIPTORS = Object.freeze([
   { key: 'system.keepaliveMode', label: '全局保活模式', hint: '关闭=只观测；有限(默认)=恢复已退出的独立组件；全面=再恢复有确证的独立组件挂起。三档都不自动登录 QQ', unit: '', def: DEFAULT_MODE },
-  { key: 'system.autoStartOnBoot', label: '启动/更新后复用快登', hint: 'App 或容器启动后自动拉起 QQ 复用已有快登态；失败立刻转人工，绝不刷码', unit: '', def: true },
-  { key: 'system.watchdogEnabled', label: '系统闹钟保活拉起', hint: '被系统杀后台后拉起 App/容器/Agent，快登有效且非人工关闭时顺带拉 QQ', unit: '', def: true },
-  { key: 'system.watchdogFusePerDay', label: '每日闹钟拉活熔断', hint: '当天闹钟拉活超过此次数自动停手并告警，防高频重登泵', unit: '次', def: 5 },
+  { key: 'system.autoStartOnBoot', label: '启动后恢复辅助组件', hint: 'App 或容器启动后恢复 Agent/健康写入器等独立辅助组件；QQ 登录始终由用户手动触发，绝不自动登录或刷码', unit: '', def: true },
+  { key: 'system.watchdogEnabled', label: '系统闹钟保活拉起', hint: '被系统杀后台后拉起 App/容器与独立辅助组件；绝不自动发起 QQ 登录', unit: '', def: true },
+  { key: 'system.watchdogFusePerDay', label: '每日闹钟拉活熔断', hint: '当天闹钟拉活超过此次数自动停手并告警，防高频拉起循环', unit: '次', def: 5 },
   { key: 'system.networkRecoveryWake', label: '网络切换轻同步', hint: 'Wi-Fi/流量切换时仅发不掐网的轻同步；有限模式默认关闭', unit: '', def: false },
   { key: 'halfDead.heartbeatFreezeMs', label: '本地心跳硬冻结门槛', hint: '进程存活但本地 bot.json 停更超此时长判硬假死（零网络包、零风控）', unit: '秒', def: 180 },
   { key: 'judge.msfDownHoldMs', label: 'MSF 断链持续门槛', hint: '内核明确报长连接断开需持续这么久才计入硬假死证据 ①', unit: '秒', def: 180 },
   { key: 'judge.inboundSilenceMs', label: '入站静默证据门槛', hint: '判硬假死时要求同时至少这么久没有任何入站消息（证据 ②）', unit: '秒', def: 180 },
   { key: 'halfDead.maxGentleAttempts', label: '温和唤醒次数上限', hint: '确认硬假死时先执行的纯安全唤醒次数（仅切前台+同步，绝不掐网）', unit: '次', def: 1 },
-  { key: 'relogin.cooldownMs', label: '自动快登冷却间隔', hint: '24 小时内最多 1 次复用快登重拉，失败后立即停手转人工', unit: '分钟', def: 1440 },
+  { key: 'relogin.cooldownMs', label: '历史兼容冷却字段', hint: '兼容保留项：当前已全面实施零自动登录策略，QQ 登录与重连仅由人工触发', unit: '分钟', def: 1440 },
   { key: 'halfDead.outboundSilenceMs', label: '静默观测结算窗口', hint: '累计在线达此时长结算一次静默象限（只记录观测，不杀进程）', unit: '分钟', def: 60 },
   { key: 'judge.inboundSuspectMs', label: '入站疑似停滞窗口', hint: '超过此时长无入站仅记「疑似」，不触发重启', unit: '分钟', def: 60 },
   { key: 'probe.mode', label: '主动发包探活模式', hint: '被动(默认)=零主动发包零风控；定时=按间隔发 SSO 探活包（不推荐）', unit: '', def: 'passive' },

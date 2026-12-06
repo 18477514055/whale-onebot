@@ -297,6 +297,18 @@ export class WhaleLinuxDaemon {
   }
 
   _handleSupervisorEvent(ev) {
+    if (ev.type === 'qq-terminal-stop') {
+      this.archive.recordEvent({
+        botId: ev.botId,
+        platform: 'qq',
+        code: 'QQ_PROCESS_STOPPED_AWAITING_USER',
+        message: `qq intentional terminal stop code=${ev.code}`
+      });
+      return;
+    }
+    if (ev.type === 'qq-handoff') {
+      return;
+    }
     if (ev.type === 'process-exit' && ev.code && ev.code !== 0) {
       const plat = ev.role === 'bili' ? 'bilibili' : (ev.role === 'qq' ? 'qq' : (ev.role === 'douyin' ? 'douyin' : 'agent'));
       this.archive.recordEvent({
@@ -316,6 +328,14 @@ export class WhaleLinuxDaemon {
     return false;
   }
 
+  _readRepoVersion(fallback = '1.3.9') {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(this.repoRoot, 'package.json'), 'utf8'));
+      if (pkg?.version) return String(pkg.version).trim();
+    } catch {}
+    return fallback;
+  }
+
   hostInfo() {
     const reg = this.supervisor.loadRegistry();
     const hostOs = process.platform === 'win32' ? 'windows' : (process.platform === 'linux' ? 'linux' : process.platform);
@@ -327,7 +347,7 @@ export class WhaleLinuxDaemon {
       platform: process.platform,
       arch: process.arch,
       nodeVersion: process.version,
-      version: '1.3.0-linux-m3',
+      version: this._readRepoVersion('1.3.9'),
       whaleHome: this.supervisor.paths.home,
       host: this.host,
       port: this.port,
@@ -472,7 +492,12 @@ export class WhaleLinuxDaemon {
           const role = body.role || 'agent';
           const out = {};
           if (role === 'agent' || role === 'all') out.agent = this.supervisor.startAgent(botId);
-          if (role === 'qq' || role === 'all') out.qq = this.supervisor.startQq(botId);
+          if (role === 'qq' || role === 'all') {
+            out.qq = this.supervisor.startQq(botId, {
+              staggerDelayMs: Number(body.staggerDelayMs || 0),
+              autoStagger: body.autoStagger !== false
+            });
+          }
           if (role === 'bili' || role === 'all') out.bili = this.supervisor.startBili(botId);
           return sendJson(res, 200, { ok: true, started: out, bot: this.supervisor.getBotStatus(botId) });
         }
@@ -537,7 +562,7 @@ export class WhaleLinuxDaemon {
         const resInfo = await this.backupInterop.exportBackup({
           dataDir: bp.dataDir,
           outputFile: outFile,
-          coreVersion: '1.2.30',
+          coreVersion: '1.2.42',
           botName: bot.name
         });
         return sendJson(res, 200, { ok: true, ...resInfo });
@@ -1087,33 +1112,44 @@ export class WhaleLinuxDaemon {
             try { if (snap?.botStateJson) snapRaw = JSON.parse(snap.botStateJson); } catch {}
             const activeId = snap?.activeBotId || botsList[0]?.id || '';
             const evalQq = (botObj, isActive) => {
-              const raw = botObj?.runtime?.qq?.raw || (isActive ? snapRaw : null) || botObj?.runtime?.qq || {};
+              const qqRt = botObj?.runtime?.qq;
+              const raw = qqRt?.raw || (isActive ? snapRaw : null) || qqRt || {};
               const phase = String(raw.phase || raw.state || (isActive ? (snap?.qqPhase || snap?.phase || '') : '') || '').trim();
-              const uin = String(raw.uin || botObj?.runtime?.qq?.uin || (isActive ? (snap?.loginUin || snap?.uin || '') : '') || '').trim();
+              const uin = String(raw.uin || qqRt?.uin || (isActive ? (snap?.loginUin || snap?.uin || '') : '') || '').trim();
+              const hasRunningFlag = typeof qqRt?.running === 'boolean' || (isActive && typeof snap?.botRunning === 'boolean');
+              const qqRunning = typeof qqRt?.running === 'boolean' ? qqRt.running : (isActive ? Boolean(snap?.botRunning) : false);
+              const ageMs = typeof qqRt?.snapshotAgeMs === 'number'
+                ? qqRt.snapshotAgeMs
+                : (isActive && typeof snap?.botStateAgeMs === 'number' ? snap.botStateAgeMs : -1);
+              const snapshotStale = Boolean(qqRt?.snapshotStale) || (ageMs > 120_000);
+              const confirmedEnd = ['kicked-offline', 'token-expired', 'waiting-manual-login'].includes(phase);
               const msfLow = String(raw.msfStatus ?? '').trim().toLowerCase();
               const msfDown = ['2', 'disconnected', 'kdisconnected', 'login-disconnected'].includes(msfLow);
               const ssoCnt = Number(raw.health?.sso?.ticketErrorCount || 0);
               const lastMsfErr = String(raw.lastMsfError || '').trim();
-              const ssoBad = ssoCnt >= 3 || (ssoCnt === 0 && lastMsfErr === '-10003') || Boolean(botObj?.runtime?.qq?.ssoTicketInvalid);
+              const ssoBad = ssoCnt >= 3 || (ssoCnt === 0 && lastMsfErr === '-10003') || Boolean(qqRt?.ssoTicketInvalid);
               const anom = raw.health?.anomaly || {};
               const offReason = String(raw.offlineReason || '').trim();
               const anomBad = Boolean(
                 anom.postWakeSilentSuspected || Number(anom.outboundFailCount || 0) >= 2 || Number(anom.msfZeroHeldMs || 0) >= 60_000
                 || offReason.startsWith('post_wake_') || offReason.startsWith('outbound_fail_') || offReason.startsWith('msf_zero_')
-                || botObj?.runtime?.qq?.anomalyDegraded
+                || qqRt?.anomalyDegraded
               );
               const onlinePhases = new Set(['onebot-ready', 'agent-started', 'agent-running']);
               const initPhases = new Set(['starting', 'authenticated', 'initializing-session', 'starting-session', 'waiting-session-ready', 'session-ready']);
-              const online = Boolean(uin) && onlinePhases.has(phase) && !msfDown && !ssoBad && !anomBad;
+              const alive = !hasRunningFlag || qqRunning;
+              const online = alive && !snapshotStale && Boolean(uin) && onlinePhases.has(phase) && !msfDown && !ssoBad && !anomBad;
               let badge = '未启动';
               let tone = 'warn';
-              if (online) { badge = `在线 (${uin})`; tone = 'ok'; }
+              if (confirmedEnd) { badge = '已掉线'; tone = 'err'; }
+              else if (hasRunningFlag && !qqRunning) { badge = '未启动'; tone = 'warn'; }
+              else if (snapshotStale) { badge = '状态未知'; tone = 'warn'; }
+              else if (online) { badge = `在线 (${uin})`; tone = 'ok'; }
               else if (initPhases.has(phase)) { badge = '初始化中'; tone = 'warn'; }
               else if (phase === 'qr-ready' || phase === 'scanned') { badge = phase === 'scanned' ? '已扫码待确认' : '待扫码'; tone = 'warn'; }
-              else if (['kicked-offline', 'token-expired', 'waiting-manual-login'].includes(phase)) { badge = '已掉线'; tone = 'err'; }
               else if (msfDown || ssoBad || anomBad || phase === 'degraded') { badge = '已掉线'; tone = 'err'; }
               else if (isActive && (snap?.botRunning || snap?.containerRunning) && !phase) { badge = '初始化中'; tone = 'warn'; }
-              return { qqOnline: online, qqPhase: phase, qqUin: uin, qqBadge: badge, qqTone: tone };
+              return { qqOnline: online, qqPhase: phase, qqUin: uin, qqBadge: badge, qqTone: tone, snapshotStale };
             };
             this.peerBotCache.set(peer.peerId, { updatedAt: Date.now(), bots: botsList });
             for (const b of botsList) {

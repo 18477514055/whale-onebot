@@ -129,7 +129,9 @@ export const ALIASES = Object.freeze({send_message:'send_msg'});
 // MUST NOT poison the global outcome latch: repeating them is harmless, while
 // latching on an unconfirmable cosmetic write would freeze every later send.
 export const NON_LATCHING_ACTIONS = Object.freeze(new Set([
-  'group_poke', 'friend_poke', 'set_online_status', 'add_custom_face', 'set_qq_avatar',
+  'group_poke', 'friend_poke', 'set_online_status', 'set_input_status',
+  'mark_msg_as_read', 'mark_group_msg_as_read', 'mark_private_msg_as_read',
+  'add_custom_face', 'set_qq_avatar',
   'set_group_special_title', 'send_qzone_msg', 'comment_qzone', 'like_qzone',
   'set_group_album_media_like', 'do_group_album_comment', 'upload_image_to_qun_album',
 ]));

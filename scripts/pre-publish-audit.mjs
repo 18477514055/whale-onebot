@@ -49,13 +49,13 @@ const COMPONENTS = [
     id: 'plugin:qq',
     title: '平台插件 · QQ',
     artifact: 'bot-qq-<ver>.zip',
-    inputs: ['input/agent-app/src/platform-modules/qq'],
+    inputs: ['input/agent-app/src/platform-bridges/qq'],
   },
   {
     id: 'plugin:bilibili',
     title: '平台插件 · B站',
     artifact: 'bot-bilibili-<ver>.zip',
-    inputs: ['input/agent-app/src/platform-modules/bilibili'],
+    inputs: ['input/agent-app/src/platform-bridges/bilibili'],
   },
   {
     id: 'backend:qq',

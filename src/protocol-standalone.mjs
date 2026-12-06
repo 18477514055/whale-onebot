@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * [layer: protocol] Whale OneBot 独立协议端入口（v1.0.0 · 与 NapCat / SnowLuma 同类独立产物）。
+ * [layer: protocol] Whale OneBot 独立协议端入口（与 NapCat / SnowLuma 同类独立产物）。
  *
  * 特点：
  * - 零内置 Agent 核心依赖，开放标准 OneBot 11 HTTP + 正向 WS + 反向 WS，供 NoneBot2 / Koishi / 自研框架直连；
@@ -21,6 +21,7 @@ import { createOriginalChatBridge } from './host/original-chat-bridge.mjs';
 import { createTransport } from './transport/index.mjs';
 import { prepareReverseWebSocket } from './transport/outbound.mjs';
 import { formatAgentPlusActions } from './transport/server.mjs';
+import { PROTECTED_ACCOUNT } from './actions.mjs';
 import { renderQrTerminal } from '../runtime-core/qr-terminal.mjs';
 import {
   findInstalledQqAppDir,
@@ -28,6 +29,29 @@ import {
   unpackDebRootless,
   unpackWindowsExeRootless
 } from '../linux/daemon/qq-client.mjs';
+
+const TERMINAL_STOP_EXIT_CODE = 42;
+// 经实测校验的平台版本-AppID 映射表（防止 Windows/Linux AppID 与客户端大版本错配）
+const VERIFIED_QQ_APPID_TABLE = {
+  win32: { versionPrefix: '9.', appids: new Set(['537291048', '537291049', '537300001']) },
+  linux: { versionPrefix: '3.', appids: new Set(['537403759', '537338938', '537258298']) }
+};
+
+function checkAppIdVersionPair(clientVer, appid, isWin) {
+  const rule = isWin ? VERIFIED_QQ_APPID_TABLE.win32 : VERIFIED_QQ_APPID_TABLE.linux;
+  const verStr = String(clientVer || '');
+  const idStr = String(appid || '');
+  if (!verStr.startsWith(rule.versionPrefix)) {
+    return { ok: false, reason: `version_platform_mismatch(${verStr})` };
+  }
+  if (!/^\d{9}$/.test(idStr)) {
+    return { ok: false, reason: `invalid_appid_format(${idStr})` };
+  }
+  if (!rule.appids.has(idStr)) {
+    return { ok: false, reason: `unverified_appid_for_platform(${idStr})` };
+  }
+  return { ok: true, reason: '' };
+}
 
 function resolveProtocolVersion() {
   try {
@@ -37,7 +61,7 @@ function resolveProtocolVersion() {
       if (v) return String(v);
     }
   } catch {}
-  return '1.0.2';
+  return '1.0.9';
 }
 export const PROTOCOL_VERSION = resolveProtocolVersion();
 
@@ -70,6 +94,8 @@ function parseCliArgs(argv) {
     version: false,
     offline: false,
     qr: false,
+    quickLogin: false,
+    uin: process.env.WHALE_ONEBOT_UIN || '',
     qrOnceExit: false,
     host: process.env.WHALE_ONEBOT_HOST || '127.0.0.1',
     port: Number(process.env.WHALE_ONEBOT_PORT || 3000),
@@ -98,6 +124,8 @@ function parseCliArgs(argv) {
     else if (a === '-v' || a === '--version') opts.version = true;
     else if (a === '--offline') opts.offline = true;
     else if (a === '--qr') opts.qr = true;
+    else if (a === '--quick-login') opts.quickLogin = true;
+    else if (a === '--uin') opts.uin = String(next() || '').trim();
     else if (a === '--qr-once-exit') { opts.qr = true; opts.qrOnceExit = true; }
     else if (a === '--agent-plus-compat') opts.agentPlusCompat = true;
     else if (a === '--host') opts.host = next() || '127.0.0.1';
@@ -182,7 +210,17 @@ function materializeNativeAssets(dataDir) {
       continue;
     }
     const raw = Buffer.from(sea.getRawAsset(key));
-    if (!fs.existsSync(target) || fs.statSync(target).size !== raw.length) {
+    const expectedHash = crypto.createHash('sha256').update(raw).digest('hex');
+    let needWrite = !fs.existsSync(target);
+    if (!needWrite) {
+      try {
+        const existingHash = crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex');
+        needWrite = existingHash !== expectedHash;
+      } catch {
+        needWrite = true;
+      }
+    }
+    if (needWrite) {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, raw);
       if (process.platform !== 'win32') {
@@ -257,15 +295,18 @@ function printHelp() {
   whale-onebot-protocol --version
 
 选项：
+  --host <ip>              监听地址（默认 127.0.0.1；Docker 可设 0.0.0.0）
   --port <port>            HTTP API 监听端口（默认 3000）
   --ws-port <port>         正向 WebSocket 端口（默认与 HTTP 同端口）
   --ws-path <path>         正向 WebSocket 路径（默认 /）
   --token <token>          访问令牌（>=16 字符；留空自动生成并保存到数据目录）
-  --reverse-ws <ws://...>  反向 WebSocket 地址（支持 NoneBot2 / Koishi，可重复传参）
+  --reverse-ws <ws://...>  反向 WebSocket 地址（支持 NoneBot2 / Koishi，支持私网/容器服务名）
   --data-dir <dir>         数据与状态目录
   --qq-dir <dir>           手动指定已解包 QQ 的 resources/app 目录
   --offline                离线契约模式（不加载 QQ，直接启动标准 OneBot 11 HTTP/WS 服务）
-  --qr                     加载 QQ 运行时并按需在终端渲染登录二维码
+  --qr                     加载 QQ 运行时并按需在终端渲染 1 张登录二维码
+  --quick-login            显式手动触发 1 次本机已有票据免扫码快登（可配合 --uin 指定账号）
+  --uin <qq>               指定快登目标 QQ 号
   --qr-once-exit           拉取到 1 张有效登录二维码后退出（自动化验收）
   --agent-plus-compat      启用 Agent-Plus 扩展兼容格式
   -v, --version            显示版本号与运行形态`);
@@ -293,6 +334,7 @@ async function runOfflineServer(opts, token) {
     status: core.status,
     selfId: opts.selfId,
     token,
+    host: opts.host,
     port: opts.port,
     wsPath: opts.wsPath,
     wsPort: opts.wsPort ?? undefined,
@@ -301,8 +343,8 @@ async function runOfflineServer(opts, token) {
   for (const start of startReverse) reverse.push(start());
 
   console.log(`[whale-protocol v${PROTOCOL_VERSION}] OneBot 11 离线契约服务已就绪`);
-  console.log(`  HTTP : http://127.0.0.1:${server.address.port}`);
-  console.log(`  WS   : ws://127.0.0.1:${server.wsAddress.port}${opts.wsPath}`);
+  console.log(`  HTTP : http://${opts.host}:${server.address.port}`);
+  console.log(`  WS   : ws://${opts.host}:${server.wsAddress.port}${opts.wsPath}`);
   if (opts.reverseWs.length) console.log(`  R-WS : ${opts.reverseWs.join(', ')}`);
   console.log(`  TOKEN: ${token.slice(0, 6)}...(${token.length} chars, saved in ${path.join(opts.dataDir, 'onebot.token')})`);
 
@@ -342,6 +384,8 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
     throw new Error(`原生加载器缺失：${loaderPath}`);
   }
 
+  const configuredAppId = process.env.WHALE_QQ_APPID || '';
+  const configuredFakeHost = process.env.WHALE_FAKE_HOSTNAME || '';
   process.env.WHALE_QQ_APP_DIR = qqInfo.appDir;
   process.env.WHALE_WRAPPER_PATH = qqInfo.wrapperPath;
   process.env.WHALE_NATIVE_SHIM_DIR = path.join(opts.dataDir, 'native-shim');
@@ -349,6 +393,13 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
   const loader = { exports: {} };
   if (isWin) process.dlopen(loader, loaderPath);
   else process.dlopen(loader, loaderPath, os.constants.dlopen.RTLD_NOW | os.constants.dlopen.RTLD_LOCAL);
+
+  // loader.node 初始化完毕后、加载腾讯 wrapper.node 前，立刻擦除所有 WHALE_* 特征环境变量（减少进程环境暴露）
+  for (const k of Object.keys(process.env)) {
+    if (k.startsWith('WHALE_') && k !== 'WHALE_KEEP_ENV') {
+      delete process.env[k];
+    }
+  }
 
   const mod = { exports: {} };
   if (isWin) process.dlopen(mod, qqInfo.wrapperPath);
@@ -358,12 +409,16 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
   const clientVer = qqInfo.version || (isWin ? '9.9.37-54395' : '3.2.35-54395');
   const [appVer, buildVer = '54395'] = clientVer.split('-');
   const qua = `${isWin ? 'V1_WIN_NQ_' : 'V1_LNX_NQ_'}${appVer}_${buildVer}_GW_B`;
-  const appid = process.env.WHALE_QQ_APPID || (isWin ? '537291048' : '537403759');
+  const appid = configuredAppId || (isWin ? '537291048' : '537403759');
+  const appIdCheck = checkAppIdVersionPair(clientVer, appid, isWin);
+  if (!appIdCheck.ok) {
+    console.warn(`[whale-protocol] APPID_VERSION_WARN: ${appIdCheck.reason} (ver=${clientVer}, appid=${appid})`);
+  }
   const platType = isWin ? 3 : 5;
   const platVer = `${isWin ? 'Windows ' : 'Linux '}${os.release()}`;
   // libwhale-device.so 构造期已缓存自然主机名并擦除 WHALE_FAKE_HOSTNAME，此处优先读 os.hostname()
   const rawOsHost = os.hostname();
-  const hostName = process.env.WHALE_FAKE_HOSTNAME
+  const hostName = configuredFakeHost
     || (rawOsHost && rawOsHost !== 'localhost' && !/^deb-(arm64|x64)-/.test(rawOsHost) ? rawOsHost : naturalHostname(opts.dataDir || rawOsHost));
   const machineId = readOrCreateMachineId(opts.dataDir);
   let srvCalTimeOffsetMs = 0;
@@ -375,6 +430,10 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
     cbs[n] = () => {};
   }
   cbs.onGetSrvCalTime = () => Date.now() + srvCalTimeOffsetMs;
+  cbs.onUpdateSrvCalTime = (srvMs) => {
+    const n = Number(srvMs);
+    if (Number.isFinite(n) && n > 1_600_000_000_000) srvCalTimeOffsetMs = n - Date.now();
+  };
   engine.initWithDeskTopConfig({
     base_path_prefix: '',
     platform_type: platType,
@@ -436,14 +495,28 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
       },
       deviceConfig: '{"appearance":{"isSplitViewMode":true},"msg":{}}',
       rdeliveryConfig: {
-        appKey: '', systemId: 0, appId: '', logicEnvironment: '', platform: platType,
-        language: '', sdkVersion: '', userId: '', appVersion: '', osVersion: '',
-        bundleId: '', serverUrl: '', fixedAfterHitKeys: ['']
+        appKey: '', systemId: 0, appId: String(appid), logicEnvironment: 'prod', platform: platType,
+        language: 'zh-CN', sdkVersion: '1.0.0', userId: String(uin), appVersion: clientVer,
+        osVersion: isWin ? 'Windows 11' : 'Debian GNU/Linux 12 (bookworm)',
+        bundleId: isWin ? 'com.tencent.qq' : 'com.tencent.qq.linux',
+        serverUrl: '', fixedAfterHitKeys: ['']
       }
     };
     const depends = { onRegisterProxyOnlineResp() {}, onSendNetRequest() {} };
     const dispatcher = { onDispatchCall() {}, onDispatchCallWithJson() {} };
     let readyFired = false;
+    let terminalStopping = false;
+    const triggerTerminalStop = async (reason) => {
+      if (terminalStopping) return;
+      terminalStopping = true;
+      console.error(`[whale-protocol] 触发终端停机 (${reason})，已暂停自动重连并以退出码 ${TERMINAL_STOP_EXIT_CODE} 退出等待人工介入`);
+      try { onebotService?.core?.setRiskDefenseLevel?.('red'); } catch {}
+      try { await onebotService?.close?.(); } catch {}
+      process.exit(TERMINAL_STOP_EXIT_CODE);
+    };
+    let ssoInvalidHits = 0;
+    let ssoInvalidFirstAt = 0;
+    let lastInboundAt = Date.now();
     const onReady = async () => {
       if (readyFired) return;
       const msgSvc = session.getMsgService?.();
@@ -455,11 +528,46 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
         identity: { user_id: String(uin), uid: String(uid), sessionId },
         isCurrent: () => session.getSessionId() === sessionId
       });
+      if (bridge.webCgi && typeof bridge.webCgi === 'object') {
+        bridge.clientVer = clientVer;
+      }
+      bridge.on('event', (ev) => {
+        if (ev?.post_type === 'message') {
+          lastInboundAt = Date.now();
+          ssoInvalidHits = 0;
+          ssoInvalidFirstAt = 0;
+        } else if (ev?.post_type === 'meta_event' && ev.meta_event_type === 'lifecycle' && ev.sub_type === 'disable' && ev.reason === 'kicked_offline') {
+          void triggerTerminalStop('kicked_offline');
+        }
+      });
+      try {
+        const msfSvc = session.getMSFService?.();
+        msfSvc?.addKernelMSFListener?.({
+          onMSFStatusChange(status) {
+            bridge?.setMsfStatus?.(status);
+            if (status === 2 || status === '2' || status === 'disconnected') {
+              console.warn(`[whale-protocol] MSF 状态变更: ${status}`);
+            }
+          },
+          onMSFRecvSsoResp(seq, cmd, errCode) {
+            const code = Number(errCode);
+            if (code === -10003 || code === -10004) {
+              const now = Date.now();
+              if (!ssoInvalidFirstAt) ssoInvalidFirstAt = now;
+              ssoInvalidHits += 1;
+              if (ssoInvalidHits >= 3 && now - ssoInvalidFirstAt >= 180_000 && now - lastInboundAt >= 180_000) {
+                void triggerTerminalStop(`sso_ticket_revoked(${code})`);
+              }
+            }
+          }
+        });
+      } catch {}
       await bridge.attach();
       onebotService = await createOneBotService({
         bridge,
         projectRoot: stateDir,
         token,
+        host: opts.host,
         port: opts.port,
         wsPort: opts.wsPort ?? undefined,
         wsPath: opts.wsPath,
@@ -467,8 +575,11 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
         conversationPolicy: 'original',
         minimumWriteIntervalMs: 850,
         writeJitterMaxMs: 950,
+        maxWritePaceWaitMs: 5000,
         globalMaxPerMinute: 12,
         globalMaxPerHour: 120,
+        highRiskWriteMinGapMs: 3000,
+        highRiskDailyCap: 20,
         dedupWindowMs: 600000,
         dedupMaxTargets: 3,
         agentPlusCompatibility: opts.agentPlusCompat,
@@ -477,8 +588,8 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
           : undefined
       });
       console.log(`[whale-protocol v${PROTOCOL_VERSION}] OneBot 11 在线服务已就绪 (uin=${uin})`);
-      console.log(`  HTTP : http://127.0.0.1:${onebotService.address.port}`);
-      console.log(`  WS   : ws://127.0.0.1:${onebotService.wsAddress.port}${opts.wsPath}`);
+      console.log(`  HTTP : http://${opts.host}:${onebotService.address.port}`);
+      console.log(`  WS   : ws://${opts.host}:${onebotService.wsAddress.port}${opts.wsPath}`);
     };
     session.init(nativeConfig, depends, dispatcher, {
       onOpentelemetryInit(info) { if (info?.is_init) setImmediate(onReady); },
@@ -488,14 +599,42 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
     setImmediate(onReady);
   };
 
+  let quickLoginTried = false;
   login.addKernelLoginListener({
     onLoginConnected() {
-      if (opts.qr) {
+      if (opts.quickLogin && !quickLoginTried) {
+        quickLoginTried = true;
+        Promise.resolve().then(async () => {
+          const listRes = await login.getLoginList?.();
+          const list = Array.isArray(listRes?.LocalLoginInfoList) ? listRes.LocalLoginInfoList : [];
+          const picked = list.find((item) => {
+            const u = String(item?.uin || '');
+            if (!u || (PROTECTED_ACCOUNT && u === String(PROTECTED_ACCOUNT))) return false;
+            if (opts.uin && u !== opts.uin) return false;
+            return item?.isQuickLogin === true;
+          });
+          if (!picked) {
+            console.error('[whale-protocol] 未找到可用的免扫码快登票据；如需首次扫码请使用 --qr 启动');
+            return;
+          }
+          console.log(`[whale-protocol] 按 --quick-login 发起单次免扫码快登 uin=${picked.uin}...`);
+          const res = await login.quickLoginWithUin?.(String(picked.uin));
+          if (res && String(res.result ?? '0') !== '0') {
+            console.error(`[whale-protocol] 免扫码快登被拒绝 result=${res.result} err=${res.errMsg || ''}`);
+          }
+        }).catch((err) => {
+          console.error('[whale-protocol] 免扫码快登异常:', err?.message || err);
+        });
+      } else if (opts.qr) {
         console.log('[whale-protocol] 已连接腾讯登录服务，按需请求 1 张二维码...');
         login.getQRCodePicture();
       } else {
-        console.log('[whale-protocol] 已连接腾讯登录服务；如需扫码登录请加 --qr 启动');
+        console.log('[whale-protocol] 已连接腾讯登录服务；如需扫码请加 --qr，如需免扫码快登请加 --quick-login');
       }
+    },
+    onLoginDisConnected() {
+      bridge?.setMsfStatus?.(2);
+      console.warn('[whale-protocol] 登录通道已断开 (onLoginDisConnected)');
     },
     onQRCodeGetPicture(val) {
       const qrUrl = String(val?.qrcodeUrl || '');
@@ -517,6 +656,14 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
       const uid = String(val?.uid || '');
       console.log(`[whale-protocol] 扫码登录成功 uin=${uin}`);
       void startOneBotAfterLogin(uin, uid);
+    },
+    onUserLoggedIn(val) {
+      const uin = String(val?.uin || val || '');
+      const uid = String(val?.uid || '');
+      if (uin) {
+        console.log(`[whale-protocol] 免扫码快登成功 uin=${uin}`);
+        void startOneBotAfterLogin(uin, uid);
+      }
     },
     onQRCodeSessionFailed(t, c) {
       console.error(`[whale-protocol] 二维码会话失败 type=${t} code=${c}`);

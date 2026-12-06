@@ -4,8 +4,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const MANUAL_QR_HANDOFF_EXIT = 43;
+export const CLEAN_REINIT_EXIT = 44;
 export const MANUAL_QR_WINDOW_MS = 115_000; // Same upper bound as the Android QR interaction; not a server TTL claim.
+const RECEIPT_TTL_MS = 24 * 3_600_000;
 const requestId = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+
+function pruneExpiredReceipts(dir, nowMs) {
+  try {
+    const entries = fs.readdirSync(dir);
+    for (const name of entries) {
+      const full = path.join(dir, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && nowMs - st.mtimeMs > RECEIPT_TTL_MS) {
+          fs.unlinkSync(full);
+        }
+      } catch {}
+    }
+  } catch {}
+}
 
 export function validManualQrRequest(value, now = Date.now()) {
   return Boolean(value && typeof value.id === 'string' && requestId.test(value.id)
@@ -31,6 +48,7 @@ export function openManualQrRequests(stateDir, clock = Date.now, kind = 'qr') {
       if (!validManualQrRequest(value, clock()) || !['handoff', 'submitted'].includes(phase)) return false;
       try {
         fs.mkdirSync(receipts, { recursive: true, mode: 0o700 });
+        pruneExpiredReceipts(receipts, clock());
         fs.writeFileSync(receipt(value, phase), '', { mode: 0o600, flag: 'wx' });
         return true;
       } catch { return false; }

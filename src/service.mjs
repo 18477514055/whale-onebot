@@ -23,9 +23,10 @@ export function createOneBotService({bridge,...options}={}) {
   return startOneBotService(options, () => bridge, false);
 }
 
-async function startOneBotService({projectRoot,token,port=13800,wsPath,wsPort,outcomeOwner,
+async function startOneBotService({projectRoot,token,host='127.0.0.1',port=13800,wsPath,wsPort,outcomeOwner,
   timeoutMs=10000,proofMaxAgeMs=30000,verifyEveryMs=10000,minimumWriteIntervalMs=850,
-  writeJitterMaxMs,globalMaxPerMinute,globalMaxPerHour,dedupWindowMs,dedupMaxTargets,
+  writeJitterMaxMs,maxWritePaceWaitMs,globalMaxPerMinute,globalMaxPerHour,lightStateMaxPerMinute,
+  dedupWindowMs,dedupMaxTargets,highRiskWriteMinGapMs,highRiskDailyCap,
   closeWsOnUnknownOutcome=false,agentPlusCompatibility=false,reverseWebSocket,webhook,startOffline=false,readOnly=false,readOnlyGroup,readOnlyChallengeText,
   authorizationPolicy='online-proof',conversationPolicy='protected',onHealthEvent},
   openBridge, ownsBridge) {
@@ -95,7 +96,8 @@ async function startOneBotService({projectRoot,token,port=13800,wsPath,wsPort,ou
     bridge=await openBridge();
     if(!bridge)throw new TypeError('Bridge required');
     core=new OneBotCore({bridge,timeoutMs,proofMaxAgeMs,minimumWriteIntervalMs,
-      writeJitterMaxMs,globalMaxPerMinute,globalMaxPerHour,dedupWindowMs,dedupMaxTargets,
+      writeJitterMaxMs,maxWritePaceWaitMs,globalMaxPerMinute,globalMaxPerHour,lightStateMaxPerMinute,
+      dedupWindowMs,dedupMaxTargets,highRiskWriteMinGapMs,highRiskDailyCap,
       outcomeStore:store,
       statusFromBackground:startOffline,readOnly,readOnlyGroup,readOnlyChallengeText,authorizationPolicy,conversationPolicy,
       // ★ 2026-11-29 修：上面这串固定解构以前没有 onHealthEvent，调用方（container-bot.mjs:1701）传了也被丢掉，
@@ -126,7 +128,7 @@ async function startOneBotService({projectRoot,token,port=13800,wsPath,wsPort,ou
         stableConnectionMs,heartbeatMs,pingIntervalMs,pongTimeoutMs,dispatch:reverseDispatch,events:core,
         status:core.status,selfId,closeWsOnUnknownOutcome:closeWsOnUnknownOutcome||agentPlusCompatibility});
     });
-    transport=await createTransport({dispatch,events:core,status:core.status,selfId,token,port,wsPath,wsPort,closeWsOnUnknownOutcome,agentPlusCompatibility});
+    transport=await createTransport({dispatch,events:core,status:core.status,selfId,token,host,port,wsPath,wsPort,closeWsOnUnknownOutcome,agentPlusCompatibility});
     for(const start of startReverse)reverse.push(start());
     if(webhook!==undefined){
       const {url,token: webhookToken,secret}=webhook;

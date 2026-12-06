@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * [layer: tooling] 从 Android 真源 BotConfigSchema.java 与 Theme.java 精确导出跨端共享 JSON：
- *   - runtime-core/config-schema.json（14 组 / 141 项全量配置元数据，供 Linux Web SPA / Electron 共享）
+ *   - runtime-core/config-schema.json（全量配置元数据，单行分组确定性格式，供 Linux Web SPA / Electron 共享）
  *   - runtime-core/themes.json（6 套完整主题令牌，默认 dawn 晨纸）
  *
  * 通过直接编译运行 Java 真源提取，保证两端永远零漂移。

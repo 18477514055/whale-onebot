@@ -7,23 +7,81 @@
  * 2. 「桌面端内置 SSH 自动推送部署」：通过系统 OpenSSH 客户端（支持私钥或显式密钥文件）远程执行安装、
  *    自动从远端输出捕获 whale-pair://v1 配对码并直接交由 ControllerPool 完成端到端加密 P2P 配对。
  */
+import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 
+function resolveLinuxShellVersion() {
+  for (const rel of ['../package.json', '../../package.json']) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(new URL(rel, import.meta.url), 'utf8'));
+      if (pkg?.version) return String(pkg.version).trim();
+    } catch {}
+  }
+  return '1.3.9';
+}
+
+export const LINUX_SHELL_VERSION = resolveLinuxShellVersion();
 export const DEFAULT_LINUX_RELEASE_BASE =
-  'https://github.com/18477514055/whale-onebot/releases/latest/download';
+  `https://github.com/18477514055/whale-onebot/releases/download/shell-linux-v${LINUX_SHELL_VERSION}`;
+
+function shellSingleQuote(str) {
+  return `'${String(str).replace(/'/g, "'\\''")}'`;
+}
+
+function validateHttpsUrl(raw, label) {
+  const s = String(raw || '').trim();
+  if (!s || /[\s"'`$\\;|&<>()\r\n]/.test(s)) {
+    throw new Error(`无效的 ${label}（禁止空白或 Shell 元字符）`);
+  }
+  let parsed;
+  try { parsed = new URL(s); } catch { throw new Error(`无效的 ${label} URL`); }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`${label} 仅支持 https:// 协议`);
+  }
+  return s.replace(/\/+$/, '');
+}
+
+function validatePort(value, label) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`无效的 ${label} 端口：${value}`);
+  }
+  return n;
+}
+
+function validateInstallDir(raw) {
+  const s = String(raw || '').trim();
+  if (!s || !/^(\$HOME\/)?[A-Za-z0-9._/~-]+$/.test(s) || s.includes('..')) {
+    throw new Error(`无效的安装目录路径：${raw}`);
+  }
+  return s;
+}
 
 export function buildOneLineInstallCommand({
   releaseBaseUrl = DEFAULT_LINUX_RELEASE_BASE,
+  version = LINUX_SHELL_VERSION,
   installDir = '$HOME/.local/share/whale-onebot',
   p2pPort = 41988,
   httpPort = 41909,
   mirrorPrefix = ''
 } = {}) {
-  const base = mirrorPrefix ? `${mirrorPrefix.replace(/\/$/, '')}/${releaseBaseUrl}` : releaseBaseUrl;
+  const safeBase = validateHttpsUrl(releaseBaseUrl, 'releaseBaseUrl');
+  const safeMirror = mirrorPrefix ? validateHttpsUrl(mirrorPrefix, 'mirrorPrefix') : '';
+  const safeDir = validateInstallDir(installDir);
+  const safeHttpPort = validatePort(httpPort, 'HTTP');
+  const safeP2pPort = validatePort(p2pPort, 'P2P');
+  const safeVer = String(version || LINUX_SHELL_VERSION).trim();
+  if (!/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(safeVer)) {
+    throw new Error(`无效的版本号：${version}`);
+  }
+  const base = safeMirror ? `${safeMirror}/${safeBase}` : safeBase;
+  const dirExpr = safeDir.startsWith('$HOME/')
+    ? `"$HOME"/${shellSingleQuote(safeDir.slice('$HOME/'.length))}`
+    : shellSingleQuote(safeDir);
   return `ARCH=$(uname -m); TAG=$([ "$ARCH" = "aarch64" ] && echo arm64 || echo x64); `
-    + `mkdir -p "${installDir}" && cd "${installDir}" && `
-    + `curl -fSL "${base}/whale-onebot-linux-\${TAG}-1.3.0.tar.gz" -o whale.tar.gz && `
-    + `tar -xzf whale.tar.gz && bash ./install.sh --port ${httpPort} --p2p-port ${p2pPort} && `
+    + `mkdir -p ${dirExpr} && cd ${dirExpr} && `
+    + `curl -fSL ${shellSingleQuote(`${base}/whale-onebot-linux-`)}"\${TAG}"${shellSingleQuote(`-${safeVer}.tar.gz`)} -o whale.tar.gz && `
+    + `tar -xzf whale.tar.gz && bash ./install.sh --port ${safeHttpPort} --p2p-port ${safeP2pPort} && `
     + `./bin/whale pair`;
 }
 

@@ -451,7 +451,9 @@ export class SendQueue {
     };
     const startMin = parseHm(ar.sleepPresence?.sleepStart, 0);
     const endMin = parseHm(ar.sleepPresence?.sleepEnd, 7 * 60);
-    const nowMin = nowDate.getHours() * 60 + nowDate.getMinutes();
+    // 统一按 Asia/Shanghai（UTC+8）计算作息时间窗，避免海外/UTC 宿主机白天误切「离开」
+    const shanghaiDate = new Date(nowDate.getTime() + 8 * 3_600_000);
+    const nowMin = shanghaiDate.getUTCHours() * 60 + shanghaiDate.getUTCMinutes();
     const sleeping = startMin <= endMin
       ? (nowMin >= startMin && nowMin < endMin)
       : (nowMin >= startMin || nowMin < endMin);

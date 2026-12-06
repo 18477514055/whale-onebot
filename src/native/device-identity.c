@@ -51,8 +51,8 @@
 static char g_host[128] = WHALE_FAKE_HOST;
 static char g_rel[128] = WHALE_FAKE_REL;
 static char g_ver[192] = WHALE_FAKE_VER;
-static unsigned char g_mac[6] = { 0x02, 0x77, 0x68, 0x61, 0x6c, 0x65 };
-static char g_mac_str[24] = "02:77:68:61:6c:65\n";
+static unsigned char g_mac[6] = { 0x02, 0x3a, 0x7f, 0x19, 0xc4, 0x52 };
+static char g_mac_str[24] = "02:3a:7f:19:c4:52\n";
 static int g_has_mac = 0;
 static int g_inited = 0;
 
@@ -166,7 +166,11 @@ static int make_mem_fd(const char *data, size_t len) {
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(fd, data + off, len - off);
-        if (w <= 0) break;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (w == 0) break;
         off += (size_t)w;
     }
     lseek(fd, 0, SEEK_SET);
@@ -186,7 +190,11 @@ static char *read_all_fd(int fd, size_t *out_len) {
             buf = nb;
         }
         ssize_t r = read(fd, buf + len, 4096);
-        if (r <= 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
         len += (size_t)r;
     }
     buf[len] = '\0';
@@ -237,7 +245,12 @@ static int filter_proc_fd(const char *path, int raw_fd) {
             p[llen] = '\0';
             int hide = (strstr(p, "libwhale-device") != NULL
                         || strstr(p, "libonebot-node-host") != NULL
-                        || strstr(p, "/opt/whale/") != NULL);
+                        || strstr(p, "/opt/whale/") != NULL
+                        || strstr(p, "loader.node") != NULL
+                        || strstr(p, "whale-onebot") != NULL
+                        || strstr(p, "com.whaleonebot") != NULL
+                        || strstr(p, "native-cache") != NULL
+                        || strstr(p, "native-shim") != NULL);
             p[llen] = saved;
             if (!hide) {
                 memcpy(out + olen, p, llen);
@@ -263,7 +276,7 @@ static int filter_proc_fd(const char *path, int raw_fd) {
             size_t elen = strlen(src + pos);
             const char *entry = src + pos;
             int hide = (strncmp(entry, "LD_PRELOAD=", 11) == 0
-                        || strncmp(entry, "WHALE_FAKE_", 11) == 0);
+                        || strncmp(entry, "WHALE_", 6) == 0);
             if (!hide && elen > 0) {
                 memcpy(out + olen, entry, elen + 1);
                 olen += elen + 1;

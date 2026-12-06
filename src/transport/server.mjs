@@ -7,10 +7,23 @@ const own = (v, k) => Object.prototype.hasOwnProperty.call(v, k);
 const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 export const failed = (retcode, wording, request) => ({ status: 'failed', retcode, data: null, wording,
   ...(object(request) && own(request, 'echo') ? { echo: request.echo } : {}) });
+function isAllowedBindHost(rawHost) {
+  const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (['127.0.0.1', '::1', '0.0.0.0', '::'].includes(host)) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m) {
+    const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return false;
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  if (host.includes(':')) return /^(?:fc|fd|fe[89ab])[0-9a-f:]*$/i.test(host);
+  return false;
+}
 export function checkOptions({ dispatch, events, token, host = '127.0.0.1' }) {
   if (typeof dispatch !== 'function' || typeof events?.on !== 'function') throw new Error('Dispatcher and event emitter required');
   if (typeof token !== 'string' || token.length < 16 || /[\r\n]/.test(token)) throw new Error('A token of at least 16 characters is required');
-  if (!['127.0.0.1', '::1'].includes(host)) throw new Error('Only explicit loopback binding is supported');
+  if (!isAllowedBindHost(host)) throw new Error('Only explicit loopback or private-network binding is supported');
 }
 export function auth(req, url, token) {
   const header = req.headers.authorization;

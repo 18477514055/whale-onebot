@@ -120,7 +120,8 @@ test('WebSocket limits pending calls and closes oversized payloads', { timeout: 
 test('Unsafe bind and absent authentication are rejected before listening', async () => {
   const options = { dispatch: () => {}, events: new EventEmitter(), token };
   await assert.rejects(createTransport({ ...options, token: '' }), /token/);
-  await assert.rejects(createTransport({ ...options, host: '0.0.0.0' }), /loopback/);
+  await assert.rejects(createTransport({ ...options, host: '8.8.8.8' }), /loopback/);
+  await assert.rejects(createTransport({ ...options, host: 'example.com' }), /loopback/);
 });
 
 test('Dispatcher failures are redacted and shutdown detaches events idempotently', async t => {
@@ -139,11 +140,18 @@ test('Slow client byte budget disconnects instead of accumulating unbounded even
   await closed; assert.notEqual(c.ws.readyState, WebSocket.OPEN);
 });
 
-test('Outbound endpoints cannot redirect authentication to non-loopback destinations', () => {
+test('Outbound endpoints allow loopback/private-network/container names and reject public internet destinations', () => {
   const options = { events: new EventEmitter(), token, dispatch: async () => ({}) };
-  for (const url of ['ws://example.com', 'ws://localhost', 'ws://127.0.0.1/?token=embedded', 'ws://user:pass@127.0.0.1'])
+  for (const url of ['ws://example.com', 'ws://8.8.8.8:8080', 'ws://localhost', 'ws://127.0.0.1/?token=embedded', 'ws://user:pass@127.0.0.1'])
     assert.throws(() => createReverseWebSocket({ ...options, url }), /loopback/);
   assert.throws(() => createWebhook({ ...options, url: 'https://example.com' }), /loopback/);
+  // Docker Compose 容器服务名与 RFC1918 私网段开箱即用
+  const rwsPrivate = createReverseWebSocket({ ...options, url: 'ws://172.18.0.2:8080/onebot/v11/ws', maxAttempts: 1, baseDelayMs: 5 });
+  rwsPrivate.close();
+  const rwsService = createReverseWebSocket({ ...options, url: 'ws://nonebot:8080/onebot/v11/ws', maxAttempts: 1, baseDelayMs: 5 });
+  rwsService.close();
+  const whPrivate = createWebhook({ ...options, url: 'http://192.168.1.10:8080/webhook' });
+  whPrivate.close();
 });
 
 test('Reverse WebSocket headers, invocation and bounded reconnection without event replay', { timeout: 5000 }, async t => {

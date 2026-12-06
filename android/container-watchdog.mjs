@@ -203,6 +203,14 @@ export function createHealthAnomalyTracker({
       postWakePending = true;
       postWakeAlerted = false;
     },
+    /** 温和唤醒后安静群 5 分钟零消息时，通过 1 次轻量身份/在线确认验真存活，清除假哑火滞留。 */
+    noteVerifiedAlive(now = Date.now()) {
+      lastTrueHealthyAt = Math.max(lastTrueHealthyAt, now);
+      if (postWakePending && now >= postWakeAt) {
+        postWakePending = false;
+        postWakeAlerted = false;
+      }
+    },
     noteForceRelogin() {
       msfZeroSince = 0;
       shortMsfRecoveries.length = 0;
@@ -389,159 +397,12 @@ export function createNativeWatchdogState({
   };
 }
 
-/** 从 wrapper.node 登录响应对象安全提取滑块/新设备/非常用设备多步验证字段（不含任何密码）。 */
-export function extractLoginChallengeFields(resp) {
-  const errInfo = resp?.loginErrorInfo || {};
-  const rawUrl = errInfo?.proofWaterUrl || errInfo?.verifyUrl || errInfo?.jumpUrl
-    || resp?.proofWaterUrl || resp?.verifyUrl || resp?.jumpUrl || '';
-  const verifyUrl = sanitizeVerifyUrl(rawUrl);
-  let urlSid = '';
-  if (verifyUrl) {
-    try {
-      const parsed = new URL(verifyUrl);
-      urlSid = parsed.searchParams.get('proofWaterSid') || parsed.searchParams.get('sid') || '';
-      if (!urlSid && parsed.hash) {
-        const hp = new URLSearchParams(parsed.hash.replace(/^#\/?/, ''));
-        urlSid = hp.get('proofWaterSid') || hp.get('sid') || '';
-      }
-    } catch {}
-  }
-  const tipsMsg = [errInfo?.tipsTitle, errInfo?.tipsContent, errInfo?.jumpWord]
-    .map((x) => String(x ?? '').trim())
-    .filter(Boolean)
-    .join(' · ');
-  const errMsg = String(errInfo?.errMsg ?? resp?.errMsg ?? '').trim() || tipsMsg;
-  const rawStep = errInfo?.step ?? resp?.step;
-  const nextStep = (rawStep !== undefined && rawStep !== null && rawStep !== '' && Number.isFinite(Number(rawStep)))
-    ? Number(rawStep)
-    : null;
-  return {
-    result: String(resp?.result ?? resp?.errCode ?? '').trim(),
-    errMsg,
-    nextStep,
-    verifyUrl,
-    errKeys: Object.keys(errInfo),
-    proofWaterRand: String(errInfo?.proofWaterRand || resp?.proofWaterRand || errInfo?.randStr || resp?.randStr || '').trim(),
-    proofWaterSid: String(errInfo?.proofWaterSid || resp?.proofWaterSid || errInfo?.sid || resp?.sid || urlSid).trim(),
-    newDeviceLoginSig: String(errInfo?.newDeviceLoginSig || resp?.newDeviceLoginSig || '').trim(),
-    newDeviceCheckSig: String(errInfo?.newDeviceCheckSig || resp?.newDeviceCheckSig || '').trim(),
-    unusualDeviceCheckSig: String(errInfo?.unusualDeviceCheckSig || resp?.unusualDeviceCheckSig || '').trim(),
-    unusualDeviceQrSig: String(errInfo?.unusualDeviceQrSig || resp?.unusualDeviceQrSig || '').trim(),
-    newDevicePullQrCodeSig: String(errInfo?.newDevicePullQrCodeSig || resp?.newDevicePullQrCodeSig || '').trim(),
-    deviceCheckSucceedSig: String(errInfo?.deviceCheckSucceedSig || resp?.deviceCheckSucceedSig || '').trim(),
-    unusualDeviceCheckSucceedSig: String(errInfo?.unusualDeviceCheckSucceedSig || resp?.unusualDeviceCheckSucceedSig || '').trim(),
-    registerSucceedSig: String(errInfo?.registerSucceedSig || resp?.registerSucceedSig || '').trim()
-  };
-}
-
-/**
- * 计算本次账密登录（全新提交或滑块/新设备验证续步）应使用的请求参数与下一份内存状态。
- *
- * 根治两类真机死锁 Bug（2026-12-02 手机端 38479 现场实锤）：
- * 1. step 双重 +1 错位：服务端返 140022008 + errStep=1 时，续步必须直接发 step=1，不能再把 1 加成 2 导致腾讯秒拒 result=2；
- * 2. 重输账密污染旧 sid：全新提交（captchaExtra 为空）必须强制归零 step=0 并彻底丢弃旧验证上下文，否则携带过期 sid 会导致弹不出验证页且循环报 140022012。
- */
-export function resolvePasswordLoginPlan({ uin, passwordMd5, requestId = '', captchaExtra = null, prevPending = null }) {
-  const isCaptchaContinuation = Boolean(captchaExtra && typeof captchaExtra === 'object');
-  const prev = (isCaptchaContinuation && prevPending && prevPending.uin === uin) ? prevPending : null;
-
-  let step = 0;
-  if (isCaptchaContinuation) {
-    if (Number.isInteger(captchaExtra.step)) {
-      step = captchaExtra.step;
-    } else if (Number.isInteger(prev?.nextStep)) {
-      step = prev.nextStep;
-    } else if (Number.isInteger(prev?.lastSentStep)) {
-      step = prev.lastSentStep + 1;
-    } else if (Number.isInteger(prev?.step)) {
-      step = prev.step + 1;
-    } else {
-      step = 1;
-    }
-  }
-
-  const pick = (extraVal, prevVal) => String((isCaptchaContinuation ? (extraVal || prevVal) : '') || '').trim();
-  const nextRand = pick(captchaExtra?.randStr, prev?.proofWaterRand);
-  const nextSid = pick(captchaExtra?.sid, prev?.proofWaterSid);
-  const nextNewDevSig = pick(captchaExtra?.newDeviceLoginSig, prev?.newDeviceLoginSig);
-  const nextNewDevCheckSig = pick(captchaExtra?.newDeviceCheckSig, prev?.newDeviceCheckSig);
-  const nextUnusualSig = pick(captchaExtra?.unusualDeviceCheckSig, prev?.unusualDeviceCheckSig);
-  const nextDevSucceedSig = pick(captchaExtra?.deviceCheckSucceedSig, prev?.deviceCheckSucceedSig);
-  const nextUnusualSucceedSig = pick(captchaExtra?.unusualDeviceCheckSucceedSig, prev?.unusualDeviceCheckSucceedSig);
-  const nextRegSig = pick(captchaExtra?.registerSucceedSig, prev?.registerSucceedSig);
-  const ticket = isCaptchaContinuation && captchaExtra?.ticket ? String(captchaExtra.ticket).trim() : '';
-
-  const pending = {
-    uin,
-    requestId: String(requestId || ''),
-    passwordMd5,
-    step,
-    lastSentStep: step,
-    nextStep: null,
-    proofWaterRand: nextRand,
-    proofWaterSid: nextSid,
-    newDeviceLoginSig: nextNewDevSig,
-    newDeviceCheckSig: nextNewDevCheckSig,
-    unusualDeviceCheckSig: nextUnusualSig,
-    deviceCheckSucceedSig: nextDevSucceedSig,
-    unusualDeviceCheckSucceedSig: nextUnusualSucceedSig,
-    registerSucceedSig: nextRegSig
-  };
-
-  const req = {
-    uin,
-    passwordMd5,
-    step,
-    proofWaterSig: ticket,
-    proofWaterRand: nextRand,
-    proofWaterSid: nextSid,
-    newDeviceLoginSig: nextNewDevSig,
-    unusualDeviceCheckSig: nextUnusualSig,
-    registerSucceedSig: nextRegSig
-  };
-  if (nextNewDevCheckSig) req.newDeviceCheckSig = nextNewDevCheckSig;
-  if (nextDevSucceedSig) req.deviceCheckSucceedSig = nextDevSucceedSig;
-  if (nextUnusualSucceedSig) req.unusualDeviceCheckSucceedSig = nextUnusualSucceedSig;
-
-  return { step, ticket, pending, req };
-}
-
 export function isUnsupportedEcdhVerifyChallenge(result, verifyUrl = '') {
   const codeStr = String(result ?? '').trim();
   const urlStr = String(verifyUrl ?? '').trim().toLowerCase();
   if (urlStr.includes('accounts.qq.com/safe/verify')) return true;
   if (codeStr === '140022010' && (!urlStr || urlStr.includes('accounts.qq.com/'))) return true;
   return false;
-}
-
-/**
- * 将服务端返回的账密挑战结果合入内存待续上下文：
- * - 若有可承接的 verifyUrl（如 ti.qq.com 滑块）：记录服务端期望的 nextStep 与最新 sid/sig，绝不覆盖 lastSentStep；
- * - 若命中 accounts.qq.com/safe/verify（140022010 手 Q 私有 ECDH 设备锁页）或无 verifyUrl（非验证类失败）：立刻返回 null 清空上下文，杜绝死循环。
- */
-export function applyPasswordChallengeResult(pending, uin, ch) {
-  if (!pending || pending.uin !== uin || !ch || !ch.verifyUrl) return null;
-  if (isUnsupportedEcdhVerifyChallenge(ch.result, ch.verifyUrl)) return null;
-  const lastSent = Number.isInteger(pending.lastSentStep)
-    ? pending.lastSentStep
-    : (Number.isInteger(pending.step) ? pending.step : 0);
-  const nextStep = (Number.isInteger(ch.nextStep) && ch.nextStep > lastSent)
-    ? ch.nextStep
-    : (lastSent + 1);
-  return {
-    ...pending,
-    step: lastSent,
-    lastSentStep: lastSent,
-    nextStep,
-    proofWaterRand: ch.proofWaterRand || pending.proofWaterRand || '',
-    proofWaterSid: ch.proofWaterSid || pending.proofWaterSid || '',
-    newDeviceLoginSig: ch.newDeviceLoginSig || pending.newDeviceLoginSig || '',
-    newDeviceCheckSig: ch.newDeviceCheckSig || pending.newDeviceCheckSig || '',
-    unusualDeviceCheckSig: ch.unusualDeviceCheckSig || pending.unusualDeviceCheckSig || '',
-    deviceCheckSucceedSig: ch.deviceCheckSucceedSig || pending.deviceCheckSucceedSig || '',
-    unusualDeviceCheckSucceedSig: ch.unusualDeviceCheckSucceedSig || pending.unusualDeviceCheckSucceedSig || '',
-    registerSucceedSig: ch.registerSucceedSig || pending.registerSucceedSig || ''
-  };
 }
 
 /**

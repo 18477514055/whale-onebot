@@ -8,10 +8,18 @@ const COOKIE_CACHE_TTL_MS = 15 * 60 * 1000;
 const PSKEY_CACHE_TTL_MS = 60 * 1000;
 const GROUP_LIST_CACHE_TTL_MS = 60 * 1000;
 const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024;
-// P0-3 防风控：Web CGI 必须与 NTQQ 桌面协议端平台一致（彻底消除桌面票据配 Android 13 Mobile UA 跨端穿帮）
-const DEFAULT_UA = process.platform === 'win32'
-  ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) QQ/9.9.37-54395 Chrome/128.0.6613.186 Electron/32.2.5 Safari/537.36'
-  : 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) QQ/3.2.35-54395 Chrome/128.0.6613.186 Electron/32.2.5 Safari/537.36';
+// P0-3 防风控：Web CGI 必须与 NTQQ 桌面协议端平台、CPU 架构与真实 QQ 客户端版本一致
+export function buildDesktopCgiUa({ platform = process.platform, arch = process.arch, clientVer = '' } = {}) {
+  const cleanVer = String(clientVer || process.env.WHALE_QQ_CLIENT_VER || '').trim();
+  if (platform === 'win32') {
+    const ver = cleanVer || '9.9.37-54395';
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) QQ/${ver} Chrome/128.0.6613.186 Electron/32.2.5 Safari/537.36`;
+  }
+  const linuxArch = arch === 'arm64' || arch === 'aarch64' ? 'aarch64' : 'x86_64';
+  const ver = cleanVer || '3.2.35-54395';
+  return `Mozilla/5.0 (X11; Linux ${linuxArch}) AppleWebKit/537.36 (KHTML, like Gecko) QQ/${ver} Chrome/128.0.6613.186 Electron/32.2.5 Safari/537.36`;
+}
+const DEFAULT_UA = buildDesktopCgiUa();
 const CGI_MIN_INTERVAL_MS = 1200;
 const CGI_MAX_PER_MINUTE = 20;
 
@@ -86,39 +94,57 @@ export class WebCgiClient {
   #getUin;
   #getTipOff;
   #getTicketService;
+  #getClientVer;
   #fetchImpl;
   #cookies = new Map();
   #pskeyCache = new Map();
   #groupListCache = null;
   #cgiRecent = [];
   #lastCgiAt = 0;
+  #cgiThrottleChain = Promise.resolve();
 
-  constructor({ getUin, getTipOff, getTicketService, fetchImpl = globalThis.fetch, minIntervalMs = CGI_MIN_INTERVAL_MS, maxPerMinute = CGI_MAX_PER_MINUTE } = {}) {
+  constructor({ getUin, getTipOff, getTicketService, getClientVer, clientVer, fetchImpl = globalThis.fetch, minIntervalMs = CGI_MIN_INTERVAL_MS, maxPerMinute = CGI_MAX_PER_MINUTE } = {}) {
     this.#getUin = getUin;
     this.#getTipOff = getTipOff;
     this.#getTicketService = getTicketService;
+    this.#getClientVer = typeof getClientVer === 'function' ? getClientVer : () => clientVer || '';
     this.#fetchImpl = fetchImpl;
     this.minIntervalMs = Number.isFinite(Number(minIntervalMs)) && Number(minIntervalMs) >= 0 ? Number(minIntervalMs) : CGI_MIN_INTERVAL_MS;
     this.maxPerMinute = Number.isFinite(Number(maxPerMinute)) && Number(maxPerMinute) >= 0 ? Number(maxPerMinute) : CGI_MAX_PER_MINUTE;
   }
 
+  #userAgent() {
+    let ver = '';
+    try { ver = String(this.#getClientVer?.() || '').trim(); } catch {}
+    return ver ? buildDesktopCgiUa({ clientVer: ver }) : buildDesktopCgiUa();
+  }
+
   async #throttleCgi() {
-    const now = Date.now();
-    if (this.maxPerMinute > 0) {
-      this.#cgiRecent = this.#cgiRecent.filter((t) => now - t < 60_000);
-      if (this.#cgiRecent.length >= this.maxPerMinute) {
-        throw new BridgeError('CGI_RATE_LIMITED', `Web CGI rate cap reached (${this.maxPerMinute}/min)`, { retcode: 1429 });
+    // 使用 Promise 串行链严格互斥，消除并发 CGI 请求读取旧 #lastCgiAt 同毫秒齐射的竞态
+    let release;
+    const prev = this.#cgiThrottleChain;
+    this.#cgiThrottleChain = new Promise((resolve) => { release = resolve; });
+    try {
+      await prev;
+      const now = Date.now();
+      if (this.maxPerMinute > 0) {
+        this.#cgiRecent = this.#cgiRecent.filter((t) => now - t < 60_000);
+        if (this.#cgiRecent.length >= this.maxPerMinute) {
+          throw new BridgeError('CGI_RATE_LIMITED', `Web CGI rate cap reached (${this.maxPerMinute}/min)`, { retcode: 1429 });
+        }
       }
-    }
-    if (this.minIntervalMs > 0 && this.#lastCgiAt > 0) {
-      const wait = this.minIntervalMs - (now - this.#lastCgiAt);
-      if (wait > 0 && wait <= 10_000) {
-        await new Promise((r) => setTimeout(r, wait));
+      if (this.minIntervalMs > 0 && this.#lastCgiAt > 0) {
+        const wait = this.minIntervalMs - (now - this.#lastCgiAt);
+        if (wait > 0 && wait <= 10_000) {
+          await new Promise((r) => setTimeout(r, wait));
+        }
       }
+      const ts = Date.now();
+      this.#lastCgiAt = ts;
+      if (this.maxPerMinute > 0) this.#cgiRecent.push(ts);
+    } finally {
+      release();
     }
-    const ts = Date.now();
-    this.#lastCgiAt = ts;
-    if (this.maxPerMinute > 0) this.#cgiRecent.push(ts);
   }
 
   clear() {
@@ -214,7 +240,7 @@ export class WebCgiClient {
 
     const r1 = await this.#fetchImpl(jumpUrl, {
       redirect: 'manual',
-      headers: { 'user-agent': DEFAULT_UA, referer: refererForDomain(domain) },
+      headers: { 'user-agent': this.#userAgent(), referer: refererForDomain(domain) },
       signal: AbortSignal.timeout(8000),
     });
     parseSetCookiePairs(extractSetCookies(r1), jar);
@@ -227,7 +253,7 @@ export class WebCgiClient {
       }
       const r2 = await this.#fetchImpl(loc, {
         redirect: 'manual',
-        headers: { 'user-agent': DEFAULT_UA, referer: refererForDomain(domain) },
+        headers: { 'user-agent': this.#userAgent(), referer: refererForDomain(domain) },
         signal: AbortSignal.timeout(8000),
       });
       parseSetCookiePairs(extractSetCookies(r2), jar);
@@ -302,7 +328,7 @@ export class WebCgiClient {
       const resp = await this.#fetchImpl(finalUrl, {
         method,
         headers: {
-          'user-agent': DEFAULT_UA,
+          'user-agent': this.#userAgent(),
           referer: refererForDomain(domain),
           cookie: auth.cookies,
           ...headers,

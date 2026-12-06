@@ -213,7 +213,7 @@ final class BotConfigSchema {
                                                 "200000012"),
                                         list("allow.private", "允许的 QQ（私聊）",
                                                 "一行一个 QQ 号。私聊不在这里的人，机器人不会回。",
-                                                "3318263635"),
+                                                "100000001"),
                                         b("allowAllWhenEmpty", "白名单留空时允许所有会话",
                                                 "默认关。打开后白名单留空 = 不限制任何会话（不建议）。", false)),
                                 sec("黑名单（优先于白名单）",
@@ -864,7 +864,7 @@ final class BotConfigSchema {
                                         b("moderation.actions.recall", "撤回消息", null, true),
                                         b("moderation.actions.admin", "设置 / 取消管理员", null, true),
                                         list("moderation.groups", "只在哪些群生效",
-                                                "一行一个群号；留空 = 所有允许的群。", "433397830"))
+                                                "一行一个群号；留空 = 所有允许的群。", "200000012"))
                         }),
 
                 // -------------------------------------------------- 15 模型与接口
