@@ -97,20 +97,20 @@ const UNITS = [
   // ★ Android 壳也是「壳」：build.ps1 会把 container-*.mjs ×6、android/health/**、src/bridge/ ×5、
   //   **src/ 整棵协议树**（除 platforms/native/ops）与 bilibili 三件全部打进 APK assets。
   //   ⇒ 改了 src/** 就必须重打 APK，否则真机那份与仓库漂移（2026-12-06 实测：改 src/bridge 而审计报「无需发布」）。
-  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.43',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1',
+  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.44',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1',
                                                                                                                                  'android/container-bot.mjs', 'android/container-login.mjs', 'android/container-watchdog.mjs',
                                                                                                                                  'android/container-health-writer.mjs', 'android/binding-host.mjs', 'android/bili-protocol-host.mjs',
                                                                                                                                  'android/health', 'input/agent-app', 'src'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
-  { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.2.42',        paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
-  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.42',            paths: ['src/platforms', 'src/bridge'] },
-  { id: 5,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'desktop-protocol-v1.0.9',     paths: ['src'] },
-  { id: 6,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.9',            paths: ['src', 'protocol'] },
+  { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.2.43',        paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
+  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.43',            paths: ['src/platforms', 'src/bridge'] },
+  { id: 5,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'desktop-protocol-v1.0.10',    paths: ['src'] },
+  { id: 6,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.0.10',           paths: ['src', 'protocol'] },
   // ★ 三个壳类单元都把内嵌目录并进判据（§五）
-  { id: 7,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.9',         paths: [...SHELL_EMBEDDED_PATHS] },
-  { id: 8,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.9',       paths: [...SHELL_EMBEDDED_PATHS, 'windows'] },
-  { id: 9,  key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.9',       paths: [...SHELL_EMBEDDED_PATHS, 'desktop', 'windows/native'] },
-  { id: 10, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.9',         paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
+  { id: 7,  key: 'shell-linux',        name: 'Linux 壳 ×2 架构',         base: 'shell-linux-v1.3.10',        paths: [...SHELL_EMBEDDED_PATHS] },
+  { id: 8,  key: 'shell-windows',      name: 'Windows 壳',               base: 'shell-windows-v1.3.10',      paths: [...SHELL_EMBEDDED_PATHS, 'windows'] },
+  { id: 9,  key: 'shell-desktop',      name: '桌面控制台（Win+Linux）',  base: 'shell-desktop-v1.3.10',      paths: [...SHELL_EMBEDDED_PATHS, 'desktop', 'windows/native'] },
+  { id: 10, key: 'docker',             name: 'Docker 镜像',              base: 'shell-linux-v1.3.10',        paths: ['docker', 'Dockerfile', 'docker-compose.yml'] },
 ];
 
 function commitsSince(rev, paths) {
