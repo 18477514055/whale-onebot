@@ -414,6 +414,155 @@ final class ProviderEditScreen extends Screen {
         return c.view;
     }
 
+    /**
+     * 解析本次请求（拉取模型列表 / 测试连通性）实际应使用的 API Key（仅内存使用，永不回显或写日志）：
+     * 1) 本次页面新输入的明文 keyInput 优先；
+     * 2) 其次读取本地 config.json 中该渠道已存的 providerKeys[providerId] 或内联 provider.apiKey；
+     * 3) 若正在编辑与主渠道同域名的配置，兜底复用 api.apiKey。
+     * 解决「第一轮手填明文能拉取、保存后第二轮因非主机器人或未热重载导致服务端拿不到 Key」的问题。
+     */
+    private String resolveEffectiveApiKey(String base) {
+        if (keyInput != null && !keyInput.trim().isEmpty()) {
+            return keyInput.trim();
+        }
+        String pid = providerId == null ? "" : providerId.trim();
+        if (data != null && !pid.isEmpty()) {
+            String stored = ModelsScreen.U.s(ModelsScreen.U.mapGet(data, "providerKeys", pid)).trim();
+            if (!stored.isEmpty() && !"******".equals(stored)) return stored;
+            Map<String, Object> prov = ModelsScreen.U.providerById(data, pid);
+            if (prov != null) {
+                String inline = ModelsScreen.U.s(prov.get("apiKey")).trim();
+                if (!inline.isEmpty() && !"******".equals(inline)) return inline;
+            }
+        }
+        if (data != null) {
+            String mainBase = ModelsScreen.U.s(BotConfigJson.get(data, "api.baseUrl")).trim();
+            String mainKey = ModelsScreen.U.s(BotConfigJson.get(data, "api.apiKey")).trim();
+            if (!mainKey.isEmpty() && !"******".equals(mainKey)
+                    && !mainBase.isEmpty()
+                    && ModelsScreen.U.hostOf(mainBase).equalsIgnoreCase(ModelsScreen.U.hostOf(base))) {
+                return mainKey;
+            }
+        }
+        return "";
+    }
+
+    private static List<String> buildModelListUrls(String rawBase) {
+        String base = rawBase == null ? "" : rawBase.trim().replaceAll("/+$", "");
+        java.util.LinkedHashSet<String> urls = new java.util.LinkedHashSet<String>();
+        if (base.isEmpty()) return new ArrayList<String>();
+        String lower = base.toLowerCase(Locale.US);
+        if (lower.endsWith("opencode.ai/inference/go/openai/v1")) {
+            urls.add("https://opencode.ai/inference/go/v1/models");
+        } else if (lower.endsWith("opencode.ai/inference/openai/v1")) {
+            urls.add("https://opencode.ai/inference/v1/models");
+        }
+        urls.add(base + "/models");
+        if (!lower.matches(".*\\/v\\d+$")) {
+            urls.add(base + "/v1/models");
+        }
+        return new ArrayList<String>(urls);
+    }
+
+    private static String readBoundedStream(InputStream is, int maxBytes) throws Exception {
+        if (is == null) return "";
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = is.read(buf)) != -1) {
+            if (total + n > maxBytes) {
+                out.write(buf, 0, maxBytes - total);
+                break;
+            }
+            out.write(buf, 0, n);
+            total += n;
+        }
+        return new String(out.toByteArray(), "UTF-8");
+    }
+
+    private static List<String> parseModelIdsFromJson(String body) {
+        List<String> out = new ArrayList<String>();
+        if (body == null || body.trim().isEmpty()) return out;
+        Object parsed = BotConfigJson.parse(body);
+        List<Object> arr = null;
+        Map<String, Object> root = BotConfigJson.asObject(parsed);
+        if (root != null) {
+            arr = BotConfigJson.asArray(root.get("data"));
+            if (arr == null) arr = BotConfigJson.asArray(root.get("models"));
+        } else {
+            arr = BotConfigJson.asArray(parsed);
+        }
+        if (arr == null) return out;
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<String>();
+        for (Object item : arr) {
+            String id = "";
+            if (item instanceof String) {
+                id = ((String) item).trim();
+            } else {
+                Map<String, Object> obj = BotConfigJson.asObject(item);
+                if (obj != null) {
+                    id = ModelsScreen.U.s(obj.get("id")).trim();
+                    if (id.isEmpty()) id = ModelsScreen.U.s(obj.get("model")).trim();
+                }
+            }
+            if (!id.isEmpty() && seen.add(id)) out.add(id);
+        }
+        return out;
+    }
+
+    /**
+     * 本机直连拉取模型列表兜底：不依赖容器内 41907 运行端是否在线（哪怕 QQ 未登录/容器退出也能秒拉模型）。
+     * 返回值：[0] 成功时为空串，失败时为报错原因；拉到的模型写入 outModels。
+     */
+    private static String fetchModelsDirect(String baseUrl, String apiKey, int timeoutMs, List<String> outModels) {
+        List<String> candidates = buildModelListUrls(baseUrl);
+        if (candidates.isEmpty()) return "请先填写有效的服务地址";
+        boolean isOpencode = baseUrl != null && baseUrl.toLowerCase(Locale.US).contains("opencode.ai");
+        String lastErr = "获取模型列表失败";
+        for (String target : candidates) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(target).openConnection();
+                c.setRequestMethod("GET");
+                c.setConnectTimeout(timeoutMs);
+                c.setReadTimeout(timeoutMs);
+                c.setUseCaches(false);
+                c.setRequestProperty("Accept", "application/json");
+                if (apiKey != null && !apiKey.isEmpty()) {
+                    c.setRequestProperty("Authorization", "Bearer " + apiKey);
+                }
+                if (isOpencode) {
+                    c.setRequestProperty("x-opencode-session", "whale-android-probe");
+                    c.setRequestProperty("User-Agent", "qq-agent/0.3");
+                }
+                int code = c.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    lastErr = "获取模型列表失败：HTTP " + code;
+                    continue;
+                }
+                String body;
+                try (InputStream is = c.getInputStream()) {
+                    body = readBoundedStream(is, 2 * 1024 * 1024);
+                }
+                List<String> ids = parseModelIdsFromJson(body);
+                if (!ids.isEmpty()) {
+                    outModels.addAll(ids);
+                    return "";
+                }
+                lastErr = "接口返回的模型列表为空";
+            } catch (Throwable ex) {
+                String msg = ex.getMessage();
+                lastErr = (msg == null || msg.trim().isEmpty()) ? ex.getClass().getSimpleName() : msg.trim();
+            } finally {
+                if (c != null) {
+                    try { c.disconnect(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return lastErr;
+    }
+
     private void fetchRemoteModels(final TextView btn) {
         final String base = baseUrl == null ? "" : baseUrl.trim();
         if (base.isEmpty() || ModelsScreen.U.hostOf(base).isEmpty()) {
@@ -422,15 +571,19 @@ final class ProviderEditScreen extends Screen {
         }
         Ui.enabled(btn, false);
         btn.setText("拉取中…");
-        final String key = keyInput == null ? "" : keyInput.trim();
+        final String effectiveKey = resolveEffectiveApiKey(base);
         final String pid = providerId == null ? "" : providerId.trim();
+        final boolean isRemote = com.whaleonebot.remote.RemoteControlManager.peek() != null
+                && com.whaleonebot.remote.RemoteControlManager.peek().isRemote();
         new Thread(new Runnable() {
             @Override
             public void run() {
                 final java.util.List<String> fetched = new java.util.ArrayList<String>();
                 String err = "";
                 try {
-                    DashApi.Result r = DashApi.post(activity, "/api/providers/fetch-models", testBody(pid, base, key), 18000);
+                    // 优先尝试走运行端（支持容器内代理/远控）；本机模式下运行端未启动/连不上时无缝直连拉取，
+                    // 彻底解除「QQ 未登录或 41907 退出就无法拉取模型列表」的耦合。
+                    DashApi.Result r = DashApi.post(activity, "/api/providers/fetch-models", testBody(pid, base, effectiveKey), 15000);
                     if (r != null && r.ok && r.data != null) {
                         Map<String, Object> root = BotConfigJson.asObject(r.data);
                         List<Object> arr = root == null ? null : BotConfigJson.asArray(root.get("models"));
@@ -441,11 +594,17 @@ final class ProviderEditScreen extends Screen {
                             }
                         }
                         if (fetched.isEmpty()) err = root == null ? "未返回模型" : DashApi.str(root, "error", "接口返回空列表");
+                    } else if (!isRemote && (r == null || r.unreachable())) {
+                        err = fetchModelsDirect(base, effectiveKey, 15000, fetched);
                     } else {
-                        err = (r == null || r.error == null) ? "拉取失败（请检查地址、Key 或运行端）" : r.error;
+                        err = (r == null || r.error == null) ? "拉取失败（请检查地址、Key 或网络）" : r.error;
                     }
                 } catch (Throwable ex) {
-                    err = ex.getMessage() == null ? "拉取异常" : ex.getMessage();
+                    if (!isRemote) {
+                        err = fetchModelsDirect(base, effectiveKey, 15000, fetched);
+                    } else {
+                        err = ex.getMessage() == null ? "拉取异常" : ex.getMessage();
+                    }
                 }
                 final String finalErr = err;
                 activity.runOnUiThread(new Runnable() {
@@ -619,8 +778,10 @@ final class ProviderEditScreen extends Screen {
             ModelsScreen.W.toast(activity, "服务地址不是合法 URL");
             return;
         }
-        final String key = keyInput == null ? "" : keyInput;
+        final String effectiveKey = resolveEffectiveApiKey(base);
         final String pid = providerId == null ? "" : providerId.trim();
+        final boolean isRemote = com.whaleonebot.remote.RemoteControlManager.peek() != null
+                && com.whaleonebot.remote.RemoteControlManager.peek().isRemote();
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -628,8 +789,8 @@ final class ProviderEditScreen extends Screen {
                 String detail = "";
                 boolean unreachable = false;
                 try {
-                    DashApi.Result r = DashApi.post(activity, "/api/providers/test-one", testBody(pid, base, key), 10000);
-                    unreachable = r != null && r.unreachable();
+                    DashApi.Result r = DashApi.post(activity, "/api/providers/test-one", testBody(pid, base, effectiveKey), 10000);
+                    unreachable = r == null || r.unreachable();
                     if (r != null && r.ok && r.data != null) {
                         Map<String, Object> root = BotConfigJson.asObject(r.data);
                         Map<String, Object> inner = root == null ? null : BotConfigJson.asObject(root.get("result"));
@@ -640,6 +801,16 @@ final class ProviderEditScreen extends Screen {
                         } else if (root != null) {
                             ok = Boolean.TRUE.equals(root.get("ok"));
                             detail = DashApi.str(root, "error", "");
+                        }
+                    } else if (!isRemote && unreachable) {
+                        // 运行端未启动时在本机模式下直接走原生 HTTPS /models 连通性探测
+                        List<String> probeModels = new ArrayList<String>();
+                        String directErr = fetchModelsDirect(base, effectiveKey, 10000, probeModels);
+                        unreachable = false;
+                        if (directErr.isEmpty()) {
+                            ok = true;
+                        } else {
+                            detail = directErr;
                         }
                     } else if (r != null && r.error != null) {
                         detail = r.error;

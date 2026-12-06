@@ -3112,6 +3112,88 @@ let agentInFlight = false;
 let agentSpawning = false;
 let agentAttachedToken = '';
 
+// ------------------------------------------------------------------ 运行端依赖兜底
+// 内置核心 bot-core-*.zip 按打包契约不含 node_modules；新装内置环境下必须以相对路径软链指向
+// /opt/whale/node_modules（例如 ../../opt/whale/node_modules），确保宿主机 Android Java 层与
+// proot 容器内双侧都能解析（绝对路径在宿主机视角会变成悬空坏链），且绝不覆盖用户真实目录。
+const AGENT_NM_CANDIDATES = ['/opt/whale/node_modules', '/qq-onebot/node_modules'];
+const AGENT_NM_REQUIRED = ['ws', 'jce', 'silk-wasm', 'undici', 'node-html-parser'];
+
+function ensureAgentNodeModules(appDir = AGENT_APP_DIR, candidates = AGENT_NM_CANDIDATES) {
+  const nmPath = path.join(appDir, 'node_modules');
+  const pkgFile = path.join(appDir, 'package.json');
+  if (!fs.existsSync(appDir)) return { ok: false, linked: false, source: '', target: '', missing: [], reason: 'agent-app missing' };
+  try {
+    if (!fs.existsSync(pkgFile)) {
+      fs.writeFileSync(pkgFile, '{"name":"whale-agent-app","type":"module","private":true}\n');
+      log('ensure agent package.json written: ' + pkgFile);
+    }
+  } catch (e) { log('ensure agent package.json warn: ' + (e?.message ?? e)); }
+
+  const missingIn = (dir) => AGENT_NM_REQUIRED.filter((m) => !fs.existsSync(path.join(dir, m)));
+
+  let nmLstat = null;
+  try { nmLstat = fs.lstatSync(nmPath); } catch {}
+  if (nmLstat) {
+    const isLink = nmLstat.isSymbolicLink();
+    const targetExists = fs.existsSync(nmPath);
+    if (targetExists) {
+      const missing = missingIn(nmPath);
+      if (missing.length === 0) return { ok: true, linked: false, source: nmPath, target: isLink ? fs.readlinkSync(nmPath) : '', missing: [] };
+      if (!isLink) {
+        log('ensure agent node_modules incomplete (missing=' + missing.join(',') + '), keeping real dir');
+        return { ok: false, linked: false, source: nmPath, target: '', missing };
+      }
+    } else if (!isLink) {
+      return { ok: false, linked: false, source: nmPath, target: '', missing: [...AGENT_NM_REQUIRED] };
+    }
+    try { fs.unlinkSync(nmPath); log('ensure agent node_modules stale/broken link removed'); }
+    catch (e) { log('ensure agent node_modules unlink warn: ' + (e?.message ?? e)); }
+  }
+
+  const tryLink = (src, allowPartial) => {
+    if (!fs.existsSync(src)) return null;
+    const missing = missingIn(src);
+    if (!allowPartial && missing.length > 0) return null;
+    if (allowPartial && missing.includes('ws')) return null;
+    // 统一使用相对路径软链，兼顾宿主机 Android 与 proot 视角
+    const relTarget = path.relative(appDir, src) || src;
+    try {
+      fs.symlinkSync(relTarget, nmPath);
+      log('linked ' + nmPath + ' -> ' + relTarget + (missing.length ? (' (partial, missing=' + missing.join(',') + ')') : ''));
+      return { ok: true, linked: true, source: src, target: relTarget, missing };
+    } catch (e) {
+      log('link ' + nmPath + ' -> ' + relTarget + ' failed: ' + (e?.message ?? e));
+      return null;
+    }
+  };
+
+  for (const src of candidates) {
+    const res = tryLink(src, false);
+    if (res) return res;
+  }
+  for (const src of candidates) {
+    const res = tryLink(src, true);
+    if (res) return res;
+  }
+  log('ensure agent node_modules failed: no usable source in ' + candidates.join(','));
+  return { ok: false, linked: false, source: '', target: '', missing: [...AGENT_NM_REQUIRED] };
+}
+
+function readTail(file, maxBytes = 2048) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size === 0) return '';
+    const start = Math.max(0, st.size - maxBytes);
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(Math.min(maxBytes, st.size - start));
+      fs.readSync(fd, buf, 0, buf.length, start);
+      return buf.toString('utf8');
+    } finally { fs.closeSync(fd); }
+  } catch { return ''; }
+}
+
 function agentConsolePort() {
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(AGENT_DATA_DIR, 'config.json'), 'utf8'));
@@ -3225,6 +3307,10 @@ async function startAgent(child) {
   const appDir = AGENT_APP_DIR;
   const entry = path.join(appDir, 'src/server.js');
   if (!fs.existsSync(entry)) { log('agent entry missing: ' + entry); save('agent-missing'); agentSpawning = false; agentInFlight = false; return; }
+  const nmState = ensureAgentNodeModules(appDir);
+  if (!nmState.ok) {
+    log('AGENT_DEPS_MISSING ok=false linked=' + nmState.linked + ' missing=' + nmState.missing.join(','));
+  }
 
   fs.mkdirSync(AGENT_DATA_DIR, { recursive: true, mode: 0o700 });
   const cfgFile = path.join(AGENT_DATA_DIR, 'config.json');
@@ -3313,6 +3399,18 @@ async function startAgent(child) {
   agentSpawning = false;
   proc.on('exit', (code, sig) => {
     log('AGENT_EXIT code=' + code + ' signal=' + sig);
+    let stderrSnippet = '';
+    if (code !== 0 || sig) {
+      const rawTail = readTail(path.join(RUNTIME, 'agent-stderr.log'), 2048).trim();
+      if (rawTail) {
+        stderrSnippet = rawTail.split(/\r?\n/).slice(-12).join(' | ').slice(0, 800);
+        log('AGENT_EXIT_STDERR ' + stderrSnippet);
+      }
+      if (agentAttempts <= 1) {
+        const nm = ensureAgentNodeModules(appDir);
+        log('AGENT_DEPS_CHECK ok=' + nm.ok + ' linked=' + nm.linked + ' target=' + (nm.target || '-') + ' missing=' + (nm.missing.join(',') || '-'));
+      }
+    }
     // 只有当前仍是该进程句柄时才触发自动重拉（避免被 reattach 替换掉的旧进程重复触发）
     if (agentProc !== proc) return;
     if (!finished && (code !== 0 || sig)) {
@@ -3323,7 +3421,7 @@ async function startAgent(child) {
         evidence: 'observed',
         rule: { id: 'agentExit', threshold: 0, actual: Number(code ?? -1) },
         snapshot: { phase: state.phase, code, signal: sig || '' },
-        detail: `主 Agent 进程异常退出（code=${code} signal=${sig || 'none'}），按当前保活模式决定是否重拉`
+        detail: `主 Agent 进程异常退出（code=${code} signal=${sig || 'none'}）${stderrSnippet ? '：' + stderrSnippet.slice(0, 240) : ''}`
       });
     }
     agentProc = null;

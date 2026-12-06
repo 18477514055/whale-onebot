@@ -224,6 +224,27 @@ public final class BundledEnvironment {
                 }
             }
             android.util.Log.i("WhaleEnv", "ensure: 内置运行端释放完成，文件数=" + extracted + " supervisor=" + supervisor.isFile());
+            // 同步以相对路径补齐 /input/agent-app/node_modules -> ../../opt/whale/node_modules，
+            // 避免新机首装解压完 bundled/core.zip 后运行端因缺 ws 依赖立即 exit 1。
+            File optNm = new File(rootfs, "opt/whale/node_modules");
+            File agentNm = new File(agentRoot, "node_modules");
+            if (optNm.isDirectory() && !new File(agentNm, "ws").exists()) {
+                boolean isRealDir = false;
+                try {
+                    if (!java.nio.file.Files.isSymbolicLink(agentNm.toPath()) && agentNm.isDirectory()) {
+                        String[] kids = agentNm.list();
+                        isRealDir = kids != null && kids.length > 0;
+                    }
+                } catch (Throwable ignored) {}
+                if (!isRealDir) {
+                    try { java.nio.file.Files.deleteIfExists(agentNm.toPath()); } catch (Throwable ignored) {}
+                    try {
+                        android.system.Os.symlink("../../opt/whale/node_modules", agentNm.getAbsolutePath());
+                    } catch (Throwable linkErr) {
+                        android.util.Log.w("WhaleEnv", "ensure: 建 /input/agent-app/node_modules 相对软链失败", linkErr);
+                    }
+                }
+            }
         } catch (Throwable e) {
             android.util.Log.w("WhaleEnv", "ensure: 从 bundled/core.zip 释放运行端失败", e);
         }

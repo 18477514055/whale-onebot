@@ -1132,13 +1132,15 @@ public class ContainerService extends Service {
                         if (purged > 0) {
                             waitStaleClear(600L);
                         }
-                        final boolean isManagedEnv = new File(files, "rootfs/.whale-public-environment").isFile();
+                        // 排障开关：仅当显式设 WHALE_WITH_AGENT=0 时才不拉运行端；
+                        // 无论是否为内置受管环境，运行端（41907）都应由 container-bot.mjs 正常拉起。
+                        final boolean noAgent = "0".equals(System.getenv("WHALE_WITH_AGENT"));
                         np = spawnInContainerTo(files,
                                 "cd /opt/whale && WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
                                 + " WHALE_FAKE_MAC=" + fakeMac(files)
                                 + " LD_PRELOAD=/opt/whale/native/libwhale-device.so:/usr/lib/aarch64-linux-gnu/libgnutls.so.30 "
                                 + "exec node container-bot.mjs" + (manualQrStart ? " --manual-qr" : "")
-                                 + (isManagedEnv ? "" : " --with-agent"),
+                                 + (noAgent ? "" : " --with-agent"),
                                 new File(files, "rootfs/opt/whale/qq-state/bot.log"));
                         botProc = np;
                     } catch (Throwable t) { logLine("BOT FAIL: " + t); return; }
@@ -1933,8 +1935,38 @@ public class ContainerService extends Service {
                         logLine("link /qq-onebot/node_modules failed: " + linkErr);
                     }
                 }
+                // 同步为内置运行端 /input/agent-app 补齐相对路径 node_modules 软链与 package.json：
+                // bot-core-*.zip 不含 node_modules，相对路径 ../../opt/whale/node_modules 在宿主机与 proot 内均有效。
+                File agentAppDir = new File(rootfs, "input/agent-app");
+                if (agentAppDir.isDirectory() && optNodeModules.isDirectory()) {
+                    File agentPkg = new File(agentAppDir, "package.json");
+                    if (!agentPkg.isFile()) {
+                        writeUtf8(agentPkg, "{\"name\":\"whale-agent-app\",\"type\":\"module\",\"private\":true}\n");
+                    }
+                    File agentNm = new File(agentAppDir, "node_modules");
+                    boolean agentNmReady = new File(agentNm, "ws").exists();
+                    if (!agentNmReady) {
+                        boolean isRealNonEmptyDir = false;
+                        try {
+                            boolean isLink = java.nio.file.Files.isSymbolicLink(agentNm.toPath());
+                            if (!isLink && agentNm.isDirectory()) {
+                                String[] kids = agentNm.list();
+                                isRealNonEmptyDir = kids != null && kids.length > 0;
+                            }
+                        } catch (Throwable ignored) {}
+                        if (!isRealNonEmptyDir) {
+                            try { java.nio.file.Files.deleteIfExists(agentNm.toPath()); } catch (Throwable ignored) {}
+                            try {
+                                android.system.Os.symlink("../../opt/whale/node_modules", agentNm.getAbsolutePath());
+                                logLine("linked /input/agent-app/node_modules -> ../../opt/whale/node_modules");
+                            } catch (Throwable linkErr) {
+                                logLine("link /input/agent-app/node_modules failed: " + linkErr);
+                            }
+                        }
+                    }
+                }
             } catch (Throwable nmErr) {
-                logLine("ensure /qq-onebot node_modules failed: " + nmErr);
+                logLine("ensure /qq-onebot & /input/agent-app node_modules failed: " + nmErr);
             }
             // ★ 2026-11-24 修正：native 桥与那 525 个图形库**只在「内置环境」这条路上释放**。
             //   legacy（debug 的老 Debian rootfs）本来就有这些，且版本更新；无条件覆盖会把它换成旧库，

@@ -16,7 +16,7 @@
 
 | 下载 | 版本 | 本版改了什么 |
 |---|---|---|
-| **[whale-onebot-1.2.44.apk](https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/whale-onebot-1.2.44.apk)** | `v1.2.44` (12045) | [查看 v1.2.44 改动](https://github.com/18477514055/whale-onebot/releases/tag/v1.2.44) |
+| **[whale-onebot-1.2.45.apk](https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/whale-onebot-1.2.45.apk)** | `v1.2.45` (12046) | [查看 v1.2.45 改动](https://github.com/18477514055/whale-onebot/releases/tag/v1.2.45) |
 
 **手机上只需要装这一个。** 装好后 App 内「一键部署」会把内置环境包与机器人核心一起装好。
 
@@ -27,9 +27,9 @@
 
 | 平台 | 下载 | 版本 | 本版改了什么 |
 |---|---|---|---|
-| Windows · 安装版 | **[Whale-OneBot-1.3.10-win-x64-setup.exe](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.3.10/Whale-OneBot-1.3.10-win-x64-setup.exe)** | `v1.3.10` | [查看 v1.3.10 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-desktop-v1.3.10) |
-| Windows · 绿色版 | [Whale-OneBot-1.3.10-win-x64-green.zip](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.3.10/Whale-OneBot-1.3.10-win-x64-green.zip) | `v1.3.10` | 同上 |
-| Linux x64 · AppImage | **[Whale-OneBot-1.3.10-linux-x64.AppImage](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.3.10/Whale-OneBot-1.3.10-linux-x64.AppImage)** | `v1.3.10` | 同上 |
+| Windows · 安装版 | **[Whale-OneBot-1.3.11-win-x64-setup.exe](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.3.11/Whale-OneBot-1.3.11-win-x64-setup.exe)** | `v1.3.11` | [查看 v1.3.11 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-desktop-v1.3.11) |
+| Windows · 绿色版 | [Whale-OneBot-1.3.11-win-x64-green.zip](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.3.11/Whale-OneBot-1.3.11-win-x64-green.zip) | `v1.3.11` | 同上 |
+| Linux x64 · AppImage | **[Whale-OneBot-1.3.11-linux-x64.AppImage](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.3.11/Whale-OneBot-1.3.11-linux-x64.AppImage)** | `v1.3.11` | 同上 |
 
 **电脑上只需要装这一个（桌面控制台）。** 其余的机器人与服务器都由它在界面里「一键部署」：
 
@@ -45,15 +45,15 @@
 
 | 形态 | 下载 | 版本 | 本版改了什么 |
 |---|---|---|---|
-| Linux x64 裸包 | [whale-onebot-linux-x64-1.3.10.tar.gz](https://github.com/18477514055/whale-onebot/releases/download/shell-linux-v1.3.10/whale-onebot-linux-x64-1.3.10.tar.gz) | `v1.3.10` | [查看 v1.3.10 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-linux-v1.3.10) |
-| Linux arm64 裸包 | [whale-onebot-linux-arm64-1.3.10.tar.gz](https://github.com/18477514055/whale-onebot/releases/download/shell-linux-v1.3.10/whale-onebot-linux-arm64-1.3.10.tar.gz) | `v1.3.10` | 同上 |
-| Windows x64 裸包 | [whale-onebot-win-x64-1.3.10.zip](https://github.com/18477514055/whale-onebot/releases/download/shell-windows-v1.3.10/whale-onebot-win-x64-1.3.10.zip) | `v1.3.10` | [查看 v1.3.10 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-windows-v1.3.10) |
-| Docker 镜像 | `ghcr.io/18477514055/whale-onebot:1.3.10`（亦 `:latest`） | `v1.3.10` | 镜像页见 GHCR |
+| Linux x64 裸包 | [whale-onebot-linux-x64-1.3.11.tar.gz](https://github.com/18477514055/whale-onebot/releases/download/shell-linux-v1.3.11/whale-onebot-linux-x64-1.3.11.tar.gz) | `v1.3.11` | [查看 v1.3.11 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-linux-v1.3.11) |
+| Linux arm64 裸包 | [whale-onebot-linux-arm64-1.3.11.tar.gz](https://github.com/18477514055/whale-onebot/releases/download/shell-linux-v1.3.11/whale-onebot-linux-arm64-1.3.11.tar.gz) | `v1.3.11` | 同上 |
+| Windows x64 裸包 | [whale-onebot-win-x64-1.3.11.zip](https://github.com/18477514055/whale-onebot/releases/download/shell-windows-v1.3.11/whale-onebot-win-x64-1.3.11.zip) | `v1.3.11` | [查看 v1.3.11 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-windows-v1.3.11) |
+| Docker 镜像 | `ghcr.io/18477514055/whale-onebot:1.3.11`（亦 `:latest`） | `v1.3.11` | 镜像页见 GHCR |
 
 ```bash
 docker run -d --name whale -p 5700:5700 \
   -v whale-data:/data \
-  ghcr.io/18477514055/whale-onebot:1.3.10
+  ghcr.io/18477514055/whale-onebot:1.3.11
 ```
 
 > 普通用户**不用**下这一栏 —— 桌面控制台的「一键部署到 Linux / 云服务器」下发的就是这些包。
@@ -106,8 +106,8 @@ cosign verify-blob \
 
 | 产物 | 当前版本 |
 |---|---|
-| Android 壳 | `v1.2.44` |
-| 桌面控制台 / Linux 壳 / Windows 壳 | `v1.3.10` |
+| Android 壳 | `v1.2.45` |
+| 桌面控制台 / Linux 壳 / Windows 壳 | `v1.3.11` |
 | 机器人核心 | `v1.2.43` |
 | 平台后端 | `v1.2.43` |
 | 协议端（SEA） | `v1.0.10` |
