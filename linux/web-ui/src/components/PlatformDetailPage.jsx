@@ -15,8 +15,7 @@ const QQ_SPECIFIC_GROUPS = [
 const PLATFORM_META = {
   qq: { label: 'QQ', icon: '💬' },
   bilibili: { label: 'bilibili', icon: '📺' },
-  douyin: { label: '抖音（测试版）', icon: '🎵' },
-  xiaoheihe: { label: '小黑盒', icon: '📦' }
+  douyin: { label: '抖音（测试版）', icon: '🎵' }
 };
 
 const DOUYIN_WRITE_ACTIONS = [
@@ -127,8 +126,30 @@ export default function PlatformDetailPage({
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
 
-  // QQ 扫码登录展开状态
+  // QQ 扫码登录展开状态 & 白名单群/好友实时列表 & B 站常用/全部切换
   const [expandLogin, setExpandLogin] = useState(false);
+  const [qqGroups, setQqGroups] = useState([]);
+  const [qqFriends, setQqFriends] = useState([]);
+  const [qqListsLoading, setQqListsLoading] = useState(false);
+  const [biliTier, setBiliTier] = useState('basic'); // 'basic' | 'all'
+
+  const fetchQqLiveLists = async () => {
+    setQqListsLoading(true);
+    try {
+      const q = botId ? `?botId=${encodeURIComponent(botId)}` : '';
+      const [gRes, fRes] = await Promise.allSettled([
+        callPeerConsole(peerId, `api/onebot/groups${q}`),
+        callPeerConsole(peerId, `api/onebot/friends${q}`)
+      ]);
+      if (gRes.status === 'fulfilled') setQqGroups(Array.isArray(gRes.value?.groups) ? gRes.value.groups : []);
+      if (fRes.status === 'fulfilled') setQqFriends(Array.isArray(fRes.value?.friends) ? fRes.value.friends : []);
+      notify(`已拉取 ${gRes.value?.groups?.length || 0} 个群 · ${fRes.value?.friends?.length || 0} 位好友`);
+    } catch (err) {
+      notify(`拉取群/好友失败：${err.message}`);
+    } finally {
+      setQqListsLoading(false);
+    }
+  };
 
   // B 站专属状态（与 Android BiliSettings / BiliPlatformScreen 1:1 对齐）
   const [biliBindingId, setBiliBindingId] = useState('initial-bilibili');
@@ -626,18 +647,197 @@ export default function PlatformDetailPage({
       )}
 
       {/* ==================== 子栏 2：平台专属配置（严格分流） ==================== */}
-      {subTab === 'config' && platform === 'qq' && (
-        <ConfigEditor
-          schema={schema}
-          config={config}
-          groupFilter={QQ_SPECIFIC_GROUPS}
-          title="QQ 平台专属配置"
-          subtitle="白名单/黑名单、回复与发送节奏、主动发言、群游戏、表情包、消息类型、群管理审核、QQ 空间说说与群日报、QQ 平台行为、协议端连接与好友申请（跨平台全局设置请回到机器人详情页）"
-          onChange={(next) => { setConfig(next); setDirty(true); }}
-          saving={busy}
-          onSave={handleSaveQqConfig}
-        />
-      )}
+      {subTab === 'config' && platform === 'qq' && (() => {
+        const allowGroups = Array.isArray(config?.allow?.groups) ? config.allow.groups.map(String) : [];
+        const allowPrivate = Array.isArray(config?.allow?.private) ? config.allow.private.map(String) : [];
+        const gd = config?.groupDefaults || {
+          randomPercent: config?.store?.contextSliderPos ?? 5,
+          mentionCooldownSec: config?.conversation?.mentionCooldownSec ?? 60,
+          pokeCooldownSec: config?.conversation?.pokeCooldownSec ?? 60
+        };
+        const pc = config?.privateChat || {
+          enabled: true, replyCooldownSec: 0, proactiveEnabled: false, allowImage: true, allowVoice: true, maxMessagesPerRun: 3
+        };
+        const groupSliderPos = config?.store?.groupSliderPos || {};
+        const toggleAllow = (kind, id) => {
+          const sid = String(id);
+          const cur = kind === 'groups' ? allowGroups : allowPrivate;
+          const nextArr = cur.includes(sid) ? cur.filter((x) => x !== sid) : [...cur, sid];
+          setConfig({ ...config, allow: { ...(config?.allow || {}), [kind]: nextArr } });
+          setDirty(true);
+        };
+        const updateGd = (patch) => {
+          const nextGd = { ...gd, ...patch };
+          setConfig({
+            ...config,
+            groupDefaults: nextGd,
+            store: { ...(config?.store || {}), contextSliderPos: nextGd.randomPercent, randomPercent: nextGd.randomPercent, unifiedTier: false },
+            conversation: { ...(config?.conversation || {}), mentionCooldownSec: nextGd.mentionCooldownSec, pokeCooldownSec: nextGd.pokeCooldownSec }
+          });
+          setDirty(true);
+        };
+        const updatePc = (patch) => {
+          setConfig({ ...config, privateChat: { ...pc, ...patch } });
+          setDirty(true);
+        };
+        return (
+          <div className="col" style={{ gap: 14 }}>
+            {/* 1. 实时白名单群与好友选择器 */}
+            <section className="f-card col" style={{ gap: 10 }}>
+              <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <h3 className="f-card-title" style={{ margin: 0 }}>✅ 实时白名单群与好友选择器</h3>
+                  <div className="caption">自动聚合 OneBot 实时群/好友列表、本地群名缓存与历史会话，勾选后点保存生效</div>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <button className="f-btn sm" disabled={qqListsLoading} onClick={fetchQqLiveLists}>
+                    {qqListsLoading ? '拉取中…' : '↻ 拉取全部群与好友'}
+                  </button>
+                  <button className="f-btn primary sm" disabled={busy} onClick={handleSaveQqConfig}>保存 QQ 配置</button>
+                </div>
+              </div>
+              {(qqGroups.length > 0 || qqFriends.length > 0) && (
+                <div className="grid-2" style={{ gap: 12 }}>
+                  <div className="col" style={{ gap: 4, maxHeight: 220, overflow: 'auto', padding: 8, borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+                    <strong style={{ fontSize: 12 }}>已加群列表 ({qqGroups.length} · 已允许 {allowGroups.length})</strong>
+                    {qqGroups.map((g) => {
+                      const gid = String(g.id || g.group_id);
+                      const checked = allowGroups.includes(gid);
+                      return (
+                        <label key={gid} className="row" style={{ gap: 6, cursor: 'pointer', fontSize: 12 }}>
+                          <input type="checkbox" checked={checked} onChange={() => toggleAllow('groups', gid)} />
+                          <span>{g.name && g.name !== gid ? `${g.name} (${gid})` : `群 ${gid}`}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <div className="col" style={{ gap: 4, maxHeight: 220, overflow: 'auto', padding: 8, borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+                    <strong style={{ fontSize: 12 }}>好友列表 ({qqFriends.length} · 已允许 {allowPrivate.length})</strong>
+                    {qqFriends.map((f) => {
+                      const uid = String(f.id || f.user_id);
+                      const checked = allowPrivate.includes(uid);
+                      return (
+                        <label key={uid} className="row" style={{ gap: 6, cursor: 'pointer', fontSize: 12 }}>
+                          <input type="checkbox" checked={checked} onChange={() => toggleAllow('private', uid)} />
+                          <span>{f.name && f.name !== uid ? `${f.name} (${uid})` : `好友 ${uid}`}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* 2. 全部群全局默认 + 按群独立覆盖 + 私聊设置 */}
+            <div className="grid-2" style={{ gap: 14 }}>
+              <section className="f-card col" style={{ gap: 10 }}>
+                <h3 className="f-card-title" style={{ margin: 0 }}>⚙️ 全部群全局默认与按群覆盖</h3>
+                <div className="grid-3" style={{ gap: 8 }}>
+                  <label className="col" style={{ gap: 4 }}>
+                    <span className="caption">全局回复概率 %</span>
+                    <input className="f-input" type="number" min={0} max={100} value={gd.randomPercent ?? 5} onChange={(e) => updateGd({ randomPercent: Math.max(0, Math.min(100, Number(e.target.value) || 0)) })} />
+                  </label>
+                  <label className="col" style={{ gap: 4 }}>
+                    <span className="caption">全局 @ 冷却 (s)</span>
+                    <input className="f-input" type="number" min={0} max={3600} value={gd.mentionCooldownSec ?? 60} onChange={(e) => updateGd({ mentionCooldownSec: Math.max(0, Number(e.target.value) || 0) })} />
+                  </label>
+                  <label className="col" style={{ gap: 4 }}>
+                    <span className="caption">全局戳冷却 (s)</span>
+                    <input className="f-input" type="number" min={0} max={3600} value={gd.pokeCooldownSec ?? 60} onChange={(e) => updateGd({ pokeCooldownSec: Math.max(0, Number(e.target.value) || 0) })} />
+                  </label>
+                </div>
+                {allowGroups.length > 0 && (
+                  <div className="col" style={{ gap: 6, maxHeight: 170, overflow: 'auto' }}>
+                    {allowGroups.map((gid) => {
+                      const hasOwn = Object.prototype.hasOwnProperty.call(groupSliderPos, gid);
+                      return (
+                        <div key={gid} className="f-list-row row-between" style={{ padding: '4px 0', gap: 6 }}>
+                          <span style={{ fontSize: 12 }}>群 {gid}</span>
+                          <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+                            <select
+                              className="f-select"
+                              style={{ width: 'auto', padding: '2px 6px', fontSize: 12 }}
+                              value={hasOwn ? 'custom' : 'global'}
+                              onChange={(e) => {
+                                const nextMap = { ...groupSliderPos };
+                                if (e.target.value === 'global') delete nextMap[gid];
+                                else nextMap[gid] = gd.randomPercent ?? 5;
+                                setConfig({ ...config, store: { ...(config?.store || {}), groupSliderPos: nextMap, unifiedTier: false } });
+                                setDirty(true);
+                              }}
+                            >
+                              <option value="global">跟随全局 ({gd.randomPercent ?? 5}%)</option>
+                              <option value="custom">本群独立</option>
+                            </select>
+                            {hasOwn && (
+                              <input
+                                className="f-input"
+                                type="number"
+                                min={0}
+                                max={100}
+                                style={{ width: 64, padding: '2px 6px', fontSize: 12 }}
+                                value={groupSliderPos[gid] ?? 5}
+                                onChange={(e) => {
+                                  const nextMap = { ...groupSliderPos, [gid]: Math.max(0, Math.min(100, Number(e.target.value) || 0)) };
+                                  setConfig({ ...config, store: { ...(config?.store || {}), groupSliderPos: nextMap, unifiedTier: false } });
+                                  setDirty(true);
+                                }}
+                              />
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              <section className="f-card col" style={{ gap: 10 }}>
+                <h3 className="f-card-title" style={{ margin: 0 }}>💌 私聊专属设置</h3>
+                <div className="row" style={{ gap: 14, flexWrap: 'wrap' }}>
+                  <label className="row" style={{ gap: 6 }}>
+                    <input type="checkbox" checked={pc.enabled !== false} onChange={(e) => updatePc({ enabled: e.target.checked })} />
+                    <span>启用私聊回复</span>
+                  </label>
+                  <label className="row" style={{ gap: 6 }}>
+                    <input type="checkbox" checked={Boolean(pc.proactiveEnabled)} onChange={(e) => updatePc({ proactiveEnabled: e.target.checked })} />
+                    <span>私聊主动关怀</span>
+                  </label>
+                  <label className="row" style={{ gap: 6 }}>
+                    <input type="checkbox" checked={pc.allowImage !== false} onChange={(e) => updatePc({ allowImage: e.target.checked })} />
+                    <span>允许发图/表情</span>
+                  </label>
+                  <label className="row" style={{ gap: 6 }}>
+                    <input type="checkbox" checked={pc.allowVoice !== false} onChange={(e) => updatePc({ allowVoice: e.target.checked })} />
+                    <span>允许发语音</span>
+                  </label>
+                </div>
+                <div className="grid-2" style={{ gap: 8 }}>
+                  <label className="col" style={{ gap: 4 }}>
+                    <span className="caption">私聊回复冷却（秒，0=不限）</span>
+                    <input className="f-input" type="number" min={0} max={3600} value={pc.replyCooldownSec ?? 0} onChange={(e) => updatePc({ replyCooldownSec: Math.max(0, Number(e.target.value) || 0) })} />
+                  </label>
+                  <label className="col" style={{ gap: 4 }}>
+                    <span className="caption">单轮最多气泡数（1–10）</span>
+                    <input className="f-input" type="number" min={1} max={10} value={pc.maxMessagesPerRun ?? 3} onChange={(e) => updatePc({ maxMessagesPerRun: Math.max(1, Math.min(10, Number(e.target.value) || 3)) })} />
+                  </label>
+                </div>
+              </section>
+            </div>
+
+            <ConfigEditor
+              schema={schema}
+              config={config}
+              groupFilter={QQ_SPECIFIC_GROUPS}
+              title="QQ 平台详细参数配置"
+              subtitle="支持「常用 / 全部高级参数」一键切换与行为场景预设套用"
+              onChange={(next) => { setConfig(next); setDirty(true); }}
+              saving={busy}
+              onSave={handleSaveQqConfig}
+            />
+          </div>
+        );
+      })()}
 
       {subTab === 'config' && platform === 'bilibili' && (
         <div className="col" style={{ gap: 14 }}>
@@ -647,6 +847,10 @@ export default function PlatformDetailPage({
               <div className="caption">读写路径：bili.settingsGet / bili.settingsSet（槽位 {biliBindingId}），绝不混入任何 QQ/OneBot 字段。</div>
             </div>
             <div className="row" style={{ gap: 8 }}>
+              <div className="segmented" role="tablist">
+                <button role="tab" aria-selected={biliTier === 'basic'} className={`segmented-btn ${biliTier === 'basic' ? 'active' : ''}`} onClick={() => setBiliTier('basic')}>常用设置</button>
+                <button role="tab" aria-selected={biliTier === 'all'} className={`segmented-btn ${biliTier === 'all' ? 'active' : ''}`} onClick={() => setBiliTier('all')}>全部 36 项</button>
+              </div>
               <button className="f-btn" disabled={busy} onClick={() => { setBiliSettings({ ...BILI_DEFAULT_SETTINGS }); setBiliDirty(true); notify('已载入 B 站默认参数，点保存生效'); }}>恢复默认</button>
               <button className="f-btn primary" disabled={busy || !biliDirty} onClick={handleSaveBiliSettings}>
                 {busy ? '保存中…' : (biliDirty ? '保存 B 站配置' : '已同步')}
@@ -783,8 +987,9 @@ export default function PlatformDetailPage({
             </div>
           </section>
 
+          {biliTier === 'all' ? (
           <section className="f-card col" style={{ gap: 10 }}>
-            <h3 className="f-card-title">3. 私信、直播间、资料库浓缩与风控退避</h3>
+            <h3 className="f-card-title">3. 私信、直播间、资料库浓缩与风控退避（高级）</h3>
             <div className="grid-2">
               <label className="row" style={{ gap: 8, alignItems: 'center' }}>
                 <input type="checkbox" checked={Boolean(biliSettings['dm.enabled'])} onChange={(e) => setBiliField('dm.enabled', e.target.checked)} />
@@ -847,6 +1052,12 @@ export default function PlatformDetailPage({
               </div>
             </div>
           </section>
+          ) : (
+            <section className="f-card row-between">
+              <span className="caption">已折叠私信轮询、直播间弹幕、资料库浓缩与风控退避等高级项（均已配置安全默认值）。</span>
+              <button className="f-btn sm subtle" onClick={() => setBiliTier('all')}>展开全部 36 项 ▾</button>
+            </section>
+          )}
         </div>
       )}
 
@@ -1024,6 +1235,11 @@ export default function PlatformDetailPage({
             )}
           </section>
 
+          <section className="f-card col" style={{ gap: 10 }}>
+            <h3 className="f-card-title" style={{ margin: 0 }}>🧠 B 站模型调用思考追踪与人物档案</h3>
+            <BotDashboardPanel peerId={peerId} botId={botId} botName={botName} platform="bilibili" initialTab="calls" />
+          </section>
+
           <section className="f-card">
             <div className="f-card-header">
               <h2 className="f-card-title">B 站黑匣子与核心日志流</h2>
@@ -1064,6 +1280,11 @@ export default function PlatformDetailPage({
                 <div className="metric-val">{platformIncidents.length} 组</div>
               </div>
             </div>
+          </section>
+
+          <section className="f-card col" style={{ gap: 10 }}>
+            <h3 className="f-card-title" style={{ margin: 0 }}>🧠 抖音模型调用追踪与人物档案</h3>
+            <BotDashboardPanel peerId={peerId} botId={botId} botName={botName} platform="douyin" initialTab="calls" />
           </section>
 
           <section className="f-card">

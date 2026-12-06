@@ -679,14 +679,23 @@ function openStatusDb(dataDir) {
  * 写入/更新某人的一句近况（同一人只保留最新一句 —— 近况的意义就是"现在"）。
  * @returns {boolean}
  */
+function validStatusActorId(raw) {
+  const s = String(raw || '').trim();
+  return /^\d{5,15}$/.test(s) || /^(?:bilibili|douyin):[A-Za-z0-9_.-]{1,80}$/.test(s);
+}
+
 export function setPersonStatus(dataDir, { uin, line, chatKey = '', ts = Date.now() } = {}) {
   const uid = String(uin || '').trim();
   const text = clean(line, 80);
-  if (!dataDir || !/^\d{5,15}$/.test(uid) || !text) return false;
+  if (!dataDir || !validStatusActorId(uid)) return false;
   let db = null;
   try {
     db = openStatusDb(dataDir);
     if (!db) return false;
+    if (!text) {
+      db.prepare('DELETE FROM status WHERE uin = ?').run(uid);
+      return true;
+    }
     db.prepare(`INSERT INTO status (uin, chat_key, line, ts, day) VALUES (?,?,?,?,?)
       ON CONFLICT(uin) DO UPDATE SET chat_key=excluded.chat_key, line=excluded.line,
         ts=excluded.ts, day=excluded.day`).run(uid, String(chatKey || ''), text, Number(ts) || Date.now(), dayKeyOf(ts));
@@ -704,7 +713,7 @@ export function setPersonStatus(dataDir, { uin, line, chatKey = '', ts = Date.no
  */
 export function getPersonStatuses(dataDir, uins = [], { maxAgeDays = 21, chatKey = '', now = Date.now() } = {}) {
   const out = new Map();
-  const ids = [...new Set((Array.isArray(uins) ? uins : []).map((x) => String(x ?? '').trim()).filter((x) => /^\d{5,15}$/.test(x)))];
+  const ids = [...new Set((Array.isArray(uins) ? uins : []).map((x) => String(x ?? '').trim()).filter(validStatusActorId))];
   if (!dataDir || !ids.length) return out;
   let db = null;
   try {

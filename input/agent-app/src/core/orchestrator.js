@@ -2966,6 +2966,7 @@ export class Orchestrator {
       session.inputHasOmittedImages = hasInlineImage(messages);
       session.inputMessages = requestAuditMessages;
       markActivity('正在思考…');
+      const callStartedAt = Date.now();
       // 网络抖动/5xx/429 会自动重试（同一轮请求，messages 不变，幂等不重复发言）
       const response = await chatCompletionWithRetry({
         messages,
@@ -2975,6 +2976,7 @@ export class Orchestrator {
         cacheKey: `qq-agent:${promptPrefixHash.slice(0, 32)}`,
         purpose: 'chat'
       });
+      const callDurationMs = Math.max(0, Date.now() - callStartedAt);
       signal.throwIfAborted();
       session.model = response.model || session.model;
       // 2026-10-06 复审 P3：兜底模型接管且端点真的换了渠道时，成本要记到实际渠道名下
@@ -2994,6 +2996,7 @@ export class Orchestrator {
       session.callUsage ||= [];
       session.callUsage.push({
         round: round + 1,
+        durationMs: callDurationMs,
         promptTokens,
         cachedTokens: Math.min(promptTokens, cachedTokens),
         cacheHitRate: promptTokens ? Math.min(1, cachedTokens / promptTokens) : 0,

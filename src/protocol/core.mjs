@@ -9,7 +9,7 @@ function resolveAppVersion() {
     const pkg = JSON.parse(fs.readFileSync(new URL('../../protocol/package.json', import.meta.url), 'utf8'));
     if (pkg?.version) return String(pkg.version).trim();
   } catch {}
-  return '1.0.10';
+  return '1.1.0';
 }
 // 对外报的版本号（优先同步读取 protocol/package.json，兜底与最新协议端版本一致）
 const APP_VERSION = resolveAppVersion();

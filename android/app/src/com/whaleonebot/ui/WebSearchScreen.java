@@ -24,9 +24,10 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 final class WebSearchScreen extends Screen {
 
     private static final String[] PROVIDER_IDS = {
-            "bocha", "metaso", "zhipu", "tavily", "doubao", "deepseek", "aggregate", "custom"
+            "free", "bocha", "metaso", "zhipu", "tavily", "doubao", "deepseek", "aggregate", "custom"
     };
     private static final String[] PROVIDER_LABELS = {
+            "免密免费搜索（默认 · 无需 API Key）",
             "博查 Bocha（国内中文优化 API）",
             "秘塔 Metaso（中文 AI 搜索）",
             "智谱 Web Search",
@@ -88,15 +89,15 @@ final class WebSearchScreen extends Screen {
 
         col.addView(header("联网搜索"), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
-        boolean enabled = boolAt("webSearch.enabled", false);
-        String provider = strAt("webSearch.provider", "");
-        if ("smart".equalsIgnoreCase(provider) || "bing".equalsIgnoreCase(provider) || "baidu".equalsIgnoreCase(provider)) {
-            provider = "";
+        boolean enabled = boolAt("webSearch.enabled", true);
+        String provider = strAt("webSearch.provider", "free");
+        if (provider.isEmpty() || "smart".equalsIgnoreCase(provider) || "bing".equalsIgnoreCase(provider) || "baidu".equalsIgnoreCase(provider)) {
+            provider = "free";
         }
 
         LinearLayout mainCard = Ui.addCard(col, activity, t, Theme.S3);
         mainCard.addView(ModelsScreen.W.switchRow(activity, t, "启用联网搜索",
-                enabled ? "模型需要查实时信息时自动调用" : "默认关闭，选好服务商并填 Key 后开启",
+                enabled ? ("free".equals(provider) ? "已启用内置免密免费搜索（零 Key 开箱即用）" : "模型需要查实时信息时自动调用") : "已关闭联网搜索",
                 enabled, on -> {
                     BotConfigJson.set(data, "webSearch.enabled", Boolean.valueOf(on));
                     dirty = true;

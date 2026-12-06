@@ -1,7 +1,13 @@
-// [LOCAL-ONLY] PC account safety boundary. No config/env/argument can change this ID.
+// [LOCAL-ONLY] Standalone account safety boundary: resolved from trusted launcher env
+// WHALE_STANDALONE_SELF_ID at startup (managed bindings use withExplicitQqGuard instead).
 // The upstream OneBot class is injected by account-guard.patch.js; do not import
 // onebot.js here (that would introduce a loader cycle).
-export const EXPECTED_ACCOUNT_ID = '100000001';
+export function resolveStandaloneExpectedAccountId(env = process.env) {
+  const raw = String(env?.WHALE_STANDALONE_SELF_ID || '').trim();
+  if (/^[1-9]\d{4,15}$/.test(raw) && Number.isSafeInteger(Number(raw))) return raw;
+  return '100000001';
+}
+export const EXPECTED_ACCOUNT_ID = resolveStandaloneExpectedAccountId();
 const HTTP_BODY_SAFE_MAX = 1536 * 1024;
 const PROBE_TIMEOUT_MS = 10000;
 const RECOVERY_INTERVAL_MS = 5000;

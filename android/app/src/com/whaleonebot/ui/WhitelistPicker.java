@@ -186,6 +186,14 @@ final class WhitelistPicker {
                 chats = WhitelistModel.mergeSources(groupList, chats);
             }
 
+            // 始终合并运行端 /api/chats 历史会话（兼容远端 P2P + 补全冷启动前已互动过的全部群/私聊）
+            if (activity != null) {
+                List<WhitelistModel.Chat> fromApi = loadChatsFromDashApi(activity, kind);
+                if (fromApi != null && !fromApi.isEmpty()) {
+                    chats = WhitelistModel.mergeSources(chats, fromApi);
+                }
+            }
+
             if (kind == KIND_GROUP && chats != null && !chats.isEmpty()) {
                 // 先把本次从 get_group_list 拿到的真群名落盘缓存
                 Map<String, String> fresh = new java.util.LinkedHashMap<String, String>();
@@ -204,18 +212,28 @@ final class WhitelistPicker {
                     chats = WhitelistModel.withNames(chats, names);
                 }
             }
-            // 远程控制模式或本机无协议端时，回退经 DashApi 读取运行端已记录的会话列表（自动走 P2P 隧道）
-            if ((chats == null || chats.isEmpty()) && activity != null) {
-                List<WhitelistModel.Chat> fromApi = loadChatsFromDashApi(activity, kind);
-                if (fromApi != null && !fromApi.isEmpty()) {
-                    chats = WhitelistModel.mergeSources(chats, fromApi);
-                }
-            }
             // 群聊用本地持久化群名缓存 + 手动备注兜底（即使 QQ 暂离线也显示清晰群名）
             if (kind == KIND_GROUP && chats != null && !chats.isEmpty() && activity != null) {
                 Map<String, String> mergedNames = loadMergedGroupNames(activity);
                 if (!mergedNames.isEmpty()) {
                     chats = WhitelistModel.withNames(chats, mergedNames);
+                }
+            }
+            // 私聊用 NameDirectory 缓存的好友备注/昵称兜底补全显示名
+            if (kind == KIND_PRIVATE && chats != null && !chats.isEmpty() && activity != null) {
+                Map<String, String> userNames = new java.util.LinkedHashMap<String, String>();
+                for (WhitelistModel.Chat ch : chats) {
+                    if (ch != null && ch.id != null) {
+                        if (ch.name != null && ch.name.trim().length() > 0) {
+                            userNames.put(ch.id, ch.name.trim());
+                        } else {
+                            String known = NameDirectory.userName(ch.id);
+                            if (known != null && !known.isEmpty()) userNames.put(ch.id, known);
+                        }
+                    }
+                }
+                if (!userNames.isEmpty()) {
+                    chats = WhitelistModel.withNames(chats, userNames);
                 }
             }
             return chats;

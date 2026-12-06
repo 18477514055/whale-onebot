@@ -161,6 +161,7 @@ export function upsertPersonProfile(dataDir, {
   dimensions = {},
   msgCountAtUpdate = 0,
   reason = 'auto-consolidate',
+  allowClear = false,
   now = Date.now()
 } = {}) {
   const actorId = normalizeActorId(rawId);
@@ -182,7 +183,7 @@ export function upsertPersonProfile(dataDir, {
   for (const [k, rawVal] of Object.entries(dimensions || {})) {
     if (!DIM_KEYS.has(k)) continue;
     const val = clean(rawVal, 260);
-    if (!val) continue;
+    if (!val && !allowClear) continue;
     const oldVal = nextDims[k];
     if (oldVal && oldVal !== val) {
       superseded.push({ dimension: k, oldValue: oldVal, newValue: val });

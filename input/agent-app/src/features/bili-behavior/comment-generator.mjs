@@ -6,6 +6,7 @@
 // 依赖同一个生产配置（`/agent/data/config.json`）——所以 worker 必须带
 // `QQ_AGENT_DATA_DIR` 启动，否则 cc 会去读 `input/agent-app/data` 那个空目录。
 import { chatCompletion } from '../../llm/llm.js';
+import { recordExternalPlatformSession } from '../../core/sessions.js';
 
 const LIMITS = { min: 15, max: 80 };
 
@@ -57,28 +58,51 @@ export function createDmReply({ log = console, minChars = 2, maxChars = 60, chat
       `【对方】${isAdmin ? '管理员' : '网友'}（UID ${talker || '未知'}）`,
       `【对方刚说】${clip(text, 200)}`,
     ].filter(Boolean).join('\n');
+    const startedAt = Date.now();
+    const inputMessages = [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ];
     try {
       const res = await chat({
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: user },
-        ],
+        messages: inputMessages,
         temperature: 0.9,
         // 与评论同源：这个渠道即使 chat=off 也会先写思考，maxTokens 给小了正文会被吃空。
         maxTokens: 800,
         purpose: 'chat',
       });
-      // ★ 真机实测（2026-11-22 16:4x）：chatCompletion 的返回是
-      //   `{ message: { content }, finishReason, usage, model, raw, originBaseUrl }` —— **没有顶层的 `content`**。
-      //   这里原先写成 `res?.content`，于是每条私信都被判成「模型只给了思考」、一条都发不出去（dmReplies 恒 0）。
-      //   同文件的评论生成器一直是 `res?.message?.content`，所以只有私信这一路是坏的。
       const draft = cleanDraft(res?.message?.content);
+      recordExternalPlatformSession({
+        platform: 'bilibili',
+        chatKey: `bilibili:dm:${talker || 'unknown'}`,
+        triggerKind: 'bili-dm',
+        triggerSummary: `B站私信 UID ${talker || '未知'}：${clip(text, 60)}`,
+        systemPrompt: system,
+        userPrompt: user,
+        inputMessages,
+        response: res,
+        sent: draft ? [{ text: draft.slice(0, max), at: Date.now() }] : [],
+        startedAt,
+        endedAt: Date.now(),
+      });
       if (!draft) {
         log?.warn?.('私信回复为空（模型只给了思考）');
         return null;
       }
       return { text: draft.slice(0, max) };
     } catch (error) {
+      recordExternalPlatformSession({
+        platform: 'bilibili',
+        chatKey: `bilibili:dm:${talker || 'unknown'}`,
+        triggerKind: 'bili-dm',
+        triggerSummary: `B站私信 UID ${talker || '未知'}：${clip(text, 60)}`,
+        systemPrompt: system,
+        userPrompt: user,
+        inputMessages,
+        error,
+        startedAt,
+        endedAt: Date.now(),
+      });
       log?.warn?.('私信回复生成失败：', error?.message ?? error);
       return null;
     }
@@ -121,12 +145,16 @@ export function createCommentGenerator({ log = console, minChars = LIMITS.min, m
       internal ? '【自己以前的笔记（仅供参考，别照抄，别提到"资料"）】\n' + internal : '',
     ].filter(Boolean).join('\n');
 
+    const sys = systemPrompt(min, max);
+    const inputMessages = [
+      { role: 'system', content: sys },
+      { role: 'user', content: brief },
+    ];
+    const startedAt = Date.now();
+    const videoKey = `bilibili:video:${video?.bvid || video?.aid || 'unknown'}`;
     try {
       const res = await chat({
-        messages: [
-          { role: 'system', content: systemPrompt(min, max) },
-          { role: 'user', content: brief },
-        ],
+        messages: inputMessages,
         temperature: 0.9,
         // ★ maxTokens 不能给太小（真机实测 2026-11-22 04:1x）：这个渠道的 deepseek-v4.1-flash
         //   即使 `purpose:'chat'`（配置里 chat=off）也会先写 200–450 字思考，
@@ -140,9 +168,34 @@ export function createCommentGenerator({ log = console, minChars = LIMITS.min, m
         purpose: 'chat',
       });
       const text = cleanDraft(res?.message?.content);
+      recordExternalPlatformSession({
+        platform: 'bilibili',
+        chatKey: videoKey,
+        triggerKind: context?.replyOnly ? 'bili-reply' : 'bili-comment',
+        triggerSummary: `B站评论：${clip(video?.title || video?.bvid || '视频', 60)}`,
+        systemPrompt: sys,
+        userPrompt: brief,
+        inputMessages,
+        response: res,
+        sent: text ? [{ text, at: Date.now() }] : [],
+        startedAt,
+        endedAt: Date.now(),
+      });
       if (!text) return null;
       return { text };
     } catch (error) {
+      recordExternalPlatformSession({
+        platform: 'bilibili',
+        chatKey: videoKey,
+        triggerKind: context?.replyOnly ? 'bili-reply' : 'bili-comment',
+        triggerSummary: `B站评论：${clip(video?.title || video?.bvid || '视频', 60)}`,
+        systemPrompt: sys,
+        userPrompt: brief,
+        inputMessages,
+        error,
+        startedAt,
+        endedAt: Date.now(),
+      });
       // 模型不可用不该让整轮巡看作废：engine 会把「没有草稿」记成 skipped，不发。
       log.warn?.('[bili-behavior] 生成评论失败，本轮不发：' + (error?.message ?? error));
       return null;
@@ -158,15 +211,32 @@ export function createSummarizer({ log = console, maxChars = 400, chat = chatCom
   return async function summarize(rows = [], meta = {}) {
     const body = rows.slice(0, 80)
       .map((row) => '- ' + clip(row?.author || '', 20) + '：' + clip(row?.text, 120)).join('\n');
+    const sys = '把下面同一个 B 站视频下的评论归纳成一段中文摘要：先说整体态度与主要观点，再说争议点。不要逐条罗列，不要加标题，不超过 ' + maxChars + ' 字。';
+    const user = '视频：' + clip(meta?.title || meta?.bvid || '', 120) + '\n评论：\n' + body;
+    const inputMessages = [
+      { role: 'system', content: sys },
+      { role: 'user', content: user },
+    ];
+    const startedAt = Date.now();
     const res = await chat({
-      messages: [
-        { role: 'system', content: '把下面同一个 B 站视频下的评论归纳成一段中文摘要：先说整体态度与主要观点，再说争议点。不要逐条罗列，不要加标题，不超过 ' + maxChars + ' 字。' },
-        { role: 'user', content: '视频：' + clip(meta?.title || meta?.bvid || '', 120) + '\n评论：\n' + body },
-      ],
+      messages: inputMessages,
       temperature: 0.4,
       maxTokens: 1400,
     });
     const text = cleanDraft(res?.message?.content).slice(0, maxChars);
+    recordExternalPlatformSession({
+      platform: 'bilibili',
+      chatKey: `bilibili:summary:${meta?.bvid || 'unknown'}`,
+      triggerKind: 'bili-summarize',
+      triggerSummary: `B站资料归纳：${clip(meta?.title || meta?.bvid || '视频', 60)}`,
+      systemPrompt: sys,
+      userPrompt: user,
+      inputMessages,
+      response: res,
+      sent: text ? [{ text, at: Date.now() }] : [],
+      startedAt,
+      endedAt: Date.now(),
+    });
     if (!text) throw new Error('归纳结果为空');
     log.log?.('[bili-behavior] 归纳完成：' + rows.length + ' 条');
     return text;

@@ -152,12 +152,12 @@ export const DEFAULT_CONFIG = {
   // 多提供商模型目录（设置页手动维护）
   providers: [],
   providerKeys: {},      // providerId -> 真实 API Key（providers[] 里不存明文 Key）
-  // 联网搜索：已彻底移除百度、必应与失效 smart 默认，默认关闭直到用户选择高质量 API 搜索商并填写 Key
+  // 联网搜索：默认开启内置免密免费搜索（free）；需要更强商业检索时可在详细设置里切换博查/秘塔/智谱/Tavily/豆包/DeepSeek
   webSearch: {
-    enabled: false,
+    enabled: true,
     searchUrl: '',
     maxResults: 6,
-    provider: '',
+    provider: 'free',
     deepseek: {
       apiKey: '',                     // 留空时回退环境变量 DEEPSEEK_API_KEY
       baseUrl: 'https://api.deepseek.com',  // 新 Search API 用 /v1/tools/search；老配置的 /responses 会被自动剥掉
@@ -424,8 +424,27 @@ export const DEFAULT_CONFIG = {
   maxBatchWaitMs: 20000,
   // 发生错误/未响应时的温和提示（冷却 8 分钟；已按手机实机行为基线校准，绝不覆写老用户磁盘配置）
   failureNotice: { enabled: true, cooldownMinutes: 8 },
-  pokeAuto: { enabled: true },
-  runtime: { mode: 'observe', paused: false },
+  pokeAuto: { enabled: true, cooldownMs: 60000, groups: true, privateChat: true },
+  runtime: { mode: 'active', paused: false },
+  behaviorPreset: 'daily-friend',
+  customBehaviorPresets: [],
+  // 全部群的统一默认设置：单群进入时默认「跟随全局」，也可单独切为「本群独立设置」覆盖
+  groupDefaults: {
+    replySliderPos: 5,
+    mentionCooldownSec: DEFAULT_COOLDOWN_SEC,
+    pokeCooldownSec: DEFAULT_COOLDOWN_SEC,
+    proactiveEnabled: true,
+  },
+  // 私聊专属设置（补齐此前仅按群可调的空白）
+  privateChat: {
+    enabled: true,
+    replyMode: 'always',         // always=每条都回 / keyword=仅关键词
+    directWakeDelayMs: 300,
+    cooldownSec: 0,
+    maxBubbles: 3,
+    proactiveEnabled: false,
+    autoReadReceipt: true,
+  },
   timeControl: DEFAULT_TIME_CONTROL,
   maxConcurrentRuns: 2,     // 全局同时进行的 agent 运行数
   // 对话线程模式：产品默认锁定「完整生命周期（lifecycle）」，另两种代码留档备研不暴露在 UI。
@@ -455,15 +474,18 @@ export const DEFAULT_CONFIG = {
     lifecycleRolloverInputTokens: 32000, // 上次实际输入达到此值时，下一批先换代
     maxTranscriptChars: 240000       // 生命周期追加式模型上下文硬预算
   },
-  // 发送保护与 P1 防风控安全基线（仅作新实例默认值与「一键恢复默认」，绝不覆写老用户已有字段）
+  // 发送保护与 P1 防风控安全基线（按手机实机行为基线校准；仅作新实例默认值与「一键恢复默认」，绝不覆写老用户已有字段）
   send: {
-    minGapMs: 1000,         // 相邻两条消息最小间隔
+    minGapMs: 1000,         // 相邻两条消息最小间隔（拟人化可调）
     maxGapMs: 3000,         // 最大间隔
     byLengthMs: 20,         // 按字数附加的间隔（毫秒/字）
-    maxPerMinute: 12,       // 单会话每分钟安全上限（P1 防风控基线）
-    maxPerHour: 120,        // 单会话每小时安全上限
-    globalMaxPerMinute: 12, // 全账号跨群每分钟硬上限
-    globalMaxPerHour: 120,  // 全账号跨群每小时硬上限
+    maxPerMinute: 10,       // 单会话每分钟上限（可调）
+    maxPerHour: 1000,       // 单会话每小时上限（可调）
+    globalMaxPerMinute: 10, // 全账号跨群每分钟硬上限（可调）
+    globalMaxPerHour: 1000, // 全账号跨群每小时硬上限（可调）
+    minimumWriteIntervalMs: 850,   // 协议端最小写间隔（ms，可调）
+    writeJitterMaxMs: 950,         // 协议端随机抖动上限（ms，可调）
+    maxWritePaceWaitMs: 30000,     // 多气泡排队等待上限（ms，避免 2/3 条气泡撞 5s 被 1429 Busy 丢掉）
     dedupWindowMs: 600000,  // 跨会话 10 分钟相似文案去重窗口（防群发特征）
     dedupMaxTargets: 3,     // 10 分钟内相同文案触达 >=3 个不同会话自动拦截
     queueWhenLimited: true, // 触顶优先短排队平滑释放
@@ -1025,15 +1047,15 @@ export const DEFAULT_CONFIG = {
     // ── 响应概率（滑条上的数字就是概率）──
     // 0 = 只回 @ 和关键词；100 = 任何消息都响应；中间值 = 普通消息按该概率响应。
     // 被 @ 或命中关键词一定响应，不受这个数字影响。
-    contextSliderPos: 100,      // 滑条位置 = 概率（0~100）
+    contextSliderPos: 5,        // 滑条位置 = 概率（0~100），默认按手机现用模板设为 5%
     sliderMode: 'probability',  // 标记这套语义；老配置（四段式滑条）保存时一次性换算
-    contextTier: 4,             // 派生：0%→1、中间→3、100%→4（决定读多少条已读、触发方式展示）
+    contextTier: 3,             // 派生：0%→1、中间→3、100%→4（决定读多少条已读、触发方式展示）
     atCount: 300,               // 被艾特时读多少条已读
     keywordCount: 100,          // 命中关键词时读多少条
     // 白名单关键词：命中后必回。黑名单优先，命中黑名单的消息不入库。
     keywords: [],
     blacklistKeywords: [],
-    randomPercent: 100,         // 派生 = 概率（运行时判定用的就是它）
+    randomPercent: 5,           // 派生 = 概率（运行时判定用的就是它）
     randomCount: 60,            // 按概率响应时读多少条
     allCount: 300,              // 全响应时读多少条
     batchLimit: 100,
@@ -1048,7 +1070,7 @@ export const DEFAULT_CONFIG = {
       maxHistoryChars: 8000
     },
     // ── 响应档位的作用范围 ──
-    unifiedTier: true,          // true = 上方滑条对所有会话生效；false = 可按群单独设置
+    unifiedTier: false,         // false = 支持单群独立设置，未单独设的群自动跟随全局默认
     groupSliderPos: {},         // { [群号]: 概率 0~100 } 仅 unifiedTier=false 时生效；未设置的群/私聊跟随全局
     keepSessionFiles: 2000,
     // 运行中会话 JSON 的落盘间隔（毫秒）。会话文件含完整记录、越跑越大，2 秒一次会把
@@ -1149,7 +1171,14 @@ export const DEFAULT_CONFIG = {
     }
   },
   // 长期语义记忆：按手机实机行为基线默认 active（绝不覆写老用户已有字段）
-  livingMemory: { ...structuredClone(LIVING_MEMORY_DEFAULTS), enabled: true, mode: 'active' },
+  livingMemory: {
+    ...structuredClone(LIVING_MEMORY_DEFAULTS),
+    enabled: true,
+    mode: 'active',
+    shadowSemantic: true,
+    allowPrivate: true,
+    allowGlobal: true,
+  },
   // 技能包（Skill Pack）：只读 Markdown 流程 + 工具白名单，不执行第三方代码。
   // enabled=false 时不注册 skill_list / skill_use，也不读技能目录。
   skills: {
@@ -2825,18 +2854,29 @@ export function reloadConfig() {
  * 其余字段（各档读取条数、关键词表）沿用全局值。私聊永远跟随全局档位。
  */
 export function storeConfigForChat(chatKey) {
-  const store = getConfig().store || {};
-  if (store.unifiedTier !== false) return store;
+  const cfg = getConfig();
+  const store = cfg.store || {};
   const [kind, id] = String(chatKey || '').split(':');
   if (kind !== 'group' || !id) return store;
-  const pos = store.groupSliderPos?.[id];
-  if (pos === undefined || pos === null) return store;
-  // 老配置（还没保存过）里的分群位置是四段式的，先换算成概率
-  const probability = store.sliderMode === 'probability'
-    ? clampProbability(pos)
-    : legacySliderToProbability(pos);
-  const { tier, randomPercent } = sliderToTier(probability);
-  return { ...store, contextTier: tier, randomPercent };
+  // 按群覆盖优先（unifiedTier === false 且该群有独立滑块位置）
+  if (store.unifiedTier === false) {
+    const pos = store.groupSliderPos?.[id];
+    if (pos !== undefined && pos !== null) {
+      const probability = store.sliderMode === 'probability'
+        ? clampProbability(pos)
+        : legacySliderToProbability(pos);
+      const { tier, randomPercent } = sliderToTier(probability);
+      return { ...store, contextTier: tier, randomPercent };
+    }
+  }
+  // 未单独覆写时遵循「全部群全局默认」groupDefaults.randomPercent（若已显式配置）
+  const gd = cfg.groupDefaults;
+  if (gd && Number.isFinite(Number(gd.randomPercent))) {
+    const probability = clampProbability(gd.randomPercent);
+    const { tier, randomPercent } = sliderToTier(probability);
+    return { ...store, contextTier: tier, randomPercent };
+  }
+  return store;
 }
 
 /** 获取某个会话实际生效的对话引擎配置。私聊始终使用全局模式。 */

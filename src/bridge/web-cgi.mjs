@@ -323,30 +323,51 @@ export class WebCgiClient {
     for (let attempt = 0; attempt < (retryOnAuth ? 2 : 1); attempt += 1) {
       const auth = await this.getCookies(domain, { noCache: attempt > 0 });
       await this.#throttleCgi();
-      const finalUrl = url.replaceAll('__BKN__', String(auth.bkn));
-      const finalBody = typeof body === 'string' ? body.replaceAll('__BKN__', String(auth.bkn)) : body;
-      const resp = await this.#fetchImpl(finalUrl, {
-        method,
-        headers: {
-          'user-agent': this.#userAgent(),
-          referer: refererForDomain(domain),
-          cookie: auth.cookies,
-          ...headers,
-        },
-        body: finalBody,
-        signal: AbortSignal.timeout(10000),
-      });
-      const text = await resp.text();
-      let json = null;
-      try { json = JSON.parse(text); } catch { /* May be JSONP or HTML */ }
-      const authFailed = resp.status === 401 || resp.status === 403
-        || (json && (json.ec === 4 || json.code === -3000 || json.retcode === -3000));
+      // qun.qq.com 的 qun_mgr/get_group_list 等老接口往往按 skey 算 bkn，部分接口按 p_skey 算 bkn；
+      // 当 skey 与 p_skey 同时存在且不同，遇到 ec=4 时自动切换另一套 bkn 重试一次。
+      const bknCandidates = [];
+      const bknSkey = auth.skey ? computeBkn(auth.skey) : 0;
+      const bknPskey = auth.p_skey ? computeBkn(auth.p_skey) : 0;
+      if (domain === 'qun.qq.com' && bknSkey) bknCandidates.push(bknSkey);
+      if (auth.bkn && !bknCandidates.includes(auth.bkn)) bknCandidates.push(auth.bkn);
+      if (bknPskey && !bknCandidates.includes(bknPskey)) bknCandidates.push(bknPskey);
+      if (bknSkey && !bknCandidates.includes(bknSkey)) bknCandidates.push(bknSkey);
+      if (!bknCandidates.length) bknCandidates.push(0);
+
+      let lastResp = null;
+      let lastText = '';
+      let lastJson = null;
+      let authFailed = false;
+      for (const bknVal of bknCandidates) {
+        const finalUrl = url.replaceAll('__BKN__', String(bknVal));
+        const finalBody = typeof body === 'string' ? body.replaceAll('__BKN__', String(bknVal)) : body;
+        const resp = await this.#fetchImpl(finalUrl, {
+          method,
+          headers: {
+            'user-agent': this.#userAgent(),
+            referer: refererForDomain(domain),
+            cookie: auth.cookies,
+            ...headers,
+          },
+          body: finalBody,
+          signal: AbortSignal.timeout(10000),
+        });
+        const text = await resp.text();
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* May be JSONP or HTML */ }
+        lastResp = resp;
+        lastText = text;
+        lastJson = json;
+        authFailed = resp.status === 401 || resp.status === 403
+          || (json && (json.ec === 4 || json.code === -3000 || json.retcode === -3000));
+        if (!authFailed) break;
+      }
       if (authFailed && attempt === 0 && retryOnAuth) {
         this.#cookies.delete(domain);
         this.#pskeyCache.delete(domain);
         continue;
       }
-      return { status: resp.status, text, json, auth };
+      return { status: lastResp.status, text: lastText, json: lastJson, auth };
     }
     throw new BridgeError('CGI_FAILED', 'QQ Web CGI request failed after auth refresh', { retcode: 1500 });
   }

@@ -18,6 +18,7 @@ import { BotSupervisor } from './bot-registry.mjs';
 import { HealthArchiveEngine } from './health-archive.mjs';
 import { ModelLibraryStore } from './model-library.mjs';
 import { LocalOpenAiGateway } from './openai-gateway.mjs';
+import { BUILTIN_BEHAVIOR_PRESETS, applyBehaviorPreset, exportSanitizedPreset, sanitizeImportedPreset } from '../../runtime-core/behavior-presets.mjs';
 import {
   detectLinuxNetwork,
   runLinuxDoctor,
@@ -328,7 +329,7 @@ export class WhaleLinuxDaemon {
     return false;
   }
 
-  _readRepoVersion(fallback = '1.3.11') {
+  _readRepoVersion(fallback = '1.4.0') {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(this.repoRoot, 'package.json'), 'utf8'));
       if (pkg?.version) return String(pkg.version).trim();
@@ -347,7 +348,7 @@ export class WhaleLinuxDaemon {
       platform: process.platform,
       arch: process.arch,
       nodeVersion: process.version,
-      version: this._readRepoVersion('1.3.11'),
+      version: this._readRepoVersion('1.4.0'),
       whaleHome: this.supervisor.paths.home,
       host: this.host,
       port: this.port,
@@ -737,15 +738,25 @@ export class WhaleLinuxDaemon {
         }
         const botName = String(effectiveBody.name || '我的新机器人').trim();
         const platforms = Array.isArray(effectiveBody.platforms) && effectiveBody.platforms.length ? effectiveBody.platforms : ['qq'];
+        const presetId = String(effectiveBody.behaviorPreset || 'daily-friend').trim() || 'daily-friend';
+        const allowGroups = Array.isArray(effectiveBody.allowGroups)
+          ? effectiveBody.allowGroups.map((x) => String(x).trim()).filter((x) => /^\d{5,15}$/.test(x))
+          : [];
+        const allowPrivate = Array.isArray(effectiveBody.allowPrivate)
+          ? effectiveBody.allowPrivate.map((x) => String(x).trim()).filter((x) => /^\d{5,15}$/.test(x))
+          : [];
         const bot = this.supervisor.createBot({ name: botName, platforms });
         this.supervisor.setActiveBot(bot.id);
         const bp = this.supervisor.botPaths(bot);
         const cfgFile = path.join(bp.dataDir, 'config.json');
-        const cfg = {
+        let baseCfg = {
+          runtime: { mode: 'active', paused: false },
           persona: {
             botName,
+            templateId: String(effectiveBody.personaId || ''),
             roleText: String(effectiveBody.roleText || '你是一个自然、真诚、友善的聊天伙伴。')
           },
+          allow: { groups: allowGroups, private: allowPrivate },
           api: {
             baseUrl: String(effectiveBody.baseUrl || ''),
             apiKey: String(effectiveBody.apiKey || ''),
@@ -757,10 +768,14 @@ export class WhaleLinuxDaemon {
             apiKey: String(effectiveBody.apiKey || ''),
             model: String(effectiveBody.model || '')
           },
-          modelAssignments,
-          humanize: { enabled: true },
-          livingMemory: { enabled: true }
+          modelAssignments
         };
+        try {
+          baseCfg = applyBehaviorPreset(baseCfg, presetId, Array.isArray(effectiveBody.customPresets) ? effectiveBody.customPresets : []);
+        } catch {
+          baseCfg = applyBehaviorPreset(baseCfg, 'daily-friend', []);
+        }
+        const cfg = baseCfg;
         fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
         fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2), 'utf8');
         let started = null;
@@ -769,6 +784,47 @@ export class WhaleLinuxDaemon {
         }
         if (this.deployManager) this.deployManager.markOnboarded();
         return sendJson(res, 200, { ok: true, bot: this.supervisor.getBotStatus(bot.id), started });
+      }
+
+      // 6b. 行为场景预设与内置 9 款角色卡目录（供桌面端向导与配置页统一消费）
+      if (p === '/api/host/presets' && method === 'GET') {
+        let personas = [];
+        try {
+          const pMod = await import('../../input/agent-app/src/personas.js');
+          const list = typeof pMod.listBuiltinPersonas === 'function'
+            ? pMod.listBuiltinPersonas()
+            : (Array.isArray(pMod.BUILTIN_PERSONAS) ? pMod.BUILTIN_PERSONAS : Object.values(pMod.PERSONAS || {}));
+          personas = (list || []).map((x) => ({
+            id: String(x.id || ''),
+            name: String(x.name || x.label || x.id || ''),
+            tagline: String(x.tagline || x.desc || x.summary || ''),
+            roleText: String(x.roleText || x.prompt || ''),
+            behaviorProfile: String(x.behaviorProfile || 'card'),
+          })).filter((x) => x.id);
+        } catch {}
+        return sendJson(res, 200, { ok: true, presets: BUILTIN_BEHAVIOR_PRESETS, personas });
+      }
+      if (p === '/api/host/presets/export' && method === 'POST') {
+        const body = await readBody(req);
+        try {
+          const exported = exportSanitizedPreset(body?.config || {}, {
+            id: body?.id,
+            name: body?.name,
+            description: body?.description,
+          });
+          return sendJson(res, 200, { ok: true, preset: exported });
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+        }
+      }
+      if (p === '/api/host/presets/import' && method === 'POST') {
+        const body = await readBody(req);
+        try {
+          const preset = sanitizeImportedPreset(body?.preset ?? body?.json ?? body);
+          return sendJson(res, 200, { ok: true, preset });
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+        }
       }
 
       // 7. L25 多设备多节点并发 P2P 主控中心 API（同时操控本机 + 免配对 WSL2 + 多台手机 / Windows / Linux）

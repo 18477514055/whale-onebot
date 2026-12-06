@@ -87,7 +87,14 @@ function walk(dir, rel) {
     if (ent.isDirectory()) walk(abs, r);
     else if (ent.isFile()) {
       if (!isAllowedCoreRelPath(r)) continue;
-      fileMap.set(r, fs.readFileSync(abs));
+      const buf = fs.readFileSync(abs);
+      if (r === 'src/onebot/local-account-guard.js') {
+        const txt = buf.toString('utf8');
+        if (/EXPECTED_ACCOUNT_ID\s*=\s*['"][1-9]\d{5,15}['"]/.test(txt)) {
+          throw new Error(`拒绝打包：${r} 存在硬编码 QQ 号，必须通过 WHALE_STANDALONE_SELF_ID 运行时解析`);
+        }
+      }
+      fileMap.set(r, buf);
     } else {
       throw new Error(`拒绝非常规文件：${abs}`);
     }

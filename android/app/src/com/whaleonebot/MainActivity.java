@@ -699,7 +699,34 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
         BotRegistry.Bot p = BotRegistry.primary();
         if (p == null || p.id == null || p.id.length() == 0) return true;
         String use = (botId == null || botId.length() == 0) ? p.id : botId;
-        return use.equals("whale-1") && BindingControl.legacy(getFilesDir(),false);
+        // 主机器人 = 当前容器唯一运行的本地实例，活配置归属它（修复新建 bot-<uuid> 永远不落活配置的问题）
+        if (use.equals(p.id)) return true;
+        return use.equals("whale-1") && BindingControl.legacy(getFilesDir(), false);
+    }
+
+    /** 一次性安全迁移：旧版因 isLiveBot 写死 whale-1 导致新主机器人把配置错存进 instance-data，若活配置无有效 provider/key 则自动救回。 */
+    private String loadLiveWithLegacyRescue(String botId) {
+        File live = liveConfigFile();
+        String liveText = live.isFile() ? readUtf8(live) : null;
+        if (botId != null && !botId.isEmpty() && !"whale-1".equals(botId)) {
+            File own = botConfigFile(botId);
+            if (own.isFile() && own.length() > 8) {
+                boolean liveHasKey = liveText != null
+                        && (liveText.contains("\"apiKey\":\"") && !liveText.contains("\"apiKey\":\"\"")
+                            || liveText.contains("\"apiKey\": \"") && !liveText.contains("\"apiKey\": \"\"")
+                            || liveText.contains("\"providerKeys\":{") && !liveText.contains("\"providerKeys\":{}")
+                            || liveText.contains("\"providerKeys\": {") && !liveText.contains("\"providerKeys\": {}"));
+                if (!liveHasKey) {
+                    String ownText = readUtf8(own);
+                    if (ownText != null && ownText.trim().startsWith("{") && ownText.length() > 20) {
+                        writeUtf8Quietly(live, ownText);
+                        requestAgentConfigReload(ownText);
+                        return ownText;
+                    }
+                }
+            }
+        }
+        return liveText;
     }
 
     private final java.util.concurrent.ConcurrentHashMap<String, String> remoteConfigCache =
@@ -753,7 +780,7 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
             }
             return holder[0];
         }
-        if (isLiveBot(bot)) return readUtf8(liveConfigFile());
+        if (isLiveBot(bot)) return loadLiveWithLegacyRescue(bot);
         File f = botConfigFile(bot);
         if (!f.isFile()) {
             // Never clone legacy provider secrets or OneBot tokens into another runtime.

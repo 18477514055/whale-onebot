@@ -149,10 +149,9 @@ export function registerMemoryRoutes(router, deps = {}) {
     const name = String(body?.name ?? '').trim().slice(0, 60);
     if (!content) return json(res, 400, { ok: false, error: '印象内容不能为空' });
     try {
-      const entry = memory.append(chatKey, 'memberImpression', {
+      const entry = memory.append(chatKey, 'memberImpression', content, {
         userId: params[1],
-        name,
-        content,
+        target: name,
         origin: 'manual'
       });
       emit('memory-update', { chatKey });

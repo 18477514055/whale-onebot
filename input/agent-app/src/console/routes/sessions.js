@@ -29,18 +29,35 @@ export function registerSessionRoutes(router, deps = {}) {
     }
   });
   router.add('GET', '/api/sessions', async (req, res, params, url) => {
-    // 单次最多 2000 条；支持 offset 游标，避免控制台一次拉走全部历史。
+    // 单次最多 2000 条；支持 offset 游标，并支持按 chatKey 与 platform（qq / bilibili / douyin / all）过滤。
     const limit = Math.min(2000, Math.max(1, Number(url.searchParams.get('limit')) || 200));
     const offset = Math.max(0, Math.floor(Number(url.searchParams.get('offset')) || 0));
+    const filterChatKey = String(url.searchParams.get('chatKey') || '').trim();
+    const filterPlatform = String(url.searchParams.get('platform') || '').trim().toLowerCase();
     const now = Date.now();
     const threadCache = new Map();
-    const rows = sessions.listSummaries(offset + limit).slice(offset);
+    const scanCap = (filterChatKey || (filterPlatform && filterPlatform !== 'all'))
+      ? Math.max(2000, offset + limit * 5)
+      : (offset + limit);
+    let pool = sessions.listSummaries(scanCap);
+    if (filterChatKey) {
+      pool = pool.filter((s) => String(s?.chatKey || '') === filterChatKey);
+    }
+    if (filterPlatform && filterPlatform !== 'all') {
+      pool = pool.filter((s) => {
+        const ck = String(s?.chatKey || '');
+        const p = String(s?.platform || (ck.startsWith('bilibili:') ? 'bilibili' : (ck.startsWith('douyin:') ? 'douyin' : 'qq'))).toLowerCase();
+        return p === filterPlatform;
+      });
+    }
+    const rows = pool.slice(offset, offset + limit);
     return json(res, 200, {
       sessions: rows.map((session) => buildSessionView(session, store, { now, threadCache })),
       offset,
       limit,
+      totalMatched: pool.length,
       nextOffset: offset + rows.length,
-      hasMore: rows.length >= limit
+      hasMore: offset + rows.length < pool.length
     });
   });
   router.add('GET', '/api/chats', async (req, res) => {

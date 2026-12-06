@@ -524,13 +524,64 @@ export async function so360Search(query) {
   return { query, results };
 }
 
+/**
+ * 内置免密免费搜索（无需填写任何 API Key）：
+ * 依次尝试搜狗微信/网页免密搜索、360 免密搜索、维基百科公开 API，命中即返回。
+ */
+export async function freeSearch(query) {
+  const attempts = [
+    { name: 'sogou', fn: () => sogouSearch(query) },
+    { name: 'so360', fn: () => so360Search(query) },
+    {
+      name: 'wikipedia',
+      fn: async () => {
+        const u = 'https://zh.wikipedia.org/w/api.php?action=query&list=search&utf8=1&format=json&srlimit=6&srsearch=' + encodeURIComponent(query);
+        const resp = await fetch(u, {
+          headers: { 'user-agent': 'WhaleOneBot/1.3 (keyless-search)' },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!resp.ok) throw new Error('wikipedia HTTP ' + resp.status);
+        const data = await resp.json();
+        const items = Array.isArray(data?.query?.search) ? data.query.search : [];
+        if (!items.length) throw new Error('wikipedia empty');
+        return {
+          query,
+          results: items.map((it) => ({
+            title: String(it.title || ''),
+            url: 'https://zh.wikipedia.org/wiki/' + encodeURIComponent(String(it.title || '')),
+            snippet: decodeHtml(String(it.snippet || '')),
+          })),
+        };
+      },
+    },
+  ];
+  const errs = [];
+  for (const a of attempts) {
+    try {
+      const res = await a.fn();
+      if (res && Array.isArray(res.results) && res.results.length > 0) {
+        return { ...res, provider: 'free:' + a.name };
+      }
+    } catch (e) {
+      errs.push(`${a.name}: ${e?.message || e}`);
+    }
+  }
+  throw new Error('免密免费搜索暂时不可用（' + errs.slice(0, 2).join('；') + '），可在详细设置 → 联网搜索中切换商业搜索源');
+}
+
 /** 给工具用的统一入口：搜索 + 紧凑序列化。 */
-export async function webSearch(query, { meme = false } = {}) {
+export async function webSearch(query, opts = {}) {
   assertTimeAllowed();
   const clean = sanitizeQuery(query);
   if (!clean) throw new Error('查询词为空');
-  const cfg = getConfig().webSearch ?? {};
-  const provider = String(cfg.provider || '').trim().toLowerCase();
+  const cfg = (opts && typeof opts === 'object' && opts.webSearch)
+    ? opts.webSearch
+    : (getConfig().webSearch ?? {});
+  const provider = String(cfg.provider ?? 'free').trim().toLowerCase();
+  if (provider === 'baidu' || provider === 'bing') {
+    throw new Error('已移除低质量的百度/必应爬虫搜索，请使用内置免密免费搜索（free）或其他高质量搜索引擎（博查/秘塔/智谱/Tavily/豆包/DeepSeek）');
+  }
+  if (!provider || provider === 'free' || provider === 'auto') return freeSearch(clean);
   if (provider === 'aggregate') return aggregateSearch(clean);
   if (provider === 'deepseek') return deepSeekSearch(clean);
   if (provider === 'zhipu') return zhipuSearch(clean);
@@ -544,8 +595,7 @@ export async function webSearch(query, { meme = false } = {}) {
   if (provider === 'custom' || provider.startsWith('custom:')) {
     return customSearch(clean, provider);
   }
-  // 已彻底移除百度、必应与未实现的 smart 默认回退，避免低质量搜索静默生效
-  throw new Error('联网搜索未选择有效的高质量搜索引擎（请前往「联网搜索」选择博查/秘塔/智谱/Tavily/豆包/DeepSeek 或自定义搜索并填写 API Key）');
+  throw new Error('联网搜索未选择有效的高质量搜索引擎（可使用默认免密免费搜索 free，或选择博查/秘塔/智谱/Tavily/豆包/DeepSeek/自定义搜索）');
 }
 
 /**

@@ -98,7 +98,7 @@ export function describeRoute(route = { page: 'home' }) {
     case 'bot-detail':
       return { title: route.botName ? `${route.botName}` : '机器人详情', icon: '🤖' };
     case 'platform-detail': {
-      const pMap = { qq: 'QQ', bilibili: 'bilibili', douyin: '抖音', xiaoheihe: '小黑盒' };
+      const pMap = { qq: 'QQ', bilibili: 'bilibili', douyin: '抖音' };
       const pLabel = pMap[route.platform] || route.platform || '平台';
       return { title: `${route.botName || '机器人'} · ${pLabel}`, icon: route.platform === 'bilibili' ? '📺' : (route.platform === 'douyin' ? '🎵' : '💬') };
     }

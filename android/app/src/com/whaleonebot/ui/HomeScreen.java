@@ -9,23 +9,44 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.List;
 
 import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
 /**
- * 首页：四张平台卡纵排，只有 QQ 能进。左上角圆形钮进设置。
- *
- * <p>构图不是简单的顶部堆叠 —— 卡片组在页头与页脚之间垂直居中，
- * 配合错峰入场（60ms 间隔），读起来像一块「启动台」而不是一列列表。
+ * [layer: shell-android] 首页（机器人中心架构）：
+ * <ul>
+ *   <li>顶部居中设备切换胶囊（本机 / 远端 P2P）+ 左上角设置 FAB（含 APK 级全局模型库、环境、保活、主题）；</li>
+ *   <li>轻量三端健康与保活状态条（点击直达登录健康中心）；</li>
+ *   <li>主体为「我的机器人」卡片列表：每个机器人一张独立卡，展示名称、状态与 QQ / bilibili / 抖音三个独立平台徽标，点进直达三分组机器人中心（全局设置 / 平台 / 运行看板）。</li>
+ * </ul>
  */
 final class HomeScreen extends Screen {
 
     private final ArrayList<View> cards = new ArrayList<View>();
+    private final ArrayList<BotCardRefs> botCardRefs = new ArrayList<BotCardRefs>();
+
+    private static final class BotCardRefs {
+        final String botId;
+        final View dot;
+        final TextView sub;
+        final TextView qqBadge;
+        final TextView biliBadge;
+        final TextView dyBadge;
+
+        BotCardRefs(String botId, View dot, TextView sub, TextView qqBadge, TextView biliBadge, TextView dyBadge) {
+            this.botId = botId;
+            this.dot = dot;
+            this.sub = sub;
+            this.qqBadge = qqBadge;
+            this.biliBadge = biliBadge;
+            this.dyBadge = dyBadge;
+        }
+    }
 
     private LinearLayout col;
-    private final java.util.Map<String,TextView> platformCounts = new java.util.LinkedHashMap<>();
-    private TextView qqAlertPill;
+    private LinearLayout botsListBox;
     private TextView healthSummaryText;
     private TextView healthScorePill;
     private View fab;
@@ -34,6 +55,7 @@ final class HomeScreen extends Screen {
     private TextView devicePillText;
     private TextView headerSub;
     private TextView footView;
+    private int lastRenderedBotCount = -1;
 
     HomeScreen(AppShell shell) {
         super(shell);
@@ -41,6 +63,10 @@ final class HomeScreen extends Screen {
 
     @Override
     void build() {
+        root.removeAllViews();
+        cards.clear();
+        botCardRefs.clear();
+
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
         scroll.setFillViewport(true);
         scroll.setClipChildren(false);
@@ -51,7 +77,7 @@ final class HomeScreen extends Screen {
         col.setPadding(dp(Theme.S4), dp(Theme.S2), dp(Theme.S4), dp(Theme.S4));
         scroll.addView(col, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
 
-        // ---------- 界面顶端居中设备切换条形框（仅首页显示，对齐 Q5/Q6/Q7） ----------
+        // ---------- 界面顶端居中设备切换条形框 ----------
         LinearLayout barWrap = Ui.row(activity);
         barWrap.setGravity(Gravity.CENTER);
         devicePill = Ui.row(activity);
@@ -78,14 +104,12 @@ final class HomeScreen extends Screen {
         bwlp.bottomMargin = dp(Theme.S2);
         col.addView(barWrap, bwlp);
 
-        // ---------- 页头（左边 80dp 让给 FAB） ----------
+        // ---------- 页头（左边 80dp 让给全局设置 FAB） ----------
         LinearLayout head = Ui.row(activity);
         head.setPadding(dp(80), 0, 0, 0);
         head.setMinimumHeight(dp(64));
 
         LinearLayout titleBox = Ui.column(activity);
-        // 单行 + 自动缩放：系统字体放大 / 厂家字体偏宽时自动缩到放得下，
-        // 绝不能出现 "WhaleOneBot" 被截成 "WhaleOneB"。
         TextView title = Ui.strong(activity, "WhaleOneBot", Theme.T_TITLE, t.textPrimary);
         title.setSingleLine(true);
         title.setAutoSizeTextTypeUniformWithConfiguration(
@@ -95,166 +119,307 @@ final class HomeScreen extends Screen {
         LinearLayout.LayoutParams slp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
         slp.topMargin = dp(4);
         titleBox.addView(headerSub, slp);
-        // 权重 1：标题块拿到「剩余的全部宽度」，宽度确定后 autosize 才能生效
         LinearLayout.LayoutParams boxLp = Ui.llp(0, WRAP_CONTENT);
         boxLp.weight = 1f;
         head.addView(titleBox, boxLp);
         col.addView(head, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
-        // ---------- 固定间距（不再用顶部弹性留白，卡片组贴着页头往下排） ----------
         col.addView(new View(activity), Ui.llp(MATCH_PARENT, dp(Theme.S3)));
 
-        // ---------- 新手指引（第一次用才出现，点「知道了」或仅遥控模式可收起） ----------
+        // ---------- 新手指引（未完成准备时展示） ----------
         if (!Onboarding.seen(activity)) addGuide(col);
 
-        // ---------- 顶部三平台登录健康与保活总览条（一键直达登录健康中心） ----------
+        // ---------- 顶部三平台登录健康与保活总览条 ----------
         addLoginHealthStrip(col);
 
-        // ---------- 分区标签 ----------
-        TextView label = Ui.text(activity, "平台", Theme.T_CAP, t.textSecondary);
+        // ---------- 分区头：我的机器人 + 一键部署按钮 ----------
+        LinearLayout secRow = Ui.row(activity);
+        secRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView label = Ui.text(activity, "我的机器人", Theme.T_CAP, t.textSecondary);
         label.setTypeface(Typeface.DEFAULT_BOLD);
         label.setLetterSpacing(0.08f);
-        LinearLayout.LayoutParams labelLp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
-        labelLp.bottomMargin = dp(Theme.S2);
-        col.addView(label, labelLp);
+        secRow.addView(label, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
 
-        // ---------- 四张卡 ----------
-        addCard(IconView.CHAT, BotRegistry.P_QQ, "QQ", null,
-                Ui.alpha(t.accent, 0.16f), t.accent, false, null);
-        addCard(IconView.MUSIC, BotRegistry.P_DOUYIN, "抖音", "短视频与互动",
-                Ui.alpha(t.accent, 0.16f), t.accent, false, "测试版");
-        addCard(IconView.TV, BotRegistry.P_BILIBILI, "bilibili", "查看本平台机器人",
-                Ui.alpha(t.accent, 0.16f), t.accent, false, null);
-        addCard(IconView.BOX, BotRegistry.P_XIAOHEIHE, "小黑盒", "游戏社区与战绩",
-                Ui.alpha(t.textPrimary, 0.10f), Ui.alpha(t.textPrimary, 0.85f), true, null);
+        TextView deployBtn = Ui.pill(activity, t, "+ 一键部署", Ui.TONE_OK);
+        deployBtn.setClickable(true);
+        deployBtn.setFocusable(true);
+        Ui.press(deployBtn, 0.96f);
+        deployBtn.setOnClickListener(v -> shell.pushDeployWizard());
+        secRow.addView(deployBtn, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
 
-        // ---------- 余量全部放到卡片组下方，页脚仍然贴在底部 ----------
+        LinearLayout.LayoutParams secLp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
+        secLp.bottomMargin = dp(Theme.S2);
+        col.addView(secRow, secLp);
+
+        // ---------- 机器人卡片列表（一个机器人一张卡） ----------
+        botsListBox = Ui.column(activity);
+        col.addView(botsListBox, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        populateBotCards();
+
+        // ---------- 快捷全局入口条（APK 级全局模型库 + 管理机器人） ----------
+        LinearLayout quickRow = Ui.row(activity);
+        TextView modelLibBtn = Ui.button(activity, t, "全局模型库", false);
+        modelLibBtn.setOnClickListener(v -> shell.pushModelLibrary());
+        TextView manageBtn = Ui.button(activity, t, "新建 / 管理机器人", false);
+        manageBtn.setOnClickListener(v -> shell.pushBotList());
+        quickRow.addView(modelLibBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+        mlp.leftMargin = dp(Theme.S2);
+        quickRow.addView(manageBtn, mlp);
+        LinearLayout.LayoutParams qlp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
+        qlp.topMargin = dp(Theme.S3);
+        col.addView(quickRow, qlp);
+
         col.addView(new View(activity), new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f));
 
         footView = Ui.text(activity, "所有数据都留在本机", Theme.T_CAP, t.textTertiary);
         footView.setGravity(Gravity.CENTER);
-        col.addView(footView, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        LinearLayout.LayoutParams footLp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
+        footLp.topMargin = dp(Theme.S4);
+        col.addView(footView, footLp);
 
-        // ---------- FAB（下移避开顶端居中条形框，与 WhaleOneBot 标题对齐） ----------
+        // ---------- 左上角全局设置 FAB ----------
         fab = new Fab(activity, t);
         FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(dp(56), dp(56),
                 Gravity.TOP | Gravity.START);
         flp.leftMargin = dp(Theme.S4);
         flp.topMargin = dp(52);
-        fab.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                shell.push(AppShell.P_SETTINGS);
-            }
-        });
+        fab.setOnClickListener(v -> shell.push(AppShell.P_SETTINGS));
         root.addView(fab, flp);
+
         updateDevicePill();
+        refreshBotCards();
+        refreshLoginHealthStrip();
     }
 
-    /** 一张平台卡：图标块 + 标题/可选角标/副标题 + 尾部（箭头或「敬请期待」角标）。 */
-    private void addCard(int icon, final String platformId, String name, String staticSub,
-                         int tileFill, int iconTint, boolean soon, String tagPill) {
+    private void populateBotCards() {
+        if (botsListBox == null) return;
+        botsListBox.removeAllViews();
+        cards.clear();
+        botCardRefs.clear();
+
+        List<BotRegistry.Bot> bots = BotRegistry.list();
+        lastRenderedBotCount = bots.size();
+
+        if (bots.isEmpty()) {
+            FrameLayout empty = Ui.card(activity, t);
+            LinearLayout inner = Ui.column(activity);
+            inner.setPadding(dp(Theme.S4), dp(Theme.S4), dp(Theme.S4), dp(Theme.S4));
+            inner.addView(Ui.strong(activity, "还没有配置机器人", Theme.T_CARD, t.textPrimary));
+            TextView tip = Ui.text(activity, "点下方「一键部署向导」，5 步完成环境、人设、模型、登录与选群，立刻开口说话。",
+                    Theme.T_CAP, t.textSecondary);
+            tip.setLineSpacing(dp(3), 1f);
+            LinearLayout.LayoutParams tlp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
+            tlp.topMargin = dp(Theme.S1);
+            inner.addView(tip, tlp);
+            TextView go = Ui.button(activity, t, "开始一键部署", true);
+            go.setOnClickListener(v -> shell.pushDeployWizard());
+            LinearLayout.LayoutParams glp = Ui.llp(MATCH_PARENT, dp(Theme.TOUCH));
+            glp.topMargin = dp(Theme.S3);
+            inner.addView(go, glp);
+            empty.addView(inner, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+            botsListBox.addView(empty, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+            cards.add(empty);
+            return;
+        }
+
+        for (int i = 0; i < bots.size(); i++) {
+            final BotRegistry.Bot b = bots.get(i);
+            FrameLayout card = buildBotCard(b);
+            LinearLayout.LayoutParams clp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
+            if (i > 0) clp.topMargin = dp(Theme.S2);
+            botsListBox.addView(card, clp);
+            cards.add(card);
+        }
+    }
+
+    private FrameLayout buildBotCard(final BotRegistry.Bot b) {
         FrameLayout card = Ui.card(activity, t);
+        LinearLayout outer = Ui.column(activity);
+        outer.setPadding(dp(Theme.S3 + 2), dp(Theme.S3 + 2), dp(Theme.S3), dp(Theme.S3 + 2));
+        card.addView(outer, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
 
-        LinearLayout row = Ui.row(activity);
-        // 纵向 24、横向 24/16：卡片高 112dp，四张在首屏更有分量
-        row.setPadding(dp(Theme.S4), dp(Theme.S4), dp(Theme.S3), dp(Theme.S4));
-        card.addView(row, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
+        LinearLayout topRow = Ui.row(activity);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        // 图标块
         FrameLayout tile = new FrameLayout(activity);
-        tile.setBackground(Drawables.round(tileFill, 0, 0, dp(Theme.R_TILE)));
-        IconView iv = new IconView(activity, icon, iconTint);
-        tile.addView(iv, new FrameLayout.LayoutParams(dp(32), dp(32), Gravity.CENTER));
-        row.addView(tile, Ui.llp(dp(64), dp(64)));
+        tile.setBackground(Drawables.round(Ui.alpha(t.accent, 0.16f), 0, 0, dp(Theme.R_TILE)));
+        tile.addView(new IconView(activity, IconView.CHAT, t.accent),
+                new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
+        topRow.addView(tile, Ui.llp(dp(52), dp(52)));
 
-        // 文字块
-        LinearLayout box = Ui.column(activity);
-        LinearLayout.LayoutParams blp = Ui.llp(0, WRAP_CONTENT);
-        blp.weight = 1f;
-        blp.leftMargin = dp(Theme.S3);
-        blp.rightMargin = dp(Theme.S2);
+        LinearLayout info = Ui.column(activity);
+        LinearLayout.LayoutParams ilp = Ui.llp(0, WRAP_CONTENT);
+        ilp.weight = 1f;
+        ilp.leftMargin = dp(Theme.S3);
+        ilp.rightMargin = dp(Theme.S2);
 
-        LinearLayout titleRow = Ui.row(activity);
-        TextView title = Ui.strong(activity, name, Theme.T_CARD, t.textPrimary);
-        titleRow.addView(title, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
-        if (tagPill != null && tagPill.length() > 0) {
-            TextView pill = Ui.pill(activity, t, tagPill, Ui.TONE_WARN);
-            LinearLayout.LayoutParams plp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
-            plp.leftMargin = dp(8);
-            titleRow.addView(pill, plp);
-        } else if (BotRegistry.P_QQ.equals(platformId)) {
-            qqAlertPill = Ui.pill(activity, t, "", Ui.TONE_WARN);
-            qqAlertPill.setVisibility(View.GONE);
-            LinearLayout.LayoutParams plp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
-            plp.leftMargin = dp(8);
-            titleRow.addView(qqAlertPill, plp);
-        }
-        box.addView(titleRow, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        LinearLayout nameRow = Ui.row(activity);
+        nameRow.setGravity(Gravity.CENTER_VERTICAL);
+        View dot = new View(activity);
+        LinearLayout.LayoutParams dlp = Ui.llp(dp(8), dp(8));
+        dlp.rightMargin = dp(6);
+        nameRow.addView(dot, dlp);
 
-        LinearLayout subRow = Ui.row(activity);
-        IconView dot = new IconView(activity, IconView.DOT,
-                soon ? Ui.alpha(t.textTertiary, 0.55f) : t.textTertiary);
-        subRow.addView(dot, Ui.llp(dp(8), dp(8)));
-        TextView sub = Ui.text(activity, staticSub == null ? "读取中…" : staticSub,
-                Theme.T_CAP, t.textSecondary);
-        LinearLayout.LayoutParams sublp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
-        sublp.leftMargin = dp(6);
-        subRow.addView(sub, sublp);
-        LinearLayout.LayoutParams srlp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
-        srlp.topMargin = dp(4);
-        box.addView(subRow, srlp);
+        TextView nameTv = Ui.strong(activity,
+                (b.name == null || b.name.trim().isEmpty()) ? "未命名机器人" : b.name,
+                Theme.T_CARD, t.textPrimary);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        nameRow.addView(nameTv, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
 
-        row.addView(box, blp);
+        String kindLabel = BotRegistry.KIND_BUILTIN.equals(b.runtimeKind) ? "内置" : "自定义";
+        nameRow.addView(Ui.pill(activity, t, kindLabel, Ui.TONE_NEUTRAL), Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        info.addView(nameRow, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
-        if (soon) {
-            TextView badge = Ui.text(activity, "敬请期待", Theme.T_CAP, t.toneStrong);
-            badge.setTypeface(Typeface.DEFAULT_BOLD);
-            badge.setLetterSpacing(0.02f);
-            badge.setBackground(Drawables.round(Ui.alpha(t.accent, 0.16f),
-                    Ui.alpha(t.accent, 0.30f), dp(1), dp(Theme.R_PILL)));
-            badge.setPadding(dp(10), dp(5), dp(10), dp(5));
-            row.addView(badge, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
-        } else {
-            IconView chev = new IconView(activity, IconView.CHEV_R, t.textTertiary);
-            row.addView(chev, Ui.llp(dp(20), dp(20)));
-        }
+        TextView sub = Ui.text(activity, "点击进入全局设置、三平台配置与运行看板", Theme.T_CAP, t.textSecondary);
+        sub.setSingleLine(true);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams slp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
+        slp.topMargin = dp(4);
+        info.addView(sub, slp);
+        topRow.addView(info, ilp);
+
+        topRow.addView(new IconView(activity, IconView.CHEV_R, t.textTertiary), Ui.llp(dp(20), dp(20)));
+        outer.addView(topRow, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+
+        // 三个独立平台状态徽标行（QQ / bilibili / 抖音）
+        LinearLayout badges = Ui.row(activity);
+        badges.setGravity(Gravity.CENTER_VERTICAL);
+        TextView qqB = makePlatformBadge("QQ · 检测中");
+        TextView biliB = makePlatformBadge("B站 · 未启");
+        TextView dyB = makePlatformBadge("抖音 · 未启");
+        badges.addView(qqB, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        LinearLayout.LayoutParams b2lp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
+        b2lp.leftMargin = dp(6);
+        badges.addView(biliB, b2lp);
+        LinearLayout.LayoutParams b3lp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
+        b3lp.leftMargin = dp(6);
+        badges.addView(dyB, b3lp);
+
+        LinearLayout.LayoutParams brlp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
+        brlp.topMargin = dp(Theme.S2 + 2);
+        outer.addView(badges, brlp);
+
+        botCardRefs.add(new BotCardRefs(b.id, dot, sub, qqB, biliB, dyB));
 
         card.setClickable(true);
         card.setFocusable(true);
         Ui.press(card, 0.985f);
-        if (soon) {
-            card.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    host().toast("此平台尚未开放；可先配置 QQ、bilibili 或抖音（测试版）");
-                }
-            });
-            card.setAlpha(0.62f); // 明确的「不可用」，但文字仍可读
-        } else {
-            card.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    shell.pushPlatformBots(platformId);
-                }
-            });
-        }
-
-        LinearLayout.LayoutParams clp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
-        if (!cards.isEmpty()) clp.topMargin = dp(Theme.S2);
-        col.addView(card, clp);
-        cards.add(card);
-
-        if (!soon) platformCounts.put(platformId, sub);
+        card.setOnClickListener(v -> shell.pushBot(b.id));
+        return card;
     }
 
-        /**
-     * 三步指引卡。
-     *
-     * <p>文案刻意只留三步动作、不解释原理 —— 第一个使用者的原话是「不知道该先做什么」。
-     * 三步各自的状态来自 {@link SetupState}（只读本地事实）：做完的打勾并变淡，没做的用主色标出来，
-     * 按钮直接指向「下一件要做的事」。三步全做完就不再出现 —— 不必让人点「知道了」才能清屏。
-     */
+    private TextView makePlatformBadge(String text) {
+        TextView tv = Ui.text(activity, text, Theme.T_CAP - 1, t.textSecondary);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(dp(8), dp(3), dp(8), dp(3));
+        tv.setBackground(Drawables.round(t.ghostFill, t.ghostStroke, dp(1), dp(Theme.R_PILL)));
+        return tv;
+    }
+
+    private void styleBadge(TextView tv, String text, int state) {
+        // state: 0=未启/灰, 1=在线/绿, 2=告警/红, 3=待登/主色
+        if (tv == null) return;
+        if (!text.contentEquals(tv.getText())) tv.setText(text);
+        if (state == 1) {
+            int fg = t.dark ? 0xFF34D399 : 0xFF15803D;
+            tv.setBackground(Drawables.round(0x2216A34A, 0x6616A34A, dp(1), dp(Theme.R_PILL)));
+            tv.setTextColor(fg);
+        } else if (state == 2) {
+            int fg = t.dark ? 0xFFFF8A80 : 0xFFC62828;
+            tv.setBackground(Drawables.round(0x26D9534F, 0x88D9534F, dp(1), dp(Theme.R_PILL)));
+            tv.setTextColor(fg);
+        } else if (state == 3) {
+            tv.setBackground(Drawables.round(Ui.alpha(t.accent, 0.14f), Ui.alpha(t.accent, 0.35f), dp(1), dp(Theme.R_PILL)));
+            tv.setTextColor(t.toneStrong);
+        } else {
+            tv.setBackground(Drawables.round(t.ghostFill, t.ghostStroke, dp(1), dp(Theme.R_PILL)));
+            tv.setTextColor(t.textTertiary);
+        }
+    }
+
+    private void refreshBotCards() {
+        List<BotRegistry.Bot> nowBots = BotRegistry.list();
+        if (nowBots.size() != lastRenderedBotCount) {
+            populateBotCards();
+        }
+        boolean contRun = host().containerRunning();
+        QqAuthState qq = host().qqAuthState();
+        String silWarn = qq.silenceAlertBadge();
+        int okGreen = t.dark ? 0xFF34D399 : 0xFF16A34A;
+        int warnRed = t.dark ? 0xFFFF8A80 : 0xFFC62828;
+
+        for (BotCardRefs ref : botCardRefs) {
+            BotRegistry.Bot b = BotRegistry.get(ref.botId);
+            if (b == null) continue;
+            boolean hasQq = b.platforms != null && b.platforms.contains(BotRegistry.P_QQ);
+            boolean hasBili = b.platforms != null && b.platforms.contains(BotRegistry.P_BILIBILI);
+            boolean hasDy = b.platforms != null && b.platforms.contains(BotRegistry.P_DOUYIN);
+
+            boolean isPrimaryLocal = b.equals(BotRegistry.primary());
+            boolean qqOnline = isPrimaryLocal && contRun && qq.isOnline();
+            boolean qqWarn = isPrimaryLocal && contRun && (qq.isOfflineAlert() || qq.isSsoTicketInvalid()
+                    || qq.isMsfDisconnected() || qq.isAnomalyDegraded() || !silWarn.isEmpty() || qq.snapshotStale);
+
+            if (!hasQq) {
+                styleBadge(ref.qqBadge, "QQ · 未启", 0);
+            } else if (qqWarn) {
+                String tag = !silWarn.isEmpty() ? silWarn : qq.shortBadge(true);
+                styleBadge(ref.qqBadge, "QQ · " + tag, 2);
+            } else if (qqOnline) {
+                String uin = host().loginUin();
+                styleBadge(ref.qqBadge, "QQ · 在线" + (uin != null && !uin.isEmpty() ? "" : ""), 1);
+            } else if (isPrimaryLocal && contRun) {
+                styleBadge(ref.qqBadge, "QQ · 待登录", 3);
+            } else {
+                styleBadge(ref.qqBadge, "QQ · 未启动", 0);
+            }
+
+            // bilibili 状态
+            int biliBound = 0, biliOk = 0;
+            for (BotRegistry.Binding row : b.bindings) {
+                if (row.hostedBili()) {
+                    biliBound++;
+                    org.json.JSONObject bs = RemoteBridge.biliStatus(b.id, row.id);
+                    if (BiliPlatformState.verified(bs.optString("state"), row.accountId, bs.optString("selfId"))) biliOk++;
+                }
+            }
+            if (!hasBili) {
+                styleBadge(ref.biliBadge, "B站 · 未启", 0);
+            } else if (biliOk > 0) {
+                styleBadge(ref.biliBadge, "B站 · 在线", 1);
+            } else if (biliBound > 0) {
+                styleBadge(ref.biliBadge, "B站 · 已绑", 3);
+            } else {
+                styleBadge(ref.biliBadge, "B站 · 待登", 3);
+            }
+
+            // 抖音状态
+            DouyinSettings.SessionSummary dy = RemoteBridge.douyinSummary(activity, b.id);
+            if (!hasDy) {
+                styleBadge(ref.dyBadge, "抖音 · 未启", 0);
+            } else if (dy.saved && "expired".equals(dy.state)) {
+                styleBadge(ref.dyBadge, "抖音 · 过期", 2);
+            } else if (dy.saved) {
+                styleBadge(ref.dyBadge, "抖音 · 已登", 1);
+            } else {
+                styleBadge(ref.dyBadge, "抖音 · 测试", 3);
+            }
+
+            boolean anyOnline = qqOnline || biliOk > 0;
+            ref.dot.setBackground(Drawables.circle(
+                    qqWarn ? warnRed : (anyOnline ? okGreen : t.textTertiary), 0, 0));
+
+            String personaLine = (b.persona != null && !b.persona.trim().isEmpty())
+                    ? DashKit.cut(b.persona.trim().split("\n")[0], 22)
+                    : "全局设置 · 三平台配置 · 运行看板";
+            String statusSub = qqOnline ? ("运行中 · " + personaLine)
+                    : (isPrimaryLocal && contRun ? ("容器已启动 · " + personaLine) : ("已停止 · " + personaLine));
+            if (!statusSub.contentEquals(ref.sub.getText())) ref.sub.setText(statusSub);
+        }
+    }
+
     private void addGuide(LinearLayout parent) {
         com.whaleonebot.remote.RemoteControlManager rm = com.whaleonebot.remote.RemoteControlManager.peek();
         SetupState.Steps st;
@@ -283,8 +448,8 @@ final class HomeScreen extends Screen {
         stepsLp.topMargin = dp(Theme.S2);
         card.addView(steps, stepsLp);
         steps.addView(stepLine("1", "自动准备运行环境与内置核心（免折腾底层）", st.env));
-        steps.addView(stepLine("2", "自动拉取并安装 QQ 客户端", st.qq));
-        steps.addView(stepLine("3", "填模型 Key → 登录账号 → 选首批群聊开口", st.bot));
+        steps.addView(stepLine("2", "选人设与行为预设 + 配置全局模型库", st.qq));
+        steps.addView(stepLine("3", "登录平台账号 → 勾选首批群聊立刻开口", st.bot));
 
         LinearLayout actions = Ui.row(activity);
         TextView go = Ui.button(activity, t, "开始一键部署向导", true);
@@ -292,9 +457,6 @@ final class HomeScreen extends Screen {
         TextView ok = Ui.button(activity, t, "稍后再说", false);
         ok.setOnClickListener(v -> {
             Onboarding.markSeen(activity);
-            root.removeAllViews();
-            cards.clear();
-            platformCounts.clear();
             build();
         });
         LinearLayout.LayoutParams goLp = Ui.llp(0, dp(Theme.TOUCH));
@@ -308,7 +470,6 @@ final class HomeScreen extends Screen {
         alp.topMargin = dp(Theme.S2);
         card.addView(actions, alp);
 
-        // Q3 纯遥控模式：主力机不装本机容器/QQ，一键扫码直连远端备用机
         if (rm == null || !rm.isRemote()) {
             TextView remoteOnly = Ui.button(activity, t, "仅当遥控器 · 扫码控制其他设备", false);
             remoteOnly.setOnClickListener(v -> {
@@ -325,7 +486,6 @@ final class HomeScreen extends Screen {
         parent.addView(card, lp);
     }
 
-    /** 刷新顶部居中条形框视觉（对齐 Q6：本机绿点白胶囊；远程带主题色细描边高亮防误操作）。 */
     private void updateDevicePill() {
         if (devicePill == null || deviceDot == null || devicePillText == null) return;
         com.whaleonebot.remote.RemoteControlManager rm = com.whaleonebot.remote.RemoteControlManager.peek();
@@ -362,7 +522,6 @@ final class HomeScreen extends Screen {
         }
     }
 
-    /** 点击顶部条形框弹出统一 PromptSheet 设备切换与配对面板（对齐 Q7）。 */
     private void showDeviceSwitcher() {
         com.whaleonebot.remote.RemoteControlManager rm = com.whaleonebot.remote.RemoteControlManager.get(activity);
         final java.util.List<com.whaleonebot.remote.RemoteStore.PairedPeer> peers = rm.store().listPeers();
@@ -370,7 +529,6 @@ final class HomeScreen extends Screen {
 
         LinearLayout box = Ui.column(activity);
 
-        // 本机项
         boolean localActive = (activeId == null);
         int okGreen = t.dark ? 0xFF34D399 : 0xFF16A34A;
         int warnColor = t.dark ? 0xFFF5B762 : 0xFFB45309;
@@ -471,7 +629,6 @@ final class HomeScreen extends Screen {
         return row;
     }
 
-    /** 一行分步：做完的打勾并变淡，没做的用正文色 —— 一眼看得出「下一步在哪」。 */
     private TextView stepLine(String no, String text, boolean done) {
         TextView line = Ui.text(activity, (done ? "✓ " : "○ ") + no + ". " + text,
                 Theme.T_BODY, done ? t.textTertiary : t.textPrimary);
@@ -483,36 +640,15 @@ final class HomeScreen extends Screen {
 
     @Override
     void onAttach() {
-        // 错峰入场：60ms 间隔，320ms 进程，translateY 16dp。
-        // 参数集中在 Motion 里 —— 页面的入场动效不再各写一套（见 Motion 的说明）。
         Motion.stagger(cards, 60L, 320L, dp(16));
         Motion.popIn(fab, 40L, 260L, 0.86f);
+        refresh();
     }
 
     @Override
     void refresh() {
         updateDevicePill();
-        for (java.util.Map.Entry<String,TextView> entry : platformCounts.entrySet()) {
-            String sub = BotRegistry.forPlatform(entry.getKey()).size() + " 台机器人";
-            if (!sub.contentEquals(entry.getValue().getText())) entry.getValue().setText(sub);
-        }
-        if (qqAlertPill != null) {
-            boolean contRun = host().containerRunning();
-            QqAuthState st = host().qqAuthState();
-            String silWarn = st.silenceAlertBadge();
-            boolean showAlert = contRun && (st.isOfflineAlert() || "degraded".equals(st.phase)
-                    || st.isMsfDisconnected() || st.isSsoTicketInvalid() || st.isAnomalyDegraded()
-                    || !silWarn.isEmpty() || st.snapshotStale);
-            if (showAlert) {
-                String badge = (!st.isOnline() || st.snapshotStale) ? st.shortBadge(true) : silWarn;
-                if (!badge.contentEquals(qqAlertPill.getText())) qqAlertPill.setText(badge);
-                qqAlertPill.setBackground(Drawables.round(0x28D9534F, 0xA8D9534F, dp(1), dp(Theme.R_PILL)));
-                qqAlertPill.setTextColor(t.dark ? 0xFFFF8A80 : 0xFFC62828);
-                qqAlertPill.setVisibility(View.VISIBLE);
-            } else {
-                qqAlertPill.setVisibility(View.GONE);
-            }
-        }
+        refreshBotCards();
         refreshLoginHealthStrip();
     }
 

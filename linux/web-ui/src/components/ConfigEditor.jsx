@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { apiJson } from '../api.js';
 
 function getByPath(obj, dotted) {
   if (!obj || !dotted) return undefined;
@@ -32,9 +33,67 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
     return nonEmpty;
   }, [schema, groupFilter]);
   const [activeGroupId, setActiveGroupId] = useState(groups[0]?.id || 'group-0');
+  const [tierMode, setTierMode] = useState('basic'); // 'basic' | 'all'
+  const [presets, setPresets] = useState([]);
+  const [presetMsg, setPresetMsg] = useState('');
   const [query, setQuery] = useState('');
   const searchRef = useRef(null);
   const rootRef = useRef(null);
+
+  useEffect(() => {
+    apiJson('/api/host/presets').then((r) => {
+      if (Array.isArray(r?.presets)) setPresets(r.presets);
+    }).catch(() => {});
+  }, []);
+
+  const applyPreset = (preset) => {
+    if (!preset?.patch) return;
+    const mergeSafe = (dst, src) => {
+      const out = structuredClone(dst || {});
+      for (const [k, v] of Object.entries(src)) {
+        if (['providers', 'providerKeys', 'allow', 'deny', 'persona', 'customPersonas', 'onebot', 'server', 'mcp'].includes(k)) continue;
+        if (v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) {
+          out[k] = mergeSafe(out[k], v);
+        } else {
+          out[k] = structuredClone(v);
+        }
+      }
+      return out;
+    };
+    const next = mergeSafe(config, preset.patch);
+    next.behaviorPreset = preset.id;
+    onChange(next);
+    setPresetMsg(`已套用预设「${preset.name}」（保留 Key/白名单/人设），点「保存并重载」生效`);
+  };
+
+  const exportPresetJson = async () => {
+    try {
+      const r = await apiJson('/api/host/presets/export', {
+        method: 'POST',
+        body: JSON.stringify({ config, name: config?.behaviorPreset || '自定义行为预设' })
+      });
+      const text = JSON.stringify(r?.preset || {}, null, 2);
+      await navigator.clipboard?.writeText(text);
+      setPresetMsg('已复制脱敏行为预设 JSON 到剪贴板（不含任何密钥与白名单）');
+    } catch (err) {
+      setPresetMsg(`导出失败：${err.message}`);
+    }
+  };
+
+  const importPresetJson = async () => {
+    const raw = window.prompt('请粘贴脱敏行为预设 JSON（自动过滤密钥与白名单）：');
+    if (!raw || !raw.trim()) return;
+    try {
+      const parsed = JSON.parse(raw);
+      const r = await apiJson('/api/host/presets/import', {
+        method: 'POST',
+        body: JSON.stringify({ preset: parsed })
+      });
+      if (r?.preset?.patch) applyPreset(r.preset);
+    } catch (err) {
+      setPresetMsg(`导入失败：${err.message}`);
+    }
+  };
 
   useEffect(() => {
     if (groups.length && !groups.some((g) => g.id === activeGroupId)) {
@@ -61,6 +120,7 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
 
   const filteredSections = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const matchTier = (f) => tierMode === 'all' || f.tier === 'basic' || !f.tier;
     if (q) {
       const matched = [];
       for (const g of groups) {
@@ -76,8 +136,13 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
       return matched;
     }
     const g = groups.find((x) => x.id === activeGroupId) || groups[0];
-    return g ? (g.sections || []).map((s) => ({ ...s, groupTitle: g.title })) : [];
-  }, [groups, activeGroupId, query]);
+    if (!g) return [];
+    const secs = (g.sections || [])
+      .map((s) => ({ ...s, groupTitle: g.title, fields: (s.fields || []).filter(matchTier) }))
+      .filter((s) => s.fields.length > 0);
+    // 若该分组没有标注 basic 字段，自动退回展示该分组全量字段，绝不出现空卡片
+    return secs.length > 0 ? secs : (g.sections || []).map((s) => ({ ...s, groupTitle: g.title }));
+  }, [groups, activeGroupId, query, tierMode]);
 
   const updateField = (path, val) => onChange(setByPath(config, path, val));
 
@@ -185,11 +250,19 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
             </div>
             <div className="caption">{subtitle || '与 Android 端 BotConfigSchema 100% 同源，按 Ctrl+F 快速搜索 · Ctrl+S 保存热重载'}</div>
           </div>
-          <div className="row">
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <div className="segmented" role="tablist">
+              <button role="tab" aria-selected={tierMode === 'basic'} className={`segmented-btn ${tierMode === 'basic' ? 'active' : ''}`} onClick={() => setTierMode('basic')}>
+                常用设置
+              </button>
+              <button role="tab" aria-selected={tierMode === 'all'} className={`segmented-btn ${tierMode === 'all' ? 'active' : ''}`} onClick={() => setTierMode('all')}>
+                全部高级参数
+              </button>
+            </div>
             <input
               ref={searchRef}
               className="f-input"
-              style={{ width: 240 }}
+              style={{ width: 220 }}
               placeholder="搜索配置项或路径 (Ctrl+F)…"
               aria-label="搜索配置项"
               value={query}
@@ -200,6 +273,28 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
             </button>
           </div>
         </div>
+        {presets.length > 0 && (
+          <div className="row-between" style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--colorNeutralStroke2)', flexWrap: 'wrap', gap: 8 }}>
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span className="caption" style={{ fontWeight: 600 }}>行为场景预设：</span>
+              {presets.map((p) => (
+                <button
+                  key={p.id}
+                  className={`f-btn sm ${(config?.behaviorPreset || 'daily-friend') === p.id ? 'primary' : 'subtle'}`}
+                  title={p.summary}
+                  onClick={() => applyPreset(p)}
+                >
+                  {p.name}
+                </button>
+              ))}
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <button className="f-btn sm subtle" onClick={exportPresetJson}>导出脱敏 JSON</button>
+              <button className="f-btn sm subtle" onClick={importPresetJson}>导入预设</button>
+            </div>
+          </div>
+        )}
+        {presetMsg && <div className="caption" style={{ marginTop: 6, color: 'var(--colorBrandForeground1)' }}>{presetMsg}</div>}
         {!query && (
           <div className="row" style={{ marginTop: 12, gap: 6 }}>
             {groups.map((g) => (

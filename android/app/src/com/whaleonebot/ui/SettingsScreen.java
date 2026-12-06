@@ -80,8 +80,24 @@ final class SettingsScreen extends Screen {
         col.addView(buildWizardHeroCard(remote), topMargin(dp(Theme.S3)));
 
         // ---------------- 分组 1：机器人与部署 ----------------
-        col.addView(groupLabel("机器人与部署"));
+        col.addView(groupLabel("全局模型库与部署"));
         LinearLayout g1 = Ui.addCard(col, activity, t, 0);
+
+        int providerCount = 0;
+        try {
+            org.json.JSONObject libView = AndroidModelLibrary.loadLibraryView(activity);
+            org.json.JSONArray chs = libView == null ? null : libView.optJSONArray("channels");
+            providerCount = chs == null ? 0 : chs.length();
+        } catch (Throwable ignored) {}
+        g1.addView(groupRow(
+                IconView.TUNE,
+                "全局模型库",
+                "跨全部机器人共享服务商、模型与 API Key（全 App 统一管理）",
+                providerCount > 0 ? (providerCount + " 个渠道") : "待配置",
+                providerCount > 0 ? Ui.TONE_OK : Ui.TONE_WARN,
+                v -> shell.pushModelLibrary()));
+
+        g1.addView(Ui.divider(activity, t));
 
         int botCount = BotRegistry.list().size();
         int freeCores = 0;

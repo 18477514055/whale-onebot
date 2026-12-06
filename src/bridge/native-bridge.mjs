@@ -5440,12 +5440,30 @@ export class NativeBridge extends EventEmitter {
     } catch { this.stats.noticeDroppedMalformed++; }
   }
 
-  /** 自己被踢下线：这是「是不是被踢」的**直接证据**，不必再去 grep 日志猜。 */
-  noticeKickedOffline() {
+  /** 自己被踢下线：保留腾讯原始提示字段（tipsTitle / tipsDesc / sameDevice / appId），区分风控踢线与他端顶号。 */
+  noticeKickedOffline(info) {
     try {
       if (!this.noticeOnce(this.noticeKey('kicked', 'self', Date.now() >> 12))) return;
-      this.emitNotice({ post_type: 'meta_event', meta_event_type: 'lifecycle', sub_type: 'disable',
-        reason: 'kicked_offline' });
+      const raw = info && typeof info === 'object' ? info : null;
+      const cleanStr = (v, max = 240) => {
+        if (typeof v !== 'string') return '';
+        return v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, max);
+      };
+      const kickInfo = raw ? {
+        tipsTitle: cleanStr(raw.tipsTitle ?? raw.title, 120),
+        tipsDesc: cleanStr(raw.tipsDesc ?? raw.desc ?? raw.tips ?? raw.errMsg, 280),
+        sameDevice: typeof raw.sameDevice === 'boolean' ? raw.sameDevice : null,
+        appId: raw.appId !== undefined && raw.appId !== null ? String(raw.appId) : '',
+        instanceId: raw.instanceId !== undefined && raw.instanceId !== null ? String(raw.instanceId) : '',
+        kickType: raw.kickType !== undefined && raw.kickType !== null ? String(raw.kickType) : '',
+      } : null;
+      this.emitNotice({
+        post_type: 'meta_event',
+        meta_event_type: 'lifecycle',
+        sub_type: 'disable',
+        reason: 'kicked_offline',
+        ...(kickInfo ? { kick_info: kickInfo } : {}),
+      });
     } catch {}
   }
 
@@ -5607,7 +5625,7 @@ export class NativeBridge extends EventEmitter {
     this.noticeSeen = this.noticeSeen ?? new Set();
     const msgCallbacks = {
       onMsgRecall: this.safeNotice((chatType, uid, msgSeq) => this.noticeRecall(chatType, uid, msgSeq)),
-      onKickedOffLine: this.safeNotice(() => this.noticeKickedOffline()),
+      onKickedOffLine: this.safeNotice((info) => this.noticeKickedOffline(info)),
       onInputStatusPush: this.safeNotice((value) => {
         if (!this.noticeExtras) return;
         try {

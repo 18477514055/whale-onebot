@@ -265,15 +265,24 @@ export class MemoryStore {
   }
   append(chatKey, category, content, extra = {}) {
     if (category !== 'memberImpression') return null;
-    const userId = String(extra.userId || '').trim(); const target = clean(extra.target, 60);
-    if (!userId && !target) return null;
-    const origin = String(extra.origin || '').trim() || 'model';
-    const res = this.people.append(chatKey, userId, target || userId, content, Date.now(), origin);
+    // 兼容历史 3 参数对象形态：append(chatKey, 'memberImpression', { userId, name, content, origin })
+    let text = content;
+    let opts = extra && typeof extra === 'object' ? extra : {};
+    if (content && typeof content === 'object' && !Array.isArray(content)) {
+      text = content.content ?? '';
+      opts = { ...content, ...opts };
+    }
+    const userId = String(opts.userId || '').trim();
+    const target = clean(opts.target || opts.name, 60);
+    const bodyText = String(text ?? '').trim();
+    if ((!userId && !target) || !bodyText) return null;
+    const origin = String(opts.origin || '').trim() || 'model';
+    const res = this.people.append(chatKey, userId, target || userId, bodyText, Date.now(), origin);
     // 后台静默同步写入纯 SQLite 语义向量（不阻塞聊天主流程）
     if (res && userId) {
       Promise.resolve().then(() => syncImpressionsAsync(__localDataDir, [{
         actorId: userId,
-        content: String(content || ''),
+        content: bodyText,
         sourceChatKeys: chatKey ? [chatKey] : [],
         origin
       }])).catch(() => {});

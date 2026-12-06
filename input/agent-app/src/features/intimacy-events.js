@@ -402,3 +402,18 @@ export function eventStats(dataDir, { chatKey = '' } = {}) {
     return { total: 0, people: 0, byKind: {} };
   }
 }
+
+/** 撤销/删除一条亲密度事件（人物档案人工纠偏用）。 */
+export function deleteEvent(dataDir, eventId) {
+  const id = Number(eventId);
+  if (!Number.isInteger(id) || id <= 0) return { ok: false, error: '无效的事件编号' };
+  try {
+    const db = getDb(dataDir);
+    const row = db.prepare('SELECT id, uin, chat_key AS chatKey, kind FROM events WHERE id = ?').get(id);
+    if (!row) return { ok: false, error: '找不到该事件记录' };
+    const r = db.prepare('DELETE FROM events WHERE id = ?').run(id);
+    return { ok: Number(r?.changes) > 0, deleted: row };
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error) };
+  }
+}

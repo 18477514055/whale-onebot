@@ -228,7 +228,6 @@ final class PlatformBotsScreen extends Screen {
         int icon = IconView.CHAT;
         if (BotRegistry.P_DOUYIN.equals(platformId)) icon = IconView.MUSIC;
         else if (BotRegistry.P_BILIBILI.equals(platformId)) icon = IconView.TV;
-        else if (BotRegistry.P_XIAOHEIHE.equals(platformId)) icon = IconView.BOX;
         return new IconView(activity, icon, t.accent);
     }
 

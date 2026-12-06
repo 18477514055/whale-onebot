@@ -36,7 +36,7 @@ import {
   getPersonIntimacy, getChatRanking, computeAll
 } from './intimacy.js';
 import {
-  eventScore, batchEventScores, listEvents, recordEvent, eventStats, EVENT_KINDS,
+  eventScore, batchEventScores, listEvents, recordEvent, deleteEvent, eventStats, EVENT_KINDS,
   localDay, intimacyEventDbPath, HALF_LIFE_DAYS, TENSION_HALF_LIFE_HOURS, closeIntimacyEventDb
 } from './intimacy-events.js';
 import { normalizeActorId, platformOfActor, platformLabelOf } from '../core/actor-id.js';
@@ -253,6 +253,6 @@ export function listAllFused(opts = {}) {
 }
 
 export {
-  recordEvent, listEvents, eventScore, batchEventScores, eventStats, EVENT_KINDS,
+  recordEvent, deleteEvent, listEvents, eventScore, batchEventScores, eventStats, EVENT_KINDS,
   localDay, intimacyEventDbPath, HALF_LIFE_DAYS, TENSION_HALF_LIFE_HOURS, closeIntimacyEventDb
 };

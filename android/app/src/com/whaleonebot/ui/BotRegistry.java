@@ -36,11 +36,10 @@ public final class BotRegistry {
     public static final String P_QQ = "qq";
     public static final String P_DOUYIN = "douyin";
     public static final String P_BILIBILI = "bilibili";
-    public static final String P_XIAOHEIHE = "xiaoheihe";
 
-    /** 全部平台 id，<b>有序</b>（与首页四张平台卡的顺序一致）。 */
+    /** 全部平台 id，<b>有序</b>（仅保留 QQ / bilibili / 抖音三个已实现平台）。 */
     public static final List<String> PLATFORMS = Collections.unmodifiableList(
-            Arrays.asList(P_QQ, P_DOUYIN, P_BILIBILI, P_XIAOHEIHE));
+            Arrays.asList(P_QQ, P_BILIBILI, P_DOUYIN));
 
     /** 当前已接通的平台（含抖音测试版）。 */
     private static final String[] SUPPORTED = {P_QQ, P_BILIBILI, P_DOUYIN};
@@ -199,7 +198,6 @@ public final class BotRegistry {
         if (P_QQ.equals(platformId)) return "QQ";
         if (P_DOUYIN.equals(platformId)) return "抖音";
         if (P_BILIBILI.equals(platformId)) return "bilibili";
-        if (P_XIAOHEIHE.equals(platformId)) return "小黑盒";
         return platformId == null ? "" : platformId;
     }
 

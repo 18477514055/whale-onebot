@@ -117,10 +117,10 @@ test('13Q-B: WebCgiClient sends desktop Electron/Chrome UA (never Android Mobile
 });
 
 test('13Q-C: config-legacy.js P1 defaults match calibrated baseline and SAFE_BEHAVIOR_RESET_KEYS excludes secrets/whitelist/persona/admin', () => {
-  assert.equal(DEFAULT_CONFIG.send.maxPerMinute, 12);
-  assert.equal(DEFAULT_CONFIG.send.maxPerHour, 120);
-  assert.equal(DEFAULT_CONFIG.send.globalMaxPerMinute, 12);
-  assert.equal(DEFAULT_CONFIG.send.globalMaxPerHour, 120);
+  assert.equal(DEFAULT_CONFIG.send.maxPerMinute, 10);
+  assert.equal(DEFAULT_CONFIG.send.maxPerHour, 1000);
+  assert.equal(DEFAULT_CONFIG.send.globalMaxPerMinute, 10);
+  assert.equal(DEFAULT_CONFIG.send.globalMaxPerHour, 1000);
   assert.equal(DEFAULT_CONFIG.send.dedupWindowMs, 600000);
   assert.equal(DEFAULT_CONFIG.send.dedupMaxTargets, 3);
   assert.equal(DEFAULT_CONFIG.antiRisk.enabled, true);

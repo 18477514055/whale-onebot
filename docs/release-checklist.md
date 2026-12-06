@@ -31,8 +31,8 @@
 ## 一、版本号体系（每单元各自 SemVer，互不牵连）
 
 > **2026-12-05 更新**：P14 已由 11 单元修订为 **10 单元**（平台插件 ×3 内化进内置核心），本表随之收缩。
-> **2026-12-06 壳层增量发版（第五次）**：APK `v1.2.45`（12046）/ 壳与 Docker `v1.3.11`（核心 `1.2.43` / 后端 `1.2.43` /
-> 协议端与桌面协议端 `1.0.10` 与双渠道 `seq 23` / `seq 11` 保持不变）。
+> **2026-12-07 统一大版本全链发版**：APK `v1.3.0`（13000）/ 核心与后端 `1.3.0` / 协议端与桌面协议端 `1.1.0` /
+> 壳与 Docker `v1.4.0` / 双渠道 `seq 24`（`core-index-android-v1.3.0`）与 `seq 12`（`shell-desktop-v1.4.0`）。
 > 判断「要不要发新版本」不要看这张表凭记忆，**跑 `node scripts/audit-release-units.mjs`**。
 > ★ 该脚本现已修掉**三个盲区**并新增版本一致性/脏文件守卫：① 壳的内嵌目录并入判据（§五）；② **工作区未提交改动也算需发**；
 > ③ **Android 壳同样是「壳」**——`build.ps1` 会把 `container-*.mjs` ×6、`health/**`、`src/bridge/` ×5
@@ -40,17 +40,17 @@
 
 | 产物 | 当前版本 | tag 形式 | 版本号写在哪 |
 |---|---|---|---|
-| **桌面控制台** | `1.3.11` | `shell-desktop-v1.3.11` | `desktop/package.json` |
-| **Android 壳** | `1.2.45`（12046） | `v1.2.45` | `android/app/AndroidManifest.xml` |
-| **内置核心（含三平台桥接）** | `1.2.43` | **`core-v1.2.43`**（独立 tag，R3） | 打包时 `--ver`（已内化 `src/platform-bridges/{qq,bilibili,douyin}`） |
+| **桌面控制台** | `1.4.0` | `shell-desktop-v1.4.0` | `desktop/package.json` |
+| **Android 壳** | `1.3.0`（13000） | `v1.3.0` | `android/app/AndroidManifest.xml` |
+| **内置核心（含三平台桥接）** | `1.3.0` | **`core-v1.3.0`**（独立 tag，R3） | 打包时 `--ver`（已内化 `src/platform-bridges/{qq,bilibili,douyin}`） |
 | ~~平台插件 ×3~~（已内化进核心，**不再是独立单元**） | 索引冻结 `1.1.8` / `1.2.7` | 冻结只读兼容 `<= v1.2.36` 旧 APK | 随 `bot-core-*.zip` 分发 |
-| **平台后端 ×3** | 全部 `1.2.43` | **`backend-v1.2.43`** | `src/platforms/<p>/`、`src/bridge/`；打包用 `scripts/pack-platform-backend.mjs --platform <p>` |
-| **桌面协议端** | `1.0.10` | **`desktop-protocol-v1.0.10`**（独立 tag，R3） | 打包用 `scripts/pack-desktop-protocol.mjs` |
-| **协议端 SEA ×3** | `1.0.10` | `protocol-v1.0.10` | `protocol/package.json`；打包用 `scripts/build-protocol-sea.mjs --target all --version <v>` |
-| **Linux 裸包** | `1.3.11` | `shell-linux-v1.3.11` | 根 `package.json`；打包用 `--version`（**不是 `--ver`**） |
-| **Windows 裸包** | `1.3.11` | `shell-windows-v1.3.11` | 根 `package.json`；打包用 `--version` |
+| **平台后端 ×3** | 全部 `1.3.0` | **`backend-v1.3.0`** | `src/platforms/<p>/`、`src/bridge/`；打包用 `scripts/pack-platform-backend.mjs --platform <p>` |
+| **桌面协议端** | `1.1.0` | **`desktop-protocol-v1.1.0`**（独立 tag，R3） | 打包用 `scripts/pack-desktop-protocol.mjs` |
+| **协议端 SEA ×3** | `1.1.0` | `protocol-v1.1.0` | `protocol/package.json`；打包用 `scripts/build-protocol-sea.mjs --target all --version <v>` |
+| **Linux 裸包** | `1.4.0` | `shell-linux-v1.4.0` | 根 `package.json`；打包用 `--version`（**不是 `--ver`**） |
+| **Windows 裸包** | `1.4.0` | `shell-windows-v1.4.0` | 根 `package.json`；打包用 `--version` |
 | **手机环境包** | `1.1.8` | 随 `v1.1.8` | 环境构建输入 |
-| **Docker 镜像** | `1.3.11` | `ghcr.io/18477514055/whale-onebot:1.3.11`（派生于 Linux 壳） | 同上；须**带 `version` 输入**手动触发 `docker-ghcr.yml` |
+| **Docker 镜像** | `1.4.0` | `ghcr.io/18477514055/whale-onebot:1.4.0`（派生于 Linux 壳） | 同上；须**带 `version` 输入**手动触发 `docker-ghcr.yml` |
 | **下载中心（入口 Release）** | —（无资产） | **`downloads`**（永久 tag，占据 Latest） | `docs/download-center.md`，随发版更新正文 |
 
 **规则**：某个产物改了才升它的版本号；**不要求各单元同版本号**；`versionCode` 只对 Android 有意义，必须单调递增（P7）。
@@ -60,8 +60,8 @@
 索引是**可变元数据**（P14 §三.6 允许滚动），但**已发布 tag 里的索引文件不能覆盖**（P7）。
 所以滚索引的正确做法是**新开一个 tag**：
 
-- 手机视图：`v<ver>/release-index.json`（或滚动独立 tag `core-index-android-v<ver>`，最新 `core-index-android-v1.2.44`）
-- 电脑视图：随 `shell-desktop-v<ver>`（最新 `shell-desktop-v1.3.10`）
+- 手机视图：`v<ver>/release-index.json`（或滚动独立 tag `core-index-android-v<ver>`，最新 `core-index-android-v1.3.0`）
+- 电脑视图：随 `shell-desktop-v<ver>`（最新 `shell-desktop-v1.4.0`）
 
 > **2026-12-04 踩过的坑**：为了让手机端看到新核心，曾用 `--clobber` 覆盖 `v1.2.34/release-index.json`，
 > 导致已装 APK 的 pin 与渠道记录的 sha 同时失效。已用原字节恢复。**以后一律新开 tag。**

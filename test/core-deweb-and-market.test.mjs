@@ -160,10 +160,10 @@ await check('v1.2.16 自动路由场景判别与有序路由池从模型库解�
   assert.equal(planStrong.candidates[1].model, 'm-backup');
 });
 
-await check('v1.2.16 默认完整生命周期、去百度必应并拒绝未配置/低质搜索源', async () => {
+await check('v1.3.0 默认完整生命周期、内置免密免费搜索并拒绝低质百度/必应爬虫源', async () => {
   assert.equal(DEFAULT_CONFIG.conversation.mode, 'lifecycle');
-  assert.equal(DEFAULT_CONFIG.webSearch.enabled, false);
-  assert.equal(DEFAULT_CONFIG.webSearch.provider, '');
+  assert.equal(DEFAULT_CONFIG.webSearch.enabled, true);
+  assert.equal(DEFAULT_CONFIG.webSearch.provider, 'free');
   await assert.rejects(() => webSearch('测试查询', { webSearch: { enabled: true, provider: 'baidu' } }), /高质量搜索引擎/);
   await assert.rejects(() => webSearch('测试查询', { webSearch: { enabled: true, provider: 'bing' } }), /高质量搜索引擎/);
 });

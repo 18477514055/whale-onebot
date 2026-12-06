@@ -41,6 +41,7 @@ final class MemoryScreen extends Screen {
 
     private int facet = F_SESSION;
     private Object filesTree;
+    private boolean offlineFallback = false;
     private String selectedChatKey;
     private Object chatDetailTree;
     private Object episodesTree;
@@ -95,28 +96,30 @@ final class MemoryScreen extends Screen {
     private void loadFiles() {
         loading = true;
         lastFetchAt = System.currentTimeMillis();
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                final Object tree = DashApi.json(activity, "api/memory-files", 15000);
-                activity.runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        loading = false;
-                        if (tree == null) error = "读不到记忆数据";
-                        else {
-                            filesTree = tree;
-                            error = null;
-                            if (scopeKey == null || scopeKey.length() == 0) {
-                                List<Map<String, Object>> files =
-                                        DashApi.objects(BotConfigJson.get(tree, "files"));
-                                if (!files.isEmpty()) scopeKey = DashApi.str(files.get(0), "chatKey");
-                            }
-                        }
-                        render();
-                    }
-                });
+        new Thread(() -> {
+            Object tree = DashApi.json(activity, "api/memory-files", 12000);
+            boolean usedOffline = false;
+            if (tree == null) {
+                tree = readLocalMemoryFilesFallback();
+                usedOffline = tree != null;
             }
+            final Object finalTree = tree;
+            final boolean finalOffline = usedOffline;
+            activity.runOnUiThread(() -> {
+                loading = false;
+                offlineFallback = finalOffline;
+                if (finalTree == null) error = "读不到记忆数据（运行端未启动且本地记忆目录为空）";
+                else {
+                    filesTree = finalTree;
+                    error = null;
+                    if (scopeKey == null || scopeKey.length() == 0) {
+                        List<Map<String, Object>> files =
+                                DashApi.objects(BotConfigJson.get(finalTree, "files"));
+                        if (!files.isEmpty()) scopeKey = DashApi.str(files.get(0), "chatKey");
+                    }
+                }
+                render();
+            });
         }, "dm-mem-files").start();
     }
 
@@ -128,24 +131,110 @@ final class MemoryScreen extends Screen {
         scrollY = 0;
         render();
         final String path = "api/memory-files/" + chatKey.replace(':', '_');
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                final Object tree = DashApi.json(activity, path, 15000);
-                activity.runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        loading = false;
-                        if (tree == null) error = "读不到该会话的印象详情";
-                        else {
-                            chatDetailTree = tree;
-                            error = null;
-                        }
-                        render();
-                    }
-                });
+        new Thread(() -> {
+            Object tree = DashApi.json(activity, path, 12000);
+            if (tree == null) {
+                tree = readLocalChatDetailFallback(chatKey);
             }
+            final Object finalTree = tree;
+            activity.runOnUiThread(() -> {
+                loading = false;
+                if (finalTree == null) error = "读不到该会话的印象详情";
+                else {
+                    chatDetailTree = finalTree;
+                    error = null;
+                }
+                render();
+            });
         }, "dm-mem-chat-detail").start();
+    }
+
+    /** 离线直读本机 rootfs/agent/data/memory/people/*.json，解决停机时记忆库完全空白的问题。 */
+    private Object readLocalMemoryFilesFallback() {
+        try {
+            java.io.File peopleDir = new java.io.File(activity.getFilesDir(), "rootfs/agent/data/memory/people");
+            if (!peopleDir.isDirectory()) return null;
+            java.io.File[] jsons = peopleDir.listFiles((d, name) -> name.endsWith(".json"));
+            if (jsons == null || jsons.length == 0) return null;
+            java.util.LinkedHashMap<String, java.util.Map<String, Object>> byChat = new java.util.LinkedHashMap<String, java.util.Map<String, Object>>();
+            long totalEntries = 0;
+            long totalPeople = 0;
+            for (java.io.File f : jsons) {
+                String txt = DashApi.readText(f);
+                if (txt == null || txt.trim().isEmpty()) continue;
+                Map<String, Object> person = BotConfigJson.asObject(BotConfigJson.parse(txt));
+                if (person == null) continue;
+                List<Map<String, Object>> imps = DashApi.objects(BotConfigJson.get(person, "impressions"));
+                if (imps.isEmpty()) continue;
+                totalPeople++;
+                totalEntries += imps.size();
+                long upd = (long) DashApi.num(person, "updatedAt");
+                List<Object> srcs = BotConfigJson.asArray(BotConfigJson.get(person, "sourceChatKeys"));
+                java.util.LinkedHashSet<String> chatKeys = new java.util.LinkedHashSet<String>();
+                if (srcs != null) {
+                    for (Object sc : srcs) {
+                        String ck = sc == null ? "" : String.valueOf(sc).trim();
+                        if (!ck.isEmpty()) chatKeys.add(ck);
+                    }
+                }
+                if (chatKeys.isEmpty()) chatKeys.add("global:all");
+                for (String ck : chatKeys) {
+                    java.util.Map<String, Object> row = byChat.get(ck);
+                    if (row == null) {
+                        row = new java.util.LinkedHashMap<String, Object>();
+                        row.put("chatKey", ck);
+                        row.put("impressionCount", 0L);
+                        row.put("memberCount", 0L);
+                        row.put("updatedAt", 0L);
+                        byChat.put(ck, row);
+                    }
+                    row.put("impressionCount", ((Long) row.get("impressionCount")) + imps.size());
+                    row.put("memberCount", ((Long) row.get("memberCount")) + 1L);
+                    if (upd > ((Long) row.get("updatedAt"))) row.put("updatedAt", upd);
+                }
+            }
+            java.util.List<Object> files = new ArrayList<Object>(byChat.values());
+            java.util.LinkedHashMap<String, Object> stats = new java.util.LinkedHashMap<String, Object>();
+            stats.put("entries", totalEntries);
+            stats.put("people", totalPeople);
+            java.util.LinkedHashMap<String, Object> res = new java.util.LinkedHashMap<String, Object>();
+            res.put("files", files);
+            res.put("stats", stats);
+            return res;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private Object readLocalChatDetailFallback(String targetChatKey) {
+        try {
+            java.io.File peopleDir = new java.io.File(activity.getFilesDir(), "rootfs/agent/data/memory/people");
+            if (!peopleDir.isDirectory()) return null;
+            java.io.File[] jsons = peopleDir.listFiles((d, name) -> name.endsWith(".json"));
+            if (jsons == null) return null;
+            List<Object> members = new ArrayList<Object>();
+            for (java.io.File f : jsons) {
+                String txt = DashApi.readText(f);
+                if (txt == null || txt.trim().isEmpty()) continue;
+                Map<String, Object> person = BotConfigJson.asObject(BotConfigJson.parse(txt));
+                if (person == null) continue;
+                List<Map<String, Object>> imps = DashApi.objects(BotConfigJson.get(person, "impressions"));
+                if (imps.isEmpty()) continue;
+                boolean match = "global:all".equals(targetChatKey);
+                List<Object> srcs = BotConfigJson.asArray(BotConfigJson.get(person, "sourceChatKeys"));
+                if (!match && srcs != null) {
+                    for (Object sc : srcs) {
+                        if (targetChatKey.equals(String.valueOf(sc).trim())) { match = true; break; }
+                    }
+                }
+                if (match) members.add(person);
+            }
+            java.util.LinkedHashMap<String, Object> res = new java.util.LinkedHashMap<String, Object>();
+            res.put("members", members);
+            return res;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private void loadEpisodes() {
@@ -174,25 +263,53 @@ final class MemoryScreen extends Screen {
     private void loadPeople() {
         loading = true;
         render();
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                final Object tree = DashApi.json(activity,
-                        "api/identity-pilot/people?limit=50", 20000);
-                activity.runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        loading = false;
-                        if (tree == null) error = "读不到人物列表";
-                        else {
-                            peopleTree = tree;
-                            error = null;
-                        }
-                        render();
-                    }
-                });
+        new Thread(() -> {
+            // 优先使用不依赖 identityPilot 的人物档案目录接口；离线时直读本地记忆文件
+            Object tree = DashApi.json(activity, "api/local/people/directory?limit=120", 15000);
+            if (tree == null) {
+                tree = readLocalPeopleFallback();
             }
+            final Object finalTree = tree;
+            activity.runOnUiThread(() -> {
+                loading = false;
+                if (finalTree == null) error = "读不到人物列表";
+                else {
+                    peopleTree = finalTree;
+                    error = null;
+                }
+                render();
+            });
         }, "dm-mem-people").start();
+    }
+
+    private Object readLocalPeopleFallback() {
+        try {
+            java.io.File peopleDir = new java.io.File(activity.getFilesDir(), "rootfs/agent/data/memory/people");
+            if (!peopleDir.isDirectory()) return null;
+            java.io.File[] jsons = peopleDir.listFiles((d, name) -> name.endsWith(".json"));
+            if (jsons == null) return null;
+            List<Object> rows = new ArrayList<Object>();
+            for (java.io.File f : jsons) {
+                String txt = DashApi.readText(f);
+                if (txt == null || txt.trim().isEmpty()) continue;
+                Map<String, Object> person = BotConfigJson.asObject(BotConfigJson.parse(txt));
+                if (person == null) continue;
+                String uid = DashApi.str(person, "userId");
+                if (uid.isEmpty()) continue;
+                List<Map<String, Object>> imps = DashApi.objects(BotConfigJson.get(person, "impressions"));
+                java.util.LinkedHashMap<String, Object> row = new java.util.LinkedHashMap<String, Object>();
+                row.put("actorId", uid);
+                row.put("displayName", DashApi.str(person, "name"));
+                row.put("impressionCount", imps.size());
+                row.put("lastTs", (long) DashApi.num(person, "updatedAt"));
+                rows.add(row);
+            }
+            java.util.LinkedHashMap<String, Object> res = new java.util.LinkedHashMap<String, Object>();
+            res.put("rows", rows);
+            return res;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private void loadLong() {
@@ -312,6 +429,9 @@ final class MemoryScreen extends Screen {
 
         // 给「人」用的全局记忆搜索栏（跨群印象 / 近期事件 / 长期记忆）
         col.addView(memorySearchCard(), DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+
+        // 记忆模型与长期语义记忆配置卡（与知识库对称，将长期语义记忆收口至记忆库内）
+        col.addView(memoryModelAndLivingCard(), DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
 
         col.addView(DashKit.facets(activity, t,
                 new String[]{"群印象", "最近的事", "人物", "长期记忆", "导入与工具"}, facet, new DashKit.OnFacet() {
@@ -451,7 +571,7 @@ final class MemoryScreen extends Screen {
 
         TextView sub = Ui.text(activity,
                 filesTree == null ? (loading ? "读取中…" : (error == null ? "—" : error))
-                        : files.size() + " 个会话 · 共记住 " + entries + " 条印象（" + people + " 人）· 点进群查看和编辑",
+                        : (offlineFallback ? "离线本地读取 · " : "") + files.size() + " 个会话 · 共记住 " + entries + " 条印象（" + people + " 人）· 点进群查看和编辑",
                 Theme.T_CAP, t.textSecondary);
         sub.setLineSpacing(dp(3), 1f);
         col.addView(sub, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
@@ -698,41 +818,85 @@ final class MemoryScreen extends Screen {
     private View peopleFacet() {
         LinearLayout col = Ui.column(activity);
 
-        List<Map<String, Object>> people = DashApi.objects(BotConfigJson.get(peopleTree, "people"));
-        int friends = 0;
-        for (int i = 0; i < people.size(); i++) {
-            if (ModelsScreen.U.truthy(BotConfigJson.get(people.get(i), "isFriend"))) friends++;
-        }
+        List<Map<String, Object>> people = DashApi.objects(BotConfigJson.get(peopleTree, "rows"));
+        if (people.isEmpty()) people = DashApi.objects(BotConfigJson.get(peopleTree, "people"));
 
+        LinearLayout bar = Ui.row(activity);
         TextView sub = Ui.text(activity,
                 peopleTree == null ? (loading ? "读取中…" : (error == null ? "—" : error))
-                        : people.size() + " 人 · 好友 " + friends + " · 点人看近况与相处转折",
+                        : people.size() + " 位群友 · 点击直达完整人物档案页",
                 Theme.T_CAP, t.textSecondary);
-        sub.setLineSpacing(dp(3), 1f);
-        col.addView(sub, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        bar.addView(sub, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        TextView openAll = Ui.button(activity, t, "完整人物档案", true);
+        openAll.setOnClickListener(v -> shell.pushPersonDossier(null, null));
+        bar.addView(openAll, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        col.addView(bar, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
-        DashKit.Card c = DashKit.card(activity, t, "认识的人", null);
-        if (people.isEmpty()) DashKit.kv(activity, t, c.body, "状态", "还没有记录");
+        DashKit.Card c = DashKit.card(activity, t, "认识的人", people.size() + " 人");
+        if (people.isEmpty()) DashKit.kv(activity, t, c.body, "状态", "还没有人物记录");
         for (int i = 0; i < people.size(); i++) {
             if (i > 0) DashKit.divider(activity, t, c.body);
             final Map<String, Object> m = people.get(i);
-            String name = DashApi.str(m, "primaryName");
-            String uid = DashApi.str(m, "userId");
+            final String uid = !DashApi.str(m, "actorId").isEmpty() ? DashApi.str(m, "actorId") : DashApi.str(m, "userId");
+            String note = DashApi.str(m, "note");
+            String name = !note.isEmpty() ? note
+                    : (!DashApi.str(m, "displayName").isEmpty() ? DashApi.str(m, "displayName") : DashApi.str(m, "primaryName"));
+            long imps = (long) DashApi.num(m, "impressionCount");
             long msgs = (long) DashApi.num(m, "messageCount");
-            long chats = (long) DashApi.num(m, "chatCount");
-            boolean isFriend = ModelsScreen.U.truthy(BotConfigJson.get(m, "isFriend"));
-            long last = (long) DashApi.num(m, "lastSeenAt");
+            String tier = DashApi.str(m, "tier");
+            long last = (long) DashApi.num(m, "lastTs");
+            if (last <= 0) last = (long) DashApi.num(m, "lastSeenAt");
+            String desc = uid
+                    + (tier.isEmpty() ? "" : (" · " + tier))
+                    + " · " + imps + " 条印象"
+                    + (msgs > 0 ? (" · " + msgs + " 句") : "");
             DashKit.row(activity, t, c.body, name.length() > 0 ? name : uid,
-                    uid + " · 聊过 " + msgs + " 句 · " + chats + " 个会话" + (isFriend ? " · 好友" : ""),
-                    DashApi.ago(last), true, new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            showPersonWithInsights(m);
-                        }
-                    });
+                    desc, last > 0 ? DashApi.ago(last) : "档案", true,
+                    v -> shell.pushPersonDossier(null, uid));
         }
         col.addView(c.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
         return col;
+    }
+
+    /** 记忆库模型选择 + 长期语义记忆收口卡（解决知识库有模型选择而记忆库没有的不一致问题）。 */
+    private View memoryModelAndLivingCard() {
+        String memModel = "跟随默认聊天模型";
+        boolean lmOn = true;
+        try {
+            if (activity instanceof BotConfigHost) {
+                String raw = ((BotConfigHost) activity).loadConfigJson();
+                if (raw != null && !raw.trim().isEmpty()) {
+                    Object cfgTree = BotConfigJson.parse(raw);
+                    String m = ModelsScreen.U.s(BotConfigJson.get(cfgTree, "api.memoryModel")).trim();
+                    if (m.isEmpty()) m = ModelsScreen.U.s(BotConfigJson.get(cfgTree, "memory.model")).trim();
+                    if (!m.isEmpty()) memModel = m;
+                    Object lmVal = BotConfigJson.get(cfgTree, "livingMemory.enabled");
+                    if (lmVal != null) lmOn = ModelsScreen.U.truthy(lmVal);
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        DashKit.Card c = DashKit.card(activity, t, "记忆模型与长期语义记忆", lmOn ? "长期记忆已开" : "长期记忆已关");
+        DashKit.kv(activity, t, c.body, "记忆整理模型", memModel);
+        DashKit.kv(activity, t, c.body, "向量与重排模型", "与知识库共用（三层语义检索引擎）");
+
+        LinearLayout row = Ui.row(activity);
+        TextView pickMemModel = Ui.button(activity, t, "选记忆模型", true);
+        pickMemModel.setOnClickListener(v -> shell.pushModelPicker("memory"));
+        TextView pickVec = Ui.button(activity, t, "向量/重排", false);
+        pickVec.setOnClickListener(v -> shell.pushKnowledge());
+        TextView lmBtn = Ui.button(activity, t, "长期语义记忆", false);
+        lmBtn.setOnClickListener(v -> shell.pushNativeManage("living-memory"));
+
+        row.addView(pickMemModel, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        l2.leftMargin = dp(Theme.S1);
+        row.addView(pickVec, l2);
+        LinearLayout.LayoutParams l3 = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+        l3.leftMargin = dp(Theme.S1);
+        row.addView(lmBtn, l3);
+        c.body.addView(row, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        return c.view;
     }
 
     private void showPersonWithInsights(final Map<String, Object> m) {

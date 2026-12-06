@@ -27,6 +27,13 @@ export function clampCooldownSec(raw, fallback = DEFAULT_COOLDOWN_SEC) {
  */
 export function resolveGroupCooldownSec(chatKey, type, cfg = {}) {
   const [kind, groupId] = String(chatKey || '').split(':');
+  if (kind === 'private') {
+    const priv = cfg?.privateChat || {};
+    if (priv.replyCooldownSec !== undefined && priv.replyCooldownSec !== null && String(priv.replyCooldownSec).trim() !== '') {
+      return clampCooldownSec(priv.replyCooldownSec, 0);
+    }
+    return 0;
+  }
   if (kind !== 'group' || !groupId) return 0;
   const conv = cfg?.conversation || {};
   const mapKey = type === 'poke' ? 'groupPokeCooldownSec' : 'groupMentionCooldownSec';
@@ -37,6 +44,10 @@ export function resolveGroupCooldownSec(chatKey, type, cfg = {}) {
     if (rawOverride !== null && rawOverride !== undefined && String(rawOverride).trim() !== '') {
       return clampCooldownSec(rawOverride, DEFAULT_COOLDOWN_SEC);
     }
+  }
+  const gd = cfg?.groupDefaults || {};
+  if (gd[globalKey] !== undefined && gd[globalKey] !== null && String(gd[globalKey]).trim() !== '') {
+    return clampCooldownSec(gd[globalKey], DEFAULT_COOLDOWN_SEC);
   }
   return clampCooldownSec(conv[globalKey], DEFAULT_COOLDOWN_SEC);
 }

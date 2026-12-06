@@ -119,8 +119,8 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
       const [stRes, incRes, usgRes, sesRes, metRes] = await Promise.allSettled([
         callPeerConsole(dashPeerId, `api/status${q}`),
         callPeerConsole(dashPeerId, `api/incidents/grouped${qAnd(`state=open&limit=30${platParam}`)}`),
-        callPeerConsole(dashPeerId, `api/usage/breakdown${qAnd('days=7')}`),
-        callPeerConsole(dashPeerId, `api/sessions${qAnd('limit=20')}`),
+        callPeerConsole(dashPeerId, `api/usage/breakdown${qAnd('range=7')}`),
+        callPeerConsole(dashPeerId, `api/sessions${qAnd(`limit=20${platParam}`)}`),
         callPeerConsole(dashPeerId, `api/metrics${q}`)
       ]);
       if (stRes.status === 'fulfilled') setDashStatus(stRes.value);
@@ -322,7 +322,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             <div className="f-card" style={{ padding: 10 }}>
               <div className="caption">今日 Token / 估算费用</div>
               <div style={{ fontWeight: 700, marginTop: 4 }}>
-                {Math.round((Number(dashStatus.usage?.todayTokens || 0)) / 1000)}k · ¥{Number(dashStatus.usage?.todayYuan || 0).toFixed(2)}
+                {Math.round((Number(dashStatus.usage?.totalTokens ?? dashStatus.usage?.todayTokens ?? 0)) / 1000)}k · ¥{Number(dashStatus.usage?.estimatedYuan ?? dashStatus.usage?.todayYuan ?? 0).toFixed(2)}
               </div>
             </div>
             <div className="f-card" style={{ padding: 10 }}>
@@ -395,13 +395,13 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             <div className="col" style={{ gap: 8 }}>
               <div className="caption">
                 近 7 天总计：{Number(dashUsage.totals?.runs || dashUsage.runs || 0)} 次调用 ·
-                估算费用 ¥{Number(dashUsage.totals?.yuan || dashUsage.yuan || 0).toFixed(2)}
+                估算费用 ¥{Number(dashUsage.totals?.cost ?? dashUsage.totals?.yuan ?? dashUsage.yuan ?? 0).toFixed(2)}
               </div>
-              {(dashUsage.byModel || dashUsage.models || []).map((m, idx) => (
-                <div key={m.model || idx} className="f-list-row row-between">
-                  <strong>{m.model || m.label || '未知模型'}</strong>
+              {(dashUsage.rows || dashUsage.byModel || dashUsage.models || []).map((m, idx) => (
+                <div key={m.key || m.model || idx} className="f-list-row row-between">
+                  <strong>{m.key || m.model || m.label || '未知模型'}</strong>
                   <span className="caption">
-                    {m.runs ?? 0} 次 · 输入 {Math.round(Number(m.promptTokens || 0) / 1000)}k · 输出 {Math.round(Number(m.completionTokens || 0) / 1000)}k · ¥{Number(m.yuan || 0).toFixed(3)}
+                    {m.runs ?? 0} 次 · 输入 {Math.round(Number(m.promptTokens || 0) / 1000)}k · 输出 {Math.round(Number(m.completionTokens || 0) / 1000)}k · ¥{Number(m.cost ?? m.yuan ?? 0).toFixed(3)}
                   </span>
                 </div>
               ))}
@@ -418,7 +418,12 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
                 <div key={s.id || s.sessionId || idx} className="f-list-row row-between">
                   <div>
                     <strong>{s.chatKey || s.chat || '会话'}</strong> <span className="f-pill">{s.status || 'done'}</span>
-                    <div className="caption">模型：{s.model || '—'} · 耗时 {s.durationMs ? `${(s.durationMs / 1000).toFixed(1)}s` : '—'}</div>
+                    <div className="caption">
+                      模型：{s.model || '—'} · 耗时 {(() => {
+                        const d = Number(s.durationMs) || (s.endedAt && s.startedAt ? Math.max(0, Number(s.endedAt) - Number(s.startedAt)) : 0);
+                        return d > 0 ? `${(d / 1000).toFixed(1)}s` : '—';
+                      })()}
+                    </div>
                   </div>
                   <span className="caption">{s.startedAt ? new Date(s.startedAt).toLocaleTimeString() : ''}</span>
                 </div>

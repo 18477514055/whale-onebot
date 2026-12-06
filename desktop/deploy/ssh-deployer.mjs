@@ -17,7 +17,7 @@ function resolveLinuxShellVersion() {
       if (pkg?.version) return String(pkg.version).trim();
     } catch {}
   }
-  return '1.3.11';
+  return '1.4.0';
 }
 
 export const LINUX_SHELL_VERSION = resolveLinuxShellVersion();

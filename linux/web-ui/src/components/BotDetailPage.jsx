@@ -12,8 +12,7 @@ const CROSS_PLATFORM_GROUPS = [
 const ALL_PLATFORMS = [
   { id: 'qq', label: 'QQ', icon: '💬', desc: '原生 NTQQ 协议与扫码 / 本机免扫码快登', soon: false },
   { id: 'bilibili', label: 'bilibili', icon: '📺', desc: 'B 站私信、推送与视频互动', soon: false },
-  { id: 'douyin', label: '抖音', icon: '🎵', desc: '短视频互动工作台（测试版）', soon: false },
-  { id: 'xiaoheihe', label: '小黑盒', icon: '📦', desc: '游戏社区与战绩（敬请期待）', soon: true }
+  { id: 'douyin', label: '抖音', icon: '🎵', desc: '短视频互动工作台（测试版）', soon: false }
 ];
 
 const MODEL_SLOTS = [
@@ -80,6 +79,13 @@ export default function BotDetailPage({
   const [renameText, setRenameText] = useState(botName || '');
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
+  const [builtinPersonas, setBuiltinPersonas] = useState([]);
+
+  useEffect(() => {
+    apiJson('/api/host/presets').then((r) => {
+      if (Array.isArray(r?.personas)) setBuiltinPersonas(r.personas);
+    }).catch(() => {});
+  }, []);
 
   const notify = (m) => {
     setToast(m);
@@ -351,10 +357,16 @@ export default function BotDetailPage({
           📊 总览与平台
         </button>
         <button role="tab" aria-selected={sectionTab === 'models'} className={`segmented-btn ${sectionTab === 'models' ? 'active' : ''}`} onClick={() => setSectionTab('models')}>
-          🧩 模型分配
+          🧩 模型分配与预算
+        </button>
+        <button role="tab" aria-selected={sectionTab === 'personas'} className={`segmented-btn ${sectionTab === 'personas' ? 'active' : ''}`} onClick={() => setSectionTab('personas')}>
+          🎭 人设管理
+        </button>
+        <button role="tab" aria-selected={sectionTab === 'web-search'} className={`segmented-btn ${sectionTab === 'web-search' ? 'active' : ''}`} onClick={() => setSectionTab('web-search')}>
+          🌐 联网搜索
         </button>
         <button role="tab" aria-selected={sectionTab === 'admin'} className={`segmented-btn ${sectionTab === 'admin' ? 'active' : ''}`} onClick={() => setSectionTab('admin')}>
-          🛡️ 管理员与报错分流
+          🛡️ 管理员与报错
         </button>
         <button role="tab" aria-selected={sectionTab === 'canned'} className={`segmented-btn ${sectionTab === 'canned' ? 'active' : ''}`} onClick={() => setSectionTab('canned')}>
           ⚡ 固定回复
@@ -404,12 +416,12 @@ export default function BotDetailPage({
               <div className="caption">今日用量 / 预算</div>
               <div className="metric-val">
                 {consoleStatus?.usage
-                  ? `${Math.round((Number(consoleStatus.usage.todayTokens || consoleStatus.usage.tokens || 0)) / 1000)}k tok`
+                  ? `${Math.round((Number(consoleStatus.usage.totalTokens ?? consoleStatus.usage.todayTokens ?? consoleStatus.usage.tokens ?? 0)) / 1000)}k tok`
                   : '—'}
               </div>
-              {consoleStatus?.usage?.todayYuan != null && (
+              {(consoleStatus?.usage?.estimatedYuan != null || consoleStatus?.usage?.todayYuan != null) && (
                 <div className="caption" style={{ marginTop: 4 }}>
-                  今日估算 ¥{Number(consoleStatus.usage.todayYuan).toFixed(2)}
+                  今日估算 ¥{Number(consoleStatus.usage.estimatedYuan ?? consoleStatus.usage.todayYuan ?? 0).toFixed(2)}
                 </div>
               )}
             </section>
@@ -545,8 +557,190 @@ export default function BotDetailPage({
               );
             })}
           </div>
+
+          <div className="f-divider" />
+          <div className="col" style={{ gap: 10 }}>
+            <h3 className="f-card-title" style={{ margin: 0 }}>💰 每日费用预算与兜底模型</h3>
+            <div className="grid-3" style={{ gap: 10 }}>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(config?.api?.budget?.enabled)}
+                  onChange={(e) => {
+                    const next = { ...config, api: { ...(config?.api || {}), budget: { ...(config?.api?.budget || {}), enabled: e.target.checked } } };
+                    setConfig(next);
+                    setDirty(true);
+                  }}
+                />
+                <span>开启每日预算护栏</span>
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">每日花费上限（元）</span>
+                <input
+                  className="f-input"
+                  type="number"
+                  step="0.5"
+                  value={config?.api?.budget?.dailyYuan ?? 10}
+                  onChange={(e) => {
+                    const next = { ...config, api: { ...(config?.api || {}), budget: { ...(config?.api?.budget || {}), dailyYuan: Number(e.target.value) || 0 } } };
+                    setConfig(next);
+                    setDirty(true);
+                  }}
+                />
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">超额动作</span>
+                <select
+                  className="f-select"
+                  value={config?.api?.budget?.onExceed || 'degrade'}
+                  onChange={(e) => {
+                    const next = { ...config, api: { ...(config?.api || {}), budget: { ...(config?.api?.budget || {}), onExceed: e.target.value } } };
+                    setConfig(next);
+                    setDirty(true);
+                  }}
+                >
+                  <option value="degrade">降级省流</option>
+                  <option value="fallback">切换兜底模型</option>
+                  <option value="block">当日暂停回复</option>
+                </select>
+              </label>
+            </div>
+            <div className="row" style={{ gap: 8 }}>
+              <input
+                className="f-input"
+                style={{ flex: 1 }}
+                placeholder="主模型故障时的兜底模型名（可选，如 deepseek-chat）"
+                value={config?.api?.fallbackModel || ''}
+                onChange={(e) => {
+                  const next = { ...config, api: { ...(config?.api || {}), fallbackModel: e.target.value } };
+                  setConfig(next);
+                  setDirty(true);
+                }}
+              />
+              <button className="f-btn primary sm" disabled={busy} onClick={() => handleSaveConfig(config, '更新模型预算与兜底配置')}>保存预算与兜底</button>
+            </div>
+          </div>
         </section>
       )}
+
+      {/* 子视图 2b：人设管理（9 套内置人设库 + 自定义人设正文） */}
+      {sectionTab === 'personas' && (
+        <section className="f-card col" style={{ gap: 12 }}>
+          <div className="f-card-header">
+            <div>
+              <h2 className="f-card-title">🎭 人设管理与 9 套内置角色模板库</h2>
+              <div className="caption">一键切换内置高质量角色卡，或直接精调本机器人的跨平台角色提示词</div>
+            </div>
+            <button className="f-btn primary sm" disabled={busy} onClick={() => handleSaveConfig(config, '保存人设配置')}>保存人设</button>
+          </div>
+          {builtinPersonas.length > 0 && (
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              {builtinPersonas.map((p) => (
+                <button
+                  key={p.id}
+                  className={`f-btn sm ${(config?.persona?.templateId === p.id) ? 'primary' : 'subtle'}`}
+                  onClick={() => {
+                    const next = {
+                      ...config,
+                      persona: { ...(config?.persona || {}), templateId: p.id, botName: p.name, roleText: p.roleText || '' }
+                    };
+                    setConfig(next);
+                    setDirty(true);
+                    notify(`已套用内置人设「${p.name}」，点保存生效`);
+                  }}
+                >
+                  {p.name}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="grid-2" style={{ gap: 10 }}>
+            <label className="col" style={{ gap: 4 }}>
+              <span className="caption">角色对外称呼（botName）</span>
+              <input
+                className="f-input"
+                value={config?.persona?.botName || ''}
+                onChange={(e) => {
+                  setConfig({ ...config, persona: { ...(config?.persona || {}), botName: e.target.value } });
+                  setDirty(true);
+                }}
+              />
+            </label>
+            <label className="col" style={{ gap: 4 }}>
+              <span className="caption">当前模板标识</span>
+              <input className="f-input" readOnly value={config?.persona?.templateId || '自定义'} />
+            </label>
+          </div>
+          <label className="col" style={{ gap: 4 }}>
+            <span className="caption">角色设定正文（roleText）</span>
+            <textarea
+              className="f-textarea"
+              rows={10}
+              value={config?.persona?.roleText || ''}
+              onChange={(e) => {
+                setConfig({ ...config, persona: { ...(config?.persona || {}), roleText: e.target.value } });
+                setDirty(true);
+              }}
+              placeholder="在此编写或微调角色性格、说话风格与边界…"
+            />
+          </label>
+        </section>
+      )}
+
+      {/* 子视图 2c：联网搜索（默认免密免费搜索 + 付费引擎切换） */}
+      {sectionTab === 'web-search' && (() => {
+        const ws = config?.webSearch || { enabled: true, provider: 'free' };
+        const updateWs = (patch) => {
+          setConfig({ ...config, webSearch: { ...ws, ...patch } });
+          setDirty(true);
+        };
+        return (
+          <section className="f-card col" style={{ gap: 12 }}>
+            <div className="f-card-header">
+              <div>
+                <h2 className="f-card-title">🌐 联网搜索（默认内置免密免费搜索）</h2>
+                <div className="caption">开箱即用无需 API Key；如需更高质量的深度检索可按需切换 Tavily / Brave / 秘塔等付费引擎</div>
+              </div>
+              <button className="f-btn primary sm" disabled={busy} onClick={() => handleSaveConfig(config, '保存联网搜索配置')}>保存联网搜索</button>
+            </div>
+            <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+              <input type="checkbox" checked={ws.enabled !== false} onChange={(e) => updateWs({ enabled: e.target.checked })} />
+              <span>启用联网搜索能力</span>
+            </label>
+            <div className="grid-2" style={{ gap: 10 }}>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">搜索引擎</span>
+                <select className="f-select" value={ws.provider || 'free'} onChange={(e) => updateWs({ provider: e.target.value })}>
+                  <option value="free">免密免费搜索（默认 · 无需 API Key）</option>
+                  <option value="tavily">Tavily Search（需 Key）</option>
+                  <option value="bocha">博查 Bocha（中文优化 · 需 Key）</option>
+                  <option value="metaso">秘塔搜索 Metaso（需 Key）</option>
+                  <option value="brave">Brave Search（需 Key）</option>
+                  <option value="serper">Serper Google（需 Key）</option>
+                  <option value="exa">Exa AI（需 Key）</option>
+                  <option value="searxng">自建 SearXNG</option>
+                </select>
+              </label>
+              <label className="col" style={{ gap: 4 }}>
+                <span className="caption">单次最多返回条数</span>
+                <input className="f-input" type="number" min={1} max={10} value={ws.maxResults ?? 5} onChange={(e) => updateWs({ maxResults: Number(e.target.value) || 5 })} />
+              </label>
+            </div>
+            {ws.provider && ws.provider !== 'free' && (
+              <div className="grid-2" style={{ gap: 10 }}>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">搜索引擎 API Key（仅写不回显）</span>
+                  <input className="f-input" type="password" placeholder="留空保持已保存的 Key" value={ws.apiKey || ''} onChange={(e) => updateWs({ apiKey: e.target.value })} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="caption">自定义接口地址（可选 / SearXNG 必填）</span>
+                  <input className="f-input" placeholder="如 https://searx.example.com" value={ws.baseUrl || ''} onChange={(e) => updateWs({ baseUrl: e.target.value })} />
+                </label>
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* 子视图 3：跨平台管理员账号库与报错分流（Q10 / Q11） */}
       {sectionTab === 'admin' && (() => {

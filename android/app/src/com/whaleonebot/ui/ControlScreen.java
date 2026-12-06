@@ -370,7 +370,7 @@ final class ControlScreen extends Screen {
         return c.view;
     }
 
-    /** 对象里的标量字段逐条 kv；对象/数组跳过（契约口径）。键名不认识就原样显示。 */
+    /** 对象里的标量与一层嵌套对象字段逐条 kv（修复 /api/host 中 mem/disk/process 被跳过的问题）。 */
     private void scalars(LinearLayout parent, Object tree) {
         Map<String, Object> m = BotConfigJson.asObject(tree);
         if (m == null) return;
@@ -379,7 +379,36 @@ final class ControlScreen extends Screen {
             String k = e.getKey();
             if (k == null) continue;
             Object v = e.getValue();
-            if (v instanceof Map || v instanceof List) continue;
+            if (v instanceof Map) {
+                Map<String, Object> sub = BotConfigJson.asObject(v);
+                if (sub != null && !sub.isEmpty()) {
+                    for (Map.Entry<String, Object> se : sub.entrySet()) {
+                        Object sv = se.getValue();
+                        if (sv instanceof Map || sv instanceof List) continue;
+                        String sk = se.getKey();
+                        String composite = k + "." + sk;
+                        String lbl = LABELS.get(composite);
+                        if (lbl == null) lbl = LABELS.get(sk);
+                        DashKit.kv(activity, t, parent, lbl == null ? composite : (k + " · " + lbl), valueText(sk, sv));
+                        shown++;
+                    }
+                }
+                continue;
+            }
+            if (v instanceof List) {
+                List<?> list = (List<?>) v;
+                if (!list.isEmpty()) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < Math.min(list.size(), 4); i++) {
+                        if (i > 0) sb.append(", ");
+                        sb.append(String.valueOf(list.get(i)));
+                    }
+                    String label = LABELS.get(k);
+                    DashKit.kv(activity, t, parent, label == null ? k : label, DashKit.cut(sb.toString(), 40));
+                    shown++;
+                }
+                continue;
+            }
             String label = LABELS.get(k);
             DashKit.kv(activity, t, parent, label == null ? k : label, valueText(k, v));
             shown++;

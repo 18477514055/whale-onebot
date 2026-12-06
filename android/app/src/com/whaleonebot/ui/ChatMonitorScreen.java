@@ -28,6 +28,7 @@ final class ChatMonitorScreen extends Screen {
 
     private Object chatsTree;
     private Object sessionsTree;
+    private Object membersTree;
     private String error;
     private boolean loading;
     private long lastFetchAt;
@@ -88,25 +89,23 @@ final class ChatMonitorScreen extends Screen {
     private void loadSessions(final String key) {
         loading = true;
         sessionsTree = null;
+        membersTree = null;
         render();
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                final Object tree = DashApi.json(activity,
-                        "api/sessions?limit=20&chatKey=" + key, 15000);
-                activity.runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        loading = false;
-                        if (tree == null) error = "读不到数据";
-                        else {
-                            sessionsTree = tree;
-                            error = null;
-                        }
-                        render();
-                    }
-                });
-            }
+        new Thread(() -> {
+            final Object tree = DashApi.json(activity,
+                    "api/sessions?limit=20&chatKey=" + key, 15000);
+            final Object mems = DashApi.json(activity,
+                    "api/local/people/directory?chatKey=" + key + "&limit=30", 12000);
+            activity.runOnUiThread(() -> {
+                loading = false;
+                if (tree == null) error = "读不到数据";
+                else {
+                    sessionsTree = tree;
+                    membersTree = mems;
+                    error = null;
+                }
+                render();
+            });
         }, "dm-chat-sessions").start();
     }
 
@@ -161,6 +160,9 @@ final class ChatMonitorScreen extends Screen {
             sb.append("共 ").append(total).append(" 条");
             if (un > 0) sb.append(" · 未读 ").append(un);
             if (failed > 0) sb.append(" · 失败 ").append(failed);
+            Object lastDec = BotConfigJson.get(m, "lastDecision");
+            String decReason = DashApi.str(lastDec, "reason");
+            if (!decReason.isEmpty()) sb.append(" · 决策: ").append(DashKit.cut(decReason, 18));
             if (last.length() > 0) sb.append(" · ").append(DashKit.cut(last, 24));
             final long lastTs = (long) DashApi.num(m, "lastTs");
             DashKit.row(activity, t, c.body, title, sb.toString(), DashApi.ago(lastTs), true,
@@ -176,6 +178,26 @@ final class ChatMonitorScreen extends Screen {
             DashKit.kv(activity, t, c.body, "状态", error == null ? "空" : error);
         }
         col.addView(c.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
+
+        // 本会话活跃群友（点击直达群友人物档案页）
+        List<Map<String, Object>> mems = DashApi.objects(BotConfigJson.get(membersTree, "rows"));
+        if (!mems.isEmpty()) {
+            DashKit.Card mc = DashKit.card(activity, t, "本会话群友（点此直达人物档案）", mems.size() + " 人");
+            for (int i = 0; i < Math.min(mems.size(), 15); i++) {
+                if (i > 0) DashKit.divider(activity, t, mc.body);
+                Map<String, Object> p = mems.get(i);
+                final String aid = DashApi.str(p, "actorId");
+                String nm = DashApi.str(p, "note");
+                if (nm.isEmpty()) nm = DashApi.str(p, "displayName");
+                if (nm.isEmpty()) nm = aid;
+                String meta = aid + " · " + DashApi.str(p, "tier")
+                        + " " + String.format(java.util.Locale.US, "%.1f", DashApi.num(p, "score"))
+                        + " · " + (long) DashApi.num(p, "impressionCount") + "条印象";
+                DashKit.row(activity, t, mc.body, nm, meta, "档案", true,
+                        v -> shell.pushPersonDossier(null, aid));
+            }
+            col.addView(mc.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        }
 
         TextView again = Ui.button(activity, t, "刷新", false);
         again.setOnClickListener(new View.OnClickListener() {
@@ -236,6 +258,26 @@ final class ChatMonitorScreen extends Screen {
                     false, null);
         }
         col.addView(c.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
+
+        // 本会话活跃群友（点击直达群友人物档案页）
+        List<Map<String, Object>> mems = DashApi.objects(BotConfigJson.get(membersTree, "rows"));
+        if (!mems.isEmpty()) {
+            DashKit.Card mc = DashKit.card(activity, t, "本会话群友（点此直达人物档案）", mems.size() + " 人");
+            for (int i = 0; i < Math.min(mems.size(), 15); i++) {
+                if (i > 0) DashKit.divider(activity, t, mc.body);
+                Map<String, Object> p = mems.get(i);
+                final String aid = DashApi.str(p, "actorId");
+                String nm = DashApi.str(p, "note");
+                if (nm.isEmpty()) nm = DashApi.str(p, "displayName");
+                if (nm.isEmpty()) nm = aid;
+                String meta = aid + " · " + DashApi.str(p, "tier")
+                        + " " + String.format(java.util.Locale.US, "%.1f", DashApi.num(p, "score"))
+                        + " · " + (long) DashApi.num(p, "impressionCount") + "条印象";
+                DashKit.row(activity, t, mc.body, nm, meta, "档案", true,
+                        v -> shell.pushPersonDossier(null, aid));
+            }
+            col.addView(mc.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        }
 
         col.setPadding(dp(Theme.S4), dp(Theme.S3 + 4), dp(Theme.S4), dp(Theme.S4));
         return DashKit.scroll(activity, col);

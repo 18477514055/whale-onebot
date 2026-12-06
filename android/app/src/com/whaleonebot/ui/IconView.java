@@ -19,7 +19,7 @@ final class IconView extends View {
     static final int CHAT = 1;      // QQ：气泡 + 两点
     static final int MUSIC = 2;     // 抖音：音符
     static final int TV = 3;        // bilibili：小电视
-    static final int BOX = 4;       // 小黑盒：盒子
+    static final int BOX = 4;       // 模块/扩展盒子图标
     static final int TUNE = 5;      // 设置：三条推子
     static final int CHEV_L = 6;
     static final int CHEV_R = 7;

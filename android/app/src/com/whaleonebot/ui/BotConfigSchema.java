@@ -207,12 +207,16 @@ final class BotConfigSchema {
                         IconView.CHECK,
                         new Section[]{
                                 sec("会话放行",
-                                        "白名单为空时机器人不会在任何群聊/私聊内运行 —— 这是运行端的硬规则。",
+                                        "运行模式决定机器人是否真正对外发消息；白名单为空且未开「留空全放行」时不会在任何群/私聊回复。",
+                                        e("runtime.mode", "运行模式",
+                                                "active = 正常回复；observe = 仅观察存档，绝不发消息。",
+                                                new String[] { "active", "observe" },
+                                                new String[] { "正常工作（active）", "仅观察不发言（observe）" }),
                                         list("allow.groups", "允许的群号",
-                                                "一行一个群号。控制台的「从 QQ 账号直接勾选」在手机端没有，手工填号即可。",
+                                                "一行一个群号；可点「从 QQ 勾选」直接选择已加入的群。",
                                                 "200000012"),
                                         list("allow.private", "允许的 QQ（私聊）",
-                                                "一行一个 QQ 号。私聊不在这里的人，机器人不会回。",
+                                                "一行一个 QQ 号；可点「从 QQ 勾选」直接选择好友或历史私聊。",
                                                 "100000001"),
                                         b("allowAllWhenEmpty", "白名单留空时允许所有会话",
                                                 "默认关。打开后白名单留空 = 不限制任何会话（不建议）。", false)),
@@ -315,10 +319,13 @@ final class BotConfigSchema {
                                         i("send.minGapMs", "相邻消息最小间隔（毫秒）", null, 200, 60000, 1),
                                         i("send.maxGapMs", "最大间隔（毫秒）", null, 500, 120000, 1),
                                         i("send.byLengthMs", "按字数附加间隔（毫秒/字）", null, 0, 1000, 1),
-                                        i("send.maxPerMinute", "单会话每分钟最多发送", "单群/单私聊每分钟上限（推荐 ≤12）。", 1, 1000, 1),
-                                        i("send.maxPerHour", "单会话每小时最多发送", "单群/单私聊每小时上限（推荐 ≤120）。", 1, 10000, 1),
-                                        i("send.globalMaxPerMinute", "全账号跨群每分钟上限（防风控）", "全账号所有群+私聊合计每分钟硬上限（0=不限，推荐 12）。", 0, 1000, 1),
-                                        i("send.globalMaxPerHour", "全账号跨群每小时上限（防风控）", "全账号所有群+私聊合计每小时硬上限（0=不限，推荐 120）。", 0, 10000, 1),
+                                        i("send.maxPerMinute", "单会话每分钟最多发送", "单群/单私聊每分钟上限（默认 10，可自由调节）。", 1, 1000, 1),
+                                        i("send.maxPerHour", "单会话每小时最多发送", "单群/单私聊每小时上限（默认 1000，可自由调节）。", 1, 10000, 1),
+                                        i("send.globalMaxPerMinute", "全账号跨群每分钟上限（防风控）", "全账号所有群+私聊合计每分钟硬上限（默认 10，0=不限）。", 0, 1000, 1),
+                                        i("send.globalMaxPerHour", "全账号跨群每小时上限（防风控）", "全账号所有群+私聊合计每小时硬上限（默认 1000，0=不限）。", 0, 10000, 1),
+                                        i("send.minimumWriteIntervalMs", "协议端最小发信间隔（毫秒）", "底层拟人化最小发送间隔（默认 850，可调）。", 0, 10000, 1),
+                                        i("send.writeJitterMaxMs", "协议端发信随机抖动（毫秒）", "在最小间隔基础上叠加的随机拟人抖动上限（默认 950，可调）。", 0, 10000, 1),
+                                        i("send.maxWritePaceWaitMs", "多气泡排队等待上限（毫秒）", "连续多气泡触发节流时的最大排队时长（默认 30000，防止后几条气泡被丢弃）。", 1000, 120000, 1),
                                         i("send.dedupWindowMs", "跨会话防群发去重窗口（毫秒）", "窗口内向多个不同群发送相同文案会触发防群发拦截（默认 600000 = 10 分钟）。", 0, 3600000, 1),
                                         i("send.dedupMaxTargets", "去重窗口最多触达不同会话数", "10 分钟内相同内容发给达到该数量的不同会话时拦截（0=关闭，推荐 3）。", 0, 50, 1),
                                         i("send.hardSplitAt", "QQ 硬限制切分长度（0 = 不切）",
@@ -329,6 +336,24 @@ final class BotConfigSchema {
                                                 "关掉后超限的消息会被直接丢掉。", true),
                                         i("send.maxQueueWaitMs", "排队最长等待（毫秒）",
                                                 "排队超时就不再发，避免回十分钟前的话。", 0, 600000, 1)),
+                                sec("全部群默认策略",
+                                        "一键配置全部群的默认回复概率与冷却；进到单个群里可选择「跟随全局」或「本群独立覆盖」。",
+                                        i("groupDefaults.replySliderPos", "全部群默认回复概率（%）", "未单独覆盖的群统一按此概率插话（0=只回 @ 与关键词，默认 5）。", 0, 100, 1),
+                                        i("groupDefaults.mentionCooldownSec", "全部群默认 @ 冷却（秒）", "同一群内连续被 @ 时的最小响应间隔（0=不限制，默认 60）。", 0, 3600, 1),
+                                        i("groupDefaults.pokeCooldownSec", "全部群默认拍一拍冷却（秒）", "同一群内连续被拍一拍时的最小响应间隔（0=不限制，默认 60）。", 0, 3600, 1),
+                                        b("groupDefaults.proactiveEnabled", "全部群默认允许冷场主动发言", "未单独覆盖的群默认是否允许主动开话题。", true)),
+                                sec("私聊专属设置",
+                                        "单独微调私聊的响应方式、气泡数、冷却与主动私聊，不干扰群聊策略。",
+                                        b("privateChat.enabled", "允许回复私聊消息", "总开关：关闭后私聊仅存档不回复。", true),
+                                        e("privateChat.replyMode", "私聊触发方式",
+                                                "私聊默认每条都回，也可切换为仅命中关键词才回。",
+                                                new String[] { "always", "keyword" },
+                                                new String[] { "每条都回（默认）", "仅关键词触发" }),
+                                        i("privateChat.directWakeDelayMs", "私聊短聚批等待（毫秒）", "连发多句时短暂等待合并再统一回复（默认 300）。", 0, 10000, 1),
+                                        i("privateChat.cooldownSec", "私聊回复冷却（秒）", "私聊两次回复之间的最小间隔（0=不限制）。", 0, 600, 1),
+                                        i("privateChat.maxBubbles", "私聊单次最大气泡数", "私聊一次回复最多拆成几条短消息（默认 3）。", 1, 8, 1),
+                                        b("privateChat.proactiveEnabled", "允许主动发私聊消息", "冷场或关心提醒时是否主动给白名单好友发私聊（默认关）。", false),
+                                        b("privateChat.autoReadReceipt", "私聊自动发送已读回执", "收到白名单私聊后模拟真人延迟标为已读。", true)),
                                 sec("QQ 防风控行为闭环（P1/P2）",
                                         "模拟真人阅读已读、夜间作息切换、新设备 48h 冷启动预热与高危群管写动作节流（仅作新默认与一键恢复基准，绝不覆写已有设置）。",
                                         b("antiRisk.enabled", "启用 QQ 防风控行为闭环", "总开关：关闭后停止自动延迟标已读与夜间作息切换。", true),
@@ -1310,6 +1335,82 @@ final class BotConfigSchema {
      *   <li><b>知识库（作者实现）</b>：我们改成自己的知识库（带向量模型），作者那套不再暴露。</li>
      * </ul>
      */
+    /** 字段级「高频微调 vs 详细专家参数」判定（供手机端与桌面/Web 端统一分层展示）。 */
+    static boolean isBasicField(String path) {
+        if (path == null || path.isEmpty()) return false;
+        switch (path) {
+            case "runtime.mode":
+            case "allow.groups":
+            case "allow.private":
+            case "deny.groups":
+            case "deny.private":
+            case "allowAllWhenEmpty":
+            case "groupDefaults.replySliderPos":
+            case "groupDefaults.mentionCooldownSec":
+            case "groupDefaults.pokeCooldownSec":
+            case "groupDefaults.proactiveEnabled":
+            case "privateChat.enabled":
+            case "privateChat.replyMode":
+            case "privateChat.directWakeDelayMs":
+            case "privateChat.cooldownSec":
+            case "privateChat.maxBubbles":
+            case "privateChat.proactiveEnabled":
+            case "privateChat.autoReadReceipt":
+            case "persona.botName":
+            case "persona.roleText":
+            case "persona.behaviorProfile":
+            case "persona.participation":
+            case "persona.customRules":
+            case "store.contextSliderPos":
+            case "store.keywords":
+            case "store.blacklistKeywords":
+            case "conversation.mentionCooldownSec":
+            case "conversation.pokeReplyEnabled":
+            case "humanize.enabled":
+            case "humanize.shape.enabled":
+            case "humanize.shape.maxBubbles":
+            case "humanize.shape.maxChars":
+            case "humanize.memeUse.level":
+            case "groupDynamics.enabled":
+            case "send.minGapMs":
+            case "send.maxGapMs":
+            case "send.maxPerMinute":
+            case "send.maxPerHour":
+            case "send.globalMaxPerMinute":
+            case "send.globalMaxPerHour":
+            case "send.minimumWriteIntervalMs":
+            case "send.writeJitterMaxMs":
+            case "send.maxWritePaceWaitMs":
+            case "send.typingIndicator":
+            case "antiRisk.enabled":
+            case "antiRisk.autoReadReceipt.enabled":
+            case "antiRisk.sleepPresence.enabled":
+            case "antiRisk.sleepPresence.sleepStart":
+            case "antiRisk.sleepPresence.sleepEnd":
+            case "proactive.enabled":
+            case "proactive.groupEnabled":
+            case "proactive.privateEnabled":
+            case "proactive.probability":
+            case "proactive.dailyCapPerChat":
+            case "sticker.enabled":
+            case "sticker.encourage":
+            case "messageTypes.images":
+            case "messageTypes.videoFrames":
+            case "messageTypes.expandForward":
+            case "memory.consolidateEnabled":
+            case "memory.useChatModel":
+            case "memory.visibility.mode":
+            case "memory.visibility.hidePrivateInGroup":
+            case "livingMemory.enabled":
+            case "moodEngine.enabled":
+            case "moodEngine.affectParticipation":
+            case "intimacy.scoring.enabled":
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private static Group[] visible(Group[] all) {
         java.util.ArrayList<Group> out = new java.util.ArrayList<Group>();
         for (int i = 0; i < all.length; i++) {

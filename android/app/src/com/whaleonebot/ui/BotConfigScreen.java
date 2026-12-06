@@ -48,9 +48,10 @@ public final class BotConfigScreen extends Screen {
 
     private static final int PAGE_LIST = 0;
 
-    /** L2 专家全部参数区展开态与实时关键词搜索词。 */
+    /** L2 详细设置与高级参数展开态与实时关键词搜索词。 */
     private boolean expertExpanded = false;
     private String searchQuery = "";
+    private final String initialGroupPrefix;
 
     private final BotConfigHost cfg;
 
@@ -80,9 +81,14 @@ public final class BotConfigScreen extends Screen {
     private TextView saveHintLine;
 
     public BotConfigScreen(Activity activity, AppShell shell, BotConfigHost host) {
+        this(activity, shell, host, null);
+    }
+
+    public BotConfigScreen(Activity activity, AppShell shell, BotConfigHost host, String initialGroupPrefix) {
         super(shell);
         if (host == null) throw new IllegalArgumentException("BotConfigHost 不能为空");
         this.cfg = host;
+        this.initialGroupPrefix = initialGroupPrefix;
     }
 
     // ================================================================ 骨架
@@ -149,6 +155,10 @@ public final class BotConfigScreen extends Screen {
         root.addView(saveBar, barLp);
 
         ensureLoaded();
+        if (loaded && initialGroupPrefix != null && initialGroupPrefix.trim().length() > 0 && page == PAGE_LIST) {
+            int targetIdx = findGroupIndexByTitle(initialGroupPrefix.trim());
+            if (targetIdx >= 0) page = targetIdx + 1;
+        }
         // 首帧不做动效：整页入场由 AppShell 的 PUSH 统一负责，同一段动画不叠两遍。
         renderPage(Motion.NONE);
     }
@@ -344,7 +354,7 @@ public final class BotConfigScreen extends Screen {
         return barVisible ? dp(120) : dp(Theme.S4);
     }
 
-    // ---------------------------------------------------------------- 列表页（4 区块清晰结构 + 关键词全参搜索）
+    // ---------------------------------------------------------------- 列表页（上下视觉完全统一：核心配置 / 记忆与知识 / 详细与高级设置）
     private View listPage() {
         LinearLayout col = Ui.column(activity);
 
@@ -352,73 +362,85 @@ public final class BotConfigScreen extends Screen {
 
         col.addView(statusCard(), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
 
-        // ---------------- 区块 1：核心配置 ----------------
-        col.addView(blockLabel("核心配置", true), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S4)));
-        col.addView(l1EntryCard(IconView.CPU, "模型库", "服务商与 API Key",
-                v -> shell.pushModelLibrary()), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(l1EntryCard(IconView.TUNE, "模型分配", "用途模型、思考强度与自动路由",
-                v -> shell.pushModels()), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(l1EntryCard(IconView.CHECK, "白名单与黑名单", "允许或禁止的群与私聊",
-                v -> openGroupByTitle("白名单")), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(l1EntryCard(IconView.CHAT, "按群设置", "回复概率、冷却、专属人设与群名",
-                v -> shell.pushPerGroup()), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(l1EntryCard(IconView.PALETTE, "人设管理", "自定义与内置人设",
-                v -> shell.pushPersonaTemplates()), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(l1EntryCard(IconView.GLOBE, "联网搜索", "搜索引擎与独立 Key",
-                v -> shell.pushWebSearch()), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(l1EntryCard(IconView.SHIELD, "管理员与报错分流", "跨平台管理员账号库 · 报错私聊静默/分流",
-                v -> shell.pushAdminCanned("admin")), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(l1EntryCard(IconView.WIZARD, "固定回复规则", "命中零模型唤醒 · 自动落消息库与记忆库",
-                v -> shell.pushAdminCanned("canned")), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        // ---------------- 区块 1：核心配置（单张统一分组卡） ----------------
+        col.addView(blockLabel("核心配置", true), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
+        LinearLayout coreCard = Ui.addCard(col, activity, t, Theme.S1);
+        String activePreset = BehaviorPresets.activePresetName(data);
+        addConfigRow(coreCard, IconView.WIZARD, "行为场景预设",
+                "一键切换日常群友 / 安静助手 / 活跃群宠 / 极简省流，或导入导出自定义预设",
+                activePreset, v -> showPresetSheet());
+        coreCard.addView(Ui.divider(activity, t));
+        addConfigRow(coreCard, IconView.TUNE, "模型分配与参数",
+                "聊天、记忆、看图、语音模型与思考强度（渠道与 Key 在全局设置 → 全局模型库管理）",
+                "全量", v -> shell.pushModels());
+        coreCard.addView(Ui.divider(activity, t));
+        addConfigRow(coreCard, IconView.CHECK, "白名单与黑名单",
+                "一键拉取全部已加群与好友（含群名与昵称），配置允许/禁止范围",
+                null, v -> openGroupByTitle("白名单"));
+        coreCard.addView(Ui.divider(activity, t));
+        addConfigRow(coreCard, IconView.CHAT, "全部群全局默认与按群设置",
+                "一键配置全群回复概率与冷却，进入单群可选跟随全局或独立覆盖",
+                null, v -> shell.pushPerGroup());
+        coreCard.addView(Ui.divider(activity, t));
+        addConfigRow(coreCard, IconView.DOT, "私聊设置",
+                "私聊总开关、回复冷却、主动关怀、多模态开关与私聊专属人设",
+                null, v -> shell.pushPrivateChat());
+        coreCard.addView(Ui.divider(activity, t));
+        addConfigRow(coreCard, IconView.SHIELD, "安全与防风控设置",
+                "全量保留：发信限频、间隔抖动、跨群防重、夜间作息与 48h 冷启动预热",
+                null, v -> openGroupByTitle("回复与发送"));
+        coreCard.addView(Ui.divider(activity, t));
+        addConfigRow(coreCard, IconView.PALETTE, "人设管理",
+                "9 套内置高质量人设模板与自定义角色卡",
+                null, v -> shell.pushPersonaTemplates());
 
-        // ---------------- 区块 2：资料与记忆 ----------------
-        col.addView(blockLabel("资料与记忆", true), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S4)));
-        col.addView(l1EntryCard(IconView.CHAT, "记忆库", "群印象、人物画像、搜索与导入",
-                v -> shell.pushMemory()), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(l1EntryCard(IconView.SHIELD, "知识库", "资料库、搜索、导入与向量模型",
-                v -> shell.pushKnowledge()), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(l1EntryCard(IconView.BOX, "长期语义记忆", "固化、召回测试与归档",
-                v -> shell.pushNativeManage("living-memory")), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        col.addView(l1EntryCard(IconView.DOT, "亲密度与心情", "熟人榜与心情精力",
-                v -> shell.pushIntimacy()), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        // ---------------- 区块 2：记忆与知识（单张统一分组卡） ----------------
+        col.addView(blockLabel("记忆与知识", true), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
+        LinearLayout memCard = Ui.addCard(col, activity, t, Theme.S1);
+        addConfigRow(memCard, IconView.CHAT, "记忆库（含长期语义记忆）",
+                "群印象、事件记忆、长期语义记忆开关与记忆/向量模型选择（离线亦可浏览）",
+                null, v -> shell.pushMemory());
+        memCard.addView(Ui.divider(activity, t));
+        addConfigRow(memCard, IconView.BOX, "知识库",
+                "多库文档资料、检索测试、文件导入与共享语义模型",
+                null, v -> shell.pushKnowledge());
+        memCard.addView(Ui.divider(activity, t));
+        addConfigRow(memCard, IconView.CPU, "APK 全局模型库",
+                "管理全部服务商与 API Key（全 App 共享，无需按机器人重复填写）",
+                "全局", v -> shell.pushModelLibrary());
 
-        // ---------------- 区块 3：聊天行为与日常玩法 ----------------
-        col.addView(blockLabel("聊天行为与日常玩法", false), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S4)));
-        String[] dailyPrefixes = new String[] { "回复与发送", "主动发言", "记忆", "表情包", "消息类型", "日报与动态", "群游戏", "提醒", "内容审核" };
-        for (String pref : dailyPrefixes) {
-            int gi = findGroupIndexByTitle(pref);
-            if (gi >= 0 && BotConfigSchema.GROUPS[gi].fieldCount() > 0) {
-                col.addView(groupCard(gi), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-            }
-        }
-
-        // ---------------- 区块 4：高级与底层参数（带全局关键词搜索） ----------------
-        col.addView(blockLabel("高级与底层参数", false), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S4)));
-
-        TextView resetDefaultsBtn = Ui.button(activity, t, "一键恢复推荐默认行为设置（保留 Key / 白名单 / 人设）", false);
-        resetDefaultsBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                confirmResetRecommendedDefaults();
-            }
-        });
-        col.addView(resetDefaultsBtn, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-
-        TextView toggleExpert = Ui.button(activity, t,
-                expertExpanded
-                        ? ("收起全部 " + BotConfigSchema.totalFieldCount() + " 项高级参数与搜索 ▴")
-                        : ("展开全部 " + BotConfigSchema.totalFieldCount() + " 项高级参数与搜索 ▾"),
-                false);
-        toggleExpert.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                expertExpanded = !expertExpanded;
-                renderPage(Motion.FADE);
-            }
-        });
-        col.addView(toggleExpert, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        // ---------------- 区块 3：详细设置与高级参数（风格与上方完全统一） ----------------
+        col.addView(blockLabel("详细设置与高级参数", false), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
+        LinearLayout advToggleCard = Ui.addCard(col, activity, t, Theme.S1);
+        addConfigRow(advToggleCard, IconView.TUNE,
+                expertExpanded ? "收起详细设置与全部高级参数" : "展开详细设置与全部高级参数",
+                "联网搜索（默认免密免费）、管理员与报错、固定回复、日常玩法及 " + BotConfigSchema.totalFieldCount() + " 项专家参数",
+                expertExpanded ? "收起 ▴" : "展开 ▾",
+                v -> {
+                    expertExpanded = !expertExpanded;
+                    renderPage(Motion.FADE);
+                });
 
         if (expertExpanded) {
+            // 详细功能卡（与核心配置同款视觉）
+            LinearLayout detailCard = Ui.addCard(col, activity, t, Theme.S2);
+            addConfigRow(detailCard, IconView.GLOBE, "联网搜索",
+                    "默认已启用免密免费搜索，可按需切换 Tavily / Brave / 秘塔等付费引擎",
+                    "免密默认", v -> shell.pushWebSearch());
+            detailCard.addView(Ui.divider(activity, t));
+            addConfigRow(detailCard, IconView.SHIELD, "管理员与报错",
+                    "管理账号登记与报错通知（默认关闭对管理员发报错）",
+                    null, v -> shell.pushAdminCanned("admin"));
+            detailCard.addView(Ui.divider(activity, t));
+            addConfigRow(detailCard, IconView.WIZARD, "固定回复",
+                    "关键词命中零模型唤醒，支持在线试跑",
+                    null, v -> shell.pushAdminCanned("canned"));
+            detailCard.addView(Ui.divider(activity, t));
+            addConfigRow(detailCard, IconView.POWER, "恢复默认行为预设（日常群友）",
+                    "仅重置行为参数，完整保留 API Key / 白名单 / 人设 / 固定回复",
+                    null, v -> confirmResetRecommendedDefaults());
+
+            // 关键词搜索栏
             EditText searchBox = new EditText(activity);
             searchBox.setSingleLine(true);
             searchBox.setHint("搜索任意参数名或关键词（如：预算、冷却、搜索、记忆、拟人化）");
@@ -443,6 +465,180 @@ public final class BotConfigScreen extends Screen {
         return pageShell(col, bottomPad());
     }
 
+    /** 统一风格分组卡行：36dp 图标块 + 标题/说明 + 可选胶囊 + 右箭头。 */
+    private void addConfigRow(LinearLayout parent, int icon, String title, String desc,
+                              String pillText, View.OnClickListener click) {
+        LinearLayout row = Ui.row(activity);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(Theme.S2), 0, dp(Theme.S2));
+
+        FrameLayout tile = new FrameLayout(activity);
+        tile.setBackground(Drawables.round(Ui.alpha(t.accent, 0.14f), 0, 0, dp(10)));
+        tile.addView(new IconView(activity, icon, t.accent),
+                new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        row.addView(tile, Ui.llp(dp(36), dp(36)));
+
+        LinearLayout box = Ui.column(activity);
+        LinearLayout.LayoutParams blp = Ui.llp(0, WRAP_CONTENT);
+        blp.weight = 1f;
+        blp.leftMargin = dp(Theme.S2 + 2);
+        blp.rightMargin = dp(Theme.S2);
+        box.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary), Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        if (desc != null && desc.length() > 0) {
+            TextView sub = Ui.text(activity, desc, Theme.T_CAP, t.textSecondary);
+            sub.setLineSpacing(dp(2), 1f);
+            box.addView(sub, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(2)));
+        }
+        row.addView(box, blp);
+
+        if (pillText != null && pillText.length() > 0) {
+            TextView pill = Ui.pill(activity, t, pillText, Ui.TONE_OK);
+            LinearLayout.LayoutParams plp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
+            plp.rightMargin = dp(4);
+            row.addView(pill, plp);
+        }
+        row.addView(new IconView(activity, IconView.CHEV_R, t.textTertiary), Ui.llp(dp(18), dp(18)));
+
+        row.setClickable(true);
+        row.setFocusable(true);
+        Ui.press(row, 0.985f);
+        row.setOnClickListener(click);
+        parent.addView(row, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+    }
+
+    /** 行为场景预设选择器弹窗：4 套内置预设 + 自定义预设保存/导出/导入。 */
+    @SuppressWarnings("unchecked")
+    private void showPresetSheet() {
+        LinearLayout box = Ui.column(activity);
+        final android.app.Dialog[] dlgHolder = new android.app.Dialog[1];
+        String currentId = ModelsScreen.U.s(BotConfigJson.get(data, "behaviorPreset")).trim();
+        if (currentId.isEmpty()) currentId = "daily-friend";
+
+        List<BehaviorPresets.Preset> all = new ArrayList<BehaviorPresets.Preset>();
+        for (BehaviorPresets.Preset p : BehaviorPresets.BUILTIN) all.add(p);
+        all.addAll(BehaviorPresets.readCustomPresets(data));
+
+        for (int i = 0; i < all.size(); i++) {
+            if (i > 0) box.addView(Ui.divider(activity, t));
+            final BehaviorPresets.Preset p = all.get(i);
+            boolean active = p.id.equals(currentId);
+            LinearLayout row = Ui.row(activity);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(Theme.S1), dp(Theme.S2), dp(Theme.S1), dp(Theme.S2));
+            if (active) {
+                row.setBackground(Drawables.round(Ui.alpha(t.accent, 0.12f), t.accent, dp(1), dp(Theme.R_BTN)));
+            }
+            LinearLayout info = Ui.column(activity);
+            info.addView(Ui.strong(activity, p.name, Theme.T_BODY, t.textPrimary));
+            TextView sum = Ui.text(activity, p.summary, Theme.T_CAP, t.textSecondary);
+            sum.setLineSpacing(dp(2), 1f);
+            info.addView(sum, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(2)));
+            row.addView(info, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+            row.addView(Ui.pill(activity, t, active ? "当前" : p.badge, active ? Ui.TONE_OK : Ui.TONE_NEUTRAL),
+                    Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+            row.setClickable(true);
+            row.setOnClickListener(v -> {
+                if (dlgHolder[0] != null) dlgHolder[0].dismiss();
+                applyBehaviorPreset(p);
+            });
+            box.addView(row, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        }
+
+        dlgHolder[0] = PromptSheet.custom(
+                activity, t, "选择行为场景预设", box,
+                "保存当前为自定义预设", (d, btn) -> {
+                    d.dismiss();
+                    askSaveCustomPreset();
+                },
+                "导出/导入脱敏预设 JSON", (d, btn) -> {
+                    d.dismiss();
+                    showExportImportPresetDialog();
+                },
+                "关闭", (d, btn) -> d.dismiss(),
+                false, false, null, null
+        );
+    }
+
+    private void applyBehaviorPreset(BehaviorPresets.Preset p) {
+        try {
+            Object merged = BehaviorPresets.applyPatch(data, p.id, p.patchJson);
+            if (cfg.saveConfigJson(BotConfigJson.write(merged))) {
+                pending.clear();
+                data = merged;
+                loaded = true;
+                cfg.toast("已切换至预设「" + p.name + "」（Key/白名单/人设完整保留）");
+                renderPage(Motion.FADE);
+            } else {
+                cfg.toast("保存预设失败，请重试");
+            }
+        } catch (Throwable ex) {
+            cfg.toast("应用预设出错：" + describe(ex));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void askSaveCustomPreset() {
+        ModelsScreen.W.textDialog(activity, t, "保存当前配置为自定义预设",
+                "给这套行为配置起个名字（不含 API Key 与白名单）", "",
+                InputType.TYPE_CLASS_TEXT, false, null, name -> {
+                    String n = name == null ? "" : name.trim();
+                    if (n.isEmpty()) return;
+                    try {
+                        Object base = (data instanceof Map) ? BotConfigJson.deepCopy(data) : new LinkedHashMap<String, Object>();
+                        Map<String, Object> rootMap = (Map<String, Object>) base;
+                        List<Object> list = BotConfigJson.asArray(rootMap.get("customBehaviorPresets"));
+                        if (list == null) {
+                            list = new ArrayList<Object>();
+                            rootMap.put("customBehaviorPresets", list);
+                        }
+                        String id = "custom-" + Long.toString(System.currentTimeMillis(), 36);
+                        Map<String, Object> item = new LinkedHashMap<String, Object>();
+                        item.put("id", id);
+                        item.put("name", n);
+                        item.put("summary", "自定义保存于 " + DashApi.when(System.currentTimeMillis()));
+                        item.put("patch", BehaviorPresets.extractSafePatch(data));
+                        list.add(item);
+                        rootMap.put("behaviorPreset", id);
+                        if (cfg.saveConfigJson(BotConfigJson.write(rootMap))) {
+                            data = rootMap;
+                            cfg.toast("已保存自定义预设「" + n + "」");
+                            renderPage(Motion.FADE);
+                        }
+                    } catch (Throwable ex) {
+                        cfg.toast("保存失败：" + describe(ex));
+                    }
+                });
+    }
+
+    private void showExportImportPresetDialog() {
+        String exported = BehaviorPresets.exportCurrentSanitized(data, BehaviorPresets.activePresetName(data));
+        new android.app.AlertDialog.Builder(activity)
+                .setTitle("脱敏预设导入 / 导出")
+                .setMessage("导出仅包含行为参数（已自动剔除全部 API Key、令牌、QQ 号与白名单），可放心分享或导入他人预设。")
+                .setPositiveButton("复制当前脱敏 JSON", (d, w) -> {
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                            activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("whale-preset", exported));
+                        cfg.toast("已复制脱敏预设 JSON 到剪贴板");
+                    }
+                })
+                .setNeutralButton("粘贴 JSON 导入", (d, w) -> ModelsScreen.W.textDialog(
+                        activity, t, "导入脱敏行为预设 JSON",
+                        "粘贴 whale-behavior-preset-v1 JSON（自动过滤密钥与白名单）", "",
+                        InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, true, null,
+                        raw -> {
+                            try {
+                                BehaviorPresets.Preset imported = BehaviorPresets.parseImported(raw);
+                                applyBehaviorPreset(imported);
+                            } catch (Throwable ex) {
+                                cfg.toast("导入失败：" + describe(ex));
+                            }
+                        }))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private TextView blockLabel(String title, boolean accent) {
         TextView tv = Ui.strong(activity, title, Theme.T_CAP, accent ? t.accent : t.textTertiary);
         tv.setLetterSpacing(0.08f);
@@ -461,58 +657,12 @@ public final class BotConfigScreen extends Screen {
     /**
      * 一键恢复推荐默认行为与 QQ 防风控基线（仅重置行为参数，绝不清除 API Key / 白名单 / 人设 / 管理员库 / 固定回复 / MCP / 插件）。
      */
-    @SuppressWarnings("unchecked")
     private void confirmResetRecommendedDefaults() {
         new android.app.AlertDialog.Builder(activity)
-                .setTitle("恢复推荐默认行为设置")
-                .setMessage("将发信限频（12/分、120/时、跨群去重）、防风控行为闭环、拟人化、主动发言、表情包、情绪与记忆参数重置为推荐默认值。\n\n你的 API Key、模型供应商、白名单/黑名单、人设、管理员库、固定回复、MCP 与插件均完整保留。")
+                .setTitle("恢复默认行为预设（日常群友）")
+                .setMessage("将发信限频（10/分、1000/时、850ms+950ms 抖动）、防风控、拟人化、记忆、免密搜索与默认行为恢复为「日常群友（默认）」预设。\n\n你的 API Key、模型供应商、白名单/黑名单、人设、管理员库、固定回复、MCP 与插件均完整保留。")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("确认恢复", (d, w) -> {
-                    try {
-                        Object base = (data instanceof Map) ? BotConfigJson.deepCopy(data) : new LinkedHashMap<String, Object>();
-                        if (!(base instanceof Map)) base = new LinkedHashMap<String, Object>();
-                        Map<String, Object> rootMap = (Map<String, Object>) base;
-                        // 构建推荐默认行为补丁（与后端 DEFAULT_CONFIG / SAFE_BEHAVIOR_RESET_KEYS 一致）
-                        String presetJson = "{"
-                                + "\"wakeDelayMs\":10000,\"wakeDelayMinMs\":8000,\"wakeDelayMaxMs\":12000,"
-                                + "\"directWakeDelayMs\":300,\"drainDelayMs\":10000,\"maxBatchWaitMs\":20000,\"maxConcurrentRuns\":2,"
-                                + "\"failureNotice\":{\"enabled\":true,\"cooldownMinutes\":8},"
-                                + "\"pokeAuto\":{\"enabled\":true},"
-                                + "\"send\":{\"minGapMs\":1000,\"maxGapMs\":3000,\"byLengthMs\":20,\"maxPerMinute\":12,\"maxPerHour\":120,\"globalMaxPerMinute\":12,\"globalMaxPerHour\":120,\"dedupWindowMs\":600000,\"dedupMaxTargets\":3,\"queueWhenLimited\":true,\"maxQueueWaitMs\":50000,\"hardSplitAt\":4000,\"typingIndicator\":true},"
-                                + "\"antiRisk\":{\"enabled\":true,\"autoReadReceipt\":{\"enabled\":true,\"minDelayMs\":1200,\"maxDelayMs\":3800,\"privateProb\":1.0,\"groupProb\":0.85,\"silentAbsorbProb\":0.4},\"sleepPresence\":{\"enabled\":true,\"sleepStart\":\"00:00\",\"sleepEnd\":\"07:00\"},\"coldStartHours\":48,\"highRiskWriteMinGapMs\":3000,\"highRiskDailyCap\":20},"
-                                + "\"humanize\":{\"enabled\":true,\"preset\":\"active\",\"respectPersonaCard\":true,\"replyDelay\":{\"enabled\":true,\"minMs\":500,\"maxMs\":1800,\"perCharMs\":12,\"capMs\":8000},\"antiAi\":{\"enabled\":true,\"blockSevere\":true},\"shape\":{\"enabled\":true,\"maxBubbles\":3,\"maxChars\":60},\"personaState\":{\"enabled\":true,\"sleepStart\":\"00:00\",\"sleepEnd\":\"07:00\"},\"relationship\":{\"enabled\":true},\"memeUse\":{\"level\":\"heavy\"},\"actions\":{\"enabled\":true,\"maxPerRun\":10,\"stickerCooldownMs\":60000,\"pokeCooldownMs\":45000,\"voiceCooldownMs\":600000,\"reactCooldownMs\":30000}},"
-                                + "\"proactive\":{\"enabled\":true,\"probability\":0.2,\"dailyCapPerChat\":1,\"groupEnabled\":true,\"privateEnabled\":false,\"careEnabled\":true,\"interestShareEnabled\":true},"
-                                + "\"groupDynamics\":{\"enabled\":true},"
-                                + "\"sticker\":{\"enabled\":true,\"autoCollect\":true,\"encourage\":2},"
-                                + "\"moodEngine\":{\"enabled\":true,\"perChat\":true,\"affectParticipation\":true},"
-                                + "\"memoryCognition\":{\"actrEnabled\":true,\"kgEnabled\":true,\"sleepConsolidationEnabled\":true},"
-                                + "\"workingMemory\":{\"enabled\":true,\"hidePrivateInGroup\":true},"
-                                + "\"livingMemory\":{\"enabled\":true,\"mode\":\"active\"},"
-                                + "\"intimacy\":{\"scoring\":{\"enabled\":true,\"profile\":\"normal\",\"maxPeopleInPrompt\":5}},"
-                                + "\"groupGame\":{\"enabled\":true},"
-                                + "\"reminders\":{\"enabled\":true}"
-                                + "}";
-                        Object presetObj = BotConfigJson.parse(presetJson);
-                        if (presetObj instanceof Map) {
-                            Map<String, Object> presetMap = (Map<String, Object>) presetObj;
-                            for (Map.Entry<String, Object> entry : presetMap.entrySet()) {
-                                rootMap.put(entry.getKey(), entry.getValue());
-                            }
-                        }
-                        String out = BotConfigJson.write(rootMap);
-                        if (cfg.saveConfigJson(out)) {
-                            pending.clear();
-                            data = rootMap;
-                            loaded = true;
-                            cfg.toast("已恢复推荐默认行为设置（Key / 白名单 / 人设均已保留）");
-                            renderPage(Motion.FADE);
-                        } else {
-                            cfg.toast("写入配置失败，请重试");
-                        }
-                    } catch (Throwable ex) {
-                        cfg.toast("恢复默认失败：" + describe(ex));
-                    }
-                })
+                .setPositiveButton("确认恢复", (d, w) -> applyBehaviorPreset(BehaviorPresets.BUILTIN[0]))
                 .show();
     }
 
@@ -594,10 +744,15 @@ public final class BotConfigScreen extends Screen {
             }
             return;
         }
+        LinearLayout groupsCard = Ui.addCard(host, activity, t, 0);
+        boolean first = true;
         for (int i = 0; i < BotConfigSchema.GROUPS.length; i++) {
-            // 砍掉 0 项空壳中转组（模型与接口 / 知识库已在上方 L1 卡片直达）
-            if (BotConfigSchema.GROUPS[i].fieldCount() == 0) continue;
-            host.addView(groupCard(i), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+            final int gi = i;
+            BotConfigSchema.Group g = BotConfigSchema.GROUPS[i];
+            if (g.fieldCount() == 0) continue;
+            if (!first) groupsCard.addView(Ui.divider(activity, t));
+            first = false;
+            addConfigRow(groupsCard, g.icon, g.title, g.desc, g.fieldCount() + " 项", v -> openGroup(gi));
         }
     }
 

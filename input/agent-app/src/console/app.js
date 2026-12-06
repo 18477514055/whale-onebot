@@ -67,6 +67,7 @@ import { registerOnebotRoutes } from './routes/onebot.js';
 import { registerPersonaRoutes } from './routes/persona.js';
 import { registerSearchRoutes } from './routes/search.js';
 import { registerOpenAiCompatRoutes } from './routes/openai-compat.js';
+import { registerPersonDossierRoutes } from './routes/person-dossier.js';
 import { chatCompletion, cachedTokensOfUsage, llmRuntimeStats, addUsage, emptyUsage } from '../llm/llm.js';
 import { matchesBlacklistKeyword } from '../core/keyword-rules.js';
 import { imageGenKeyStale } from '../llm/image-gen.js';
@@ -133,6 +134,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // ── 白名单判断（移植自原版 allowed()） ───────────────────────────────────
 function allowed(kind, id, cfg) {
+  if (kind === 'private' && cfg.privateChat?.enabled === false) return false;
   const s = String(id);
   const denyList = idList(cfg.deny?.[kind] ?? cfg.deny?.[`${kind}s`]);
   if (denyList.includes(s)) return false;
@@ -677,9 +679,9 @@ function buildApp({
   });
   const onebot = createAgentOneBotClient(PLATFORM_INSTANCE, {
     wsUrl: cfg.onebot?.wsUrl,
-    httpUrl: cfg.onebot?.httpUrl,
-    accessToken: cfg.onebot?.accessToken,
-    httpToken: cfg.onebot?.httpAccessToken || cfg.onebot?.accessToken,
+    httpUrl: cfg.onebot?.httpUrl || process.env.WHALE_ONEBOT_HTTP_URL || '',
+    accessToken: cfg.onebot?.accessToken || process.env.WHALE_ONEBOT_TOKEN || '',
+    httpToken: cfg.onebot?.httpAccessToken || cfg.onebot?.accessToken || process.env.WHALE_ONEBOT_TOKEN || '',
     heartbeat: cfg.onebot?.wsHeartbeat,
     onEvent: (event) => handleOneBotEvent(event).catch((error) => {
       incidentPilot?.capture(error, {
@@ -2727,7 +2729,7 @@ function buildApp({
       consolePort: Number(cfgNow.server?.port) || Number(process.env.QQ_AGENT_SERVER_PORT) || 3210,
       onebotHttpPort: onebotPort,
       onebotHttpUrl,
-      onebotToken: String(cfgNow.onebot?.httpAccessToken || cfgNow.onebot?.accessToken || ''),
+      onebotToken: String(cfgNow.onebot?.httpAccessToken || cfgNow.onebot?.accessToken || process.env.WHALE_ONEBOT_TOKEN || ''),
       containerRuntime: isContainerRuntime(),
       snowlumaDir: '',
       service: '',
@@ -2981,7 +2983,7 @@ function buildApp({
     json, readBody, getConfig, updateConfig, auditWrite, modelPricesPayload
   });
 
-  registerOnebotRoutes(router, { json, getConfig, onebot });
+  registerOnebotRoutes(router, { json, getConfig, onebot, store });
 
   registerPersonaRoutes(router, {
     json, readBody, getConfig, updateConfig, keyEndpointAllowed, store, memory, orchestrator, log
@@ -3060,6 +3062,12 @@ function buildApp({
 
   // 桌面本地模型提供商 OpenAI 兼容路由（Q14 / Q15 / Q16）
   registerOpenAiCompatRoutes(router, { json, readBody, getConfig, dataDir: DATA_DIR, livingMemory, memory, log });
+
+  // 群友人物档案聚合与人工纠偏路由（不依赖 identityPilot，全量常开）
+  registerPersonDossierRoutes(router, {
+    json, readBody, auditWrite, getConfig, updateConfig,
+    memory, livingMemory, orchestrator, emit, dataDir: DATA_DIR
+  });
 
   router.add('GET', '/api/group-policy', async (req, res) => {
     const cfgNow = getConfig();

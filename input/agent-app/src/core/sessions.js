@@ -117,9 +117,12 @@ export class SessionRegistry {
     // 否则它会在 finish 之后把带 status='running' 的旧快照 rename 回最终文件（丢状态、丢结束时间）。
     this._writeStates = new Map(); // id -> { gen, busy, dirty, dead }
     this._statsCache = null;
+    this._indexFileOffset = 0;
+    this._indexFileMtimeMs = 0;
     fs.mkdirSync(SESSIONS_DIR, { recursive: true, mode: 0o700 });
     this.#cleanupTmp();
     this.#loadIndex();
+    this.#rememberIndexStat();
     this.pruneSessions();   // 与运行台账同款：构造时清一次（常驻期间每日调度再跑）
   }
 
@@ -302,6 +305,7 @@ export class SessionRegistry {
       // 被 catch 吞掉后 _indexLines 永不复位 → 之后每次 append 都全量重写索引。
       try { fs.chmodSync(INDEX_FILE, 0o600); } catch { /* 平台不支持就算了 */ }
       this._indexLines = this.index.length;
+      this.#rememberIndexStat();
     } catch (error) {
       // 索引写不了不影响正确性：下次启动退化为全量扫描
       console.error('[sessions] 索引压实失败:', error?.message ?? error);
@@ -345,7 +349,63 @@ export class SessionRegistry {
       else this._indexRecords?.set(id, { s: summary, f });   // 新会话也要进记录表，否则压实会重新 stat
       // 常驻进程也要压实：不压实就是又一个无界增长文件。阈值和启动时同一口径。
       if (this._indexLines > Math.max(1000, this.index.length * 2)) this.#compactIndex();
+      else this.#rememberIndexStat();
     } catch { /* 索引是缓存，写失败只影响下次启动速度 */ }
+  }
+
+  /** 记录当前索引文件的字节偏移与修改时间，用于检测外部进程（如 B 站行为 worker）追加的会话。 */
+  #rememberIndexStat() {
+    try {
+      const st = fs.statSync(INDEX_FILE);
+      this._indexFileOffset = st.size;
+      this._indexFileMtimeMs = st.mtimeMs;
+    } catch {
+      this._indexFileOffset = 0;
+      this._indexFileMtimeMs = 0;
+    }
+  }
+
+  /** 增量吸收外部 worker 追加到 .sessions-index.jsonl 的会话摘要，避免多平台调用看不见。 */
+  #syncExternalIndex() {
+    try {
+      const st = fs.statSync(INDEX_FILE);
+      if (st.size === this._indexFileOffset && st.mtimeMs === this._indexFileMtimeMs) return;
+      let chunk = '';
+      if (st.size > this._indexFileOffset && this._indexFileOffset > 0) {
+        const fd = fs.openSync(INDEX_FILE, 'r');
+        try {
+          const len = Math.min(st.size - this._indexFileOffset, 2 * 1024 * 1024);
+          const buf = Buffer.alloc(len);
+          fs.readSync(fd, buf, 0, len, this._indexFileOffset);
+          chunk = buf.toString('utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        chunk = fs.readFileSync(INDEX_FILE, 'utf8');
+      }
+      this._indexFileOffset = st.size;
+      this._indexFileMtimeMs = st.mtimeMs;
+      let changed = false;
+      for (const line of chunk.split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const obj = JSON.parse(line);
+          const s = obj?.s;
+          if (!s?.id) continue;
+          const id = String(s.id);
+          const f = obj?.f && Number.isFinite(Number(obj.f.size))
+            ? { size: Number(obj.f.size), mtimeMs: Number(obj.f.mtimeMs) || 0 }
+            : null;
+          this._indexRecords.set(id, { s, f });
+          const idx = this.index.findIndex((e) => e.id === id);
+          if (idx >= 0) this.index[idx] = s;
+          else this.index.unshift(s);
+          changed = true;
+        } catch { /* 半行忽略 */ }
+      }
+      if (changed) this.index.sort(compareSummaryDesc);
+    } catch { /* 索引文件暂不可读不阻断列表 */ }
   }
 
   /**
@@ -369,11 +429,18 @@ export class SessionRegistry {
   }
 
   #summary(s) {
+    const ck = String(s.chatKey || '');
+    const platform = s.platform || (ck.startsWith('bilibili:') ? 'bilibili' : (ck.startsWith('douyin:') ? 'douyin' : 'qq'));
+    const durationMs = (Number(s.endedAt) > 0 && Number(s.startedAt) > 0)
+      ? Math.max(0, Number(s.endedAt) - Number(s.startedAt))
+      : null;
     return {
       id: s.id,
       chatKey: s.chatKey,
+      platform,
       startedAt: s.startedAt,
       endedAt: s.endedAt ?? null,
+      durationMs,
       status: s.status,                      // waiting | running | done | noreply | error | aborted
       waitUntil: s.waitUntil ?? null,
       activity: s.activity ?? '',
@@ -404,10 +471,13 @@ export class SessionRegistry {
     };
   }
 
-  create({ chatKey, trigger, triggerSummary, status = 'running', waitUntil = null }) {
+  create({ chatKey, platform = '', trigger, triggerSummary, status = 'running', waitUntil = null }) {
+    const ck = String(chatKey || '');
+    const resolvedPlatform = platform || (ck.startsWith('bilibili:') ? 'bilibili' : (ck.startsWith('douyin:') ? 'douyin' : 'qq'));
     const session = {
       id: newSessionId(),
       chatKey,
+      platform: resolvedPlatform,
       startedAt: Date.now(),
       endedAt: null,
       status,
@@ -814,6 +884,7 @@ export class SessionRegistry {
   }
 
   listSummaries(limit = 100) {
+    this.#syncExternalIndex();
     return this.index.slice(0, limit);
   }
 
@@ -1094,4 +1165,179 @@ function clampMb(value, fallback) {
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return fallback;
   return Math.min(1024 * 1024, Math.round(n));
+}
+
+/**
+ * 跨进程（如 B 站 / 抖音行为 worker）把一次模型调用完整落盘为统一会话留档，
+ * 使运行看板（按平台切换）可以直接查看思考过程、注入上下文、耗时、Token 与原始 JSON。
+ */
+export function recordExternalPlatformSession({
+  dataDir = DATA_DIR,
+  platform = 'bilibili',
+  chatKey = '',
+  triggerKind = 'platform-action',
+  triggerSummary = '',
+  systemPrompt = '',
+  userPrompt = '',
+  inputMessages = [],
+  response = null,
+  sent = [],
+  error = null,
+  startedAt = Date.now(),
+  endedAt = Date.now(),
+  model = '',
+  vendor = ''
+} = {}) {
+  try {
+    const dir = String(dataDir || DATA_DIR || '').trim();
+    if (!dir) return null;
+    const sessDir = path.join(dir, 'sessions');
+    fs.mkdirSync(sessDir, { recursive: true, mode: 0o700 });
+    const id = newSessionId();
+    const sAt = Number(startedAt) || Date.now();
+    const eAt = Math.max(sAt, Number(endedAt) || Date.now());
+    const durationMs = Math.max(0, eAt - sAt);
+    const usageRaw = response?.usage || {};
+    const promptTokens = Number(usageRaw.promptTokens ?? usageRaw.prompt_tokens) || 0;
+    const completionTokens = Number(usageRaw.completionTokens ?? usageRaw.completion_tokens) || 0;
+    const totalTokens = Number(usageRaw.totalTokens ?? usageRaw.total_tokens) || (promptTokens + completionTokens);
+    const cachedTokens = Number(usageRaw.cachedTokens ?? usageRaw.prompt_tokens_details?.cached_tokens) || 0;
+    const resolvedModel = String(model || response?.model || '').trim();
+    const resolvedVendor = String(vendor || '').trim();
+    const assistantMsg = response?.message || {};
+    const assistantContent = String(assistantMsg.content ?? '').trim();
+    const reasoningContent = String(assistantMsg.reasoning_content ?? assistantMsg.reasoning ?? '').trim();
+    const msgs = [];
+    if (Array.isArray(inputMessages) && inputMessages.length) {
+      for (const m of inputMessages) msgs.push({ role: m.role, content: m.content });
+    } else {
+      if (systemPrompt) msgs.push({ role: 'system', content: systemPrompt });
+      if (userPrompt) msgs.push({ role: 'user', content: userPrompt });
+    }
+    if (assistantContent || reasoningContent) {
+      msgs.push({
+        role: 'assistant',
+        content: assistantContent,
+        ...(reasoningContent ? { reasoning_content: reasoningContent } : {})
+      });
+    }
+    const sentList = Array.isArray(sent) ? sent : [];
+    const status = error ? 'error' : (sentList.length > 0 || assistantContent ? 'done' : 'noreply');
+    const usage = { promptTokens, completionTokens, totalTokens, cachedTokens, calls: 1 };
+    const callUsage = [{
+      round: 1,
+      model: resolvedModel,
+      vendor: resolvedVendor,
+      durationMs,
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      cachedTokens,
+      finishReason: response?.finishReason || (error ? 'error' : 'stop')
+    }];
+    const session = {
+      id,
+      chatKey: String(chatKey || `${platform}:default`),
+      platform: String(platform || 'bilibili'),
+      startedAt: sAt,
+      endedAt: eAt,
+      durationMs,
+      status,
+      waitUntil: null,
+      activity: '',
+      trigger: 'platform',
+      triggerSummary: String(triggerSummary || '').slice(0, 120),
+      triggerText: String(triggerSummary || '').slice(0, 300),
+      triggerKind: String(triggerKind || 'platform-action'),
+      triggerReason: String(triggerKind || ''),
+      systemPrompt: String(systemPrompt || ''),
+      userPrompt: String(userPrompt || ''),
+      promptChars: String(systemPrompt || '').length + String(userPrompt || '').length,
+      injectedMessages: [],
+      injectedMessageChars: 0,
+      inputMessages: Array.isArray(inputMessages) && inputMessages.length
+        ? inputMessages
+        : [
+          ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+          ...(userPrompt ? [{ role: 'user', content: userPrompt }] : [])
+        ],
+      inputTools: [],
+      inputRequestOptions: { platform },
+      inputRound: 1,
+      inputPayloadChars: String(systemPrompt || '').length + String(userPrompt || '').length,
+      inputHasOmittedImages: false,
+      model: resolvedModel,
+      vendor: resolvedVendor,
+      rounds: 1,
+      messages: msgs,
+      sent: sentList,
+      feedbacks: [],
+      finishReason: response?.finishReason || (error ? 'error' : 'stop'),
+      outcome: { sent: sentList.length, finishReason: response?.finishReason || (error ? 'error' : 'stop') },
+      error: error ? String(error?.message ?? error) : null,
+      usage,
+      callUsage
+    };
+    const file = path.join(sessDir, `${id}.json`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(session), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+    let meta = null;
+    try {
+      const st = fs.statSync(file);
+      meta = { size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+    } catch { /* ignore */ }
+    const summary = {
+      id: session.id,
+      chatKey: session.chatKey,
+      platform: session.platform,
+      startedAt: session.startedAt,
+      endedAt: session.endedAt,
+      durationMs,
+      status: session.status,
+      waitUntil: null,
+      activity: '',
+      webSearchCount: 0,
+      outcome: session.outcome,
+      usage,
+      model: resolvedModel,
+      vendor: resolvedVendor,
+      trigger: session.triggerSummary,
+      triggerKind: session.triggerKind,
+      triggerReason: session.triggerReason,
+      contextTier: null,
+      promptChars: session.promptChars,
+      rounds: 1,
+      conversationMode: 'platform',
+      persona: personaLabelOfPrompt(systemPrompt),
+      lifecycleContinuation: false,
+      callUsage
+    };
+    const idxFile = path.join(sessDir, '.sessions-index.jsonl');
+    fs.appendFileSync(idxFile, `${JSON.stringify({ v: INDEX_FORMAT, s: summary, ...(meta ? { f: meta } : {}) })}\n`, { mode: 0o600 });
+    // 顺手累加今日用量
+    if (totalTokens > 0) {
+      const dayKey = todayKey(eAt);
+      const usageFile = path.join(dir, 'usage-today.json');
+      let uData = { dayKey, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, runs: 0, webSearchCount: 0, estimatedYuan: 0, unpricedRuns: 0 };
+      try {
+        const parsed = JSON.parse(fs.readFileSync(usageFile, 'utf8'));
+        if (parsed?.dayKey === dayKey) uData = parsed;
+      } catch { /* new day */ }
+      uData.promptTokens = (Number(uData.promptTokens) || 0) + promptTokens;
+      uData.completionTokens = (Number(uData.completionTokens) || 0) + completionTokens;
+      uData.totalTokens = (Number(uData.totalTokens) || 0) + totalTokens;
+      uData.cachedTokens = (Number(uData.cachedTokens) || 0) + cachedTokens;
+      uData.runs = (Number(uData.runs) || 0) + 1;
+      const uTmp = `${usageFile}.${process.pid}.tmp`;
+      fs.writeFileSync(uTmp, JSON.stringify(uData), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(uTmp, usageFile);
+      try { fs.chmodSync(usageFile, 0o600); } catch { /* ignore */ }
+    }
+    return session;
+  } catch (err) {
+    console.warn('[sessions] 记录跨平台会话失败（不影响主流程）:', err?.message ?? err);
+    return null;
+  }
 }

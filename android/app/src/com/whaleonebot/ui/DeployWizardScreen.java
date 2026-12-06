@@ -60,6 +60,7 @@ final class DeployWizardScreen extends Screen {
     // Step 3 建档表单缓存
     private String draftName = "";
     private String draftPersona = "";
+    private int behaviorPresetIdx = 0;
     private String createdBotId = "";
 
     // Step 4 模型表单缓存
@@ -557,13 +558,66 @@ final class DeployWizardScreen extends Screen {
         Ui.styleInput(etName, activity, t);
         card.addView(etName, topMargin(dp(Theme.S1)));
 
-        card.addView(Ui.strong(activity, "人设提示词（选填，随时可改）", Theme.T_BODY, t.textPrimary), topMargin(dp(Theme.S3)));
+        card.addView(Ui.strong(activity, "行为场景预设（决定回复积极度、防风控与记忆深度）", Theme.T_BODY, t.textPrimary), topMargin(dp(Theme.S3)));
+        for (int row = 0; row < BehaviorPresets.BUILTIN.length; row += 2) {
+            LinearLayout line = Ui.row(activity);
+            for (int col = 0; col < 2 && row + col < BehaviorPresets.BUILTIN.length; col++) {
+                final int idx = row + col;
+                BehaviorPresets.Preset bp = BehaviorPresets.BUILTIN[idx];
+                TextView chip = modeChip(bp.name, behaviorPresetIdx == idx);
+                chip.setOnClickListener(v -> {
+                    behaviorPresetIdx = idx;
+                    renderStep();
+                });
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
+                if (col > 0) clp.leftMargin = dp(Theme.S1);
+                line.addView(chip, clp);
+            }
+            card.addView(line, topMargin(dp(Theme.S1)));
+        }
+        card.addView(Ui.text(activity, BehaviorPresets.BUILTIN[behaviorPresetIdx].summary,
+                Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
+
+        LinearLayout pHead = Ui.row(activity);
+        pHead.addView(Ui.strong(activity, "人设提示词（选填，随时可改）", Theme.T_BODY, t.textPrimary),
+                new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        TextView pickTpl = Ui.pill(activity, t, "选内置 9 套人设", Ui.TONE_OK);
+        pickTpl.setClickable(true);
+        pickTpl.setOnClickListener(v -> showBuiltinPersonaPicker());
+        pHead.addView(pickTpl, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        card.addView(pHead, topMargin(dp(Theme.S3)));
+
         etPersona = new EditText(activity);
         etPersona.setHint("例如：你是一个说话轻松幽默、简洁自然的朋友…");
         etPersona.setMinLines(3);
         etPersona.setText(draftPersona);
         Ui.styleInput(etPersona, activity, t);
         card.addView(etPersona, topMargin(dp(Theme.S1)));
+    }
+
+    private void showBuiltinPersonaPicker() {
+        String[] labels = new String[PersonaEditScreen.BUILTIN_ROLES.length];
+        for (int i = 0; i < PersonaEditScreen.BUILTIN_ROLES.length; i++) {
+            labels[i] = PersonaEditScreen.BUILTIN_ROLES[i][1];
+        }
+        new android.app.AlertDialog.Builder(activity)
+                .setTitle("选择内置高质量人设模板")
+                .setItems(labels, (d, idx) -> {
+                    String roleId = PersonaEditScreen.BUILTIN_ROLES[idx][0];
+                    String roleName = PersonaEditScreen.BUILTIN_ROLES[idx][1];
+                    String md = PersonaEditScreen.readBuiltinRoleMarkdown(activity, roleId);
+                    if (md != null && !md.trim().isEmpty()) {
+                        draftPersona = md.trim();
+                        if (etPersona != null) etPersona.setText(draftPersona);
+                    }
+                    if (draftName.isEmpty()) {
+                        draftName = roleName;
+                        if (etName != null) etName.setText(draftName);
+                    }
+                    host().toast("已载入人设「" + roleName + "」");
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     // ------------------------------------------------------------------ Step 4
@@ -752,6 +806,9 @@ final class DeployWizardScreen extends Screen {
                     Object doc = (raw != null && !raw.trim().isEmpty())
                             ? BotConfigJson.parse(raw)
                             : new java.util.LinkedHashMap<String, Object>();
+                    BehaviorPresets.Preset chosenPreset = BehaviorPresets.BUILTIN[
+                            Math.max(0, Math.min(behaviorPresetIdx, BehaviorPresets.BUILTIN.length - 1))];
+                    doc = BehaviorPresets.applyPatch(doc, chosenPreset.id, chosenPreset.patchJson);
                     java.util.List<Object> existing = BotConfigJson.asArray(BotConfigJson.get(doc, "allow.groups"));
                     java.util.List<Object> merged = new java.util.ArrayList<Object>();
                     if (existing != null) merged.addAll(existing);
@@ -760,11 +817,9 @@ final class DeployWizardScreen extends Screen {
                     }
                     BotConfigJson.set(doc, "allow.groups", merged);
                     BotConfigJson.set(doc, "store.contextSliderPos", new BotConfigJson.Num(String.valueOf(chosenSlider[0])));
+                    BotConfigJson.set(doc, "store.randomPercent", new BotConfigJson.Num(String.valueOf(chosenSlider[0])));
+                    BotConfigJson.set(doc, "groupDefaults.randomPercent", new BotConfigJson.Num(String.valueOf(chosenSlider[0])));
                     BotConfigJson.set(doc, "runtime.mode", "active");
-                    // 安全护栏：仅在未设置过时补上温和限频与 10 元预算保护，绝不覆盖老用户已有配置
-                    if (BotConfigJson.get(doc, "send.maxPerMinute") == BotConfigJson.MISSING) {
-                        BotConfigJson.set(doc, "send.maxPerMinute", new BotConfigJson.Num("20"));
-                    }
                     if (BotConfigJson.get(doc, "api.budget.enabled") == BotConfigJson.MISSING) {
                         BotConfigJson.set(doc, "api.budget.enabled", Boolean.TRUE);
                         BotConfigJson.set(doc, "api.budget.dailyYuan", new BotConfigJson.Num("10"));

@@ -101,6 +101,7 @@ public final class ExportSchemaDriver {
                     if (fi > 0) groupsJson.append(',');
                     groupsJson.append("{\\"type\\":").append(esc(typeName(f.type)))
                         .append(",\\"path\\":").append(esc(f.path))
+                        .append(",\\"tier\\":").append(esc(BotConfigSchema.isBasicField(f.path) ? "basic" : "advanced"))
                         .append(",\\"label\\":").append(esc(f.label))
                         .append(",\\"hint\\":").append(esc(f.hint))
                         .append(",\\"placeholder\\":").append(esc(f.placeholder))

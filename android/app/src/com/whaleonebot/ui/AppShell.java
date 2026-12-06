@@ -193,6 +193,10 @@ public class AppShell {
     static final int P_HEALTH_ARCHIVE = 70;
     /** 「1+N」各平台独立检测专页（scope = qq / bilibili / douyin / ai_system）。 */
     static final int P_PLATFORM_MONITOR = 71;
+    /** 私聊专属设置页（启用/冷却/主动关怀/多模态/专属人设）。 */
+    static final int P_PRIVATE_CHAT = 72;
+    /** 群友人物档案页（跨群画像、印象锁定、融合亲密度、交流记录与里程碑）。 */
+    static final int P_PERSON_DOSSIER = 73;
     /** 原生高级运营与自有生态工作台（skills / mcp / content-ops / living-memory）。 */
     static final int P_NATIVE_MANAGE = 65;
     static final int P_ADMIN_CANNED = 79;
@@ -680,6 +684,24 @@ public class AppShell {
         push(P_CALLLOG, null);
     }
 
+    void pushCallLog(String platform) {
+        push(P_CALLLOG, platform);
+    }
+
+    void pushPrivateChat() {
+        push(P_PRIVATE_CHAT, null);
+    }
+
+    void pushPersonDossier(String platform, String actorId) {
+        push(P_PERSON_DOSSIER, platform, actorId);
+    }
+
+    void pushBotConfigGroup(String id, String groupPrefix) {
+        String target = resolveBotId(id);
+        this.botId = target;
+        push(P_BOTCONFIG, target, groupPrefix);
+    }
+
     void pushMemory() {
         push(P_MEM, null);
     }
@@ -904,7 +926,7 @@ public class AppShell {
                     s = new ChatMonitorScreen(this);
                     break;
                 case P_CALLLOG:
-                    s = new CallLogScreen(this);
+                    s = new CallLogScreen(this, arg);
                     break;
                 case P_MEM:
                     s = new MemoryScreen(this);
@@ -932,7 +954,7 @@ public class AppShell {
                             BotRegistry.get((arg == null || arg.length() == 0) ? currentBotId() : arg));
                     break;
                 case P_BOTCONFIG:
-                    s = new BotConfigScreen(activity, this, (BotConfigHost) activity);
+                    s = new BotConfigScreen(activity, this, (BotConfigHost) activity, arg2);
                     break;
                 // ---- 下面三页由 T2 / T3 交付（原先这里是占位兜底，类进仓后已接线）----
                 case P_BOTLIST:
@@ -971,6 +993,12 @@ public class AppShell {
                 case P_PLATFORM_MONITOR:
                     s = new PlatformMonitorScreen(this, arg);
                     break;
+                case P_PRIVATE_CHAT:
+                    s = new PrivateChatScreen(this, (BotConfigHost) activity);
+                    break;
+                case P_PERSON_DOSSIER:
+                    s = new PersonDossierScreen(this, arg, arg2);
+                    break;
                 default:
                     s = new HomeScreen(this);
                     break;
@@ -978,7 +1006,7 @@ public class AppShell {
             s.build();
             Ui.applyFontTree(s.root);
             // 不缓存写配置页与动态状态页，防止子页保存后返回父页用内存旧副本覆写丢失 API Key 或陷入 P_NEWBOT 空态死锁
-            if (e != null && kind != P_BOTLIST && kind != P_NEWBOT && kind != P_ENV && kind != P_PLATFORMBOTS && kind != P_PLATFORMBOT && kind != P_BOT && kind != P_QQ && kind != P_BILI_ACCOUNT && kind != P_DOUYIN_ACCOUNT && kind != P_DEPLOY_WIZARD && kind != P_CORE_MANAGER && kind != P_EXTERNAL_ACCOUNT && kind != P_VERSION && kind != P_MODELS && kind != P_MODELPICK && kind != P_PROVIDER && kind != P_PERGROUP && kind != P_PERSONATPL && kind != P_KB && kind != P_NATIVE_MANAGE && kind != P_ADMIN_CANNED && kind != P_MODEL_LIBRARY && kind != P_WEB_SEARCH && kind != P_PERSONA_EDIT && kind != P_LOGIN_HEALTH && kind != P_HEALTH_ARCHIVE && kind != P_PLATFORM_MONITOR) screenCache.put(e, s);
+            if (e != null && kind != P_BOTLIST && kind != P_NEWBOT && kind != P_ENV && kind != P_PLATFORMBOTS && kind != P_PLATFORMBOT && kind != P_BOT && kind != P_QQ && kind != P_BILI_ACCOUNT && kind != P_DOUYIN_ACCOUNT && kind != P_DEPLOY_WIZARD && kind != P_CORE_MANAGER && kind != P_EXTERNAL_ACCOUNT && kind != P_VERSION && kind != P_MODELS && kind != P_MODELPICK && kind != P_PROVIDER && kind != P_PERGROUP && kind != P_PRIVATE_CHAT && kind != P_PERSONATPL && kind != P_KB && kind != P_NATIVE_MANAGE && kind != P_ADMIN_CANNED && kind != P_MODEL_LIBRARY && kind != P_WEB_SEARCH && kind != P_PERSONA_EDIT && kind != P_LOGIN_HEALTH && kind != P_HEALTH_ARCHIVE && kind != P_PLATFORM_MONITOR && kind != P_PERSON_DOSSIER && kind != P_CALLLOG) screenCache.put(e, s);
             return s;
         } catch (Throwable t) {
             // 兜底：任何一页的构造 / 铺版失败都退成占位页，绝不把整个 App 崩掉。

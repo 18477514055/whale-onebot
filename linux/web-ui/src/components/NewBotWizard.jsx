@@ -32,9 +32,20 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
   const [name, setName] = useState('小鲸新伙伴');
   const [presetId, setPresetId] = useState('warm');
   const [roleText, setRoleText] = useState(PERSONA_PRESETS[0].roleText);
+  const [behaviorPresets, setBehaviorPresets] = useState([]);
+  const [builtinPersonas, setBuiltinPersonas] = useState([]);
+  const [behaviorPreset, setBehaviorPreset] = useState('daily-friend');
+  const [allowGroupsText, setAllowGroupsText] = useState('');
   const [platforms, setPlatforms] = useState(['qq']);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    apiJson('/api/host/presets').then((r) => {
+      if (Array.isArray(r?.presets)) setBehaviorPresets(r.presets);
+      if (Array.isArray(r?.personas) && r.personas.length) setBuiltinPersonas(r.personas);
+    }).catch(() => {});
+  }, []);
 
   const selectedPeer = peers.find((p) => p.peerId === targetPeerId) || selectablePeers[0];
   const targetKind = (() => {
@@ -139,12 +150,16 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
     setCreating(true);
     setError('');
     try {
+      const allowGroups = allowGroupsText.split(/[,，\s;；]+/).map((s) => s.trim()).filter((s) => /^\d{5,15}$/.test(s));
       const res = await apiJson('/api/wizard/create-bot', {
         method: 'POST',
         body: JSON.stringify({
           targetPeerId,
           name: name.trim(),
+          personaId: presetId,
           roleText,
+          behaviorPreset,
+          allowGroups,
           modelChannelId: activeChoice?.channelId || '',
           modelId: activeChoice?.modelId || '',
           platforms,
@@ -259,13 +274,33 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
             <input className="f-input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="如：小鲸助手" />
           </div>
           <div>
-            <label className="caption">快捷人设模板</label>
+            <label className="caption">行为场景预设（决定回复节奏、防风控与记忆深度，自动切为 active 立即可用）</label>
             <div className="row" style={{ marginTop: 4, flexWrap: 'wrap', gap: 6 }}>
-              {PERSONA_PRESETS.map((pr) => (
+              {(behaviorPresets.length ? behaviorPresets : [
+                { id: 'daily-friend', name: '日常群友（默认）', summary: '平时潜水、@ 立刻回复、5% 顺嘴搭话' },
+                { id: 'quiet-assistant', name: '安静助手', summary: '仅 @ 回复、零随机插话' },
+                { id: 'active-companion', name: '活跃群宠', summary: '18% 积极搭话与表情包互动' },
+                { id: 'minimal-safe', name: '极简省流', summary: '最低 Token 消耗' }
+              ]).map((bp) => (
+                <button
+                  key={bp.id}
+                  className={`f-btn sm ${behaviorPreset === bp.id ? 'primary' : 'subtle'}`}
+                  title={bp.summary}
+                  onClick={() => setBehaviorPreset(bp.id)}
+                >
+                  {bp.name}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <label className="caption">内置高质量人设模板（支持 9 套开箱即用角色卡）</label>
+            <div className="row" style={{ marginTop: 4, flexWrap: 'wrap', gap: 6 }}>
+              {(builtinPersonas.length ? builtinPersonas.map((p) => ({ id: p.id, label: p.name, roleText: p.roleText })) : PERSONA_PRESETS).map((pr) => (
                 <button
                   key={pr.id}
                   className={`f-btn sm ${presetId === pr.id ? 'primary' : 'subtle'}`}
-                  onClick={() => { setPresetId(pr.id); setRoleText(pr.roleText); }}
+                  onClick={() => { setPresetId(pr.id); setRoleText(pr.roleText || ''); }}
                 >
                   {pr.label}
                 </button>
@@ -275,6 +310,10 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
           <div>
             <label className="caption">跨平台人格描述（后续可在机器人详情页随时微调）</label>
             <textarea className="f-textarea" rows={4} value={roleText} onChange={(e) => setRoleText(e.target.value)} />
+          </div>
+          <div>
+            <label className="caption">首批允许回复的 QQ 群号（选填，逗号/换行分隔；建完后也可从实时群列表勾选）</label>
+            <input className="f-input" value={allowGroupsText} onChange={(e) => setAllowGroupsText(e.target.value)} placeholder="如：123456789, 987654321" />
           </div>
         </section>
 

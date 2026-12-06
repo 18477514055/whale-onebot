@@ -510,6 +510,32 @@ export class GlobalPersonMemoryStore {
     this.#persist(member); map.set(uid, member);
     return structuredClone(member);
   }
+  /** 精准修改单条印象正文或切换人工锁定态（origin: 'manual' | 'consolidated'），不动其它印象的时间戳与来源。 */
+  updateImpression(userId, oldContent, { newContent = '', origin = '' } = {}) {
+    const uid = String(userId || '').trim();
+    const targetText = clean(oldContent);
+    if (!uid || !targetText) return null;
+    const map = this.#ensure();
+    const old = map.get(uid);
+    if (!old || !Array.isArray(old.impressions)) return null;
+    const member = structuredClone(old);
+    const idx = member.impressions.findIndex((e) => clean(e?.content) === targetText);
+    if (idx < 0) return null;
+    const cur = member.impressions[idx];
+    const nextText = clean(newContent) || cur.content;
+    const nextOrigin = origin ? normalizeOrigin(origin) : (nextText !== cur.content ? 'manual' : normalizeOrigin(cur.origin));
+    const now = Date.now();
+    member.impressions[idx] = {
+      ...cur,
+      content: nextText,
+      origin: nextOrigin,
+      lastObservedAt: now
+    };
+    member.updatedAt = now;
+    this.#persist(member);
+    map.set(uid, member);
+    return structuredClone(member.impressions[idx]);
+  }
   removeMember(userId) {
     const uid = String(userId || '').trim();
     const map = this.#ensure(); const member = map.get(uid);

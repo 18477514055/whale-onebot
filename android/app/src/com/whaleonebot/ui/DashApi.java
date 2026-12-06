@@ -234,7 +234,7 @@ final class DashApi {
         }
 
         boolean ok() {
-            return code == 200;
+            return code >= 200 && code < 300;
         }
 
         /** 从 {@code {"error":"..."}} 里取原因，取不到就给一句短的。 */
@@ -345,6 +345,55 @@ final class DashApi {
         if (v instanceof BotConfigJson.Num) return ((BotConfigJson.Num) v).raw;
         String s = String.valueOf(v).trim();
         return s.length() == 0 ? fallback : s;
+    }
+
+    /** 通用 JSON 请求（支持 GET / POST / PUT / DELETE，本地直连，远控回落 dash.post）。 */
+    static Resp request(Context c, String method, String path, String jsonBody, int timeoutMs) {
+        String m = (method == null || method.trim().isEmpty()) ? "POST" : method.trim().toUpperCase(java.util.Locale.ROOT);
+        int p = port(c);
+        if ("POST".equals(m)) return post(p, path, jsonBody, timeoutMs);
+        com.whaleonebot.remote.RemoteControlManager rm = com.whaleonebot.remote.RemoteControlManager.peek();
+        if (rm != null && rm.isRemote()) {
+            try {
+                org.json.JSONObject req = new org.json.JSONObject()
+                        .put("method", m)
+                        .put("path", path)
+                        .put("body", jsonBody == null ? "{}" : jsonBody)
+                        .put("timeoutMs", timeoutMs);
+                org.json.JSONObject res = rm.callActiveRpc("dash.post", req, Math.max(8000, timeoutMs + 3000));
+                REMOTE_CACHE.clear();
+                return new Resp(res.optInt("code", -1), res.optString("body", ""));
+            } catch (Throwable th) {
+                return new Resp(-1, "");
+            }
+        }
+        if (p <= 0) return new Resp(-1, "");
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("http://127.0.0.1:" + p + (path.startsWith("/") ? path : "/" + path));
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod(m);
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            try { conn.setRequestProperty("Host", "127.0.0.1:" + p); } catch (Throwable ignored) {}
+            if (jsonBody != null && !"GET".equals(m)) {
+                conn.setDoOutput(true);
+                byte[] bytes = jsonBody.getBytes("UTF-8");
+                java.io.OutputStream out = conn.getOutputStream();
+                try { out.write(bytes); out.flush(); } finally { try { out.close(); } catch (Throwable ignored) {} }
+            }
+            int code = conn.getResponseCode();
+            java.io.InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String body = is == null ? "" : readAll(is);
+            return new Resp(code, body);
+        } catch (Throwable th) {
+            return new Resp(-1, String.valueOf(th.getMessage()));
+        } finally {
+            if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
+        }
     }
 
     static Resp post(int port, String path, String jsonBody, int timeoutMs) {

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { callPeerConsole } from '../api.js';
+import MemberDossierPanel from './MemberDossierPanel.jsx';
 
 /**
  * 桌面端 1:1 复现手机端「运行看板」（DashboardHubScreen.java）全部 8 项模块：
@@ -14,13 +15,14 @@ import { callPeerConsole } from '../api.js';
  */
 
 const DASH_TABS = [
-  { id: 'overview', group: 'obs', icon: '🩺', label: '总览与体检' },
+  { id: 'overview', group: 'obs', icon: '🩺', label: '总览与心情' },
   { id: 'chats', group: 'obs', icon: '💬', label: '会话监控' },
-  { id: 'calls', group: 'obs', icon: '🧾', label: '调用明细' },
+  { id: 'calls', group: 'obs', icon: '🧾', label: '调用与思考追踪' },
+  { id: 'dossier', group: 'rel', icon: '🧬', label: '群友人物档案' },
   { id: 'reconcile', group: 'obs', icon: '⚖️', label: '待对账与纠偏' },
-  { id: 'ops', group: 'obs', icon: '🛡️', label: '异常与主机状态' },
+  { id: 'ops', group: 'obs', icon: '🛡️', label: '异常与7天用量' },
   { id: 'control', group: 'obs', icon: '🎛️', label: '运行控制与指标' },
-  { id: 'intimacy', group: 'rel', icon: '💗', label: '亲密度与心情' },
+  { id: 'intimacy', group: 'rel', icon: '💗', label: '亲密度与心情调节' },
   { id: 'people', group: 'rel', icon: '👥', label: '好友申请' }
 ];
 
@@ -232,10 +234,18 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
   const [chats, setChats] = useState([]);
   const [selectedChat, setSelectedChat] = useState(null);
   const [chatSessions, setChatSessions] = useState([]);
+  const [chatMembers, setChatMembers] = useState([]);
 
-  // 3. 调用明细
+  // 3. 调用明细与深度思考追踪
   const [callsPage, setCallsPage] = useState({ offset: 0, nextOffset: 0, hasMore: false, sessions: [] });
   const [selectedCall, setSelectedCall] = useState(null);
+  const [selectedCallFull, setSelectedCallFull] = useState(null);
+  const [callLoading, setCallLoading] = useState(false);
+  const [callInspectTab, setCallInspectTab] = useState('overview'); // overview | input | thinking | tools | json
+  const [liveActivity, setLiveActivity] = useState('');
+
+  // 3b. 群友人物档案直达目标
+  const [dossierActorId, setDossierActorId] = useState('');
 
   // 4. 待对账
   const [reconcileNote, setReconcileNote] = useState('');
@@ -306,12 +316,16 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
         setChats(Array.isArray(res?.chats) ? res.chats : (Array.isArray(res) ? res : []));
       } else if (targetTab === 'calls') {
         const off = Number(opts.offset ?? callsPage.offset ?? 0);
-        const res = await callGet('api/sessions', `limit=20&offset=${off}`);
+        const platParam = platform && platform !== 'all' ? `&platform=${encodeURIComponent(platform)}` : '';
+        const res = await callGet('api/sessions', `limit=20&offset=${off}${platParam}`);
+        const list = Array.isArray(res?.sessions) ? res.sessions : (Array.isArray(res?.items) ? res.items : []);
+        const running = list.find((x) => x.status === 'running' || x.status === 'waiting');
+        setLiveActivity(running ? `${chatLabel(running.chatKey)} · ${running.activity || '正在思考与处理…'}` : '');
         setCallsPage({
           offset: Number(res?.offset ?? off),
           nextOffset: Number(res?.nextOffset ?? off + 20),
           hasMore: Boolean(res?.hasMore),
-          sessions: Array.isArray(res?.sessions) ? res.sessions : (Array.isArray(res?.items) ? res.items : [])
+          sessions: list
         });
       } else if (targetTab === 'ops') {
         const sub = opts.opsSub || opsSub;
@@ -404,13 +418,39 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
   const openChatTimeline = async (chat) => {
     setSelectedChat(chat);
     setChatSessions([]);
+    setChatMembers([]);
     const key = chat.key || chat.chatKey || '';
     try {
-      const res = await callGet('api/sessions', `limit=20&chatKey=${encodeURIComponent(key)}`);
-      setChatSessions(Array.isArray(res?.sessions) ? res.sessions : []);
+      const [sesRes, memRes] = await Promise.allSettled([
+        callGet('api/sessions', `limit=20&chatKey=${encodeURIComponent(key)}`),
+        callGet('api/local/people/directory', `chatKey=${encodeURIComponent(key)}&limit=25`)
+      ]);
+      if (sesRes.status === 'fulfilled') setChatSessions(Array.isArray(sesRes.value?.sessions) ? sesRes.value.sessions : []);
+      if (memRes.status === 'fulfilled') setChatMembers(Array.isArray(memRes.value?.rows) ? memRes.value.rows : []);
     } catch (err) {
       notify(`读取会话调用记录失败：${err.message}`);
     }
+  };
+
+  const openDeepCall = async (summary) => {
+    setSelectedCall(summary);
+    setSelectedCallFull(null);
+    setCallInspectTab('overview');
+    if (!summary?.id) return;
+    setCallLoading(true);
+    try {
+      const full = await callGet(`api/sessions/${encodeURIComponent(summary.id)}`);
+      setSelectedCallFull(full || summary);
+    } catch {
+      setSelectedCallFull(summary);
+    } finally {
+      setCallLoading(false);
+    }
+  };
+
+  const openPersonDossier = (actorId) => {
+    setDossierActorId(String(actorId || ''));
+    setTab('dossier');
   };
 
   const queryPerson = async (uinRaw) => {
@@ -598,7 +638,12 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
                 <span className="f-pill">{statusData?.usage?.dayKey || '今日'}</span>
               </div>
               <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">总 Token（上行 / 下行）</span><strong>{km(statusData?.usage?.totalTokens ?? statusData?.usage?.todayTokens)}（{km(statusData?.usage?.promptTokens)} / {km(statusData?.usage?.completionTokens)}）</strong></div>
-              <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">缓存命中 / 复用</span><strong>{statusData?.usage?.cacheHitRate ?? 0}% · {km(statusData?.usage?.cachedTokens)}</strong></div>
+              <div className="f-list-row" style={{ padding: '4px 0' }}>
+                <span className="caption">缓存命中 / 复用</span>
+                <strong>
+                  {Math.round((Number(statusData?.cacheHitRate ?? (Number(statusData?.usage?.cacheHitRate || 0) / 100))) * 100)}% · {km(statusData?.usage?.cachedTokens)}
+                </strong>
+              </div>
               <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">调用次数 / 估算花费</span><strong>{statusData?.usage?.runs ?? 0} 次 · ¥{Number(statusData?.usage?.estimatedYuan ?? statusData?.usage?.todayYuan ?? 0).toFixed(2)}{statusData?.budget?.enabled ? ` / 预算 ¥${statusData.budget.limitYuan}` : ''}</strong></div>
               <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">数据存储（文件数）</span><strong>{fmtBytes(statusData?.storage?.bytes)}（{statusData?.storage?.files ?? 0} 个 · 上限 {fmtBytes(statusData?.storage?.maxTotalBytes)}）</strong></div>
               <div className="f-list-row" style={{ padding: '4px 0' }}><span className="caption">运行端核心版本</span><strong className="mono">{statusData?.version ? `v${statusData.version}` : '—'}</strong></div>
@@ -671,13 +716,19 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
             ) : (
               <div className="grid-2" style={{ gap: 8 }}>
                 {intimacyTop.slice(0, 10).map((r, i) => (
-                  <div key={r.uin || i} className="f-list-row" style={{ padding: '4px 0' }}>
+                  <button
+                    key={r.uin || i}
+                    className="f-list-row"
+                    style={{ padding: '4px 0', background: 'transparent', border: 'none', textAlign: 'left', cursor: 'pointer', width: '100%' }}
+                    onClick={() => openPersonDossier(r.uin)}
+                    title="点击直达 TA 的群友人物档案"
+                  >
                     <div>
                       <strong>#{i + 1} {decodeHtml(r.displayName || r.uin)}</strong>
                       <div className="caption">{r.uin} · {r.tier || r.relationshipState || '熟人'} · {r.messageCount ?? 0} 句</div>
                     </div>
-                    <span className="f-pill ok">{Math.round(Number(r.score || 0))} 分</span>
-                  </div>
+                    <span className="f-pill ok">{Math.round(Number(r.score || 0))} 分 →</span>
+                  </button>
                 ))}
               </div>
             )}
@@ -700,14 +751,31 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
             {chatSessions.length === 0 ? (
               <div className="caption">该会话暂无调用记录。</div>
             ) : chatSessions.map((s, idx) => (
-              <div key={s.id || idx} className="f-list-row row-between" style={{ gap: 10 }}>
+              <button
+                key={s.id || idx}
+                className="f-list-row row-between"
+                style={{ gap: 10, width: '100%', background: 'transparent', border: 'none', textAlign: 'left', cursor: 'pointer' }}
+                onClick={() => { setTab('calls'); openDeepCall(s); }}
+              >
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <strong>{String(s.status || '').split('.')[0] || 'completed'}</strong>
-                  <div className="caption">{decodeHtml(String(s.trigger || '').slice(0, 80))}{s.outcome ? ` → ${String(s.outcome).slice(0, 30)}` : ''}</div>
+                  <div className="caption">{decodeHtml(String(s.trigger || '').slice(0, 80))}{s.outcome?.finishReason ? ` → ${s.outcome.finishReason}` : ''}</div>
                 </div>
-                <span className="caption mono">{when(s.startedAt)} · {s.rounds ?? 1} 轮 · {s.model || '—'}</span>
-              </div>
+                <span className="caption mono">{when(s.startedAt)} · {s.rounds ?? 1} 轮 · {s.model || '—'} →</span>
+              </button>
             ))}
+            {chatMembers.length > 0 && (
+              <div className="col" style={{ gap: 6, marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--colorNeutralStroke2)' }}>
+                <strong style={{ fontSize: 13 }}>🧬 本会话活跃群友（点此直达人物档案）</strong>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  {chatMembers.map((m) => (
+                    <button key={m.actorId} className="f-btn sm subtle" onClick={() => openPersonDossier(m.actorId)}>
+                      {m.note || m.displayName || m.actorId} ({Math.round(Number(m.score || 0))}分 · {m.impressionCount}印象)
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
         ) : (
           <section className="f-card col" style={{ gap: 8 }}>
@@ -724,7 +792,12 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
                 onClick={() => openChatTimeline(c)}
               >
                 <div style={{ minWidth: 0, flex: 1 }}>
-                  <strong>{decodeHtml(c.chatName || chatLabel(c.key || c.chatKey))}</strong>
+                  <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+                    <strong>{decodeHtml(c.chatName || chatLabel(c.key || c.chatKey))}</strong>
+                    {c.lastDecision?.reason && (
+                      <span className="f-pill warn" title="最近一次唤醒/未回复原因">决策: {String(c.lastDecision.reason).slice(0, 22)}</span>
+                    )}
+                  </div>
                   <div className="caption">
                     共 {c.total ?? 0} 条
                     {Number(c.unread || 0) > 0 ? ` · 未读 ${c.unread}` : ''}
@@ -739,29 +812,202 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
         )
       )}
 
-      {/* ================== 3. 调用明细 ================== */}
+      {/* ================== 3. 调用与深度思考追踪 ================== */}
       {tab === 'calls' && (
-        selectedCall ? (
-          <div className="col" style={{ gap: 12 }}>
-            <div className="row-between">
-              <h3 style={{ margin: 0 }}>🧾 调用详情 · {decodeHtml(chatLabel(selectedCall.chatKey))}</h3>
-              <button className="f-btn sm" onClick={() => setSelectedCall(null)}>← 返回调用列表</button>
+        selectedCall ? (() => {
+          const detail = selectedCallFull || selectedCall;
+          const callsArr = Array.isArray(detail.callUsage) ? detail.callUsage : [];
+          const msgs = Array.isArray(detail.messages) ? detail.messages : [];
+          const sentArr = Array.isArray(detail.sent) ? detail.sent : [];
+          const thinkingTurns = msgs
+            .filter((m) => m.role === 'assistant' && (m.reasoning_content || m.reasoning || m.content))
+            .map((m, idx) => ({
+              idx: idx + 1,
+              reasoning: String(m.reasoning_content || m.reasoning || ''),
+              content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '')
+            }));
+          const toolSteps = [];
+          for (const m of msgs) {
+            if (Array.isArray(m.tool_calls)) {
+              for (const tc of m.tool_calls) {
+                toolSteps.push({ kind: 'call', name: tc.function?.name || tc.name || 'tool', body: tc.function?.arguments || '' });
+              }
+            }
+            if (m.role === 'tool') {
+              toolSteps.push({ kind: 'result', name: m.name || 'tool', body: typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '') });
+            }
+          }
+          const rawJsonStr = JSON.stringify(detail, null, 2);
+          return (
+            <div className="col" style={{ gap: 12 }}>
+              <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>🧾 深度调用追踪 · {decodeHtml(chatLabel(detail.chatKey))}</h3>
+                  <div className="caption">
+                    平台：{detail.platform || 'qq'} · 状态：{detail.status} · 模型：{detail.model || '—'} · 耗时 {detail.durationMs ? `${(detail.durationMs / 1000).toFixed(1)}s` : '—'}
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    className="f-btn sm"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(rawJsonStr);
+                      notify('已复制完整原始 JSON 到剪贴板');
+                    }}
+                  >
+                    📋 复制原始 JSON
+                  </button>
+                  <button className="f-btn sm" onClick={() => { setSelectedCall(null); setSelectedCallFull(null); }}>← 返回列表</button>
+                </div>
+              </div>
+
+              {callLoading && <div className="caption">正在加载完整留档（含完整输入、思考链与工具流）…</div>}
+
+              <div className="segmented" role="tablist" style={{ alignSelf: 'flex-start' }}>
+                {[
+                  { id: 'overview', label: `概览与逐轮 Token (${callsArr.length})` },
+                  { id: 'input', label: '完整输入与上下文' },
+                  { id: 'thinking', label: `思考过程 (${thinkingTurns.length})` },
+                  { id: 'tools', label: `工具与发信 (${toolSteps.length}/${sentArr.length})` },
+                  { id: 'json', label: '原始 JSON' }
+                ].map((it) => (
+                  <button key={it.id} role="tab" aria-selected={callInspectTab === it.id} className={`segmented-btn ${callInspectTab === it.id ? 'active' : ''}`} onClick={() => setCallInspectTab(it.id)}>
+                    {it.label}
+                  </button>
+                ))}
+              </div>
+
+              {callInspectTab === 'overview' && (
+                <div className="col" style={{ gap: 12 }}>
+                  <div className="grid-2" style={{ gap: 12 }}>
+                    <ScalarGrid title="1. 概览" data={{ platform: detail.platform || 'qq', chatKey: chatLabel(detail.chatKey), status: detail.status, startedAt: detail.startedAt, endedAt: detail.endedAt, model: detail.model, vendor: detail.vendor }} />
+                    <ScalarGrid title="2. 注入与触发" data={{ persona: detail.persona, triggerKind: detail.triggerKind, triggerReason: detail.triggerReason, contextTier: detail.contextTier, promptChars: detail.promptChars, conversationMode: detail.conversationMode }} />
+                  </div>
+                  <ScalarGrid title="3. Token 汇总" data={typeof detail.usage === 'object' ? detail.usage : { usage: detail.usage }} />
+                  {callsArr.length > 0 && (
+                    <section className="f-card col" style={{ gap: 6 }}>
+                      <h3 className="f-card-title" style={{ margin: 0 }}>4. 逐轮 Token 与耗时表</h3>
+                      {callsArr.map((cu, i) => (
+                        <div key={i} className="f-list-row row-between">
+                          <strong>第 {cu.round ?? i + 1} 轮 · {cu.model || detail.model || '—'}</strong>
+                          <span className="caption mono">
+                            入 {km(cu.promptTokens)} / 出 {km(cu.completionTokens)}
+                            {cu.cachedTokens ? ` · 缓存 ${km(cu.cachedTokens)}` : ''}
+                            {cu.durationMs ? ` · ${(cu.durationMs / 1000).toFixed(2)}s` : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </section>
+                  )}
+                  <section className="f-card col" style={{ gap: 6 }}>
+                    <h3 className="f-card-title" style={{ margin: 0 }}>5. 触发内容</h3>
+                    <div style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>{decodeHtml(detail.triggerText || detail.triggerSummary || detail.trigger || '（空）')}</div>
+                  </section>
+                </div>
+              )}
+
+              {callInspectTab === 'input' && (
+                <div className="col" style={{ gap: 12 }}>
+                  {Array.isArray(detail.inputTools) && detail.inputTools.length > 0 && (
+                    <section className="f-card col" style={{ gap: 6 }}>
+                      <h3 className="f-card-title" style={{ margin: 0 }}>可用工具声明 ({detail.inputTools.length})</h3>
+                      <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                        {detail.inputTools.map((tl, i) => (
+                          <span key={i} className="f-pill mono">{tl.function?.name || tl.name || 'tool'}</span>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                  <section className="f-card col" style={{ gap: 6 }}>
+                    <h3 className="f-card-title" style={{ margin: 0 }}>System Prompt ({String(detail.systemPrompt || '').length} 字)</h3>
+                    <pre style={{ margin: 0, maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 12, padding: 10, borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+                      {detail.systemPrompt || '（无系统提示词）'}
+                    </pre>
+                  </section>
+                  <section className="f-card col" style={{ gap: 6 }}>
+                    <h3 className="f-card-title" style={{ margin: 0 }}>User Prompt / 注入上下文 ({String(detail.userPrompt || '').length} 字)</h3>
+                    <pre style={{ margin: 0, maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 12, padding: 10, borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+                      {detail.userPrompt || '（无用户提示词）'}
+                    </pre>
+                  </section>
+                </div>
+              )}
+
+              {callInspectTab === 'thinking' && (
+                <div className="col" style={{ gap: 10 }}>
+                  {!thinkingTurns.length ? (
+                    <section className="f-card"><div className="caption">本次调用未包含思考链或模型输出。</div></section>
+                  ) : thinkingTurns.map((tr) => (
+                    <section key={tr.idx} className="f-card col" style={{ gap: 8 }}>
+                      <div className="row-between">
+                        <h3 className="f-card-title" style={{ margin: 0 }}>模型回复 #{tr.idx}</h3>
+                        <span className="f-pill">{tr.reasoning ? `思考 ${tr.reasoning.length} 字` : '无思考链'}</span>
+                      </div>
+                      {tr.reasoning && (
+                        <div className="col" style={{ gap: 4 }}>
+                          <span className="caption" style={{ color: 'var(--colorBrandForeground1)', fontWeight: 600 }}>思考过程（reasoning_content）</span>
+                          <pre style={{ margin: 0, maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 12, padding: 10, borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+                            {tr.reasoning}
+                          </pre>
+                        </div>
+                      )}
+                      {tr.content && (
+                        <div className="col" style={{ gap: 4 }}>
+                          <span className="caption" style={{ fontWeight: 600 }}>输出正文</span>
+                          <div style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>{tr.content}</div>
+                        </div>
+                      )}
+                    </section>
+                  ))}
+                </div>
+              )}
+
+              {callInspectTab === 'tools' && (
+                <div className="col" style={{ gap: 12 }}>
+                  <section className="f-card col" style={{ gap: 6 }}>
+                    <h3 className="f-card-title" style={{ margin: 0 }}>实际发出消息 ({sentArr.length})</h3>
+                    {!sentArr.length ? <div className="caption">未发出可见消息。</div> : sentArr.map((it, i) => (
+                      <div key={i} className="f-list-row" style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>
+                        {i + 1}. {typeof it === 'string' ? it : (it.text || JSON.stringify(it))}
+                      </div>
+                    ))}
+                  </section>
+                  <section className="f-card col" style={{ gap: 6 }}>
+                    <h3 className="f-card-title" style={{ margin: 0 }}>工具调用与返回流 ({toolSteps.length})</h3>
+                    {!toolSteps.length ? <div className="caption">本次调用未调用工具。</div> : toolSteps.map((st, i) => (
+                      <div key={i} className="f-list-row col" style={{ alignItems: 'stretch', gap: 4 }}>
+                        <strong style={{ fontSize: 12 }}>{st.kind === 'call' ? '▶ 调用工具' : '◀ 工具返回'}：{st.name}</strong>
+                        <pre style={{ margin: 0, maxHeight: 180, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 11, padding: 8, borderRadius: 6, background: 'var(--colorNeutralBackground2)' }}>
+                          {st.body}
+                        </pre>
+                      </div>
+                    ))}
+                  </section>
+                </div>
+              )}
+
+              {callInspectTab === 'json' && (
+                <section className="f-card col" style={{ gap: 8 }}>
+                  <div className="row-between">
+                    <h3 className="f-card-title" style={{ margin: 0 }}>完整原始 JSON ({rawJsonStr.length} 字符)</h3>
+                    <button className="f-btn sm primary" onClick={() => { navigator.clipboard?.writeText(rawJsonStr); notify('已复制原始 JSON'); }}>复制全文</button>
+                  </div>
+                  <pre style={{ margin: 0, maxHeight: 540, overflow: 'auto', fontSize: 12, padding: 12, borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
+                    {rawJsonStr}
+                  </pre>
+                </section>
+              )}
             </div>
-            <div className="grid-2" style={{ gap: 12 }}>
-              <ScalarGrid title="1. 概览" data={{ chatKey: chatLabel(selectedCall.chatKey), status: selectedCall.status, startedAt: selectedCall.startedAt, endedAt: selectedCall.endedAt, model: selectedCall.model, vendor: selectedCall.vendor }} />
-              <ScalarGrid title="2. 注入上下文" data={{ persona: selectedCall.persona, triggerKind: selectedCall.triggerKind, triggerReason: selectedCall.triggerReason, contextTier: selectedCall.contextTier, promptChars: selectedCall.promptChars, conversationMode: selectedCall.conversationMode }} />
-              <ScalarGrid title="3. 推理与指标" data={{ rounds: selectedCall.rounds, activity: selectedCall.activity, webSearchCount: selectedCall.webSearchCount, outcome: selectedCall.outcome, ...(selectedCall.sessionMetrics || {}), ...(selectedCall.lifecycle || {}) }} />
-              <ScalarGrid title="4. Token 用量" data={{ ...(typeof selectedCall.usage === 'object' ? selectedCall.usage : { usage: selectedCall.usage }), ...(typeof selectedCall.callUsage === 'object' ? selectedCall.callUsage : {}) }} />
-            </div>
-            <section className="f-card col" style={{ gap: 6 }}>
-              <h3 className="f-card-title" style={{ margin: 0 }}>5. 触发内容</h3>
-              <div style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>{decodeHtml(selectedCall.trigger || '（空）')}</div>
-            </section>
-          </div>
-        ) : (
+          );
+        })() : (
           <section className="f-card col" style={{ gap: 8 }}>
+            {liveActivity && (
+              <div className="f-card accent-border" style={{ padding: '8px 12px' }}>
+                <strong>🟢 实时活动中：</strong>{liveActivity}
+              </div>
+            )}
             <div className="row-between">
-              <h3 className="f-card-title" style={{ margin: 0 }}>🧾 模型调用明细（第 {Math.floor(callsPage.offset / 20) + 1} 页 · 本页 {callsPage.sessions.length} 条）</h3>
+              <h3 className="f-card-title" style={{ margin: 0 }}>🧾 模型调用与思考追踪（第 {Math.floor(callsPage.offset / 20) + 1} 页 · 本页 {callsPage.sessions.length} 条）</h3>
               <div className="row" style={{ gap: 6 }}>
                 <button className="f-btn sm" disabled={busy || callsPage.offset <= 0} onClick={() => loadTab('calls', { offset: Math.max(0, callsPage.offset - 20) })}>上一页</button>
                 <button className="f-btn sm" disabled={busy || !callsPage.hasMore} onClick={() => loadTab('calls', { offset: callsPage.nextOffset })}>下一页</button>
@@ -774,17 +1020,28 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
                 key={s.id || idx}
                 className="f-list-row row-between"
                 style={{ width: '100%', background: 'transparent', border: 'none', textAlign: 'left', cursor: 'pointer', gap: 10 }}
-                onClick={() => setSelectedCall(s)}
+                onClick={() => openDeepCall(s)}
               >
                 <div style={{ minWidth: 0, flex: 1 }}>
-                  <strong>{s.status || 'done'} · {decodeHtml(chatLabel(s.chatKey))}</strong>
+                  <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+                    <span className="f-pill">{s.platform || 'qq'}</span>
+                    <strong>{s.status || 'done'} · {decodeHtml(chatLabel(s.chatKey))}</strong>
+                  </div>
                   <div className="caption">{decodeHtml(String(s.trigger || '').slice(0, 70))}</div>
                 </div>
-                <span className="caption mono">{when(s.startedAt)} · {s.rounds ?? 1} 轮 · {s.model || '—'} →</span>
+                <span className="caption mono">
+                  {when(s.startedAt)} · {s.rounds ?? 1} 轮
+                  {s.durationMs ? ` · ${(s.durationMs / 1000).toFixed(1)}s` : ''} · {s.model || '—'} →
+                </span>
               </button>
             ))}
           </section>
         )
+      )}
+
+      {/* ================== 3b. 群友人物档案 ================== */}
+      {tab === 'dossier' && (
+        <MemberDossierPanel peerId={peerId} botId={botId} platform={platform} initialActorId={dossierActorId} />
       )}
 
       {/* ================== 4. 待对账与纠偏 ================== */}
@@ -895,7 +1152,9 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
                 <div key={r.key || i} className="f-list-row row-between">
                   <div>
                     <strong>{r.key || '（未标注）'}</strong>
-                    <div className="caption">¥{Number(r.cost || 0).toFixed(3)} · {r.runs ?? 0} 次 · 缓存命中 {r.cacheHitRate ?? 0}%</div>
+                    <div className="caption">
+                      ¥{Number(r.cost || 0).toFixed(3)} · {r.runs ?? 0} 次 · 缓存命中 {Number(r.cacheHitRate || 0) <= 1 ? Math.round(Number(r.cacheHitRate || 0) * 100) : Math.round(Number(r.cacheHitRate || 0))}%
+                    </div>
                   </div>
                   <strong className="mono">{km(r.totalTokens)} tok</strong>
                 </div>

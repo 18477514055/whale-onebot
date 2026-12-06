@@ -54,9 +54,11 @@ final class DashboardHubScreen extends Screen {
         entry(c1.body, "运行控制与实时指标", "协议端心跳 · 主机内存磁盘 · 定时控制 · 一键体检", v -> shell.pushControl());
         col.addView(c1.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
 
-        // 卡 2：关系与待审记录
-        DashKit.Card c2 = DashKit.card(activity, t, "关系与待审", null);
-        entry(c2.body, "亲密度与心情", "熟人排行 · 互动事件记录 · 心情精力状态", v -> shell.pushIntimacy());
+        // 卡 2：人物档案与待审记录
+        DashKit.Card c2 = DashKit.card(activity, t, "群友档案与待审", null);
+        entry(c2.body, "群友人物档案", "6 维立体画像 · 印象锁定纠偏 · 融合亲密度 · 交流记录与里程碑", v -> shell.pushPersonDossier(null, null));
+        DashKit.divider(activity, t, c2.body);
+        entry(c2.body, "亲密度榜单与心情精力", "熟人排行 · 互动事件记录 · 心情精力调节", v -> shell.pushIntimacy());
         DashKit.divider(activity, t, c2.body);
         entry(c2.body, "好友申请", "被动好友申请审核与处理记录", v -> shell.pushPeople());
         col.addView(c2.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));

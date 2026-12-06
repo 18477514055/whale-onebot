@@ -146,8 +146,11 @@ function loadAntiRiskRuntimeConfig() {
     coldStartHours: 48,
     highRiskWriteMinGapMs: 3000,
     highRiskDailyCap: 20,
-    globalMaxPerMinute: 12,
-    globalMaxPerHour: 120,
+    globalMaxPerMinute: 10,
+    globalMaxPerHour: 1000,
+    minimumWriteIntervalMs: 850,
+    writeJitterMaxMs: 950,
+    maxWritePaceWaitMs: 30_000,
     dedupWindowMs: 600_000,
     dedupMaxTargets: 3
   };
@@ -168,6 +171,9 @@ function loadAntiRiskRuntimeConfig() {
       highRiskDailyCap: clampInt(ar.highRiskDailyCap, 0, 500, defaults.highRiskDailyCap),
       globalMaxPerMinute: clampInt(send.globalMaxPerMinute, 0, 120, defaults.globalMaxPerMinute),
       globalMaxPerHour: clampInt(send.globalMaxPerHour, 0, 3600, defaults.globalMaxPerHour),
+      minimumWriteIntervalMs: clampInt(send.minimumWriteIntervalMs, 0, 10_000, defaults.minimumWriteIntervalMs),
+      writeJitterMaxMs: clampInt(send.writeJitterMaxMs, 0, 10_000, defaults.writeJitterMaxMs),
+      maxWritePaceWaitMs: clampInt(send.maxWritePaceWaitMs, 1000, 120_000, defaults.maxWritePaceWaitMs),
       dedupWindowMs: clampInt(send.dedupWindowMs, 0, 3_600_000, defaults.dedupWindowMs),
       dedupMaxTargets: clampInt(send.dedupMaxTargets, 0, 50, defaults.dedupMaxTargets)
     };
@@ -2569,10 +2575,15 @@ async function startBot() {
   if (typeof originalChat.on === 'function') {
     originalChat.on('event', (ev) => {
       if (ev?.meta_event_type === 'lifecycle' && ev?.reason === 'kicked_offline') {
-        log('NATIVE_KICKED_OFFLINE event received');
+        const ki = ev?.kick_info && typeof ev.kick_info === 'object' ? ev.kick_info : null;
+        const kiSummary = ki
+          ? ` title=${JSON.stringify(ki.tipsTitle || '')} desc=${JSON.stringify(ki.tipsDesc || '')} sameDevice=${String(ki.sameDevice)} appId=${ki.appId || ''} kickType=${ki.kickType || ''}`
+          : '';
+        log('NATIVE_KICKED_OFFLINE event received' + kiSummary);
         applyRiskDefenseLevel('red', 'native_kicked_offline');
         authenticated = false;
-        const kicked = classifyLoginError('1006501', '账号已被腾讯安全中心或其他终端踢下线');
+        const detailDesc = [ki?.tipsTitle, ki?.tipsDesc].filter(Boolean).join('：');
+        const kicked = classifyLoginError('1006501', detailDesc || '账号已被腾讯安全中心或其他终端踢下线');
         if (initStarted) {
           void cleanExitToManualLogin({
             action: 'kicked_offline',
@@ -2614,7 +2625,9 @@ async function startBot() {
     projectRoot: PROJECT, token: onebotToken,
     port: obPort, wsPort: obWsPort,
     authorizationPolicy: 'native-session', conversationPolicy: 'original',
-    minimumWriteIntervalMs: 850, writeJitterMaxMs: 950, maxWritePaceWaitMs: 5000,
+    minimumWriteIntervalMs: runtimeAntiRisk.minimumWriteIntervalMs,
+    writeJitterMaxMs: runtimeAntiRisk.writeJitterMaxMs,
+    maxWritePaceWaitMs: runtimeAntiRisk.maxWritePaceWaitMs,
     globalMaxPerMinute: runtimeAntiRisk.globalMaxPerMinute,
     globalMaxPerHour: runtimeAntiRisk.globalMaxPerHour,
     highRiskWriteMinGapMs: runtimeAntiRisk.highRiskWriteMinGapMs,
@@ -3327,11 +3340,21 @@ async function startAgent(child) {
   if (prevRepo && prevRepo !== UPDATE_REPO) log('autoUpdate 仓库已改回本项目（原值 ' + prevRepo + '，原则 P6：不跟随上游）');
   const existingCatchup = Number(cfg.onebot?.catchupReplyWindowMs);
   if (child && child.port && child.wsPort) {
+    const tok = onebotToken || '';
     cfg.onebot = { ...(cfg.onebot ?? {}), wsUrl: 'ws://127.0.0.1:' + child.wsPort,
-      httpUrl: 'http://127.0.0.1:' + child.port, accessToken: '', httpAccessToken: '',
+      httpUrl: 'http://127.0.0.1:' + child.port, accessToken: tok, httpAccessToken: tok,
       catchupReplyWindowMs: Number.isFinite(existingCatchup) && existingCatchup >= 0 ? existingCatchup : 1800000 };
   }
   fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2) + '\n');
+  // 兜底确保容器内 /etc/resolv.conf 存在且非空，避免重装/冷启瞬间运行端 fetch 报 EAI_AGAIN
+  try {
+    const resolvPath = '/etc/resolv.conf';
+    const hasResolv = fs.existsSync(resolvPath) && fs.readFileSync(resolvPath, 'utf8').trim().length > 0;
+    if (!hasResolv) {
+      fs.writeFileSync(resolvPath, 'nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 114.114.114.114\noptions timeout:2 attempts:2\n');
+      log('RESOLV_CONF_FALLBACK written');
+    }
+  } catch {}
   log('agent config patched onebot=' + (child ? (child.port + '/' + child.wsPort) : 'detached') + ' runtime=' + JSON.stringify(before));
   try {
     if (!INSTANCE_LOCK_ONLY) {
@@ -3381,6 +3404,10 @@ async function startAgent(child) {
     agentEnv.WHALE_ONEBOT_TOKEN = onebotToken;
     agentEnv.WHALE_ONEBOT_WS_URL = 'ws://127.0.0.1:' + child.wsPort;
     agentEnv.WHALE_ONEBOT_HTTP_URL = 'http://127.0.0.1:' + child.port;
+  }
+  const activeSelfId = cleanUin(state.uin || BOT_UIN || '');
+  if (activeSelfId) {
+    agentEnv.WHALE_STANDALONE_SELF_ID = activeSelfId;
   }
   agentAttachedToken = wantToken;
   let proc;
