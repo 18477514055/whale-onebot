@@ -94,7 +94,13 @@ const SHELL_EMBEDDED_PATHS = [
 ];
 
 const UNITS = [
-  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.41',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1'] },
+  // ★ Android 壳也是「壳」：build.ps1 会把 container-*.mjs ×6、android/health/**、src/bridge/ ×5、
+  //   **src/ 整棵协议树**（除 platforms/native/ops）与 bilibili 三件全部打进 APK assets。
+  //   ⇒ 改了 src/** 就必须重打 APK，否则真机那份与仓库漂移（2026-12-06 实测：改 src/bridge 而审计报「无需发布」）。
+  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.2.41',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1',
+                                                                                                                                 'android/container-bot.mjs', 'android/container-login.mjs', 'android/container-watchdog.mjs',
+                                                                                                                                 'android/container-health-writer.mjs', 'android/binding-host.mjs', 'android/bili-protocol-host.mjs',
+                                                                                                                                 'android/health', 'input/agent-app', 'src'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
   { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.2.40',        paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
   { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.2.40',            paths: ['src/platforms', 'src/bridge'] },
@@ -114,6 +120,18 @@ function commitsSince(rev, paths) {
 
 function commitsSinceDate(iso, paths) {
   const out = git(['log', '--oneline', `--since=${iso}`, '--', ...paths], { allowFail: true });
+  return out ? out.split('\n').filter(Boolean) : [];
+}
+
+/**
+ * ★ 2026-12-06 补的第二个盲区：只算 `git log` 会**看不见工作区未提交的改动**。
+ * 实测踩过：`src/protocol/core.mjs`、`src/bridge/native-bridge.mjs`、`android/container-bot.mjs`、
+ * `input/agent-app/src/server.js` 都改了却没提交，审计照样报「需发 0 / 共 10」。
+ * ⇒ 未提交改动必须计入「需发」，否则打出来的包和仓库对不上（P9 的 tag 绑定也会失效）。
+ * ★ 只统计**未被 .gitignore 忽略**的已跟踪/未跟踪改动（`git status --porcelain` 的默认行为）。
+ */
+function uncommittedIn(paths) {
+  const out = git(['status', '--porcelain', '--', ...paths], { allowFail: true });
   return out ? out.split('\n').filter(Boolean) : [];
 }
 
@@ -157,6 +175,14 @@ const rows = UNITS.map((u) => {
     };
   }
 
+  // ★ 工作区未提交改动也算「需发」—— 只算 git log 会漏掉它们（见 uncommittedIn 的注释）
+  const dirty = uncommittedIn(u.paths);
+  if (dirty.length) {
+    commits = [...commits, `（工作区未提交 ${dirty.length} 个文件）`];
+    if (basis) basis = `${basis} + 工作区未提交`;
+    else basis = '工作区未提交';
+  }
+
   return {
     id: u.id,
     key: u.key,
@@ -164,6 +190,7 @@ const rows = UNITS.map((u) => {
     base: u.base || null,
     basis,
     needsRelease: commits.length > 0,
+    uncommittedCount: dirty.length,
     commitCount: commits.length,
     sample: commits.slice(0, 3),
   };

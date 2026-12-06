@@ -7,7 +7,13 @@
 //   3. 零误杀看门狗：先核验快登可用性，绝不盲目杀进程把在线会话踢进扫码态；
 //   4. 接入原生 passwordLogin + verifyUrl/verifyCaptchaTicket + MSF/断连/被踢全监听 + login.db WAL checkpoint。
 import http from 'node:http';
+import dns from 'node:dns';
+import net from 'node:net';
 import fs from 'node:fs';
+
+// 避免双栈移动/家庭宽带下部分域名 IPv6 黑洞导致 30s 级连接超时
+try { dns.setDefaultResultOrder('ipv4first'); } catch {}
+try { net.setDefaultAutoSelectFamilyAttemptTimeout?.(500); } catch {}
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -2064,12 +2070,19 @@ async function hotReconnectInProcess(reason = 'manual') {
     return { ok: false, reason: 'manual_login_required' };
   }
   try {
-    const wakeInfo = await originalChat.wakeSession?.({ networkStatus: null, toggleNetwork: false, force: false });
-    state.lastWakeAt = Date.now();
-    healthEmit({ kind: 'action', code: 'QQ_MANUAL_GENTLE_WAKE', evidence: 'observed',
-      domain: 'qq_auth', detail: '已请求现有 QQ 会话轻同步，等待真实收发证据；未发起登录。' });
-    log('HOT_RECONNECT_WAKE reason=' + reason);
-    return { ok: true, mode: 'existing-session-wake', awaitingTraffic: true, wakeInfo };
+    const wakeInfo = await originalChat.wakeSession?.({ syncOnly: true, networkStatus: null, toggleNetwork: false, force: false });
+    const completed = Array.isArray(wakeInfo?.invoked) ? wakeInfo.invoked.length : 0;
+    const timedOut = Array.isArray(wakeInfo?.timedOut) ? wakeInfo.timedOut.length : 0;
+    const failed = Array.isArray(wakeInfo?.failed) ? wakeInfo.failed.length : 0;
+    const syncCompleted = wakeInfo?.invoked?.includes?.('msg.startMsgSync') === true;
+    if (completed > 0 || timedOut > 0) state.lastWakeAt = Date.now();
+    healthEmit({ kind: 'action', code: syncCompleted ? 'QQ_MANUAL_GENTLE_WAKE' : 'QQ_MANUAL_GENTLE_WAKE_UNCONFIRMED',
+      evidence: 'observed', domain: 'qq_auth', snapshot: { completed, timedOut, failed, syncCompleted },
+      detail: syncCompleted ? '现有 QQ 会话的消息同步调用已返回，等真实收发验证；未发起登录。'
+        : '现有 QQ 会话的消息同步尚无完成证据；未发起登录或重试。' });
+    log('HOT_RECONNECT_WAKE reason=' + reason + ' syncCompleted=' + syncCompleted
+      + ' completed=' + completed + ' timedOut=' + timedOut + ' failed=' + failed);
+    return { ok: syncCompleted, mode: 'existing-session-wake', awaitingTraffic: syncCompleted || timedOut > 0, wakeInfo };
   } catch (e) {
     log('HOT_RECONNECT_WAKE_ERR ' + (e?.message ?? e));
     return { ok: false, reason: 'existing_session_wake_failed' };
@@ -2194,6 +2207,7 @@ setInterval(() => {
 let initStarted = false, initAccepted = false, readyTimer = null;
 let msfDisconnectTimer = null;
 let msfDisconnectedSince = 0;
+let lastMsfFlapStormEmitAt = 0;
 /** 最近一次收到**入站**事件的墙钟（A2 的第二重证据：入站静默）。0 = 进程启动后还没有任何入站。 */
 let lastInboundAt = 0;
 /** 最近一次主动探活的墙钟，用于按配置间隔节流（A1）。 */
@@ -2471,6 +2485,16 @@ function initializeSession() {
       } else if (s === '1' || s === 'online' || s === 'connected') {
         const activeStorm = ssoStorm.snapshot().count >= 3;
         const anomalyEval = healthAnomaly.evaluate(now);
+        if (anomalyEval.msfFlapStorm && now - lastMsfFlapStormEmitAt >= 10 * 60_000) {
+          lastMsfFlapStormEmitAt = now;
+          log(`MSF_FLAP_STORM_OBSERVED flaps2m=${anomalyEval.msfFlaps2m} threshold=${anomalyEval.msfFlapStormThreshold}`);
+          healthEmit({
+            kind: 'error', code: 'MSF_FLAP_STORM_OBSERVED', evidence: 'observed',
+            rule: { id: 'msfFlapStorm2m', threshold: anomalyEval.msfFlapStormThreshold, actual: anomalyEval.msfFlaps2m },
+            snapshot: { phase: state.phase, msfFlaps2m: anomalyEval.msfFlaps2m, outboundFailCount: anomalyEval.outboundFailCount },
+            detail: `MSF 高频瞬断（2 分钟内 0→1 抖动 ${anomalyEval.msfFlaps2m} 次，纯观测不自动重登；请检查原生网络线程与 CPU 占用）`
+          });
+        }
         const awaitingWakeVerify = Boolean(anomalyEval.postWakePending || anomalyEval.postWakeSilentSuspected);
         // ★ 2026-12-02 Q2 + 手机端假绿灯根治：
         //   1) 空抖动 0->1 / 2->1 绝不刷新 state.lastHealthyAt，也不清零唤醒恢复与出站连败审计；
@@ -2725,6 +2749,7 @@ async function startBot() {
 
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   let heartbeatTickCount = 0;
+  let replyPathWasSuspected = false;
   heartbeatTimer = setInterval(() => {
     if (finished) return;
     heartbeatTickCount += 1;
@@ -2746,15 +2771,33 @@ async function startBot() {
       evaluateRiskDefenseRecovery(Date.now());
     }
     const anomalyNow = authenticated ? healthAnomaly.evaluate(Date.now()) : null;
+    const replyPathSuspected = anomalyNow?.replyPathSuspected === true;
+    if (replyPathSuspected !== replyPathWasSuspected) {
+      replyPathWasSuspected = replyPathSuspected;
+      const anomaly = healthAnomaly.snapshot();
+      healthEmit({
+        kind: 'judge', code: replyPathSuspected ? 'QQ_REPLY_PATH_SUSPECTED' : 'QQ_REPLY_PATH_EVIDENCE_CHANGED',
+        evidence: 'observed', domain: 'qq_chat', decision: 'observe_only',
+        rule: { id: 'replyPathSuspected', threshold: anomalyNow?.msfFlapThreshold ?? null, actual: anomaly.recentMsfFlaps },
+        snapshot: { phase: state.phase, msfStatus: String(state.msfStatus ?? ''),
+          lastInboundAt, lastOutboundOkAt: Number(state.lastOutboundOkAt || 0), anomaly },
+        detail: replyPathSuspected
+          ? 'QQ 连接状态短时反复切换、有未确认发送且此后无收发证据；仅提示会话收发待验，不自动处理。'
+          : 'QQ 收发待验判据已变化；是否恢复以真实收发为准。'
+      });
+    }
     if (authenticated && anomalyNow?.anyDegraded) {
       // ★ 2026-12-02 Q1/Q2 保守纯观测：唤醒后哑火 / 持续 MSF=0 / 连出 1504 如实标为疑似掉线并推送通知
       const reason = anomalyNow.reason;
+      const outboundUnconfirmed = reason === 'outbound_fail_streak_1504';
       if (state.offlineReason !== reason || phase !== 'degraded') {
         const detailMsg = anomalyNow.postWakeSilentSuspected
           ? '温和唤醒后 msf 虽翻回在线，但观察期仍零入站/零出站，可能已静默哑火'
-          : (anomalyNow.outboundFailActive
-            ? `近期消息发送连续失败（${anomalyNow.lastOutboundFailCode || '1504'} ×${anomalyNow.outboundFailCount} 且无成功出站），实际可能已掉线`
-            : `QQ 长连接持续处于未知中间态（MSF=0 已持续 ${Math.round(anomalyNow.msfZeroHeldMs / 1000)}s），可能已静默断连`);
+          : (outboundUnconfirmed
+            ? `近期连续 ${anomalyNow.outboundFailCount} 次发送未获成功确认；最近一次返回 1504，交付结果未知`
+            : (anomalyNow.outboundFailActive
+              ? `近期消息发送连续失败（${anomalyNow.lastOutboundFailCode || 'unknown'} ×${anomalyNow.outboundFailCount}）`
+              : `QQ 长连接持续处于未知中间态（MSF=0 已持续 ${Math.round(anomalyNow.msfZeroHeldMs / 1000)}s），可能已静默断连`));
         const evCode = anomalyNow.postWakeSilentSuspected
           ? 'POST_WAKE_SILENT_OFFLINE'
           : (anomalyNow.outboundFailActive ? 'OUTBOUND_FAIL_STREAK' : 'MSF_ZERO_SUSTAINED');
@@ -2765,7 +2808,8 @@ async function startBot() {
           decision: 'notify_offline_observe_only',
           detail: detailMsg
         });
-        originalChat?.setProbeDegraded?.(true);
+        originalChat?.setProbeDegraded?.(true,
+          outboundUnconfirmed && !anomalyNow.msfZeroHeld && !ssoStormPresent ? 'outbound_unconfirmed' : undefined);
         if (anomalyNow.outboundFailActive && isMsfDisconnectedStatus(state.msfStatus)) {
           // MSF 明确断链 + 连续出站 1504：立即切换黄灯限流，避免 3 小时内继续反复打死通道吃 1504
           applyRiskDefenseLevel('yellow', 'msf_disconnected_outbound_1504');
@@ -2816,8 +2860,13 @@ async function startBot() {
       degradedSinceAt = 0;
     }
     save(phase, { counters: {
+      nativeReceiveCallbacks: d.nativeReceiveCallbacks ?? null, callbackProofRejected: d.callbackProofRejected ?? null,
       receiveCallbacks: d.receiveCallbacks ?? 0, updateCallbacks: d.updateCallbacks ?? 0,
-      publishedEvents: d.publishedEvents ?? 0, projectionFailures: d.projectionFailures ?? 0,
+      publishedEvents: d.publishedEvents ?? 0, publishedInboundChatMessages: d.publishedInboundChatMessages ?? null,
+      lastPublishedInboundChatAt: d.lastPublishedInboundChatAt ?? null,
+      lastPublishedInboundChatAgeMs: d.lastPublishedInboundChatAgeMs ?? null,
+      maxPublishedInboundChatAgeMs: d.maxPublishedInboundChatAgeMs ?? null,
+      projectionFailures: d.projectionFailures ?? 0,
       unknownActions: d.unknownActions ?? 0, attached: d.attached === true,
       agentAlive: !!(agentProc && agentProc.exitCode === null && agentProc.signalCode === null),
       agentAttempts,
@@ -3285,11 +3334,17 @@ async function startAgent(child) {
   const cfgTextTimeout = Number(cfg.onebot?.textTimeoutMs);
   const textTimeoutMs = Number.isSafeInteger(cfgTextTimeout) && cfgTextTimeout >= 1000 && cfgTextTimeout <= 600000
     ? cfgTextTimeout : 120000;
+  const mergedNodeOpts = [
+    String(process.env.NODE_OPTIONS || '').trim(),
+    '--dns-result-order=ipv4first',
+    '--network-family-autoselection-attempt-timeout=500'
+  ].filter(Boolean).filter((v, idx, arr) => arr.indexOf(v) === idx).join(' ');
   const agentEnv = {
     PATH: CHILD_PATH_ENV, HOME: AGENT_HOME_DIR, TMPDIR: agentTmpDir, TZ: 'Asia/Shanghai',
     QQ_AGENT_DATA_DIR: AGENT_DATA_DIR,
     WHALE_HEALTH_DIR: HEALTH_DIR,
     WHALE_ONEBOT_TEXT_TIMEOUT_MS: String(textTimeoutMs),
+    NODE_OPTIONS: mergedNodeOpts,
   };
   for (const k of [
     'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',

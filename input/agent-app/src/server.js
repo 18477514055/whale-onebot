@@ -1,6 +1,13 @@
 // Linux 服务入口：node src/server.js
+import dns from 'node:dns';
+import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
+
+// 国内移动/家庭宽带双栈网络下部分海外 CDN（如 Cloudflare）IPv6 节点偶发黑洞超时（30s×3 次重连拖慢回复 1–2 分钟）；
+// 优先走 IPv4 并将 Happy Eyeballs 切栈等待收敛到 500ms，纯 IPv6 域名仍正常回退。
+try { dns.setDefaultResultOrder('ipv4first'); } catch {}
+try { net.setDefaultAutoSelectFamilyAttemptTimeout?.(500); } catch {}
 import { createApp } from './console/app.js';
 import { installManualFriendReviewRoute } from './console/manual-friend-review-route.js';
 import { installExperimentalMultimodalContextPilot } from './pilots/experimental-multimodal-context.js';

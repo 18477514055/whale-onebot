@@ -138,9 +138,17 @@ export function isMsfZeroStatus(status) {
 export function createHealthAnomalyTracker({
   msfZeroHoldMs = 60_000,
   outboundFailThreshold = 2,
-  postWakeObserveMs = 5 * 60_000
+  postWakeObserveMs = 5 * 60_000,
+  shortMsfZeroMaxMs = 5_000,
+  msfFlapWindowMs = 2 * 60_000,
+  msfFlapThreshold = 3,
+  msfFlapStormThreshold = 5
 } = {}) {
   let msfZeroSince = 0;
+  const shortMsfRecoveries = [];
+  // 独立于单条入站清零的 2 分钟滑动窗口：即使期间零星漏进一两条消息，
+  // 只要 2 分钟内仍持续每 ~18s 发生 0→1 瞬断（>=5 次），依然如实暴露高频抖动风暴（纯观测，不自动重登）。
+  const rollingShortMsfRecoveries = [];
   let outboundFailCount = 0;
   let lastOutboundFailCode = '';
   let lastOutboundFailAt = 0;
@@ -155,10 +163,19 @@ export function createHealthAnomalyTracker({
         if (!msfZeroSince) msfZeroSince = now;
         return;
       }
+      const s = String(status ?? '').trim().toLowerCase();
+      if (msfZeroSince > 0 && now >= msfZeroSince && now - msfZeroSince <= shortMsfZeroMaxMs &&
+          ['1', 'online', 'connected'].includes(s)) {
+        shortMsfRecoveries.push(now);
+        if (shortMsfRecoveries.length > 64) shortMsfRecoveries.shift();
+        rollingShortMsfRecoveries.push(now);
+        if (rollingShortMsfRecoveries.length > 128) rollingShortMsfRecoveries.shift();
+      }
       msfZeroSince = 0;
     },
     noteInbound(now = Date.now()) {
       lastTrueHealthyAt = Math.max(lastTrueHealthyAt, now);
+      shortMsfRecoveries.length = 0;
       outboundFailCount = 0;
       lastOutboundFailCode = '';
       if (postWakePending && now > postWakeAt) {
@@ -168,6 +185,7 @@ export function createHealthAnomalyTracker({
     },
     noteOutboundOk(now = Date.now()) {
       lastTrueHealthyAt = Math.max(lastTrueHealthyAt, now);
+      shortMsfRecoveries.length = 0;
       outboundFailCount = 0;
       lastOutboundFailCode = '';
       if (postWakePending && now > postWakeAt) {
@@ -187,6 +205,8 @@ export function createHealthAnomalyTracker({
     },
     noteForceRelogin() {
       msfZeroSince = 0;
+      shortMsfRecoveries.length = 0;
+      rollingShortMsfRecoveries.length = 0;
       outboundFailCount = 0;
       lastOutboundFailCode = '';
       lastOutboundFailAt = 0;
@@ -203,6 +223,14 @@ export function createHealthAnomalyTracker({
       const outboundFailActive = outboundFailCount >= outboundFailThreshold;
       const postWakeElapsedMs = postWakePending && postWakeAt > 0 ? Math.max(0, now - postWakeAt) : 0;
       const postWakeSilentSuspected = postWakePending && postWakeAt > 0 && postWakeElapsedMs >= postWakeObserveMs;
+      const recentMsfFlaps = shortMsfRecoveries.filter(at => now >= at && now - at <= msfFlapWindowMs).length;
+      const msfFlaps2m = rollingShortMsfRecoveries.filter(at => now >= at && now - at <= msfFlapWindowMs).length;
+      const msfFlapStorm = msfFlaps2m >= msfFlapStormThreshold;
+      // Repeated short 0→1 callbacks with an unconfirmed send and no later
+      // traffic are noteworthy, not proof of a lost login. Keep this separate
+      // from anyDegraded: observing it must never cut off the same live bridge.
+      const replyPathSuspected = recentMsfFlaps >= msfFlapThreshold &&
+        lastOutboundFailCode === '1504' && lastOutboundFailAt > lastTrueHealthyAt;
       const anyDegraded = postWakeSilentSuspected || outboundFailActive || msfZeroHeld;
       let reason = '';
       if (postWakeSilentSuspected) reason = 'post_wake_silent_zombie';
@@ -217,6 +245,12 @@ export function createHealthAnomalyTracker({
         postWakeSilentSuspected,
         postWakeElapsedMs,
         postWakeAlerted,
+        recentMsfFlaps,
+        msfFlapThreshold,
+        msfFlaps2m,
+        msfFlapStormThreshold,
+        msfFlapStorm,
+        replyPathSuspected,
         anyDegraded,
         reason
       };
@@ -229,6 +263,10 @@ export function createHealthAnomalyTracker({
         outboundFailCount,
         lastOutboundFailCode,
         lastOutboundFailAt,
+        recentMsfFlaps: ev.recentMsfFlaps,
+        msfFlaps2m: ev.msfFlaps2m,
+        msfFlapStorm: ev.msfFlapStorm,
+        replyPathSuspected: ev.replyPathSuspected,
         postWakeAt,
         postWakePending,
         postWakeSilentSuspected: ev.postWakeSilentSuspected,

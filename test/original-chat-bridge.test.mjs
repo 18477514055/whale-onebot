@@ -1,5 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createOneBotService } from '../src/service.mjs';
+import { createAgentOneBotClient } from '../input/agent-app/src/onebot/onebot.js';
 import { createOriginalChatBridge } from '../src/host/original-chat-bridge.mjs';
 import { NativeBridge } from '../src/bridge/native-bridge.mjs';
 import { OneBotCore } from '../src/core.mjs';
@@ -75,6 +80,72 @@ test('original binding receives all group senders and private MAIN, preserving n
   assert.equal(f.core.status().online, true);
   assert.equal(f.core.status().online_known, true);
   assert.equal(f.core.status().platform_state, 'unknown');
+  assert.equal(f.diagnostics.at(-1).nativeReceiveCallbacks, 4);
+  assert.equal(f.diagnostics.at(-1).receiveCallbacks, 4);
+  assert.equal(f.diagnostics.at(-1).callbackProofRejected, 0);
+  assert.equal(f.diagnostics.at(-1).publishedInboundChatMessages, 3);
+  assert.ok(f.diagnostics.at(-1).lastPublishedInboundChatAt > 0);
+});
+
+test('published inbound age records delayed traffic without treating future timestamps as fresh', async t => {
+  const f = fixture(t); await f.start();
+  const now = Math.floor(Date.now() / 1000);
+  f.receive(message(103, { msgTime: String(now - 540) }));
+  await nextTurn();
+  let stats = f.diagnostics.at(-1);
+  assert.ok(stats.lastPublishedInboundChatAgeMs >= 540_000);
+  const delayedAge = stats.lastPublishedInboundChatAgeMs;
+  assert.equal(stats.maxPublishedInboundChatAgeMs, delayedAge);
+  f.receive(message(104, { msgTime: String(now) }));
+  await nextTurn();
+  stats = f.diagnostics.at(-1);
+  assert.ok(stats.lastPublishedInboundChatAgeMs >= 0 && stats.lastPublishedInboundChatAgeMs < delayedAge);
+  assert.equal(stats.maxPublishedInboundChatAgeMs, delayedAge);
+  f.receive(message(105, { msgTime: String(now + 60) }));
+  await nextTurn();
+  stats = f.diagnostics.at(-1);
+  assert.equal(stats.lastPublishedInboundChatAgeMs, null);
+  assert.equal(stats.maxPublishedInboundChatAgeMs, delayedAge);
+  assert.equal(stats.publishedInboundChatMessages, 3);
+});
+
+test('a projected gray record is not a published inbound chat message', async t => {
+  const f = fixture(t); await f.start();
+  const events = []; f.core.on('event', value => events.push(value));
+  f.receive(message(99, { elements: [{ elementType: 8 }] }));
+  await nextTurn();
+  const stats = f.diagnostics.at(-1);
+  assert.equal(stats.projectedMessages, 1);
+  assert.equal(stats.publishedInboundChatMessages, 0);
+  assert.equal(stats.lastPublishedInboundChatAt, 0);
+  assert.equal(events.filter(event => event.post_type === 'message').length, 0);
+});
+
+test('buffered chat counts as published only when the bridge releases it', async t => {
+  const f = fixture(t); await f.bridge.attach();
+  const messages = []; f.bridge.on('event', event => messages.push(event));
+  f.receive(message(98)); await nextTurn();
+  assert.equal(f.diagnostics.at(-1).bufferedEvents, 1);
+  assert.equal(f.diagnostics.at(-1).publishedInboundChatMessages, 0);
+  assert.equal(messages.length, 0);
+  await f.bridge.probe(); await nextTurn();
+  assert.equal(messages.length, 1);
+  assert.equal(f.diagnostics.at(-1).publishedInboundChatMessages, 1);
+  assert.ok(f.diagnostics.at(-1).lastPublishedInboundChatAt > 0);
+});
+
+test('a raw receive that fails local identity proof is visible but never forwarded', async t => {
+  const f = fixture(t); await f.start();
+  const events = []; f.core.on('event', value => events.push(value));
+  f.setCurrent(false);
+  f.receive(message(120));
+  await nextTurn();
+  const stats = f.diagnostics.at(-1);
+  assert.equal(stats.nativeReceiveCallbacks, 1);
+  assert.equal(stats.callbackProofRejected, 1);
+  assert.equal(stats.receiveCallbacks, 0);
+  assert.equal(stats.closed, true);
+  assert.equal(events.filter(event => event.post_type === 'message').length, 0);
 });
 
 test('original projection ignores SDK Buffer/BigInt metadata and unrelated getters without mutating source', async t => {
@@ -127,6 +198,114 @@ test('original private MAIN supports input hint, mark-read and more than three u
   assert.equal(f.hints, 1); assert.equal(f.reads, 1); assert.equal(f.sent.length, 4);
   assert(f.sent.every(x => x.peer.chatType === 1 && x.peer.peerUid === 'u_main'));
   assert.equal(f.sent[0].elements[0].textElement.content, 'synthetic-0');
+});
+
+test('Android service and Agent client carry a synthetic group @ and private reply with receipts', async t => {
+  // The Agent client gives env endpoints precedence. Never let this fixture
+  // connect to anything but its own ephemeral loopback service.
+  for (const key of ['WHALE_ONEBOT_WS_URL', 'WHALE_ONEBOT_HTTP_URL', 'WHALE_ONEBOT_TOKEN']) {
+    assert.ok(!process.env[key], `fixture requires isolation from ${key}`);
+  }
+  const scratch = fileURLToPath(new URL('../.tmp/', import.meta.url));
+  fs.mkdirSync(scratch, { recursive: true });
+  const parent = fs.mkdtempSync(path.join(scratch, 'qq-reply-loopback-'));
+  const projectRoot = path.join(parent, 'qq-onebot');
+  fs.mkdirSync(projectRoot);
+  const f = fixture(t);
+  let app, client;
+  const inbound = [];
+  const both = Promise.withResolvers();
+  try {
+    await f.bridge.attach();
+    const token = 'synthetic-local-qq-test-token';
+    app = await createOneBotService({ projectRoot, bridge: f.bridge, token,
+      port: 0, wsPort: 0, authorizationPolicy: 'native-session', conversationPolicy: 'original',
+      timeoutMs: 1200, minimumWriteIntervalMs: 0, writeJitterMaxMs: 0, agentPlusCompatibility: true });
+    const injected = {
+      WHALE_ONEBOT_WS_URL: `ws://127.0.0.1:${app.wsAddress.port}`,
+      WHALE_ONEBOT_HTTP_URL: `http://127.0.0.1:${app.address.port}`,
+      WHALE_ONEBOT_TOKEN: token,
+    };
+    const before = Object.fromEntries(Object.keys(injected).map(key => [key, process.env[key]]));
+    try {
+      Object.assign(process.env, injected);
+      // The legacy constructor has a deliberately hard-coded account. An
+      // explicitly bound fixture uses the same guard with the fixture identity.
+      client = createAgentOneBotClient({ platform: 'qq', selfId: String(BOT) }, {
+        heartbeat: 'off',
+        onEvent(event) {
+          if (event.post_type !== 'message') return;
+          inbound.push(event);
+          if (inbound.length === 2) both.resolve();
+        },
+      });
+    } finally {
+      for (const [key, old] of Object.entries(before)) {
+        if (old === undefined) delete process.env[key];
+        else process.env[key] = old;
+      }
+    }
+    client.skipQqCatalog = true;
+    const connected = Promise.withResolvers();
+    client.onStatus(status => { if (status.connected) connected.resolve(); });
+    const wait = async promise => {
+      let timer;
+      try {
+        return await Promise.race([promise, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Error('synthetic loopback did not reach the requested stage')), 2000);
+        })]);
+      } finally { clearTimeout(timer); }
+    };
+    await client.connect();
+    await wait(connected.promise);
+    const proof = await client.call('get_login_info', {}, 2000, AbortSignal.timeout(2500));
+    assert.equal(String(proof.user_id), String(BOT));
+    f.receive(message(81, { elements: [
+      { elementType: 1, textElement: { content: '@Synthetic', atType: 2, atNtUid: identity.uid } },
+      { elementType: 1, textElement: { content: 'synthetic-group-inbound' } },
+    ] }));
+    f.receive(message(82, { chatType: 1, peerUid: 'u_main', peerUin: MAIN }));
+    await wait(both.promise);
+    const group = inbound.find(event => event.message_type === 'group');
+    const dm = inbound.find(event => event.message_type === 'private');
+    assert.equal(group.group_id, 20001);
+    assert.ok(group.message.some(seg => seg.type === 'at' && String(seg.data.qq) === String(proof.user_id)));
+    assert.equal(dm.user_id, Number(MAIN));
+    const groupReply = await client.call('send_group_msg', { group_id: group.group_id, message: 'fixture-group-reply' }, 2000);
+    const dmReply = await client.call('send_private_msg', { user_id: dm.user_id, message: 'fixture-private-reply' }, 2000);
+    for (const receipt of [groupReply, dmReply]) {
+      assert.ok(receipt.message_id);
+      assert.notEqual(receipt.accepted_without_receipt, true);
+    }
+    assert.equal(f.sent.length, 2);
+    const archive = fs.readFileSync(path.join(projectRoot, 'runtime/outbound-archive.jsonl'), 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line));
+    assert.deepEqual(archive.map(x => x.message_id), [groupReply.message_id, dmReply.message_id]);
+    assert.ok(archive.every(x => x.accepted_without_receipt === false));
+    assert.equal(f.diagnostics.at(-1).publishedInboundChatMessages, 2);
+
+    let unconfirmedSubmissions = 0;
+    f.msg.sendMsg = () => { unconfirmedSubmissions++; return { result: 0 }; };
+    const unknown = await client.call('send_private_msg', { user_id: dm.user_id, message: 'fixture-without-receipt' }, 3500);
+    assert.equal(unknown.message_id, null);
+    assert.equal(unknown.accepted_without_receipt, true);
+    assert.equal(unconfirmedSubmissions, 1);
+    const last = JSON.parse(fs.readFileSync(path.join(projectRoot, 'runtime/outbound-archive.jsonl'), 'utf8').trim().split(/\r?\n/).at(-1));
+    assert.equal(last.message_id, null);
+    assert.equal(last.accepted_without_receipt, true);
+    assert.equal((await client.call('get_status', {}, 2000)).online, true);
+    f.bridge.setProbeDegraded(true, 'outbound_unconfirmed');
+    const status = await client.call('get_status', {}, 2000);
+    assert.equal(status.platform_state, 'outbound_unconfirmed');
+    assert.equal(status.service_ready, true);
+    assert.equal(status.write_ready, false);
+  } finally {
+    client?.close();
+    await app?.close();
+    const resolved = fs.realpathSync(parent);
+    assert.equal(path.dirname(resolved), fs.realpathSync(scratch));
+    assert.match(path.basename(resolved), /^qq-reply-loopback-/);
+    fs.rmSync(resolved, { recursive: true, force: true });
+  }
 });
 
 test('original group/private history includes MAIN and safely projects unrelated native metadata', async t => {

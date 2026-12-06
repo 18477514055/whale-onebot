@@ -249,6 +249,9 @@ export class OneBotCore extends EventEmitter {
       const ready = this.#sessionAuthorized && !this.#closed;
       const msfDown = this.#bridge?.msfDisconnected === true;
       const probeDown = this.#bridge?.probeDegraded === true;
+      // A missing send receipt is not an executed native connectivity probe.
+      const degradedState = probeDown && this.#bridge?.probeDegradedReason === 'outbound_unconfirmed'
+        ? 'outbound_unconfirmed' : 'native_probe_failed';
       const known = ready && this.#onlineKnown && this.clock()-this.#verifiedAt<this.proofMaxAgeMs;
       const platformOnline = known && this.#online;
       // ★ `online` 在 native-session 模式下按 OneBot 惯例 = **机器人此刻能不能干活**
@@ -263,7 +266,7 @@ export class OneBotCore extends EventEmitter {
         online_known: ready,
         platform_state: msfDown
           ? 'msf_disconnected'
-          : (probeDown ? 'native_probe_failed' : (!known ? 'unknown' : platformOnline ? 'online' : 'offline')),
+          : (probeDown ? degradedState : (!known ? 'unknown' : platformOnline ? 'online' : 'offline')),
         // Which action froze the write gate. Without it the only visible symptom is
         // write_ready:false, which does not say what to reconcile.
         lastUnknownAction: this.metrics.lastUnknownAction,

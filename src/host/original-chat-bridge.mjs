@@ -130,8 +130,12 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
   const facade = new EventEmitter();
   let raw, closed = false, attachAttempted = false, publishReady = false, flushQueued = false;
   const owners = new Set(), services = new Map(), buffered = [];
-  const counters = { receiveCallbacks: 0, updateCallbacks: 0, projectedMessages: 0, projectionFailures: 0,
-    reducedReceipts: 0, rejectedBatches: 0, translatedEvents: 0, publishedEvents: 0, droppedEvents: 0, unknownActions: 0 };
+  const counters = { nativeReceiveCallbacks: 0, callbackProofRejected: 0,
+    receiveCallbacks: 0, updateCallbacks: 0, projectedMessages: 0, projectionFailures: 0,
+    reducedReceipts: 0, rejectedBatches: 0, translatedEvents: 0, publishedEvents: 0, publishedInboundChatMessages: 0,
+    droppedEvents: 0, unknownActions: 0 };
+  let lastPublishedInboundChatAt = 0;
+  let lastPublishedInboundChatAgeMs = null, maxPublishedInboundChatAgeMs = null;
   const bump = (key, amount = 1) => { counters[key] = Math.min(100000, counters[key] + amount); };
   // Field names only (never values): which envelope key or element type made a
   // projection fail. Bounded to 32 distinct causes.
@@ -153,7 +157,8 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
       if (typeof fn === 'function') fn(code, extra);
     } catch {}
   };
-  const diagnostics = () => observe(onDiagnostics, { ...counters, closed, attached: raw?.attached === true,
+  const diagnostics = () => observe(onDiagnostics, { ...counters, lastPublishedInboundChatAt,
+    lastPublishedInboundChatAgeMs, maxPublishedInboundChatAgeMs, closed, attached: raw?.attached === true,
     publishReady, bufferedEvents: buffered.length, listenerOwners: owners.size,
     uncertainRegistrations: [...owners].filter(owner => !owner.usable).length,
     nativeMalformedEvents: raw?.stats?.malformedEvents ?? 0, nativeDroppedEvents: raw?.stats?.droppedEvents ?? 0,
@@ -180,6 +185,24 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
     return { ...identity, nickname: '', authenticated: true, sessionAuthorized: true, online: false,
       online_known: false, platform_state: 'unknown' };
   };
+  // This records release by the bridge, not WebSocket or Agent delivery.
+  const publish = value => {
+    bump('publishedEvents');
+    if (value?.post_type === 'message' && ['group', 'private'].includes(value.message_type)) {
+      bump('publishedInboundChatMessages');
+      lastPublishedInboundChatAt = Date.now();
+      // OneBot time is sender-side seconds. This observed age is diagnostic
+      // only: clock skew must never alter freshness, eligibility or delivery.
+      const seconds = value.time;
+      lastPublishedInboundChatAgeMs = Number.isSafeInteger(seconds) && seconds > 0 &&
+          seconds <= Math.floor(lastPublishedInboundChatAt / 1000)
+        ? lastPublishedInboundChatAt - seconds * 1000 : null;
+      if (lastPublishedInboundChatAgeMs !== null) {
+        maxPublishedInboundChatAgeMs = Math.max(maxPublishedInboundChatAgeMs ?? 0, lastPublishedInboundChatAgeMs);
+      }
+    }
+    facade.emit('event', value);
+  };
   const flush = () => {
     if (flushQueued) return;
     flushQueued = true;
@@ -188,7 +211,7 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
       if (closed || !publishReady) return;
       try { proof(); } catch { return; }
       while (!closed && publishReady && buffered.length) {
-        bump('publishedEvents'); facade.emit('event', buffered.shift());
+        publish(buffered.shift());
       }
       diagnostics();
     });
@@ -238,8 +261,11 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
           if (typeof listener[name] !== 'function') continue;
           record.listener[name] = (list, ...args) => {
             if (closed) return;
-            try { proof(); listener[name](projectBatch(list, name), ...args); }
-            catch { /* Invalid lifecycle already revoked; native callback never throws. */ }
+            if (name !== 'onMsgInfoListUpdate') bump('nativeReceiveCallbacks');
+            try { proof(); }
+            catch { bump('callbackProofRejected'); diagnostics(); return; }
+            try { listener[name](projectBatch(list, name), ...args); }
+            catch { /* Native callback never throws through the addon. */ }
           };
         }
         owners.add(record); // Retain the exact object BEFORE handing it to native.
@@ -286,7 +312,7 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
     if (closed) return;
     try { proof(); } catch { return; }
     bump('translatedEvents');
-    if (publishReady && !flushQueued && buffered.length === 0) { bump('publishedEvents'); facade.emit('event', value); }
+    if (publishReady && !flushQueued && buffered.length === 0) publish(value);
     else if (buffered.length < 128) { buffered.push(value); if (publishReady) flush(); }
     else bump('droppedEvents');
     diagnostics();
@@ -296,8 +322,9 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
   Object.defineProperty(facade, 'attached', { get: () => !closed && raw.attached });
   Object.defineProperty(facade, 'msfDisconnected', { get: () => !closed && raw.msfDisconnected === true });
   Object.defineProperty(facade, 'probeDegraded', { get: () => !closed && raw.probeDegraded === true });
+  Object.defineProperty(facade, 'probeDegradedReason', { get: () => !closed && raw.probeDegraded ? raw.probeDegradedReason : null });
   facade.setMsfStatus = (status) => { if (!closed && typeof raw.setMsfStatus === 'function') raw.setMsfStatus(status); };
-  facade.setProbeDegraded = (degraded) => { if (!closed && typeof raw.setProbeDegraded === 'function') raw.setProbeDegraded(degraded); };
+  facade.setProbeDegraded = (degraded, reason) => { if (!closed && typeof raw.setProbeDegraded === 'function') raw.setProbeDegraded(degraded, reason); };
   facade.attach = async () => {
     if (attachAttempted || closed) throw fail('ATTACH_ALREADY_ATTEMPTED');
     attachAttempted = true;

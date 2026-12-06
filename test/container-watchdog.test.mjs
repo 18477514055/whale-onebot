@@ -387,6 +387,53 @@ try {
     bridge.setProbeDegraded(false);
     assert.equal(core.status().online, true);
     assert.equal(core.status().good, true);
+
+    // Unconfirmed writes are not the result of a native connectivity probe.
+    bridge.setProbeDegraded(true, 'outbound_unconfirmed');
+    assert.equal(core.status().platform_state, 'outbound_unconfirmed');
+    assert.equal(core.status().service_ready, true);
+    assert.equal(core.status().write_ready, false);
+    bridge.setMsfStatus('2');
+    assert.equal(core.status().platform_state, 'msf_disconnected');
+    bridge.setMsfStatus('online');
+    bridge.setProbeDegraded(false);
+    assert.notEqual(core.status().platform_state, 'outbound_unconfirmed');
+
+    // A manual existing-session sync must not escalate when the getter
+    // catches a transient 0, native status is disconnected, or no getter exists.
+    bridge.setProbeDegraded(true);
+    for (const status of [0, 2, null]) {
+      fakeMsf.getMsfStatus = status === null ? undefined : () => status;
+      for (const options of [
+        { force: false, networkStatus: null, toggleNetwork: false },
+        { force: true, networkStatus: 1, toggleNetwork: true },
+      ]) {
+        calls.length = 0;
+        const sync = await bridge.wakeSession({ ...options, syncOnly: true });
+        assert.equal(sync.awake, true);
+        assert.deepEqual(sync.invoked, ['msg.startMsgSync']);
+        assert.deepEqual(calls, ['msg.startMsgSync']);
+      }
+    }
+    bridge.setProbeDegraded(false);
+    fakeMsf.getMsfStatus = () => 1;
+
+    // The on-line no-network-toggle branch used to return awake=true even
+    // when the sync method was absent, rejected, or never acknowledged.
+    delete fakeMsg.startMsgSync;
+    const missingWake = await bridge.wakeSession();
+    assert.equal(missingWake.awake, false);
+    assert.deepEqual(missingWake.invoked, []);
+    assert.deepEqual(missingWake.timedOut, []);
+    fakeMsg.startMsgSync = () => Promise.reject(new Error('sync rejected'));
+    const failedWake = await bridge.wakeSession();
+    assert.equal(failedWake.awake, false);
+    assert.deepEqual(failedWake.failed, ['msg.startMsgSync:sync rejected']);
+    fakeMsg.startMsgSync = () => new Promise(() => {});
+    const timedWake = await bridge.wakeSession();
+    assert.equal(timedWake.awake, false);
+    assert.deepEqual(timedWake.invoked, []);
+    assert.deepEqual(timedWake.timedOut, ['msg.startMsgSync']);
     bridge.detach();
     passed += 1;
     console.log(`PASS [${passed}]: NativeBridge.wakeSession 真实调用 NAPI 且 OneBotCore.status 如实反映 msfDisconnected/probeDegraded`);

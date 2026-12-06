@@ -857,7 +857,7 @@ export class NativeBridge extends EventEmitter {
       try { this.msf = this.session.getMSFService?.(); } catch { this.msf = undefined; }
       this.msfStatus = 'online';
       this.msfDisconnected = false;
-      this.probeDegraded = false;
+      this.setProbeDegraded(false);
       this.#pskey = null;
       this.webCgi.clear();
       // 免 hook 事件面：notice 回调（撤回/掉线/灰条/入群/群公告…）。失败不影响消息流。
@@ -966,7 +966,7 @@ export class NativeBridge extends EventEmitter {
     this.msf = undefined;
     this.msfStatus = '';
     this.msfDisconnected = false;
-    this.probeDegraded = false;
+    this.setProbeDegraded(false);
     this.#pskey = null;
     this.webCgi.clear();
     this.groupRequests.clear();
@@ -1644,8 +1644,9 @@ export class NativeBridge extends EventEmitter {
   }
 
   /** 同步宿主真实联网探活降级态：MSF 虽报 1 但 SSO 连续超时（假在线僵尸态）时，禁止 get_status 谎报健康。 */
-  setProbeDegraded(degraded) {
+  setProbeDegraded(degraded, reason) {
     this.probeDegraded = degraded === true;
+    this.probeDegradedReason = this.probeDegraded && reason === 'outbound_unconfirmed' ? reason : null;
   }
 
   /**
@@ -1657,6 +1658,7 @@ export class NativeBridge extends EventEmitter {
     if (!this.attached) return { awake: false, reason: 'detached', invoked: [] };
     const calls = [];
     const failed = [];
+    const timedOut = [];
     const readMsf = () => {
       try {
         if (typeof this.msf?.getMsfStatus === 'function') return this.msf.getMsfStatus();
@@ -1666,21 +1668,35 @@ export class NativeBridge extends EventEmitter {
     const msfBefore = readMsf();
     const tryMethod = async (label, target, methodName, args = []) => {
       if (!target || typeof target[methodName] !== 'function') return;
+      // The timeout is an unknown result, not a completed native call. A
+      // missing method, a rejection and a deadline must not all look like a wake.
+      const deadline = Symbol('wake deadline');
+      let timer;
       try {
-        await Promise.race([Promise.resolve(target[methodName](...args)), delay(2500)]);
-        calls.push(label);
+        const result = await Promise.race([
+          Promise.resolve(target[methodName](...args)),
+          new Promise(resolve => { timer = setTimeout(() => resolve(deadline), 2500); })
+        ]);
+        if (result === deadline) timedOut.push(label);
+        else calls.push(label);
       } catch (err) {
         failed.push(`${label}:${String(err?.message || err || 'err').slice(0, 60)}`);
+      } finally {
+        clearTimeout(timer);
       }
     };
     // ★ 在线态防误触保护：MSF 明确在线（1）、未断链、未处于探活降级且未显式 force 时，
     //   绝不乱发 setOnNetworkChanged / msf.online，避免对健康会话人为触发底层网络切换诱发腾讯 -10004 票据吊销。
-    if (msfBefore === 1 && !this.msfDisconnected && !this.probeDegraded && options?.force !== true) {
+    const skipOnlineMsf = msfBefore === 1 && !this.msfDisconnected && !this.probeDegraded && options?.force !== true;
+    // A caller requesting just a message sync must not fall through to MSF
+    // recovery when status changes while the command is being processed.
+    if (options?.syncOnly === true || skipOnlineMsf) {
       await tryMethod('msg.startMsgSync', this.msg, 'startMsgSync');
       return {
-        awake: true,
-        skippedOnlineMsf: true,
+        awake: calls.length > 0,
+        skippedOnlineMsf: skipOnlineMsf,
         invoked: calls,
+        timedOut,
         failed,
         msfBefore,
         msfAfter: readMsf()
@@ -1712,7 +1728,7 @@ export class NativeBridge extends EventEmitter {
     // 4. 补发一次消息同步
     await tryMethod('msg.startMsgSync', this.msg, 'startMsgSync');
     const msfAfter = readMsf();
-    return { awake: calls.length > 0, invoked: calls, failed, msfBefore, msfAfter };
+    return { awake: calls.length > 0, invoked: calls, timedOut, failed, msfBefore, msfAfter };
   }
 
   async protocolReadiness() {
