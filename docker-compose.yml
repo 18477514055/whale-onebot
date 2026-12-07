@@ -1,11 +1,11 @@
 services:
   whale-onebot:
-    image: ghcr.io/18477514055/whale-onebot:1.4.2
+    image: ghcr.io/18477514055/whale-onebot:1.4.3
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        WHALE_VERSION: "1.4.2"
+        WHALE_VERSION: "1.4.3"
     container_name: whale-onebot
     restart: unless-stopped
     environment:

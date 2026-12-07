@@ -295,7 +295,9 @@ final class ControlScreen extends Screen {
                 || "degraded".equals(qqAuth.phase)
                 || qqAuth.isOfflineAlert());
         Object obPreview = statusTree == null ? null : BotConfigJson.get(statusTree, "onebot");
-        String obSelfId = obPreview == null ? "" : DashApi.str(BotConfigJson.get(obPreview, "self"), "user_id");
+        Object obSelf = obPreview == null ? null : BotConfigJson.get(obPreview, "self");
+        String obSelfId = obSelf == null ? "" : DashApi.str(obSelf, "userId").trim();
+        if (obSelfId.isEmpty() && obSelf != null) obSelfId = DashApi.str(obSelf, "user_id").trim();
         boolean trulyOnline = connected && !qqUpstreamDown && !obSelfId.isEmpty();
         String cardBadge = statusTree == null ? null
                 : (trulyOnline ? "在线"

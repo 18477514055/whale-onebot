@@ -6,6 +6,8 @@ out/
 android/out/
 android/out-ui/
 android/out-config/
+android/out-release/
+android/out-debug/
 android/.build-*/
 desktop/dist-electron/
 desktop/dist-electron-*/

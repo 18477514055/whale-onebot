@@ -313,7 +313,8 @@ final class DashboardScreen extends Screen {
     private View liveCard() {
         Object onebot = BotConfigJson.get(status, "onebot");
         boolean connected = ModelsScreen.U.truthy(BotConfigJson.get(onebot, "connected"));
-        String selfUid = ModelsScreen.U.s(BotConfigJson.get(onebot, "self.user_id")).trim();
+        String selfUid = ModelsScreen.U.s(BotConfigJson.get(onebot, "self.userId")).trim();
+        if (selfUid.isEmpty()) selfUid = ModelsScreen.U.s(BotConfigJson.get(onebot, "self.user_id")).trim();
         boolean verified = connected && !selfUid.isEmpty();
         long lastEvent = (long) BotConfigJson.numOf(BotConfigJson.get(onebot, "lastEventAt"));
         long lastBeat = (long) BotConfigJson.numOf(BotConfigJson.get(onebot, "lastHeartbeatAt"));

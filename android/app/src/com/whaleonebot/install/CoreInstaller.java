@@ -724,6 +724,35 @@ public final class CoreInstaller {
     }
   }
 
+  /**
+   * [layer: shell-android] 在容器正常启动时统一落地所有托管核心实例已安排的 pending 切换（例如核心维护页选择新版本后重启）。
+   * 仅触碰确有 pending 字段的实例，避免主机器人路径绕过 InstalledRuntimeHost 导致「已安排切换重启不生效」。
+   */
+  public static List<String> applyAllPendingOnNormalStart(File files) {
+    List<String> switched = new ArrayList<>();
+    if (files == null) return switched;
+    try {
+      File root = child(files.getCanonicalFile(), "core-instances");
+      File[] dirs = root.listFiles();
+      if (dirs == null) return switched;
+      for (File dir : dirs) {
+        if (dir == null || !dir.isDirectory()) continue;
+        String id = dir.getName();
+        if (id == null || !id.matches("[a-z][a-z0-9-]{0,63}") || id.equals("whale-1")) continue;
+        try {
+          File st = state(dir);
+          if (!st.isFile()) continue;
+          Map<String, Object> s = json(st);
+          if (!s.containsKey("pending")) continue;
+          Object pendingSlot = s.get("pending");
+          onNormalStart(files, id);
+          switched.add(id + " -> " + pendingSlot);
+        } catch (Throwable ignored) {}
+      }
+    } catch (Throwable ignored) {}
+    return switched;
+  }
+
   public static void rollback(File files, String id) throws IOException {
     File home = instance(files, id);
     synchronized (lock(home)) {

@@ -179,7 +179,7 @@ export function registerStatusRoutes(router, deps = {}) {
         error: onebot.lastConnectError,
         lastEventAt: Number(onebot.lastEventAt) || 0,
         lastHeartbeatAt: Number(onebot.lastHeartbeatAt) || 0,
-        self: onebot.selfInfo ? { userId: onebot.selfId, nickname: onebot.selfNickname } : null
+        self: onebot.selfInfo ? { userId: onebot.selfId, user_id: onebot.selfId, nickname: onebot.selfNickname } : null
       },
       orchestrator: orchestrator.statusSummary(),
       incidentPilot: incidentPilotStatus(),

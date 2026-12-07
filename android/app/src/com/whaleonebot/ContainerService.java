@@ -1947,9 +1947,19 @@ public class ContainerService extends Service {
             }
             // APK 升级后同步增量升级内置核心源码（仅覆写源码，严格保护 data/、config.json 与 node_modules）
             try {
-                com.whaleonebot.ui.BundledEnvironment.syncBundledAgentAppIfNewer(this, rootfs, apkStamp);
+                String syncRes = com.whaleonebot.ui.BundledEnvironment.syncBundledAgentAppIfNewer(this, rootfs, apkStamp);
+                log("sync agent-app: " + syncRes);
             } catch (Throwable syncErr) {
                 log("syncBundledAgentAppIfNewer warn: " + syncErr);
+            }
+            // 同步落地所有核心实例已安排的 pending 版本切换（修复核心维护页「已安排切换重启不生效」）
+            try {
+                java.util.List<String> switched = com.whaleonebot.install.CoreInstaller.applyAllPendingOnNormalStart(getFilesDir());
+                if (switched != null && !switched.isEmpty()) {
+                    log("core pending switch applied: " + switched);
+                }
+            } catch (Throwable swErr) {
+                log("applyAllPendingOnNormalStart warn: " + swErr);
             }
             // ★ 2026-12-05 全新用户根治：environment.bin 内仅在 /opt/whale/node_modules 安装了 ws，
             //   /qq-onebot/src/transport/server.mjs 位于 /qq-onebot 树下，Node ESM 向上查找不到 /opt/whale/node_modules，

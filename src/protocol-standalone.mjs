@@ -31,22 +31,39 @@ import {
 } from '../linux/daemon/qq-client.mjs';
 
 const TERMINAL_STOP_EXIT_CODE = 42;
-// 经实测校验的平台版本-AppID 映射表（防止 Windows/Linux AppID 与客户端大版本错配）
+// 经实测校验的平台版本-AppID 映射表（优先信任随官方 QQ package.json 同版声明的 appid）
 const VERIFIED_QQ_APPID_TABLE = {
-  win32: { versionPrefix: '9.', appids: new Set(['537291048', '537291049', '537300001']) },
-  linux: { versionPrefix: '3.', appids: new Set(['537403759', '537338938', '537258298']) }
+  win32: { versionPrefix: '9.', appids: new Set(['537404051', '537391474', '537291048', '537291049', '537300001']) },
+  linux: { versionPrefix: '3.', appids: new Set(['537404088', '537391511', '537403759', '537338938', '537258298']) }
 };
 
-function checkAppIdVersionPair(clientVer, appid, isWin) {
+function detectPackageAppId(qqInfo, isWin) {
+  const cands = [
+    qqInfo?.appDir ? path.join(qqInfo.appDir, 'package.json') : '',
+    qqInfo?.wrapperPath ? path.join(path.dirname(qqInfo.wrapperPath), 'package.json') : '',
+  ].filter(Boolean);
+  const platKey = isWin ? 'win32' : 'linux';
+  for (const p of cands) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const id = String(raw?.appid?.[platKey] || '').trim();
+      if (/^\d{9,10}$/.test(id)) return id;
+    } catch { /* ignore */ }
+  }
+  return '';
+}
+
+function checkAppIdVersionPair(clientVer, appid, isWin, pkgAppId = '') {
   const rule = isWin ? VERIFIED_QQ_APPID_TABLE.win32 : VERIFIED_QQ_APPID_TABLE.linux;
   const verStr = String(clientVer || '');
   const idStr = String(appid || '');
   if (!verStr.startsWith(rule.versionPrefix)) {
     return { ok: false, reason: `version_platform_mismatch(${verStr})` };
   }
-  if (!/^\d{9}$/.test(idStr)) {
+  if (!/^\d{9,10}$/.test(idStr)) {
     return { ok: false, reason: `invalid_appid_format(${idStr})` };
   }
+  if (pkgAppId && idStr === pkgAppId) return { ok: true, reason: '' };
   if (!rule.appids.has(idStr)) {
     return { ok: false, reason: `unverified_appid_for_platform(${idStr})` };
   }
@@ -61,7 +78,7 @@ function resolveProtocolVersion() {
       if (v) return String(v);
     }
   } catch {}
-  return '1.1.2';
+  return '1.1.3';
 }
 export const PROTOCOL_VERSION = resolveProtocolVersion();
 
@@ -406,11 +423,12 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
   else process.dlopen(mod, qqInfo.wrapperPath, os.constants.dlopen.RTLD_LAZY | os.constants.dlopen.RTLD_LOCAL);
   const w = mod.exports;
 
-  const clientVer = qqInfo.version || (isWin ? '9.9.37-54395' : '3.2.35-54395');
-  const [appVer, buildVer = '54395'] = clientVer.split('-');
+  const clientVer = qqInfo.version || (isWin ? '9.9.38-55173' : '3.2.36-55173');
+  const [appVer, buildVer = '55173'] = clientVer.split('-');
   const qua = `${isWin ? 'V1_WIN_NQ_' : 'V1_LNX_NQ_'}${appVer}_${buildVer}_GW_B`;
-  const appid = configuredAppId || (isWin ? '537291048' : '537403759');
-  const appIdCheck = checkAppIdVersionPair(clientVer, appid, isWin);
+  const pkgAppId = detectPackageAppId(qqInfo, isWin);
+  const appid = configuredAppId || pkgAppId || (isWin ? '537404051' : '537404088');
+  const appIdCheck = checkAppIdVersionPair(clientVer, appid, isWin, pkgAppId);
   if (!appIdCheck.ok) {
     console.warn(`[whale-protocol] APPID_VERSION_WARN: ${appIdCheck.reason} (ver=${clientVer}, appid=${appid})`);
   }

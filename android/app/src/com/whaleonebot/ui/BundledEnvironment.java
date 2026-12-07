@@ -194,8 +194,8 @@ public final class BundledEnvironment {
      *   同步更新 {@code rootfs/input/agent-app/} 下的程序源码；
      * - 严格遵守 P13 禁改区：绝不覆盖/触碰 {@code data/}、{@code config.json}、{@code node_modules/} 与用户记忆库。
      */
-    public static void syncBundledAgentAppIfNewer(android.content.Context ctx, File rootfs, String apkStamp) {
-        if (ctx == null || rootfs == null || !rootfs.isDirectory()) return;
+    public static String syncBundledAgentAppIfNewer(android.content.Context ctx, File rootfs, String apkStamp) {
+        if (ctx == null || rootfs == null || !rootfs.isDirectory()) return "skip(invalid-dir)";
         File agentRoot = new File(rootfs, "input/agent-app");
         File supervisor = new File(agentRoot, "src/binding-supervisor.mjs");
         File stampFile = new File(agentRoot, ".whale-bundled-stamp");
@@ -208,7 +208,7 @@ public final class BundledEnvironment {
         } catch (Throwable ignored) {}
         boolean missingCode = !(supervisor.isFile() && supervisor.length() > 0);
         boolean stampChanged = !wantStamp.isEmpty() && !wantStamp.equals(prevStamp);
-        if (!missingCode && !stampChanged) return;
+        if (!missingCode && !stampChanged) return "up-to-date(stamp=" + prevStamp + ")";
 
         android.util.Log.i("WhaleEnv", "syncBundledAgentApp: missing=" + missingCode + " stampChanged=" + stampChanged
                 + " prev=" + prevStamp + " want=" + wantStamp + " -> " + agentRoot.getAbsolutePath());
@@ -216,7 +216,7 @@ public final class BundledEnvironment {
         try (java.util.zip.ZipInputStream zin = new java.util.zip.ZipInputStream(
                 new java.io.BufferedInputStream(ctx.getAssets().open("bundled/core.zip")))) {
             String baseCanonical = agentRoot.getCanonicalPath();
-            if (!agentRoot.isDirectory() && !agentRoot.mkdirs()) return;
+            if (!agentRoot.isDirectory() && !agentRoot.mkdirs()) return "skip(mkdir-failed)";
             java.util.zip.ZipEntry entry;
             byte[] buf = new byte[65536];
             while ((entry = zin.getNextEntry()) != null) {
@@ -281,8 +281,10 @@ public final class BundledEnvironment {
                     }
                 }
             }
+            return "synced(" + extracted + " files, prev=" + (prevStamp.isEmpty() ? "none" : prevStamp) + " -> " + wantStamp + ")";
         } catch (Throwable e) {
             android.util.Log.w("WhaleEnv", "syncBundledAgentApp: 从 bundled/core.zip 同步运行端失败", e);
+            return "failed(" + e.getMessage() + ")";
         }
     }
 

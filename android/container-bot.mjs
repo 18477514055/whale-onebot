@@ -96,7 +96,7 @@ const CHILD_PATH_ENV = (() => {
 const INSTANCE_LOCK_ONLY = process.env.WHALE_INSTANCE_LOCK_ONLY === '1' || IS_LINUX_NATIVE;
 
 const IS_WIN = process.platform === 'win32';
-function detectClientVersion() {
+function detectClientMeta() {
   const pkgCands = [
     process.env.WHALE_QQ_PACKAGE_JSON ? path.resolve(process.env.WHALE_QQ_PACKAGE_JSON) : '',
     QQ_APP_DIR_ENV ? path.join(QQ_APP_DIR_ENV, 'package.json') : '',
@@ -107,32 +107,46 @@ function detectClientVersion() {
     try {
       const raw = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
       const v = String(raw?.version || '').trim();
-      if (/^\d+\.\d+\.\d+-\d+$/.test(v)) return v;
+      const platKey = IS_WIN ? 'win32' : 'linux';
+      const appid = String(raw?.appid?.[platKey] || '').trim();
+      if (/^\d+\.\d+\.\d+-\d+$/.test(v) || /^\d{9,10}$/.test(appid)) {
+        return {
+          version: /^\d+\.\d+\.\d+-\d+$/.test(v) ? v : (IS_WIN ? '9.9.38-55173' : '3.2.36-55173'),
+          appid: /^\d{9,10}$/.test(appid) ? appid : '',
+          fromPackage: true,
+        };
+      }
     } catch { /* fallback */ }
   }
-  return IS_WIN ? '9.9.37-54395' : '3.2.35-54395';
+  return {
+    version: IS_WIN ? '9.9.38-55173' : '3.2.36-55173',
+    appid: '',
+    fromPackage: false,
+  };
 }
-const CLIENT_VER = detectClientVersion();
+const CLIENT_META = detectClientMeta();
+const CLIENT_VER = CLIENT_META.version;
 const CLIENT_APP_VER = CLIENT_VER.split('-')[0];
 const CLIENT_BUILD = CLIENT_VER.split('-')[1] || '';
 const CLIENT_QUA = (IS_WIN ? 'V1_WIN_NQ_' : 'V1_LNX_NQ_') + CLIENT_APP_VER + '_' + CLIENT_BUILD + '_GW_B';
-const CLIENT_APPID = process.env.WHALE_QQ_APPID || (IS_WIN ? '537291048' : '537403759');
+const CLIENT_APPID = process.env.WHALE_QQ_APPID || CLIENT_META.appid || (IS_WIN ? '537404051' : '537404088');
 const CLIENT_PLATFORM_TYPE = IS_WIN ? 3 : 5;
 const CLIENT_PLAT_VER = (IS_WIN ? 'Windows ' : 'Linux ') + os.release();
 const CLIENT_HOST_NAME = (process.env.WHALE_FAKE_HOSTNAME && String(process.env.WHALE_FAKE_HOSTNAME).trim()) || os.hostname();
 const MACHINE_ID = readStableMachineId(DEVICE_DIR);
 
-// P2-2 防风控：版本与 AppID 实测白名单映射校验（Linux 3.2.x vs Windows 9.9.x）
+// P2-2 防风控：版本与 AppID 映射校验（优先信任随官方 QQ package.json 同版声明的 appid，避免版本更新后旧硬编码导致扫码被拒）
 const VERIFIED_QQ_APPID_TABLE = {
-  win32: { prefix: '9.', appids: new Set(['537291048', '537291049', '537300001']) },
-  linux: { prefix: '3.', appids: new Set(['537403759', '537338938', '537258298']) }
+  win32: { prefix: '9.', appids: new Set(['537404051', '537391474', '537291048', '537291049', '537300001']) },
+  linux: { prefix: '3.', appids: new Set(['537404088', '537391511', '537403759', '537338938', '537258298']) }
 };
 const APPID_VERSION_MISMATCH = (() => {
   const rule = IS_WIN ? VERIFIED_QQ_APPID_TABLE.win32 : VERIFIED_QQ_APPID_TABLE.linux;
   if (!CLIENT_APP_VER.startsWith(rule.prefix)) {
     return `${IS_WIN ? 'win32' : 'linux'} 平台客户端版本 ${CLIENT_VER} 与预期前缀 ${rule.prefix} 不匹配`;
   }
-  if (!/^\d{9}$/.test(String(CLIENT_APPID))) return `AppID 格式异常: ${CLIENT_APPID}`;
+  if (!/^\d{9,10}$/.test(String(CLIENT_APPID))) return `AppID 格式异常: ${CLIENT_APPID}`;
+  if (CLIENT_META.appid && String(CLIENT_APPID) === CLIENT_META.appid) return '';
   if (!rule.appids.has(String(CLIENT_APPID))) return `${IS_WIN ? 'win32' : 'linux'} 平台 AppID ${CLIENT_APPID} 不在已验证白名单中`;
   return '';
 })();
@@ -1348,7 +1362,7 @@ engine.initWithDeskTopConfig({
   global_path_config: { desktopGlobalPath: GLOBAL },
   thumb_config: { maxSide: 324, minSide: 48, longLimit: 6, density: 2 },
 }, callbacks);
-log('engine init ok ver=' + CLIENT_VER + ' host=' + CLIENT_HOST_NAME + ' rel=' + os.release());
+log('engine init ok ver=' + CLIENT_VER + ' appid=' + CLIENT_APPID + ' (pkg=' + (CLIENT_META.appid || 'fallback') + ') host=' + CLIENT_HOST_NAME + ' rel=' + os.release());
 
 const startup = w.NodeIQQNTStartupSessionWrapper.create();
 const session = w.NodeIQQNTWrapperSession.getNTWrapperSession('nt_1');

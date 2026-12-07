@@ -424,7 +424,9 @@ export default function BotDetailPage({
                 <div className="caption" style={{ marginTop: 4 }}>
                   {connectedPlatforms.includes('qq') && consoleStatus.onebot
                     ? `OneBot：${consoleStatus.onebot.connected
-                      ? (consoleStatus.onebot.self?.user_id ? `在线 (${consoleStatus.onebot.self.user_id})` : '⚠️ 已连未验身/鉴权异常')
+                      ? ((consoleStatus.onebot.self?.userId || consoleStatus.onebot.self?.user_id)
+                        ? `在线 (${consoleStatus.onebot.self.userId || consoleStatus.onebot.self.user_id})`
+                        : '⚠️ 已连未验身/鉴权异常')
                       : '离线'}`
                     : (consoleStatus.paused ? '核心已暂停' : '核心运行中')}
                   {consoleStatus.incidents?.open ? ` · 未处置异常 ${consoleStatus.incidents.open}` : ''}

@@ -617,9 +617,9 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
               <div className="row-between">
                 <h3 className="f-card-title" style={{ margin: 0 }}>{isQqScope ? '📡 实时连接与编排' : '📡 机器人核心编排'}</h3>
                 {isQqScope ? (
-                  <span className={`f-pill ${statusData?.onebot?.connected && statusData?.onebot?.self?.user_id ? 'ok' : 'warn'}`}>
+                  <span className={`f-pill ${statusData?.onebot?.connected && (statusData?.onebot?.self?.userId || statusData?.onebot?.self?.user_id) ? 'ok' : 'warn'}`}>
                     {statusData?.onebot?.connected
-                      ? (statusData?.onebot?.self?.user_id ? 'OneBot 在线' : '已连未验身 / 鉴权异常')
+                      ? ((statusData?.onebot?.self?.userId || statusData?.onebot?.self?.user_id) ? 'OneBot 在线' : '已连未验身 / 鉴权异常')
                       : 'OneBot 离线'}
                   </span>
                 ) : (
@@ -634,8 +634,8 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
                     <span className="caption">OneBot 连接</span>
                     <strong>
                       {statusData?.onebot?.connected
-                        ? (statusData?.onebot?.self?.user_id
-                          ? `已连接并验身 (${statusData.onebot.self.user_id})`
+                        ? ((statusData?.onebot?.self?.userId || statusData?.onebot?.self?.user_id)
+                          ? `已连接并验身 (${statusData.onebot.self.userId || statusData.onebot.self.user_id})`
                           : (statusData?.onebot?.error || 'WS 已连但身份未验身（请查令牌或 QQ 登录）'))
                         : (statusData?.onebot?.error || '未连接')}
                     </strong>
@@ -1322,10 +1322,10 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
           </div>
           <div className="grid-2" style={{ gap: 12 }}>
             <ScalarGrid title="📡 运行状态" badge={controlData.status?.onebot?.connected
-              ? (controlData.status?.onebot?.self?.user_id ? '在线' : '已连未验身')
+              ? ((controlData.status?.onebot?.self?.userId || controlData.status?.onebot?.self?.user_id) ? '在线' : '已连未验身')
               : '离线'} data={{
               connected: controlData.status?.onebot?.connected,
-              selfId: controlData.status?.onebot?.self?.user_id || '未验身 (null)',
+              selfId: controlData.status?.onebot?.self?.userId || controlData.status?.onebot?.self?.user_id || '未验身 (null)',
               onebotError: controlData.status?.onebot?.error || '无',
               lastHeartbeatAt: controlData.status?.onebot?.lastHeartbeatAt,
               lastEventAt: controlData.status?.onebot?.lastEventAt,

@@ -16,20 +16,20 @@
 
 | 下载 | 版本 | 本版改了什么 |
 |---|---|---|
-| **[whale-onebot-1.3.2.apk](https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/whale-onebot-1.3.2.apk)** | `v1.3.2` (13002) | [查看 v1.3.2 改动](https://github.com/18477514055/whale-onebot/releases/tag/v1.3.2) |
+| **[whale-onebot-1.3.3.apk](https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/whale-onebot-1.3.3.apk)** | `v1.3.3` (13003) | [查看 v1.3.3 改动](https://github.com/18477514055/whale-onebot/releases/tag/v1.3.3) |
 
 **手机上只需要装这一个。** 装好后 App 内「一键部署」会把内置环境包与机器人核心一起装好。
 
 - release 签名（`CN=Whale OneBot, O=Whale OneBot, C=CN`），已剥离 `android:debuggable`
-- 内置核心已随包更新到 `1.3.2`，pin 指向 `core-index-android-v1.3.2`（`minSequence = 26`）
+- 内置核心已随包更新到 `1.3.3`，pin 指向 `core-index-android-v1.3.3`（`minSequence = 27`）
 
 ## 🖥️ 电脑端（Windows / Linux）
 
 | 平台 | 下载 | 版本 | 本版改了什么 |
 |---|---|---|---|
-| Windows · 安装版 | **[Whale-OneBot-1.4.2-win-x64-setup.exe](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.4.2/Whale-OneBot-1.4.2-win-x64-setup.exe)** | `v1.4.2` | [查看 v1.4.2 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-desktop-v1.4.2) |
-| Windows · 绿色版 | [Whale-OneBot-1.4.2-win-x64-green.zip](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.4.2/Whale-OneBot-1.4.2-win-x64-green.zip) | `v1.4.2` | 同上 |
-| Linux x64 · AppImage | **[Whale-OneBot-1.4.2-linux-x64.AppImage](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.4.2/Whale-OneBot-1.4.2-linux-x64.AppImage)** | `v1.4.2` | 同上 |
+| Windows · 安装版 | **[Whale-OneBot-1.4.3-win-x64-setup.exe](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.4.3/Whale-OneBot-1.4.3-win-x64-setup.exe)** | `v1.4.3` | [查看 v1.4.3 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-desktop-v1.4.3) |
+| Windows · 绿色版 | [Whale-OneBot-1.4.3-win-x64-green.zip](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.4.3/Whale-OneBot-1.4.3-win-x64-green.zip) | `v1.4.3` | 同上 |
+| Linux x64 · AppImage | **[Whale-OneBot-1.4.3-linux-x64.AppImage](https://github.com/18477514055/whale-onebot/releases/download/shell-desktop-v1.4.3/Whale-OneBot-1.4.3-linux-x64.AppImage)** | `v1.4.3` | 同上 |
 
 **电脑上只需要装这一个（桌面控制台）。** 其余的机器人与服务器都由它在界面里「一键部署」：
 
@@ -39,21 +39,21 @@
 ```
 
 - AppImage 需要 `libfuse2`（`sudo apt install libfuse2`），`chmod +x` 后直接运行
-- 控制台内嵌的核心已更新到 `1.3.2`，pin 指向 `shell-desktop-v1.4.2`（电脑渠道 `sequence = 14`）
+- 控制台内嵌的核心已更新到 `1.3.3`，pin 指向 `shell-desktop-v1.4.3`（电脑渠道 `sequence = 15`）
 
 ## 🐧 服务器端（只有 SSH / 容器）
 
 | 形态 | 下载 | 版本 | 本版改了什么 |
 |---|---|---|---|
-| Linux x64 裸包 | [whale-onebot-linux-x64-1.4.2.tar.gz](https://github.com/18477514055/whale-onebot/releases/download/shell-linux-v1.4.2/whale-onebot-linux-x64-1.4.2.tar.gz) | `v1.4.2` | [查看 v1.4.2 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-linux-v1.4.2) |
-| Linux arm64 裸包 | [whale-onebot-linux-arm64-1.4.2.tar.gz](https://github.com/18477514055/whale-onebot/releases/download/shell-linux-v1.4.2/whale-onebot-linux-arm64-1.4.2.tar.gz) | `v1.4.2` | 同上 |
-| Windows x64 裸包 | [whale-onebot-win-x64-1.4.2.zip](https://github.com/18477514055/whale-onebot/releases/download/shell-windows-v1.4.2/whale-onebot-win-x64-1.4.2.zip) | `v1.4.2` | [查看 v1.4.2 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-windows-v1.4.2) |
-| Docker 镜像 | `ghcr.io/18477514055/whale-onebot:1.4.2`（亦 `:latest`） | `v1.4.2` | 镜像页见 GHCR |
+| Linux x64 裸包 | [whale-onebot-linux-x64-1.4.3.tar.gz](https://github.com/18477514055/whale-onebot/releases/download/shell-linux-v1.4.3/whale-onebot-linux-x64-1.4.3.tar.gz) | `v1.4.3` | [查看 v1.4.3 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-linux-v1.4.3) |
+| Linux arm64 裸包 | [whale-onebot-linux-arm64-1.4.3.tar.gz](https://github.com/18477514055/whale-onebot/releases/download/shell-linux-v1.4.3/whale-onebot-linux-arm64-1.4.3.tar.gz) | `v1.4.3` | 同上 |
+| Windows x64 裸包 | [whale-onebot-win-x64-1.4.3.zip](https://github.com/18477514055/whale-onebot/releases/download/shell-windows-v1.4.3/whale-onebot-win-x64-1.4.3.zip) | `v1.4.3` | [查看 v1.4.3 改动](https://github.com/18477514055/whale-onebot/releases/tag/shell-windows-v1.4.3) |
+| Docker 镜像 | `ghcr.io/18477514055/whale-onebot:1.4.3`（亦 `:latest`） | `v1.4.3` | 镜像页见 GHCR |
 
 ```bash
 docker run -d --name whale -p 41909:41909 -p 5700:5700 \
   -v whale-data:/data \
-  ghcr.io/18477514055/whale-onebot:1.4.2
+  ghcr.io/18477514055/whale-onebot:1.4.3
 # 获取带令牌的一键免登控制台地址：
 docker exec -it whale whale auth-url
 ```
@@ -67,14 +67,14 @@ docker exec -it whale whale auth-url
 
 | 部件 | 下载 | 版本 | 本版改了什么 |
 |---|---|---|---|
-| 机器人核心（含三平台桥接） | [bot-core-1.3.2.zip](https://github.com/18477514055/whale-onebot/releases/download/core-v1.3.2/bot-core-1.3.2.zip) | `v1.3.2` | [查看 v1.3.2 改动](https://github.com/18477514055/whale-onebot/releases/tag/core-v1.3.2) |
+| 机器人核心（含三平台桥接） | [bot-core-1.3.3.zip](https://github.com/18477514055/whale-onebot/releases/download/core-v1.3.3/bot-core-1.3.3.zip) | `v1.3.3` | [查看 v1.3.3 改动](https://github.com/18477514055/whale-onebot/releases/tag/core-v1.3.3) |
 | 平台后端 · QQ | [platform-qq-1.3.2.zip](https://github.com/18477514055/whale-onebot/releases/download/backend-v1.3.2/platform-qq-1.3.2.zip) | `v1.3.2` | [查看 v1.3.2 改动](https://github.com/18477514055/whale-onebot/releases/tag/backend-v1.3.2) |
 | 平台后端 · B站 | [platform-bilibili-1.3.2.zip](https://github.com/18477514055/whale-onebot/releases/download/backend-v1.3.2/platform-bilibili-1.3.2.zip) | `v1.3.2` | 同上 |
 | 平台后端 · 抖音 | [platform-douyin-1.3.2.zip](https://github.com/18477514055/whale-onebot/releases/download/backend-v1.3.2/platform-douyin-1.3.2.zip) | `v1.3.2` | 同上 |
-| 桌面协议端 | [whale-desktop-protocol-1.1.2.zip](https://github.com/18477514055/whale-onebot/releases/download/desktop-protocol-v1.1.2/whale-desktop-protocol-1.1.2.zip) | `v1.1.2` | [查看 v1.1.2 改动](https://github.com/18477514055/whale-onebot/releases/tag/desktop-protocol-v1.1.2) |
-| 协议端 · Windows x64 | [whale-onebot-protocol-1.1.2-win-x64.exe](https://github.com/18477514055/whale-onebot/releases/download/protocol-v1.1.2/whale-onebot-protocol-1.1.2-win-x64.exe) | `v1.1.2` | [查看 v1.1.2 改动](https://github.com/18477514055/whale-onebot/releases/tag/protocol-v1.1.2) |
-| 协议端 · Linux x64 | [whale-onebot-protocol-1.1.2-linux-x64](https://github.com/18477514055/whale-onebot/releases/download/protocol-v1.1.2/whale-onebot-protocol-1.1.2-linux-x64) | `v1.1.2` | 同上 |
-| 协议端 · Linux arm64 | [whale-onebot-protocol-1.1.2-linux-arm64](https://github.com/18477514055/whale-onebot/releases/download/protocol-v1.1.2/whale-onebot-protocol-1.1.2-linux-arm64) | `v1.1.2` | 同上 |
+| 桌面协议端 | [whale-desktop-protocol-1.1.3.zip](https://github.com/18477514055/whale-onebot/releases/download/desktop-protocol-v1.1.3/whale-desktop-protocol-1.1.3.zip) | `v1.1.3` | [查看 v1.1.3 改动](https://github.com/18477514055/whale-onebot/releases/tag/desktop-protocol-v1.1.3) |
+| 协议端 · Windows x64 | [whale-onebot-protocol-1.1.3-win-x64.exe](https://github.com/18477514055/whale-onebot/releases/download/protocol-v1.1.3/whale-onebot-protocol-1.1.3-win-x64.exe) | `v1.1.3` | [查看 v1.1.3 改动](https://github.com/18477514055/whale-onebot/releases/tag/protocol-v1.1.3) |
+| 协议端 · Linux x64 | [whale-onebot-protocol-1.1.3-linux-x64](https://github.com/18477514055/whale-onebot/releases/download/protocol-v1.1.3/whale-onebot-protocol-1.1.3-linux-x64) | `v1.1.3` | 同上 |
+| 协议端 · Linux arm64 | [whale-onebot-protocol-1.1.3-linux-arm64](https://github.com/18477514055/whale-onebot/releases/download/protocol-v1.1.3/whale-onebot-protocol-1.1.3-linux-arm64) | `v1.1.3` | 同上 |
 
 > 协议端是**单可执行文件**，下载即跑、免装 Node；接 NoneBot2 / Koishi 时只需要它。
 

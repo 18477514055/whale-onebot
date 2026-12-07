@@ -316,7 +316,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
               <div style={{ fontWeight: 700, marginTop: 4 }}>
                 v{dashStatus.version || '—'} · {(filterPlatform === 'all' || filterPlatform === 'qq')
                   ? (dashStatus.onebot?.connected
-                    ? (dashStatus.onebot?.self?.user_id ? '🟢 OneBot 在线' : '🟡 已连未验身（鉴权/账号异常）')
+                    ? ((dashStatus.onebot?.self?.userId || dashStatus.onebot?.self?.user_id) ? '🟢 OneBot 在线' : '🟡 已连未验身（鉴权/账号异常）')
                     : '🔴 OneBot 离线')
                   : (dashStatus.paused ? '🟡 已暂停' : '🟢 运行中')}
               </div>
