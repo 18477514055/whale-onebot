@@ -423,13 +423,14 @@ export function classifyLoginError(result, errMsg = '', verifyUrl = '') {
     };
   }
   if (safeVerify) {
+    // 密码滑块回传（submit_captcha）已移除，不再落入无出口的 verify-required 死胡同，统一引导扫码登录建立设备信任
     const isNewDevice = /新设备|非常用|短信|device|unusual/i.test(msgStr) || /device|sms|unusual/i.test(safeVerify);
     return {
-      code: isNewDevice ? 'new_device_verify_required' : 'verify_required',
-      phase: 'verify-required',
-      message: msgStr || (isNewDevice
-        ? '腾讯安全中心要求完成新设备或短信验证，请点击验证按钮完成后继续'
-        : '腾讯安全中心要求完成滑块验证，请点击验证按钮完成后继续'),
+      code: isNewDevice ? 'new_device_verify_qr_required' : 'verify_qr_required',
+      phase: 'waiting-manual-login',
+      message: (msgStr ? msgStr + '。' : '') + (isNewDevice
+        ? '腾讯安全中心触发新设备/安全校验，请直接点击「扫码登录 / 一键拉起 QQ」完成设备信任'
+        : '腾讯安全中心触发额外安全校验，请直接点击「扫码登录 / 一键拉起 QQ」重新上线'),
       verifyUrl: safeVerify,
       needsManualLogin: true,
       blockAutoRestart: true

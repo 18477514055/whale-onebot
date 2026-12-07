@@ -765,7 +765,7 @@ export class NativeBridge extends EventEmitter {
       getUin: () => this.identity?.user_id ?? BOT,
       getTipOff: () => this.tipOff,
       getTicketService: () => this.ticket,
-      getClientVer: () => process.env.WHALE_QQ_CLIENT_VER || '',
+      getClientVer: () => this.clientVer || process.env.WHALE_QQ_CLIENT_VER || '',
     });
     this.forwardPrefix = randomBytes(16).toString('hex');
     this.nextForward = 1;

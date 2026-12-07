@@ -269,13 +269,30 @@ function clockSleepingNow(now, rootCfg = null) {
  *   否则保持原 phase 进度不丢失（不因短暂重启清零）；
  * - awake 累计满 awakeHours → 自动切入 sleeping；sleeping 累计满 sleepHours → 自动醒来切回 awake。
  */
+/** 按北京时间自然日产生稳定的 ±jitterMinutes 分钟日内抖动（awake +delta / sleep -delta 保持全天总周期恒定不漂移）。 */
+function dailyUptimeJitterMs(nowMs, jitterMinutes) {
+  const jm = Math.max(0, Math.min(60, Math.round(Number(jitterMinutes) || 0)));
+  if (jm <= 0) return 0;
+  const dayKey = new Date(nowMs + 8 * HOUR_MS).toISOString().slice(0, 10);
+  let h = 2166136261;
+  for (let i = 0; i < dayKey.length; i += 1) {
+    h ^= dayKey.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const span = jm * 2 + 1;
+  return ((h % span) - jm) * 60_000;
+}
+
 export function tickUptimeCycle(dataDir, nowMs = Date.now(), rootCfg = null) {
   const cfg = (rootCfg || getConfig() || {}).moodEngine || {};
-  const awakeHours = Math.max(4, Math.min(48, Number(cfg.awakeHours) || 16));
+  const awakeHours = Math.max(4, Math.min(48, Number(cfg.awakeHours) || 17));
   const sleepHours = Math.max(1, Math.min(18, Number(cfg.sleepHours) || 7));
-  const awakeMs = awakeHours * HOUR_MS;
-  const sleepMs = sleepHours * HOUR_MS;
   const now = Number(nowMs) || Date.now();
+  const rawJitter = cfg.sleepJitterMinutes;
+  const jitterMin = Number.isFinite(Number(rawJitter)) ? Number(rawJitter) : (awakeHours >= 12 ? 25 : 0);
+  const jitterDeltaMs = dailyUptimeJitterMs(now, jitterMin);
+  const awakeMs = Math.max(HOUR_MS, awakeHours * HOUR_MS + jitterDeltaMs);
+  const sleepMs = Math.max(HOUR_MS, sleepHours * HOUR_MS - jitterDeltaMs);
   const db = openDb(dataDir);
   if (!db) {
     return {
@@ -364,7 +381,7 @@ export function isBotSleepingNow(dataDir = '', nowMs = Date.now(), rootCfg = nul
       sleeping,
       phaseElapsedMs: 0,
       remainingMs: 0,
-      awakeHours: Number(me.awakeHours) || 16,
+      awakeHours: Number(me.awakeHours) || 17,
       sleepHours: Number(me.sleepHours) || 7,
       drowsyReplyEnabled
     };
@@ -773,7 +790,7 @@ export function advance(prev = {}, now = Date.now(), dataDir = '') {
     return {
       energy: Number.isFinite(Number(prev.energy)) ? Number(prev.energy) : BASELINE.energy,
       mood: Number.isFinite(Number(prev.mood)) ? Number(prev.mood) : BASELINE.mood,
-      sleeping: sleepingNow(now),
+      sleeping: sleepingNow(now, dataDir),
       hours: 0,
       resting: false
     };
@@ -781,7 +798,7 @@ export function advance(prev = {}, now = Date.now(), dataDir = '') {
   const hours = Math.min(72, Math.max(0, (now - updatedAt) / HOUR_MS));
   let energy = Number.isFinite(Number(prev.energy)) ? Number(prev.energy) : BASELINE.energy;
   let mood = Number.isFinite(Number(prev.mood)) ? Number(prev.mood) : BASELINE.mood;
-  const sleeping = sleepingNow(now);
+  const sleeping = sleepingNow(now, dataDir);
   let resting = false;
 
   if (hours > 0) {

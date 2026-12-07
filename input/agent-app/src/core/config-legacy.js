@@ -389,8 +389,8 @@ export const DEFAULT_CONFIG = {
     wsHeartbeat: 'auto',
     // 断线/重启后补回的消息超过这个时长只入库不回复（0 = 一律只补记录，不唤醒模型）。默认 30 分钟。
     catchupReplyWindowMs: 30 * 60 * 1000,
-    // 每次补课从协议端拉多少条历史（1-500）。长停机时可调大；只补窗口内可回复的，更早的只入库。
-    catchupHistoryCount: 100
+    // 每次补课从协议端拉多少条历史（1-200）。默认 40 与运行期软上限对齐，避免刚上线并发压垮 MSF。
+    catchupHistoryCount: 40
   },
   // 人设与行为
   persona: {
@@ -1140,15 +1140,16 @@ export const DEFAULT_CONFIG = {
     // 的最近消息与交接合并，消息标明来源；写入、发送目标、长记忆可见性都不变。
     crossScopeSharedContext: false
   },
-  // 心情与精力引擎（默认开启；按累计在线时长驱动作息周期，默认清醒 16h / 休眠 7h）
+  // 心情与精力引擎（默认开启；按累计在线时长驱动作息周期，默认清醒 17h / 休眠 7h = 24h ± 25m 日内抖动）
   moodEngine: {
     enabled: true,
     perChat: true,
     affectParticipation: true,
     // 作息模式：uptime = 按累计在线时长循环（默认）；clock = 按现实钟点
     sleepMode: 'uptime',
-    awakeHours: 16,
+    awakeHours: 17,
     sleepHours: 7,
+    sleepJitterMinutes: 25,
     // 休眠期被 @ / 私聊时的半梦半醒延迟与简短困倦语态
     drowsyReplyEnabled: true,
     // 低社交电量时的群聊回复概率倍率（基于用户当前群回复概率乘算，默认 50%，允许 0~100%）

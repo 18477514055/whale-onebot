@@ -78,7 +78,7 @@ function resolveProtocolVersion() {
       if (v) return String(v);
     }
   } catch {}
-  return '1.1.3';
+  return '1.1.4';
 }
 export const PROTOCOL_VERSION = resolveProtocolVersion();
 
@@ -262,17 +262,155 @@ function naturalHostname(seed) {
   return `${NATURAL_HOST_POOL[parseInt(h.slice(0, 2), 16) % NATURAL_HOST_POOL.length]}-${h.slice(2, 6)}`;
 }
 
-function stableMac(seed) {
-  const buf = crypto.createHash('sha256').update(`whale-mac-v1:${seed}`).digest();
-  return [(buf[0] & 0xfe) | 0x02, buf[1], buf[2], buf[3], buf[4], buf[5]]
-    .map((b) => b.toString(16).padStart(2, '0')).join(':');
+const REAL_PHYSICAL_OUIS = [
+  'a8:a1:59', '00:e0:4c', 'd8:bb:c1', '70:8b:cd',
+  '3c:97:0e', '50:eb:f6', 'e0:d5:5e', '1c:1b:0d'
+];
+
+function isLaaOrInvalidMac(mac) {
+  if (typeof mac !== 'string') return true;
+  const s = mac.trim();
+  if (!/^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i.test(s)) return true;
+  return (parseInt(s.slice(0, 2), 16) & 0x03) !== 0;
 }
 
-function ensureLinuxRuntimeReexec(nativeDir, runtimeLibDir) {
+function stableMac(seed) {
+  const buf = crypto.createHash('sha256').update(`whale-mac-v2:${seed}`).digest();
+  const oui = REAL_PHYSICAL_OUIS[buf[0] % REAL_PHYSICAL_OUIS.length];
+  return `${oui}:${[buf[1], buf[2], buf[3]].map((b) => b.toString(16).padStart(2, '0')).join(':')}`;
+}
+
+function readOrWashPersistedMac(dataDir, seed) {
+  const macFile = path.join(dataDir, 'device-mac.txt');
+  try {
+    if (fs.existsSync(macFile)) {
+      const existing = fs.readFileSync(macFile, 'utf8').trim();
+      if (!isLaaOrInvalidMac(existing)) return existing.toLowerCase();
+    }
+  } catch {}
+  const washed = stableMac(seed);
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(macFile, washed + '\n', { mode: 0o600 });
+  } catch {}
+  return washed;
+}
+
+function shouldSpoofLinuxIdentity() {
+  if (process.platform !== 'linux') return false;
+  if (process.env.WHALE_DISABLE_SPOOF === '1') return false;
+  if (process.env.WHALE_FORCE_SPOOF === '1' || process.env.WHALE_SPOOF_PROC === '1' || process.env.PROOT_TMP_DIR) return true;
+  if (fs.existsSync('/.dockerenv')) return true;
+  if (/microsoft|wsl/i.test(os.release())) return true;
+  const rawHost = String(os.hostname() || '').trim();
+  if (!rawHost || rawHost === 'localhost' || /^[0-9a-f]{12}$/i.test(rawHost) || /^deb-(arm64|x64)-/.test(rawHost)) {
+    return true;
+  }
+  try {
+    const cg = fs.readFileSync('/proc/1/cgroup', 'utf8');
+    if (/docker|kubepods|containerd|lxc/i.test(cg)) return true;
+  } catch {}
+  return false;
+}
+
+function detectHostOsMeta(isWin, spoofedLinux = false) {
+  if (isWin) {
+    const rel = String(os.release() || '10.0.19045');
+    const build = Number(rel.split('.')[2] || 0);
+    const osName = build >= 22000 ? 'Windows 11' : 'Windows 10';
+    return {
+      devType: 'Windows',
+      vendorName: 'Microsoft',
+      osVer: osName,
+      vendorOsName: 'Windows',
+      osVersion: osName,
+      platVer: `Windows ${rel}`
+    };
+  }
+  if (spoofedLinux) {
+    const rel = String(os.release() || '6.1.0-28-amd64');
+    return {
+      devType: 'Linux',
+      vendorName: 'Debian',
+      osVer: 'Debian GNU/Linux 12 (bookworm)',
+      vendorOsName: 'Debian',
+      osVersion: 'Debian GNU/Linux 12 (bookworm)',
+      platVer: `Linux ${rel}`
+    };
+  }
+  let pretty = '';
+  let vendor = 'Linux';
+  try {
+    const txt = fs.readFileSync('/etc/os-release', 'utf8');
+    const pm = /^PRETTY_NAME=(?:"([^"]+)"|(.+))$/m.exec(txt);
+    if (pm) pretty = (pm[1] || pm[2] || '').trim();
+    const nm = /^NAME=(?:"([^"]+)"|(.+))$/m.exec(txt);
+    if (nm) vendor = (nm[1] || nm[2] || '').trim().split(/\s+/)[0] || 'Linux';
+  } catch {}
+  const rel = String(os.release() || '6.1.0');
+  const osVer = pretty || `Linux ${rel}`;
+  return {
+    devType: 'Linux',
+    vendorName: vendor,
+    osVer,
+    vendorOsName: vendor,
+    osVersion: osVer,
+    platVer: `Linux ${rel}`
+  };
+}
+
+function computeStandaloneColdStart(stateDir, machineId, uin, totalHours) {
+  const birthFile = path.join(stateDir, 'device-birth.json');
+  const midTag = String(machineId || '').slice(0, 8);
+  const uinStr = String(uin || '').trim();
+  const now = Date.now();
+  let birthAt = now;
+  let needWrite = true;
+  try {
+    if (fs.existsSync(birthFile)) {
+      const parsed = JSON.parse(fs.readFileSync(birthFile, 'utf8'));
+      const savedBirth = Number(parsed?.birthAt || 0);
+      const midMismatch = parsed?.machineId && midTag && parsed.machineId !== midTag;
+      const uinMismatch = parsed?.uin && uinStr && String(parsed.uin) !== uinStr;
+      if (Number.isFinite(savedBirth) && savedBirth > 0 && !midMismatch && !uinMismatch) {
+        birthAt = savedBirth;
+        needWrite = Boolean(uinStr && !parsed?.uin);
+      }
+    }
+  } catch {}
+  if (needWrite) {
+    try {
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.writeFileSync(birthFile, JSON.stringify({ birthAt, machineId: midTag, ...(uinStr ? { uin: uinStr } : {}) }, null, 2), { mode: 0o600 });
+    } catch {}
+  }
+  const hours = Math.max(0, Number(totalHours) || 0);
+  const ageHours = Math.max(0, (now - birthAt) / 3_600_000);
+  const active = hours > 0 && ageHours < hours;
+  let rateScale = 1.0;
+  if (active) {
+    if (hours > 48) {
+      rateScale = ageHours < 24 ? 0.3 : (ageHours < 72 ? 0.5 : 0.75);
+    } else {
+      rateScale = ageHours < Math.min(12, hours) ? 0.4 : 0.7;
+    }
+  }
+  return {
+    birthAt,
+    ageHours: Math.round(ageHours * 10) / 10,
+    totalHours: hours,
+    active,
+    firstDayGuard: active && ageHours < Math.min(24, hours),
+    rateScale
+  };
+}
+
+function ensureLinuxRuntimeReexec(nativeDir, runtimeLibDir, dataDir) {
   if (process.platform !== 'linux' || process.env.WHALE_PROTOCOL_REEXEC === '1') return;
+  const useSpoof = shouldSpoofLinuxIdentity();
   const preload = [];
   const devSo = path.join(nativeDir, 'libwhale-device.so');
-  if (fs.existsSync(devSo)) preload.push(devSo);
+  if (useSpoof && fs.existsSync(devSo)) preload.push(devSo);
   const gnutlsCands = [
     '/usr/lib/x86_64-linux-gnu/libgnutls.so.30',
     '/usr/lib/aarch64-linux-gnu/libgnutls.so.30',
@@ -285,12 +423,14 @@ function ensureLinuxRuntimeReexec(nativeDir, runtimeLibDir) {
   const needPreload = preload.some((p) => !(process.env.LD_PRELOAD || '').includes(p));
   if (!needLib && !needPreload) return;
 
-  const seed = os.hostname();
+  const seed = `${os.hostname()}:${dataDir || ''}`;
   const env = {
     ...process.env,
     WHALE_PROTOCOL_REEXEC: '1',
-    WHALE_FAKE_HOSTNAME: process.env.WHALE_FAKE_HOSTNAME || naturalHostname(seed),
-    WHALE_FAKE_MAC: process.env.WHALE_FAKE_MAC || stableMac(seed)
+    ...(useSpoof ? {
+      WHALE_FAKE_HOSTNAME: process.env.WHALE_FAKE_HOSTNAME || naturalHostname(seed),
+      WHALE_FAKE_MAC: (!isLaaOrInvalidMac(process.env.WHALE_FAKE_MAC) ? process.env.WHALE_FAKE_MAC : readOrWashPersistedMac(dataDir || defaultDataDir(), seed))
+    } : {})
   };
   if (runtimeLibDir) {
     env.WHALE_RUNTIME_LIB_DIR = runtimeLibDir;
@@ -378,7 +518,7 @@ async function runOfflineServer(opts, token) {
 }
 
 async function runLiveQqProtocol(opts, token, nativeInfo) {
-  ensureLinuxRuntimeReexec(nativeInfo.nativeDir, nativeInfo.runtimeLibDir);
+  ensureLinuxRuntimeReexec(nativeInfo.nativeDir, nativeInfo.runtimeLibDir, opts.dataDir);
 
   if (opts.qqAppDir) process.env.WHALE_QQ_APP_DIR = opts.qqAppDir;
   if (nativeInfo.runtimeLibDir) process.env.WHALE_RUNTIME_LIB_DIR = nativeInfo.runtimeLibDir;
@@ -402,7 +542,9 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
   }
 
   const configuredAppId = process.env.WHALE_QQ_APPID || '';
-  const configuredFakeHost = process.env.WHALE_FAKE_HOSTNAME || '';
+  const configuredFakeHost = isWin ? '' : (process.env.WHALE_FAKE_HOSTNAME || '');
+  const coldStartHours = Math.max(0, Math.min(720, Number(process.env.WHALE_COLD_START_HOURS ?? 48) || 48));
+  const linuxSpoofActive = !isWin && shouldSpoofLinuxIdentity();
   process.env.WHALE_QQ_APP_DIR = qqInfo.appDir;
   process.env.WHALE_WRAPPER_PATH = qqInfo.wrapperPath;
   process.env.WHALE_NATIVE_SHIM_DIR = path.join(opts.dataDir, 'native-shim');
@@ -433,11 +575,13 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
     console.warn(`[whale-protocol] APPID_VERSION_WARN: ${appIdCheck.reason} (ver=${clientVer}, appid=${appid})`);
   }
   const platType = isWin ? 3 : 5;
-  const platVer = `${isWin ? 'Windows ' : 'Linux '}${os.release()}`;
-  // libwhale-device.so 构造期已缓存自然主机名并擦除 WHALE_FAKE_HOSTNAME，此处优先读 os.hostname()
+  const hostOsMeta = detectHostOsMeta(isWin, linuxSpoofActive);
+  const platVer = hostOsMeta.platVer;
+  // Windows 物理机与真实 Linux 桌面优先用真实 os.hostname()；仅容器/PRoot/异常主机名走自然主机名池
   const rawOsHost = os.hostname();
-  const hostName = configuredFakeHost
-    || (rawOsHost && rawOsHost !== 'localhost' && !/^deb-(arm64|x64)-/.test(rawOsHost) ? rawOsHost : naturalHostname(opts.dataDir || rawOsHost));
+  const hostName = isWin
+    ? (rawOsHost || 'DESKTOP-PC')
+    : (configuredFakeHost || (rawOsHost && rawOsHost !== 'localhost' && !/^deb-(arm64|x64)-/.test(rawOsHost) ? rawOsHost : naturalHostname(opts.dataDir || rawOsHost)));
   const machineId = readOrCreateMachineId(opts.dataDir);
   let srvCalTimeOffsetMs = 0;
 
@@ -457,7 +601,7 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
     platform_type: platType,
     app_type: 4,
     app_version: clientVer,
-    os_version: isWin ? 'Windows 11' : 'Debian GNU/Linux 12 (bookworm)',
+    os_version: hostOsMeta.osVersion,
     use_xlog: true,
     qua,
     global_path_config: { desktopGlobalPath: globalDir },
@@ -504,10 +648,10 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
         buildVer: clientVer,
         localId: 2052,
         devName: hostName,
-        devType: isWin ? 'Windows' : 'Linux',
-        vendorName: isWin ? 'Microsoft' : 'Debian',
-        osVer: isWin ? 'Windows 11' : 'Debian GNU/Linux 12 (bookworm)',
-        vendorOsName: isWin ? 'Windows' : 'Debian',
+        devType: hostOsMeta.devType,
+        vendorName: hostOsMeta.vendorName,
+        osVer: hostOsMeta.osVer,
+        vendorOsName: hostOsMeta.vendorOsName,
         setMute: false,
         vendorType: 0
       },
@@ -515,7 +659,7 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
       rdeliveryConfig: {
         appKey: '', systemId: 0, appId: String(appid), logicEnvironment: 'prod', platform: platType,
         language: 'zh-CN', sdkVersion: '1.0.0', userId: String(uin), appVersion: clientVer,
-        osVersion: isWin ? 'Windows 11' : 'Debian GNU/Linux 12 (bookworm)',
+        osVersion: hostOsMeta.osVersion,
         bundleId: isWin ? 'com.tencent.qq' : 'com.tencent.qq.linux',
         serverUrl: '', fixedAfterHitKeys: ['']
       }
@@ -605,7 +749,20 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
           ? opts.reverseWs.map((url) => ({ url, token, role: 'Universal' }))
           : undefined
       });
-      console.log(`[whale-protocol v${PROTOCOL_VERSION}] OneBot 11 在线服务已就绪 (uin=${uin})`);
+      // 独立协议端补齐冷启动预热保护（支持 48h/168h 阶梯与首日高危动作冻结）
+      const applyStandaloneWarmup = () => {
+        const wState = computeStandaloneColdStart(stateDir, machineId, uin, coldStartHours);
+        onebotService?.core?.setRateScale?.(wState.rateScale);
+        onebotService?.core?.setColdStartFirstDay?.(wState.firstDayGuard);
+        if (wState.firstDayGuard && onebotService?.core?.getRiskDefenseLevel?.() === 'green') {
+          onebotService?.core?.setRiskDefenseLevel?.('yellow');
+        }
+        return wState;
+      };
+      const initWarmup = applyStandaloneWarmup();
+      const warmupTimer = setInterval(applyStandaloneWarmup, 60_000);
+      warmupTimer.unref?.();
+      console.log(`[whale-protocol v${PROTOCOL_VERSION}] OneBot 11 在线服务已就绪 (uin=${uin}, coldStart=${initWarmup.active ? `${initWarmup.ageHours}h/${initWarmup.totalHours}h@${initWarmup.rateScale}x` : 'done'})`);
       console.log(`  HTTP : http://${opts.host}:${onebotService.address.port}`);
       console.log(`  WS   : ws://${opts.host}:${onebotService.wsAddress.port}${opts.wsPath}`);
     };
@@ -683,8 +840,12 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
         void startOneBotAfterLogin(uin, uid);
       }
     },
-    onQRCodeSessionFailed(t, c) {
-      console.error(`[whale-protocol] 二维码会话失败 type=${t} code=${c}`);
+    onQRCodeSessionFailed(t, c, msg) {
+      const errMsg = String(msg ?? '').trim();
+      const detail = (t === 1 && c === 5)
+        ? '（服务端风控或设备/协议特征拒签，不一定为版本号过旧；建议核对设备指纹/IP/账号冷却状态）'
+        : '';
+      console.error(`[whale-protocol] 二维码会话失败 type=${t} code=${c}${errMsg ? ` msg=${errMsg}` : ''}${detail}`);
       if (opts.qrOnceExit) process.exit(2);
     }
   });

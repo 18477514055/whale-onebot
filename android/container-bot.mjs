@@ -131,8 +131,33 @@ const CLIENT_BUILD = CLIENT_VER.split('-')[1] || '';
 const CLIENT_QUA = (IS_WIN ? 'V1_WIN_NQ_' : 'V1_LNX_NQ_') + CLIENT_APP_VER + '_' + CLIENT_BUILD + '_GW_B';
 const CLIENT_APPID = process.env.WHALE_QQ_APPID || CLIENT_META.appid || (IS_WIN ? '537404051' : '537404088');
 const CLIENT_PLATFORM_TYPE = IS_WIN ? 3 : 5;
-const CLIENT_PLAT_VER = (IS_WIN ? 'Windows ' : 'Linux ') + os.release();
-const CLIENT_HOST_NAME = (process.env.WHALE_FAKE_HOSTNAME && String(process.env.WHALE_FAKE_HOSTNAME).trim()) || os.hostname();
+function detectContainerHostOsMeta(isWin) {
+  if (isWin) {
+    const rel = String(os.release() || '10.0.19045');
+    const build = Number(rel.split('.')[2] || 0);
+    const osName = build >= 22000 ? 'Windows 11' : 'Windows 10';
+    return { devType: 'Windows', vendorName: 'Microsoft', osVer: osName, vendorOsName: 'Windows', osVersion: osName, platVer: `Windows ${rel}` };
+  }
+  const spoofed = Boolean(process.env.WHALE_FAKE_HOSTNAME || process.env.WHALE_SPOOF_PROC === '1' || process.env.PROOT_TMP_DIR);
+  const rel = String(os.release() || '6.1.0-28-amd64');
+  if (spoofed) {
+    return { devType: 'Linux', vendorName: 'Debian', osVer: 'Debian GNU/Linux 12 (bookworm)', vendorOsName: 'Debian', osVersion: 'Debian GNU/Linux 12 (bookworm)', platVer: `Linux ${rel}` };
+  }
+  let pretty = '';
+  let vendor = 'Linux';
+  try {
+    const txt = fs.readFileSync('/etc/os-release', 'utf8');
+    const pm = /^PRETTY_NAME=(?:"([^"]+)"|(.+))$/m.exec(txt);
+    if (pm) pretty = (pm[1] || pm[2] || '').trim();
+    const nm = /^NAME=(?:"([^"]+)"|(.+))$/m.exec(txt);
+    if (nm) vendor = (nm[1] || nm[2] || '').trim().split(/\s+/)[0] || 'Linux';
+  } catch {}
+  const osVer = pretty || `Linux ${rel}`;
+  return { devType: 'Linux', vendorName: vendor, osVer, vendorOsName: vendor, osVersion: osVer, platVer: `Linux ${rel}` };
+}
+const HOST_OS_META = detectContainerHostOsMeta(IS_WIN);
+const CLIENT_PLAT_VER = HOST_OS_META.platVer;
+const CLIENT_HOST_NAME = (!IS_WIN && process.env.WHALE_FAKE_HOSTNAME && String(process.env.WHALE_FAKE_HOSTNAME).trim()) || os.hostname();
 const MACHINE_ID = readStableMachineId(DEVICE_DIR);
 
 // P2-2 防风控：版本与 AppID 映射校验（优先信任随官方 QQ package.json 同版声明的 appid，避免版本更新后旧硬编码导致扫码被拒）
@@ -198,36 +223,68 @@ function loadAntiRiskRuntimeConfig() {
   }
 }
 
-// P2-3 防风控：新设备指纹冷启动预热期（默认 48 小时，支持由 config.json antiRisk.coldStartHours 覆盖）
+// P2-3 防风控：新设备指纹冷启动预热期（默认 48 小时；支持 48h 老号档 / 168h 7天新号档由 config.json antiRisk.coldStartHours 覆盖）
 const DEVICE_BIRTH_FILE = path.join(STATE, 'device-birth.json');
 const ANTI_RISK_RUNTIME_CFG = loadAntiRiskRuntimeConfig();
 const COLD_START_HOURS = ANTI_RISK_RUNTIME_CFG.coldStartHours;
-function readOrInitDeviceBirth() {
+function readOrInitDeviceBirth(currentUin = '') {
+  const midTag = String(MACHINE_ID || '').slice(0, 8);
+  const uinStr = String(currentUin || '').trim();
   try {
     if (fs.existsSync(DEVICE_BIRTH_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(DEVICE_BIRTH_FILE, 'utf8'));
       const birthAt = Number(parsed?.birthAt || 0);
-      if (Number.isFinite(birthAt) && birthAt > 0) return birthAt;
+      const midChanged = Boolean(parsed?.machineId && midTag && parsed.machineId !== midTag);
+      const uinChanged = Boolean(parsed?.uin && uinStr && String(parsed.uin) !== uinStr);
+      if (Number.isFinite(birthAt) && birthAt > 0 && !midChanged && !uinChanged) {
+        if (uinStr && !parsed?.uin) {
+          try {
+            fs.writeFileSync(DEVICE_BIRTH_FILE, JSON.stringify({ ...parsed, uin: uinStr }, null, 2), { mode: 0o600 });
+          } catch {}
+        }
+        return birthAt;
+      }
     }
   } catch {}
   const now = Date.now();
   try {
     fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(DEVICE_BIRTH_FILE, JSON.stringify({ birthAt: now, host: CLIENT_HOST_NAME, machineId: MACHINE_ID.slice(0, 8) }, null, 2), { mode: 0o600 });
+    fs.writeFileSync(DEVICE_BIRTH_FILE, JSON.stringify({
+      birthAt: now,
+      host: CLIENT_HOST_NAME,
+      machineId: midTag,
+      ...(uinStr ? { uin: uinStr } : {})
+    }, null, 2), { mode: 0o600 });
   } catch {}
   return now;
 }
-const DEVICE_BIRTH_AT = readOrInitDeviceBirth();
+let DEVICE_BIRTH_AT = readOrInitDeviceBirth();
+function syncDeviceBirthForAccount(uin) {
+  const nextBirth = readOrInitDeviceBirth(uin);
+  if (nextBirth !== DEVICE_BIRTH_AT) {
+    DEVICE_BIRTH_AT = nextBirth;
+  }
+}
 function computeColdStartWarmup(now = Date.now()) {
   const totalHours = Math.max(0, Number(COLD_START_HOURS) || 0);
   const ageHours = Math.max(0, (now - DEVICE_BIRTH_AT) / 3_600_000);
   const active = totalHours > 0 && ageHours < totalHours;
-  const factor = active ? (ageHours < Math.min(12, totalHours) ? 0.4 : 0.7) : 1.0;
+  let factor = 1.0;
+  if (active) {
+    if (totalHours > 48) {
+      // 168h（7天）新号/敏感号档：首日 0.3x → 2-3日 0.5x → 4-7日 0.75x
+      factor = ageHours < 24 ? 0.3 : (ageHours < 72 ? 0.5 : 0.75);
+    } else {
+      // 48h 常规新设备档：0-12h 0.4x → 12-48h 0.7x
+      factor = ageHours < Math.min(12, totalHours) ? 0.4 : 0.7;
+    }
+  }
   return {
     birthAt: DEVICE_BIRTH_AT,
     ageHours: Math.round(ageHours * 10) / 10,
     totalHours,
     active,
+    firstDayGuard: active && ageHours < Math.min(24, totalHours),
     rateScale: factor,
     rateFactor: factor
   };
@@ -1656,6 +1713,7 @@ function onAuthenticatedCommon(value, source) {
   }
   switchAccountPending = false;
   BOT_UIN = ver.uin;
+  syncDeviceBirthForAccount(BOT_UIN);
   applyResolvedAccountToEnv({ botUin: ver.uin, ownerUin: OWNER_UIN, botUid: ver.uid }, process.env);
   authenticated = true;
   quickLoginInFlight = false;
@@ -1733,9 +1791,14 @@ const listener = {
     qrInFlight = false;
     clearQrArtifacts();
     const errMsg = String(msg ?? '').trim();
-    // Only (type=1, code=3) is a measured expiry. The client-version sentence is Tencent's reply text, not proof of cause.
+    // (type=1, code=3) 为明确过期；(type=1, code=5) 经实证常为风控/设备或协议参数拒签（腾讯统回「请下载最新版QQ」话术，不可盲目归咎版本）
     const expired = t === 1 && c === 3;
-    const reason = expired ? 'qr_expired' : (errMsg.includes('最新版') ? 'qr_client_update_required' : 'qr_session_failed');
+    const riskOrDeviceRejected = t === 1 && c === 5;
+    const reason = expired
+      ? 'qr_expired'
+      : (riskOrDeviceRejected
+        ? 'qr_risk_or_device_rejected'
+        : (errMsg.includes('最新版') ? 'qr_client_update_required' : 'qr_session_failed'));
     healthEmit({
       kind: 'result', code: 'QR_SESSION_FAILED', evidence: 'observed', domain: 'qq_auth',
       rule: { id: 'qrSessionFailed', threshold: null, actual: reason },
@@ -1745,8 +1808,11 @@ const listener = {
     save('waiting-manual-login', {
       needsManualLogin: true,
       offlineReason: reason,
-      offlineMessage: expired ? '二维码已过期，需要时请手动点击「获取二维码 / 一键拉起 QQ」'
-        : (errMsg || '二维码授权未完成，请核对 QQ 客户端版本后手动重试')
+      offlineMessage: expired
+        ? '二维码已过期，需要时请手动点击「获取二维码 / 一键拉起 QQ」'
+        : (riskOrDeviceRejected
+          ? '扫码授权被腾讯拒绝（type=1 code=5，可能为账号风控、设备指纹异常或登录态受限，并非一定需要升级客户端；请检查网络/冷却账号后再试）'
+          : (errMsg || '二维码授权未完成，请稍后手动重试'))
     });
   },
   onQRCodeLoginSucceed(value) { onAuthenticatedCommon(value, 'qr-or-quick'); },
@@ -2353,14 +2419,14 @@ function initializeSession() {
     platVer: CLIENT_PLAT_VER, appid: CLIENT_APPID,
     defaultFileDownloadPath: path.join(RUNTIME, 'downloads'),
     deviceInfo: { guid, buildVer: CLIENT_VER, localId: 2052, devName: CLIENT_HOST_NAME,
-      devType: IS_WIN ? 'Windows' : 'Linux', vendorName: IS_WIN ? 'Microsoft' : 'Debian',
-      osVer: IS_WIN ? 'Windows 11' : ('Linux ' + (os.release() || '6.1.0-28-amd64')),
-      vendorOsName: IS_WIN ? 'Windows' : 'Linux',
+      devType: HOST_OS_META.devType, vendorName: HOST_OS_META.vendorName,
+      osVer: HOST_OS_META.osVer,
+      vendorOsName: HOST_OS_META.vendorOsName,
       setMute: false, vendorType: 0 },
     deviceConfig: '{"appearance":{"isSplitViewMode":true},"msg":{}}',
     rdeliveryConfig: { appKey: '', systemId: 0, appId: String(CLIENT_APPID), logicEnvironment: 'prod', platform: CLIENT_PLATFORM_TYPE,
       language: 'zh-CN', sdkVersion: '1.0.0', userId: String(BOT_UIN || ''), appVersion: CLIENT_VER,
-      osVersion: IS_WIN ? 'Windows 11' : ('Linux ' + (os.release() || '6.1.0-28-amd64')),
+      osVersion: HOST_OS_META.osVersion,
       bundleId: IS_WIN ? 'com.tencent.qq' : 'com.tencent.qq.linux',
       serverUrl: '', fixedAfterHitKeys: [''] },
   };
@@ -2655,11 +2721,12 @@ async function startBot() {
     // ★ D290 出站打点入口（只计数；实现层未接时不会被调用）
     onHealthEvent: healthCountHook,
   });
-  // P2-3 新设备指纹冷启动保护：0~12h 0.4x（+黄灯），12~48h 0.7x，真正透传到 OneBotCore
+  // P2-3 新设备指纹冷启动保护：48h（0~12h 0.4x / 12~48h 0.7x）或 168h 新号档（0~24h 0.3x / 24~72h 0.5x / 72~168h 0.75x），首 24h 冻结高危写动作
   const warmupInit = computeColdStartWarmup();
   state.coldStartWarmup = warmupInit;
   onebot.core?.setRateScale?.(warmupInit.rateScale);
-  if (warmupInit.active && warmupInit.ageHours < 12) {
+  onebot.core?.setColdStartFirstDay?.(warmupInit.firstDayGuard);
+  if (warmupInit.active && warmupInit.firstDayGuard) {
     applyRiskDefenseLevel('yellow', `cold_start_warmup_${warmupInit.ageHours}h`);
   } else {
     onebot.core?.setRiskDefenseLevel?.(riskDefenseState.level);
@@ -2686,11 +2753,12 @@ async function startBot() {
   heartbeatTimer = setInterval(() => {
     if (finished) return;
     heartbeatTickCount += 1;
-    // 每 60s 刷新冷启动预热倍率（12h 过窗自动从 0.4x 升至 0.7x，48h 过窗升至 1.0x）
+    // 每 60s 刷新冷启动预热倍率与首日高危护栏
     if (heartbeatTickCount % 20 === 0) {
       const warmupNow = computeColdStartWarmup();
       state.coldStartWarmup = warmupNow;
       onebot?.core?.setRateScale?.(warmupNow.rateScale);
+      onebot?.core?.setColdStartFirstDay?.(warmupNow.firstDayGuard);
     }
     try { startBiliWorker(); } catch (e) { log('bili worker check failed: ' + e.message); }
     const d = state.diag ?? {};

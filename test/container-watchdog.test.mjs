@@ -109,7 +109,8 @@ try {
     assert.equal(net.blockAutoRestart, false);
 
     const verify = classifyLoginError('1', '需要滑块验证', 'https://ssl.captcha.qq.com/cap_union_new_show?aid=1');
-    assert.equal(verify.phase, 'verify-required');
+    assert.equal(verify.phase, 'waiting-manual-login');
+    assert.equal(verify.code, 'verify_qr_required');
     assert.equal(verify.verifyUrl, 'https://ssl.captcha.qq.com/cap_union_new_show?aid=1');
 
     assert.equal(sanitizeVerifyUrl('http://ssl.captcha.qq.com/x'), '');

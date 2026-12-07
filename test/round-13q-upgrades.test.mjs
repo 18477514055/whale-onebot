@@ -140,7 +140,8 @@ test('13Q-D: BotSupervisor assigns natural desktop hostname + fixed MAC (never d
     const reg = new BotSupervisor({ repoRoot: path.resolve('.'), whaleHome: tmp });
     const bot = reg.createBot({ name: 'AntiRiskBot' });
     assert.ok(bot.fakeHostname && !/^deb-(arm64|x64)-/.test(bot.fakeHostname), `Bad hostname: ${bot.fakeHostname}`);
-    assert.match(bot.fakeMac || '', /^[0-9a-f][26ae](:[0-9a-f]{2}){5}$/i);
+    // 物理网卡全局单播真实 OUI（低两位必须为 0，严禁 0x02 LAA 虚拟网卡位）
+    assert.match(bot.fakeMac || '', /^[0-9a-f][048c](:[0-9a-f]{2}){5}$/i);
     assert.equal(reg.countRunningQq(), 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

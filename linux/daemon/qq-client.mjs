@@ -273,9 +273,81 @@ export function selectOfficialWindowsExeUrl(config) {
   return url;
 }
 
+const CRC32_TABLE = (() => {
+  const tbl = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    tbl[i] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function crc32Buf(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** 校验 7z 32 字节 StartHeader（版本 + CRC32 + 精确归档长度），过滤 .exe 中偶发命中的伪魔数并避免截入尾部垃圾数据。 */
+export function validate7zStartHeader(hdr, offset, fileSize) {
+  if (!hdr || hdr.length < 32) return { valid: false };
+  if (hdr[0] !== 0x37 || hdr[1] !== 0x7a || hdr[2] !== 0xbc || hdr[3] !== 0xaf || hdr[4] !== 0x27 || hdr[5] !== 0x1c) {
+    return { valid: false };
+  }
+  if (hdr[6] !== 0x00 || hdr[7] > 0x0f) return { valid: false };
+  const expectedCrc = hdr.readUInt32LE(8);
+  const actualCrc = crc32Buf(hdr.subarray(12, 32));
+  if (expectedCrc !== actualCrc) return { valid: false };
+  const nextHeaderOffset = hdr.readBigUInt64LE(12);
+  const nextHeaderSize = hdr.readBigUInt64LE(20);
+  const totalSize = 32n + nextHeaderOffset + nextHeaderSize;
+  if (totalSize <= 32n || BigInt(offset) + totalSize > BigInt(fileSize)) return { valid: false };
+  const exactSize = Number(totalSize);
+  if (!Number.isSafeInteger(exactSize) || exactSize <= 32) return { valid: false };
+  return { valid: true, exactSize };
+}
+
+function find7zBinary() {
+  const cands = process.platform === 'win32'
+    ? [
+      '7z.exe',
+      '7za.exe',
+      'C:\\Program Files\\7-Zip\\7z.exe',
+      'C:\\Program Files (x86)\\7-Zip\\7z.exe'
+    ]
+    : ['7z', '7za', '7zz'];
+  for (const bin of cands) {
+    if ((bin.includes('\\') || bin.includes('/')) && !fs.existsSync(bin)) continue;
+    try {
+      execFileSync(bin, ['i'], { stdio: 'ignore', timeout: 5000 });
+      return bin;
+    } catch {}
+  }
+  return '';
+}
+
+function list7zEntriesWith7zBin(bin7z, archivePath) {
+  const out = execFileSync(bin7z, ['l', '-slt', '-ba', archivePath], {
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  const entries = [];
+  for (const line of out.split(/\r?\n/)) {
+    const m = /^Path\s*=\s*(.+)$/.exec(line.trim());
+    if (m && m[1]) entries.push(m[1].trim());
+  }
+  return entries;
+}
+
 /**
  * 纯 Node 扫描腾讯官方 Windows QQNT 安装包（.exe）中内嵌的 7z 归档偏移（魔数 37 7A BC AF 27 1C），
- * 提取体积最大的主资源 7z 段到指定目录（免安装、零第三方工具）。
+ * 校验 32 字节 StartHeader CRC32 与精确长度，提取体积最大的有效主资源 7z 段到指定目录（免安装、零第三方工具）。
  */
 export function extractEmbedded7zFromExe(exePath, outDir) {
   const sig = Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]);
@@ -309,11 +381,25 @@ export function extractEmbedded7zFromExe(exePath, outDir) {
     if (offsets.length === 0) {
       throw new Error('No embedded 7z archive found inside Windows QQ installer .exe');
     }
-    // 按相邻偏移切段，选出体积最大的那一段（即包含 Files/versions/*/resources/app/wrapper.node 的主包）
-    const segments = offsets.map((start, i) => ({
-      start,
-      end: i + 1 < offsets.length ? offsets[i + 1] : stat.size
-    })).map((s) => ({ ...s, size: s.end - s.start }));
+    const hdrBuf = Buffer.allocUnsafe(32);
+    const validatedSegments = [];
+    for (const start of offsets) {
+      if (start + 32 > stat.size) continue;
+      const rn = fs.readSync(fd, hdrBuf, 0, 32, start);
+      if (rn < 32) continue;
+      const check = validate7zStartHeader(hdrBuf, start, stat.size);
+      if (check.valid) {
+        validatedSegments.push({ start, end: start + check.exactSize, size: check.exactSize, validated: true });
+      }
+    }
+    // 优先选取通过 StartHeader CRC32 校验的最大主包；极端情况下回退到相邻偏移切段
+    const segments = validatedSegments.length > 0
+      ? validatedSegments
+      : offsets.map((start, i) => ({
+        start,
+        end: i + 1 < offsets.length ? offsets[i + 1] : stat.size,
+        validated: false
+      })).map((s) => ({ ...s, size: s.end - s.start }));
     segments.sort((a, b) => b.size - a.size);
     const mainSeg = segments[0];
 
@@ -335,7 +421,13 @@ export function extractEmbedded7zFromExe(exePath, outDir) {
     } finally {
       fs.closeSync(outFd);
     }
-    return { archivePath: out7z, offset: mainSeg.start, size: mainSeg.size, segmentCount: segments.length };
+    return {
+      archivePath: out7z,
+      offset: mainSeg.start,
+      size: mainSeg.size,
+      segmentCount: segments.length,
+      headerValidated: Boolean(mainSeg.validated)
+    };
   } finally {
     fs.closeSync(fd);
   }
@@ -343,8 +435,8 @@ export function extractEmbedded7zFromExe(exePath, outDir) {
 
 /**
  * 免安装解包 Windows 官方 QQNT `.exe`：
- * 扫描并切出内嵌主 7z 段 → 调用 Windows 内置 `tar.exe`（bsdtar 原生支持 7z）或系统 7z 解出
- * `wrapper.node`、`package.json` 及全部所需依赖 DLL（不写入注册表、不污染系统安装目录、绝不保留原版 QQNT.dll）。
+ * 扫描并切出内嵌主 7z 段 → 优先调用 Windows 内置 `tar.exe`（bsdtar 原生支持 7z），失败时自动回退至 `7z.exe`/`7za.exe`
+ * 解出 `wrapper.node`、`package.json` 及全部所需依赖 DLL（不写入注册表、不污染系统安装目录、绝不保留原版 QQNT.dll）。
  */
 export async function unpackWindowsExeRootless(exePath, targetDir) {
   const stageDir = path.join(targetDir, '.stage-win-unpack');
@@ -356,13 +448,25 @@ export async function unpackWindowsExeRootless(exePath, targetDir) {
   const { archivePath } = extractEmbedded7zFromExe(exePath, stageDir);
   const tarCmd = process.platform === 'win32' ? 'tar.exe' : 'tar';
 
-  // 先列目录，只精准解出 wrapper.node、package.json 和所需依赖 DLL，避免把 600MB UI/皮肤/音频资源全解出来
-  const listText = execFileSync(tarCmd, ['-tf', archivePath], {
-    encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
-  const entries = listText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  // 先列目录（优先 tar.exe，不支持 7z 时自动回退到 7z.exe / 7za.exe）
+  let extractor = 'tar';
+  let bin7z = '';
+  let entries = [];
+  try {
+    const listText = execFileSync(tarCmd, ['-tf', archivePath], {
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    entries = listText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  } catch (tarErr) {
+    bin7z = find7zBinary();
+    if (!bin7z) {
+      throw new Error(`tar 无法读取 7z 归档且系统未找到 7z/7za 兜底工具：${tarErr?.message || tarErr}`);
+    }
+    extractor = '7z';
+    entries = list7zEntriesWith7zBin(bin7z, archivePath);
+  }
   const wanted = [];
   let wrapperEntry = '';
   for (const e of entries) {
@@ -389,7 +493,18 @@ export async function unpackWindowsExeRootless(exePath, targetDir) {
   const uniqueWanted = [...new Set(wanted)];
   for (let i = 0; i < uniqueWanted.length; i += 20) {
     const batch = uniqueWanted.slice(i, i + 20);
-    execFileSync(tarCmd, ['-xf', archivePath, '-C', extractDir, ...batch], { stdio: 'pipe' });
+    if (extractor === 'tar') {
+      try {
+        execFileSync(tarCmd, ['-xf', archivePath, '-C', extractDir, ...batch], { stdio: 'pipe' });
+      } catch (tarExtractErr) {
+        if (!bin7z) bin7z = find7zBinary();
+        if (!bin7z) throw tarExtractErr;
+        extractor = '7z';
+        execFileSync(bin7z, ['x', '-y', `-o${extractDir}`, archivePath, ...batch], { stdio: 'pipe' });
+      }
+    } else {
+      execFileSync(bin7z, ['x', '-y', `-o${extractDir}`, archivePath, ...batch], { stdio: 'pipe' });
+    }
   }
 
   // 平铺整理到 <targetDir>/app/（wrapper.node、package.json 与全部依赖 DLL 同目录，零路径层级坑）

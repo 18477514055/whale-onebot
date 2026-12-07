@@ -12,12 +12,13 @@ const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024;
 export function buildDesktopCgiUa({ platform = process.platform, arch = process.arch, clientVer = '' } = {}) {
   const cleanVer = String(clientVer || process.env.WHALE_QQ_CLIENT_VER || '').trim();
   if (platform === 'win32') {
-    const ver = cleanVer || '9.9.37-54395';
-    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) QQ/${ver} Chrome/128.0.6613.186 Electron/32.2.5 Safari/537.36`;
+    const winArch = (arch === 'arm64' || arch === 'aarch64') ? 'ARM64' : 'Win64; x64';
+    const ver = cleanVer || '9.9.38-55173';
+    return `Mozilla/5.0 (Windows NT 10.0; ${winArch}) AppleWebKit/537.36 (KHTML, like Gecko) QQ/${ver} Chrome/132.0.6834.210 Electron/34.3.0 Safari/537.36`;
   }
   const linuxArch = arch === 'arm64' || arch === 'aarch64' ? 'aarch64' : 'x86_64';
-  const ver = cleanVer || '3.2.35-54395';
-  return `Mozilla/5.0 (X11; Linux ${linuxArch}) AppleWebKit/537.36 (KHTML, like Gecko) QQ/${ver} Chrome/128.0.6613.186 Electron/32.2.5 Safari/537.36`;
+  const ver = cleanVer || '3.2.36-55173';
+  return `Mozilla/5.0 (X11; Linux ${linuxArch}) AppleWebKit/537.36 (KHTML, like Gecko) QQ/${ver} Chrome/132.0.6834.210 Electron/34.3.0 Safari/537.36`;
 }
 const DEFAULT_UA = buildDesktopCgiUa();
 const CGI_MIN_INTERVAL_MS = 1200;

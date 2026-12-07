@@ -129,6 +129,7 @@ export class OneBotCore extends EventEmitter {
   #highRiskDayCount = 0;
   #riskDefenseLevel = 'green';
   #rateScale = 1.0;
+  #coldStartFirstDay = false;
   #writePaceChain = Promise.resolve();
   #lastPaceAt = -Infinity;
   constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 850, writeJitterMaxMs, maxWritePaceWaitMs, globalMaxPerMinute, globalMaxPerHour, lightStateMaxPerMinute, lightStateMaxPerGroup5Min: options_lightStateMaxPerGroup5Min, dedupWindowMs = 600000, dedupMaxTargets, highRiskWriteMinGapMs, highRiskDailyCap, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock, outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected', onOutbound, onHealthEvent} = {}) {
@@ -219,6 +220,14 @@ export class OneBotCore extends EventEmitter {
   getRateScale() {
     return this.#rateScale;
   }
+  /** 冷启动首 24 小时冻结全部高危群管/好友写操作（48h/168h 档均适用）。 */
+  setColdStartFirstDay(active) {
+    this.#coldStartFirstDay = active === true;
+    return this.#coldStartFirstDay;
+  }
+  isColdStartFirstDay() {
+    return this.#coldStartFirstDay;
+  }
   #effectiveRateScale() {
     const riskScale = this.#riskDefenseLevel === 'yellow' ? 0.5 : 1.0;
     return Math.min(riskScale, this.#rateScale);
@@ -231,6 +240,11 @@ export class OneBotCore extends EventEmitter {
     this.#nextWriteGapMs = Math.round((base + jitter) * gapScale);
   }
   #checkAntiRiskWrite(action, params, writeKey, now) {
+    // 红灯最高优先级：冻结全部外发写动作（含标已读/输入态/贴表情等轻状态同步，杜绝红灯漏发）
+    if (this.#riskDefenseLevel === 'red') {
+      this.metrics.riskBlocked++;
+      return { blocked: true, retcode: 1429, wording: 'Risk defense RED active; outbound writes paused to protect account' };
+    }
     if (LIGHT_STATE_ACTIONS.has(action)) {
       if (this.lightStateMaxPerMinute > 0) {
         this.#lightStateMinute = this.#lightStateMinute.filter((t) => now - t < 60_000);
@@ -250,10 +264,6 @@ export class OneBotCore extends EventEmitter {
       }
       return { blocked: false };
     }
-    if (this.#riskDefenseLevel === 'red') {
-      this.metrics.riskBlocked++;
-      return { blocked: true, retcode: 1429, wording: 'Risk defense RED active; outbound writes paused to protect account' };
-    }
     const scale = this.#effectiveRateScale();
     if (this.globalMaxPerMinute > 0) {
       const capMin = Math.max(1, Math.floor(this.globalMaxPerMinute * scale));
@@ -272,6 +282,10 @@ export class OneBotCore extends EventEmitter {
       }
     }
     if (HIGH_RISK_WRITE_ACTIONS.has(action)) {
+      if (this.#coldStartFirstDay) {
+        this.metrics.riskBlocked++;
+        return { blocked: true, retcode: 1429, wording: 'Cold-start first-24h guard active; high-risk write action frozen' };
+      }
       const gap = this.highRiskWriteMinGapMs * (this.#riskDefenseLevel === 'yellow' ? 2 : 1);
       if (gap > 0 && now - this.#lastHighRiskWrite < gap) {
         this.metrics.riskBlocked++;
@@ -283,9 +297,10 @@ export class OneBotCore extends EventEmitter {
           this.#highRiskDayKey = dayKey;
           this.#highRiskDayCount = 0;
         }
-        if (this.#highRiskDayCount >= this.highRiskDailyCap) {
+        const effectiveDailyCap = Math.max(1, Math.floor(this.highRiskDailyCap * scale));
+        if (this.#highRiskDayCount >= effectiveDailyCap) {
           this.metrics.riskBlocked++;
-          return { blocked: true, retcode: 1429, wording: `High-risk daily write cap reached (${this.highRiskDailyCap}/day)` };
+          return { blocked: true, retcode: 1429, wording: `High-risk daily write cap reached (${effectiveDailyCap}/day)` };
         }
       }
     }

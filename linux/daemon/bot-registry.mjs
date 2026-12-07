@@ -37,10 +37,42 @@ function stableDeviceHostname(seed) {
   return `${NATURAL_HOST_POOL[idx]}-${hash.slice(2, 6)}`;
 }
 
-function stableDeviceMac(seed) {
-  const buf = crypto.createHash('sha256').update(`whale-mac-v1:${seed}`).digest();
-  const b0 = (buf[0] & 0xfe) | 0x02;
-  return [b0, buf[1], buf[2], buf[3], buf[4], buf[5]].map((b) => b.toString(16).padStart(2, '0')).join(':');
+const REAL_PHYSICAL_OUIS = [
+  'a8:a1:59', '00:e0:4c', 'd8:bb:c1', '70:8b:cd',
+  '3c:97:0e', '50:eb:f6', 'e0:d5:5e', '1c:1b:0d'
+];
+
+export function isLaaOrInvalidMac(mac) {
+  if (typeof mac !== 'string') return true;
+  const s = mac.trim();
+  if (!/^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i.test(s)) return true;
+  const b0 = parseInt(s.slice(0, 2), 16);
+  return (b0 & 0x03) !== 0;
+}
+
+export function stableDeviceMac(seed) {
+  const buf = crypto.createHash('sha256').update(`whale-mac-v2:${seed}`).digest();
+  const oui = REAL_PHYSICAL_OUIS[buf[0] % REAL_PHYSICAL_OUIS.length];
+  return `${oui}:${[buf[1], buf[2], buf[3]].map((b) => b.toString(16).padStart(2, '0')).join(':')}`;
+}
+
+export function shouldSpoofLinuxHostIdentity(bot = null) {
+  if (process.platform !== 'linux') return false;
+  if (bot?.spoofIdentity === false || process.env.WHALE_DISABLE_SPOOF === '1') return false;
+  if (bot?.spoofIdentity === true || process.env.WHALE_FORCE_SPOOF === '1') return true;
+  // 仅在容器 / PRoot / WSL2 / 异常主机名环境下默认启用伪装；真实 Linux 物理桌面默认保持真实宿主身份
+  if (process.env.WHALE_SPOOF_PROC === '1' || process.env.PROOT_TMP_DIR) return true;
+  if (fs.existsSync('/.dockerenv')) return true;
+  if (/microsoft|wsl/i.test(os.release())) return true;
+  const rawHost = String(os.hostname() || '').trim();
+  if (!rawHost || rawHost === 'localhost' || /^[0-9a-f]{12}$/i.test(rawHost) || /^deb-(arm64|x64)-/.test(rawHost)) {
+    return true;
+  }
+  try {
+    const cg = fs.readFileSync('/proc/1/cgroup', 'utf8');
+    if (/docker|kubepods|containerd|lxc/i.test(cg)) return true;
+  } catch {}
+  return false;
 }
 
 function readJsonSafe(filePath, fallback = null) {
@@ -156,6 +188,7 @@ export class BotSupervisor {
             onebotToken: crypto.randomBytes(24).toString('hex'),
             autoStart: false,
             fakeHostname: stableDeviceHostname(`${os.hostname()}:${botId}`),
+            fakeMac: stableDeviceMac(`${os.hostname()}:${botId}`),
             createdAt: Date.now()
           }
         ],
@@ -194,6 +227,15 @@ export class BotSupervisor {
           b.biliPort = b.botWsPort + 1;
           if (Number(b.bindingPort) === b.biliPort) b.bindingPort = b.biliPort + 1;
         }
+        repaired = true;
+      }
+      // 一次性洗白存量 LAA 虚拟 MAC 或缺失 fakeMac，统一迁移到真实物理 OUI（洗白后持久化冻结，不再跳变）
+      if (isLaaOrInvalidMac(b.fakeMac)) {
+        b.fakeMac = stableDeviceMac(`${os.hostname()}:${b.id}`);
+        repaired = true;
+      }
+      if (!b.fakeHostname || /^deb-(arm64|x64)-/.test(String(b.fakeHostname))) {
+        b.fakeHostname = stableDeviceHostname(`${os.hostname()}:${b.id}`);
         repaired = true;
       }
     }
@@ -608,6 +650,8 @@ export class BotSupervisor {
     const qqRootDir = qqInfo.appDir ? path.resolve(qqInfo.appDir, '..', '..') : '';
     const runtimeKind = process.platform === 'win32' ? 'windows' : 'linux';
     const botWsPort = Number(bot.botWsPort) || (Number(bot.botPort) + 1);
+    const useLinuxSpoof = shouldSpoofLinuxHostIdentity(bot);
+    const washedMac = !isLaaOrInvalidMac(bot.fakeMac) ? bot.fakeMac : stableDeviceMac(`${os.hostname()}:${bot.id}`);
     const env = {
       ...process.env,
       WHALE_RUNTIME: runtimeKind,
@@ -629,14 +673,17 @@ export class BotSupervisor {
       WHALE_AGENT_APP_DIR: this.agentAppDir,
       WHALE_AGENT_DATA_DIR: bp.dataDir,
       WHALE_INSTANCE_LOCK_ONLY: '1',
-      WHALE_FAKE_HOSTNAME: (bot.fakeHostname && !/^deb-(arm64|x64)-/.test(bot.fakeHostname))
-        ? bot.fakeHostname
-        : stableDeviceHostname(bot.id),
-      WHALE_FAKE_MAC: bot.fakeMac || stableDeviceMac(bot.id),
+      // Windows 绝不注入假主机名/假 MAC；真实 Linux 物理桌面默认沿用真实宿主身份（仅容器/PRoot/WSL 或手动开启时注入）
+      ...(useLinuxSpoof ? {
+        WHALE_FAKE_HOSTNAME: (bot.fakeHostname && !/^deb-(arm64|x64)-/.test(bot.fakeHostname))
+          ? bot.fakeHostname
+          : stableDeviceHostname(`${os.hostname()}:${bot.id}`),
+        WHALE_FAKE_MAC: washedMac
+      } : {}),
       ...(sharedToken ? { WHALE_ONEBOT_TOKEN: sharedToken } : {})
     };
     const preloadList = [];
-    if (process.platform === 'linux' && fs.existsSync(deviceSo)) {
+    if (useLinuxSpoof && fs.existsSync(deviceSo)) {
       preloadList.push(deviceSo);
     }
     const bundledLibDir = process.env.WHALE_RUNTIME_LIB_DIR || path.join(this.repoRoot, 'runtime', 'lib');

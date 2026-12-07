@@ -1742,6 +1742,22 @@ function buildApp({
   // ── 启动/重连补齐 ──
   // 服务重启或协议端断线时事件会丢：消息根本没进库，也就永远没人回。
   // 连上以后从协议端拉一次最近历史，把库里没有的消息补进来；去重靠 mid，重复不会脏数据。
+  function isColdStartCatchupRecordOnly(cfgNow) {
+    try {
+      const stateDir = process.env.WHALE_STATE_DIR || path.join(DATA_DIR, '..', 'qq-state');
+      const birthFile = path.join(stateDir, 'device-birth.json');
+      if (!fs.existsSync(birthFile)) return false;
+      const parsed = JSON.parse(fs.readFileSync(birthFile, 'utf8'));
+      const birthAt = Number(parsed?.birthAt || 0);
+      const totalHours = Math.max(0, Number(cfgNow?.antiRisk?.coldStartHours ?? 48) || 0);
+      if (birthAt > 0 && totalHours > 0) {
+        const ageHours = (Date.now() - birthAt) / 3_600_000;
+        if (ageHours < totalHours) return true;
+      }
+    } catch {}
+    return false;
+  }
+
   let lastCatchUpAt = 0;
   let catchUpTimer = null;
   function scheduleCatchUp() {
@@ -1749,17 +1765,18 @@ function buildApp({
     if (Date.now() - lastCatchUpAt < 120000) return;  // 2 分钟内只补一次，防频繁重连重复轰炸
     lastCatchUpAt = Date.now();
     clearTimeout(catchUpTimer);
-    // 延迟 10 秒再启动补收：让 QQ MSF 通道与原生会话完成稳定握手后再错峰拉取
+    // 延迟 60 秒冷静期再启动补收：让 QQ MSF 通道完成完整握手并避开登录后首分钟拉取风暴
     catchUpTimer = setTimeout(() => {
       catchUpTimer = null;
       catchUpMissedMessages().catch(() => {});
-    }, 10000);
+    }, 60000);
     catchUpTimer.unref?.();
   }
   async function catchUpMissedMessages() {
     if (ingestStopping) return;
     const cfgNow = getConfig();
     const windowMs = catchupReplyWindowMs(cfgNow);
+    const coldStartRecordOnly = isColdStartCatchupRecordOnly(cfgNow);
     const targetMap = new Map();
     for (const g of idList(cfgNow.allow?.groups)) targetMap.set(`group:${g}`, { kind: 'group', id: g });
     for (const p of idList(cfgNow.allow?.private)) targetMap.set(`private:${p}`, { kind: 'private', id: p });
@@ -1774,15 +1791,15 @@ function buildApp({
     }
     const targets = [...targetMap.values()];
     const rawCount = Number(cfgNow.onebot?.catchupHistoryCount);
-    // 默认单会话上限柔和收口到 40 条（防一启动并发拉数千条与数百张图片压垮 MSF）
-    const count = Math.max(1, Math.min(200, Number.isFinite(rawCount) && rawCount > 0 ? Math.min(rawCount, 40) : 40));
+    // 默认 40 条与配置对齐，尊重显式调优上限（1~200），防刚上线拉爆 MSF
+    const count = Math.max(1, Math.min(200, Number.isFinite(rawCount) && rawCount > 0 ? Math.round(rawCount) : 40));
     let consecutiveNativeRejects = 0;
     for (let idx = 0; idx < targets.length; idx += 1) {
       const { kind, id } = targets[idx];
       if (ingestStopping) break;
       if (idx > 0) {
-        // 严格串行 + 1.2s 错峰间隔，避免短时间密集请求触发 QQ 服务端限流/-10003
-        await new Promise((r) => setTimeout(r, 1200));
+        // 严格串行 + 1.5s 错峰间隔，避免短时间密集请求触发 QQ 服务端限流/-10003
+        await new Promise((r) => setTimeout(r, 1500));
         if (ingestStopping) break;
       }
       const chatKey = `${kind}:${id}`;
@@ -1805,7 +1822,7 @@ function buildApp({
           const ts = Math.round(Number(item?.time || 0) * 1000) || Date.now();
           const fresh = isFreshForReply(ts, Date.now(), windowMs);
           if (!fresh) { skippedOld += 1; continue; }
-          await ingestMessage(kind, id, item, false);
+          await ingestMessage(kind, id, item, coldStartRecordOnly);
           added += 1;
         }
         const line = catchupLogLine(chatKey, added, skippedOld);

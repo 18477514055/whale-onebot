@@ -54,6 +54,7 @@ static char g_ver[192] = WHALE_FAKE_VER;
 static unsigned char g_mac[6] = { 0xa8, 0xa1, 0x59, 0x19, 0xc4, 0x52 };
 static char g_mac_str[24] = "a8:a1:59:19:c4:52\n";
 static int g_has_mac = 0;
+static int g_spoof_proc = 0;
 static int g_inited = 0;
 
 static int (*real_open)(const char *, int, ...) = NULL;
@@ -149,6 +150,11 @@ static void whale_identity_init(void) {
                  g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
     }
 
+    const char *env_spoof_proc = getenv("WHALE_SPOOF_PROC");
+    if (env_spoof_proc && strcmp(env_spoof_proc, "1") == 0) {
+        g_spoof_proc = 1;
+    }
+
     /* 若未显式要求保留环境（如烟测），立即擦除自爆变量，防止进程自检抓取 LD_PRELOAD / WHALE_* */
     const char *keep = getenv("WHALE_KEEP_ENV");
     if (!keep || strcmp(keep, "1") != 0) {
@@ -157,6 +163,7 @@ static void whale_identity_init(void) {
         unsetenv("WHALE_FAKE_KERNEL_RELEASE");
         unsetenv("WHALE_FAKE_KERNEL_VERSION");
         unsetenv("WHALE_FAKE_MAC");
+        unsetenv("WHALE_SPOOF_PROC");
     }
 }
 
@@ -236,8 +243,12 @@ static int is_sys_net_mac(const char *path) {
 }
 
 static int is_proc_filtered_target(const char *path) {
+    if (!path) return 0;
+    if (strcmp(path, "/proc/version") == 0) return 1;
+    if (g_spoof_proc && is_proc_self_file(path, "cgroup")) return 1;
     return is_proc_self_file(path, "maps")
         || is_proc_self_file(path, "smaps")
+        || is_proc_self_file(path, "status")
         || is_proc_self_file(path, "environ")
         || is_proc_self_file(path, "mounts")
         || is_proc_self_file(path, "mountinfo");
@@ -292,7 +303,14 @@ static int filter_proc_fd(const char *path, int raw_fd) {
                         || strstr(p, "whale-onebot") != NULL
                         || strstr(p, "com.whaleonebot") != NULL
                         || strstr(p, "native-cache") != NULL
-                        || strstr(p, "native-shim") != NULL);
+                        || strstr(p, "native-shim") != NULL
+                        || strstr(p, "libexec/proot") != NULL
+                        || strstr(p, "/proot") != NULL
+                        || strstr(p, "/data/data/") != NULL
+                        || strstr(p, "/data/user/") != NULL
+                        || strstr(p, "/apex/") != NULL
+                        || strstr(p, "/system/bin/") != NULL
+                        || strstr(p, "/vendor/lib") != NULL);
                 hiding_smap_block = is_smaps ? hide : 0;
             } else {
                 hide = hiding_smap_block;
@@ -308,6 +326,57 @@ static int filter_proc_fd(const char *path, int raw_fd) {
         free(out);
         free(src);
         return mfd;
+    }
+    if (is_proc_self_file(path, "status")) {
+        size_t len = 0;
+        char *src = read_all_fd(raw_fd, &len);
+        close(raw_fd);
+        if (!src) return -1;
+        char *out = (char *)malloc(len + 512);
+        if (!out) { free(src); return -1; }
+        size_t olen = 0;
+        char *p = src;
+        unsigned int eff_uid = (unsigned int)getuid();
+        unsigned int eff_gid = (unsigned int)getgid();
+        while (*p) {
+            char *nl = strchr(p, '\n');
+            size_t llen = nl ? (size_t)(nl - p + 1) : strlen(p);
+            if (strncmp(p, "TracerPid:", 10) == 0) {
+                static const char clean_tp[] = "TracerPid:\t0\n";
+                memcpy(out + olen, clean_tp, sizeof(clean_tp) - 1);
+                olen += sizeof(clean_tp) - 1;
+            } else if (g_spoof_proc && strncmp(p, "Uid:", 4) == 0) {
+                char uline[96];
+                int n = snprintf(uline, sizeof(uline), "Uid:\t%u\t%u\t%u\t%u\n", eff_uid, eff_uid, eff_uid, eff_uid);
+                if (n > 0) { memcpy(out + olen, uline, (size_t)n); olen += (size_t)n; }
+            } else if (g_spoof_proc && strncmp(p, "Gid:", 4) == 0) {
+                char gline[96];
+                int n = snprintf(gline, sizeof(gline), "Gid:\t%u\t%u\t%u\t%u\n", eff_gid, eff_gid, eff_gid, eff_gid);
+                if (n > 0) { memcpy(out + olen, gline, (size_t)n); olen += (size_t)n; }
+            } else {
+                memcpy(out + olen, p, llen);
+                olen += llen;
+            }
+            p += llen;
+        }
+        int mfd = make_mem_fd(out, olen);
+        free(out);
+        free(src);
+        return mfd;
+    }
+    if (strcmp(path, "/proc/version") == 0) {
+        close(raw_fd);
+        char vbuf[512];
+        int n = snprintf(vbuf, sizeof(vbuf),
+            "Linux version %s (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) %s\n",
+            g_rel, g_ver);
+        if (n < 0) n = 0;
+        return make_mem_fd(vbuf, (size_t)n);
+    }
+    if (g_spoof_proc && is_proc_self_file(path, "cgroup")) {
+        close(raw_fd);
+        static const char clean_cgroup[] = "0::/user.slice/user-1000.slice/session-2.scope\n";
+        return make_mem_fd(clean_cgroup, sizeof(clean_cgroup) - 1);
     }
     if (is_proc_self_file(path, "environ")) {
         size_t len = 0;

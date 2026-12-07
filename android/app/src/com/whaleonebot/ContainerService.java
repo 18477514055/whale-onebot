@@ -1167,7 +1167,7 @@ public class ContainerService extends Service {
                         // 无论是否为内置受管环境，运行端（41907）都应由 container-bot.mjs 正常拉起。
                         final boolean noAgent = "0".equals(System.getenv("WHALE_WITH_AGENT"));
                         np = spawnInContainerTo(files,
-                                "cd /opt/whale && WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
+                                "cd /opt/whale && WHALE_SPOOF_PROC=1 WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
                                 + " WHALE_FAKE_MAC=" + fakeMac(files)
                                 + " LD_PRELOAD=/opt/whale/native/libwhale-device.so:/usr/lib/aarch64-linux-gnu/libgnutls.so.30 "
                                 + "exec node container-bot.mjs" + (manualQrStart ? " --manual-qr" : "")
@@ -2266,7 +2266,9 @@ public class ContainerService extends Service {
             File mountsFile = new File(dir, "mounts");
             String existingHost = hostFile.isFile() ? readFirstLine(hostFile) : "";
             boolean legacyTemplate = existingHost.startsWith("deb-arm64-") || existingHost.startsWith("deb-x64-");
-            if (hostFile.isFile() && !legacyTemplate && macFile.isFile() && midFile.isFile() && mountsFile.isFile()) {
+            String existingMac = macFile.isFile() ? readFirstLine(macFile) : "";
+            boolean legacyLaaMac = isLaaOrInvalidMac(existingMac);
+            if (hostFile.isFile() && !legacyTemplate && macFile.isFile() && !legacyLaaMac && midFile.isFile() && mountsFile.isFile()) {
                 syncEtcIdentity(files);
                 return;
             }
@@ -2280,21 +2282,28 @@ public class ContainerService extends Service {
             }
             String hs = deviceHash(seed, "whale-host-v2");
             String mid = deviceHash(seed, "whale-mid");
-            String macHash = deviceHash(seed, "whale-mac-v1");
+            String macHash = deviceHash(seed, "whale-mac-v2");
             String[] hostPool = new String[]{
                 "thinkpad-x1", "ubuntu-workstation", "dell-optiplex", "debian-desktop",
                 "matebook-pro", "rog-desktop", "hp-elitebook", "lenovo-yoga"
             };
             int poolIdx = Integer.parseInt(hs.substring(0, 2), 16) % hostPool.length;
             String naturalHost = hostPool[poolIdx] + "-" + hs.substring(2, 6);
-            int b0 = (Integer.parseInt(macHash.substring(0, 2), 16) & 0xFE) | 0x02;
-            String fixedMac = String.format(java.util.Locale.ROOT, "%02x:%s:%s:%s:%s:%s",
-                    b0, macHash.substring(2, 4), macHash.substring(4, 6),
-                    macHash.substring(6, 8), macHash.substring(8, 10), macHash.substring(10, 12));
+            // 使用真实物理网卡厂商 OUI 池（无 0x02 LAA 虚拟网卡位与 0x01 组播位），避免被识别为虚拟机/容器网卡
+            String[] realOuis = new String[]{
+                "a8:a1:59", "00:e0:4c", "d8:bb:c1", "70:8b:cd",
+                "3c:97:0e", "50:eb:f6", "e0:d5:5e", "1c:1b:0d"
+            };
+            int ouiIdx = Integer.parseInt(macHash.substring(0, 2), 16) % realOuis.length;
+            String fixedMac = String.format(java.util.Locale.ROOT, "%s:%s:%s:%s",
+                    realOuis[ouiIdx], macHash.substring(2, 4), macHash.substring(4, 6), macHash.substring(6, 8));
             if (!hostFile.isFile() || legacyTemplate) {
                 writeUtf8(hostFile, naturalHost + "\n");
             }
-            if (!macFile.isFile()) {
+            if (!macFile.isFile() || legacyLaaMac) {
+                if (legacyLaaMac && existingMac != null && !existingMac.isEmpty()) {
+                    logLine("device identity: washing legacy LAA virtual mac to real physical OUI");
+                }
                 writeUtf8(macFile, fixedMac + "\n");
             }
             if (!midFile.isFile()) {
@@ -2317,13 +2326,22 @@ public class ContainerService extends Service {
         } catch (Throwable t) { logLine("device identity FAIL: " + t); }
     }
 
-    /** 读 ensureDeviceIdentity() 持久化的固定本地单播 MAC（防 Linux QQ NT GUID 随网络切换漂移）。 */
+    /** 判断 MAC 是否非法或带 0x02 LAA 虚拟网卡位 / 0x01 组播位。 */
+    static boolean isLaaOrInvalidMac(String s) {
+        if (s == null) return true;
+        String trimmed = s.trim();
+        if (!trimmed.matches("[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}")) return true;
+        int b0 = Integer.parseInt(trimmed.substring(0, 2), 16);
+        return (b0 & 0x03) != 0;
+    }
+
+    /** 读 ensureDeviceIdentity() 持久化的真实物理 OUI 单播 MAC（防 Linux QQ NT GUID 随网络切换漂移）。 */
     static String fakeMac(File files) {
         try {
             File f = new File(files, "rootfs/opt/whale/device/mac");
             if (f.isFile()) {
                 String s = readFirstLine(f);
-                if (s.matches("[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}")) return s.toLowerCase(java.util.Locale.ROOT);
+                if (!isLaaOrInvalidMac(s)) return s.trim().toLowerCase(java.util.Locale.ROOT);
             }
         } catch (Throwable ignored) {}
         return "3c:97:0e:4a:7b:21";
