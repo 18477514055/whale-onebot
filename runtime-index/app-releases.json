@@ -1,5 +1,59 @@
 [
   {
+    "tag_name": "v1.3.4",
+    "name": "Whale OneBot Android v1.3.4",
+    "prerelease": false,
+    "published_at": "2026-12-07T15:46:32Z",
+    "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.3.4",
+    "assets": [
+      {
+        "name": "bot-core-1.3.4.zip.sha256",
+        "size": 85,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/bot-core-1.3.4.zip.sha256"
+      },
+      {
+        "name": "bot-core-1.3.4.zip",
+        "size": 2026902,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/bot-core-1.3.4.zip"
+      },
+      {
+        "name": "whale-onebot-1.3.4.apk.sha256",
+        "size": 89,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk.sha256"
+      },
+      {
+        "name": "whale-onebot-1.3.4.apk",
+        "size": 111964846,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk"
+      },
+      {
+        "name": "whale-onebot-1.3.4.apk.sha256.cosign.bundle",
+        "size": 8881,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk.sha256.cosign.bundle"
+      },
+      {
+        "name": "bot-core-1.3.4.zip.sha256.cosign.bundle",
+        "size": 8881,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/bot-core-1.3.4.zip.sha256.cosign.bundle"
+      },
+      {
+        "name": "bot-core-1.3.4.zip.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/bot-core-1.3.4.zip.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.3.4.apk.cosign.bundle",
+        "size": 8881,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk.cosign.bundle"
+      },
+      {
+        "name": "receipt.md",
+        "size": 839,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/receipt.md"
+      }
+    ]
+  },
+  {
     "tag_name": "v1.3.3",
     "name": "Whale OneBot Android v1.3.3",
     "prerelease": false,
@@ -2382,85 +2436,6 @@
         "name": "whale-onebot-1.1.7.apk",
         "size": 109294366,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.7/whale-onebot-1.1.7.apk"
-      }
-    ]
-  },
-  {
-    "tag_name": "v1.1.6-beta.1",
-    "name": "Whale OneBot 1.1.6 Beta",
-    "prerelease": true,
-    "published_at": "2026-11-23T16:10:27Z",
-    "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.1.6-beta.1",
-    "assets": [
-      {
-        "name": "aosp-libsepol.tar.gz",
-        "size": 519794,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/aosp-libsepol.tar.gz"
-      },
-      {
-        "name": "apk-native-build-tool-notices-and-patches.tar.gz",
-        "size": 82323,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/apk-native-build-tool-notices-and-patches.tar.gz"
-      },
-      {
-        "name": "apk-native-historical-build-sources.tar.gz",
-        "size": 1377061,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/apk-native-historical-build-sources.tar.gz"
-      },
-      {
-        "name": "apk-native-source-materials.tar.gz",
-        "size": 7324132,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/apk-native-source-materials.tar.gz"
-      },
-      {
-        "name": "bot-bilibili-1.1.5-beta.1.zip",
-        "size": 11361,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/bot-bilibili-1.1.5-beta.1.zip"
-      },
-      {
-        "name": "bot-core-1.1.5-beta.1.zip",
-        "size": 2367582,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/bot-core-1.1.5-beta.1.zip"
-      },
-      {
-        "name": "bot-qq-1.1.5-beta.1.zip",
-        "size": 8828,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/bot-qq-1.1.5-beta.1.zip"
-      },
-      {
-        "name": "catalog.json",
-        "size": 996,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/catalog.json"
-      },
-      {
-        "name": "core-release-pin.json",
-        "size": 181,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/core-release-pin.json"
-      },
-      {
-        "name": "debian-arm64-corresponding-source.tar",
-        "size": 147456000,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/debian-arm64-corresponding-source.tar"
-      },
-      {
-        "name": "release-index.json",
-        "size": 3911,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/release-index.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 1252,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/SHA256SUMS"
-      },
-      {
-        "name": "whale-environment-arm64-1.1.5-beta.1.tar.gz",
-        "size": 51242516,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/whale-environment-arm64-1.1.5-beta.1.tar.gz"
-      },
-      {
-        "name": "whale-onebot-1.1.6-beta.1.apk",
-        "size": 1575813,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.6-beta.1/whale-onebot-1.1.6-beta.1.apk"
       }
     ]
   }
