@@ -116,6 +116,76 @@ function printDoctor(report) {
 async function main() {
   const paths = resolveWhalePaths({ home: flag('home', process.env.WHALE_HOME), runtime: 'linux' });
   resolveLocalDaemonToken(paths);
+  if (cmd === 'auth-url') {
+    const t = resolveLocalDaemonToken(paths);
+    const host = flag('host', process.env.WHALE_PUBLIC_HOST || '127.0.0.1');
+    const port = flag('port', String(process.env.WHALE_PORT || 41909));
+    if (!t) {
+      console.error('[whale] 未找到本地 daemon:token（请先启动过一次 whale daemon）');
+      process.exit(1);
+    }
+    const url = `http://${host}:${port}/?token=${encodeURIComponent(t)}`;
+    console.log('\nWhale OneBot 免密控制台地址（访问后会自动保存令牌并隐藏 URL 参数）：');
+    console.log(url);
+    console.log('');
+    return;
+  }
+
+  if (cmd === 'quickstart') {
+    console.log('\n=== Whale OneBot 一键快速部署向导 (quickstart) ===\n');
+    const report = runLinuxDoctor({
+      whaleHome: paths.home,
+      repoRoot: REPO_ROOT,
+      nativeDir: process.env.WHALE_NATIVE_DIR || (process.platform === 'win32'
+        ? path.join(REPO_ROOT, 'windows', 'native', 'x64')
+        : path.join(REPO_ROOT, 'linux', 'native', process.arch === 'arm64' ? 'arm64' : 'x64'))
+    });
+    printDoctor(report);
+    const qqDir = findInstalledQqAppDir(paths.home);
+    if (!qqDir) {
+      console.log('⚠️  尚未检测到 QQ 客户端，正在尝试自动免 root 安装...');
+      try {
+        await installOfficialQq({ whaleHome: paths.home });
+        console.log('✅ QQ 客户端安装就绪');
+      } catch (e) {
+        console.log(`⚠️  QQ 自动安装跳过（${e?.message || e}），可稍后运行 whale qq-install`);
+      }
+    } else {
+      console.log(`✅ QQ 客户端已就绪：${qqDir}`);
+    }
+    const botName = flag('name', '我的小鲸机器人');
+    const preset = flag('preset', 'daily-balanced');
+    const groupsRaw = flag('groups', '');
+    const allowGroups = groupsRaw ? groupsRaw.split(/[,\s]+/).filter((x) => /^\d{5,15}$/.test(x)) : [];
+    console.log(`\n正在通过本地守护进程创建机器人「${botName}」（行为预设：${preset}）...`);
+    try {
+      const r = await apiCall('POST', '/api/wizard/create-bot', {
+        targetPeerId: 'local',
+        name: botName,
+        behaviorPreset: preset,
+        allowGroups,
+        platforms: ['qq'],
+        autoStartAgent: true,
+        autoStartProtocol: true
+      });
+      if (r.status >= 200 && r.status < 300 && r.data?.ok) {
+        console.log(`✅ 机器人创建并启动成功：${r.data.bot?.name || botName} (${r.data.bot?.id || ''})`);
+        const t = resolveLocalDaemonToken(paths);
+        const port = flag('port', String(process.env.WHALE_PORT || 41909));
+        if (t) {
+          console.log(`\n👉 打开浏览器访问控制台：http://127.0.0.1:${port}/?token=${encodeURIComponent(t)}`);
+        }
+        console.log('👉 如需直接在终端扫码登录 QQ，请运行：whale qr --request\n');
+        return;
+      }
+      console.error('❌ 创建失败：', r.data?.error || r.text || `HTTP ${r.status}`);
+      process.exit(1);
+    } catch (e) {
+      console.error('❌ 无法连接本机 whale daemon（请先运行 whale daemon）：', e?.message || e);
+      process.exit(1);
+    }
+  }
+
   if (cmd === 'doctor') {
     const report = runLinuxDoctor({
       whaleHome: paths.home,
@@ -287,6 +357,8 @@ async function main() {
   console.log(`Whale OneBot Linux CLI
 用法：
   whale doctor [--json]                        5 项 Linux 健康自检
+  whale auth-url [--host 127.0.0.1 --port 41909] 打印带 Token 免登控制台地址
+  whale quickstart [--name X --preset daily-balanced --groups 12345] 终端一步建机向导
   whale qq-install [--arch x64|arm64] [--deb]  官方 QQ .deb 免 root 下载与解包
   whale daemon [--host 127.0.0.1 --port 41909] 启动宿主管家守护进程
   whale status                                 查看宿主、本机 Bot 与多端状态

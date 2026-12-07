@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from '../core/config.js';
+import { redactSecretValue } from '../core/redact.js';
 import { sanitizeUserText } from '../core/util.js';
 
 const FILE = path.join(DATA_DIR, 'lessons.json');
@@ -86,22 +87,23 @@ function publicEntry(e) {
  *   ★ 这也顺带挡住另一类污染：群友瞎说一句，机器人当成真理永久记下去，
  *     那比不记更糟（以后每次都会主动说错）。
  */
-export function rememberLesson({ chatKey, topic, wrong, right, source = '', createdBy = '', verified = false } = {}) {
+export function rememberLesson({ chatKey, topic, wrong, right, source = '', createdBy = '', verified = false, learnBatchId = '' } = {}) {
   if (!validChatKey(chatKey)) throw new Error('chatKey 不合法');
   // ★ 强制核对：没有 verified + source 就不给写
   if (verified !== true) {
     throw new Error('这条还没有核实过，不能入库。请先用 web_search / web_fetch / kb_search 核对，'
       + '确认后再调用本工具并传 verified=true 和 source（写清据以核对的来源）。');
   }
-  const src = clean(source, MAX_SOURCE);
+  const src = clean(redactSecretValue(source), MAX_SOURCE);
   if (!src) {
     throw new Error('缺少 source：请写清你是依据什么核对通过的（例如「web_search：群星 wiki 飞升页」或「kb_search：黎明之剑资料库」）。'
       + '没有来源的纠正可能是群友记错，不能当教训存下来。');
   }
 
-  const t = clean(topic, MAX_TOPIC);
-  const w = clean(wrong, MAX_WRONG);
-  const r = clean(right, MAX_RIGHT);
+  const t = clean(redactSecretValue(topic), MAX_TOPIC);
+  const w = clean(redactSecretValue(wrong), MAX_WRONG);
+  const r = clean(redactSecretValue(right), MAX_RIGHT);
+  const batchId = clean(learnBatchId, 64);
   if (!t) throw new Error('topic 不能为空');
   if (!w) throw new Error('wrong（我错在哪）不能为空');
   if (!r) throw new Error('right（正确的说法）不能为空');
@@ -131,6 +133,7 @@ export function rememberLesson({ chatKey, topic, wrong, right, source = '', crea
     right: r,
     source: src,
     createdBy: clean(createdBy, 40),
+    learnBatchId: batchId,
     hits: 0,
     createdAt: now,
     updatedAt: now
@@ -225,4 +228,26 @@ export function lessonsForPrompt(chatKey, queryText = '', { limit = 4 } = {}) {
     '【本群已核验经验教训（此前说错并已核对过；聊到相关内容必须以这里的正确结论为准，禁止重犯）】',
     ...lines
   ].join('\n');
+}
+
+/** 按条件批量删除或预演（供 4 场景手动选择性遗忘与自我学习批次回滚使用）。 */
+export function removeLessonsByFilter({ chatKey = '', sinceMs = 0, untilMs = 0, learnBatchId = '', dryRun = true } = {}) {
+  const db = readDb();
+  const match = (e) => {
+    if (chatKey && e.chatKey !== chatKey) return false;
+    if (learnBatchId && String(e.learnBatchId || '') !== String(learnBatchId)) return false;
+    const ts = Number(e.updatedAt || e.createdAt || 0);
+    if (Number(sinceMs) > 0 && ts < Number(sinceMs)) return false;
+    if (Number(untilMs) > 0 && ts > Number(untilMs)) return false;
+    return true;
+  };
+  if (!chatKey && !sinceMs && !untilMs && !learnBatchId) return { matched: 0, deleted: 0 };
+  const hits = db.entries.filter(match);
+  if (dryRun || !hits.length) {
+    return { matched: hits.length, deleted: 0, samples: hits.slice(0, 5).map((e) => e.topic) };
+  }
+  const dropIds = new Set(hits.map((e) => e.id));
+  db.entries = db.entries.filter((e) => !dropIds.has(e.id));
+  writeDb(db);
+  return { matched: hits.length, deleted: hits.length };
 }

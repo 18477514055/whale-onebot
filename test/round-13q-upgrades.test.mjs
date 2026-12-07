@@ -49,11 +49,11 @@ test('13Q-A: OneBotCore enforces P1 global rate cap, cross-chat 10-min dedup, an
     globalMaxPerMinute: 4,
     globalMaxPerHour: 120,
     dedupWindowMs: 600_000,
-    dedupMaxTargets: 3,
+    dedupMaxTargets: 2,
     clock: () => now
   });
 
-  // 1) Cross-chat dedup: same text to 2 distinct groups succeeds, 3rd distinct group is blocked
+  // 1) Cross-chat dedup: dedupMaxTargets=2 allows 2 distinct groups, blocks the 3rd distinct group
   const r1 = await core.dispatch({ action: 'send_group_msg', params: { group_id: 10001, message: '欢迎加入我们的新群公告通知' } });
   assert.equal(r1.retcode, 0);
   now += 2500;
@@ -117,10 +117,10 @@ test('13Q-B: WebCgiClient sends desktop Electron/Chrome UA (never Android Mobile
 });
 
 test('13Q-C: config-legacy.js P1 defaults match calibrated baseline and SAFE_BEHAVIOR_RESET_KEYS excludes secrets/whitelist/persona/admin', () => {
-  assert.equal(DEFAULT_CONFIG.send.maxPerMinute, 10);
-  assert.equal(DEFAULT_CONFIG.send.maxPerHour, 1000);
+  assert.equal(DEFAULT_CONFIG.send.maxPerMinute, 6);
+  assert.equal(DEFAULT_CONFIG.send.maxPerHour, 80);
   assert.equal(DEFAULT_CONFIG.send.globalMaxPerMinute, 10);
-  assert.equal(DEFAULT_CONFIG.send.globalMaxPerHour, 1000);
+  assert.equal(DEFAULT_CONFIG.send.globalMaxPerHour, 180);
   assert.equal(DEFAULT_CONFIG.send.dedupWindowMs, 600000);
   assert.equal(DEFAULT_CONFIG.send.dedupMaxTargets, 3);
   assert.equal(DEFAULT_CONFIG.antiRisk.enabled, true);

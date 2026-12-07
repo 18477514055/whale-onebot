@@ -283,3 +283,34 @@ export async function backfillAllImpressionVectors(memoryStore, { dataDir = DATA
   }
   return { ok: true, totalPeople: people.length, synced, vectorized, tier, stats: impressionVectorStats(dataDir) };
 }
+
+/** 按人或会话预演/删除人物印象语义向量（供选择性遗忘引擎调用）。 */
+export function deleteImpressionVectorsByFilter({ dataDir = DATA_DIR, actorId = '', onlyAuto = false, chatKey = '', dryRun = true } = {}) {
+  const aid = actorId ? normalizeActorId(actorId) : '';
+  const ck = String(chatKey || '').trim();
+  if (!aid && !ck) return { matched: 0, deleted: 0 };
+  try {
+    if (!fs.existsSync(dbPath(dataDir))) return { matched: 0, deleted: 0 };
+    const db = getDb(dataDir);
+    const clauses = [];
+    const args = [];
+    if (aid) {
+      clauses.push('actor_id = ?');
+      args.push(aid);
+    }
+    if (onlyAuto) {
+      clauses.push("origin != 'manual'");
+    }
+    if (ck) {
+      clauses.push('source_chats_json LIKE ?');
+      args.push(`%"${ck}"%`);
+    }
+    const where = clauses.join(' AND ');
+    const matched = Number(db.prepare(`SELECT COUNT(*) AS n FROM impression_vecs WHERE ${where}`).get(...args)?.n || 0);
+    if (dryRun || !matched) return { matched, deleted: 0 };
+    const res = db.prepare(`DELETE FROM impression_vecs WHERE ${where}`).run(...args);
+    return { matched, deleted: Number(res?.changes || 0) };
+  } catch {
+    return { matched: 0, deleted: 0 };
+  }
+}

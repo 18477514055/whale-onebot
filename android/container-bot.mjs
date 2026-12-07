@@ -147,10 +147,11 @@ function loadAntiRiskRuntimeConfig() {
     highRiskWriteMinGapMs: 3000,
     highRiskDailyCap: 20,
     globalMaxPerMinute: 10,
-    globalMaxPerHour: 1000,
+    globalMaxPerHour: 180,
     minimumWriteIntervalMs: 850,
     writeJitterMaxMs: 950,
     maxWritePaceWaitMs: 30_000,
+    lightStateMaxPerGroup5Min: 12,
     dedupWindowMs: 600_000,
     dedupMaxTargets: 3
   };
@@ -174,6 +175,7 @@ function loadAntiRiskRuntimeConfig() {
       minimumWriteIntervalMs: clampInt(send.minimumWriteIntervalMs, 0, 10_000, defaults.minimumWriteIntervalMs),
       writeJitterMaxMs: clampInt(send.writeJitterMaxMs, 0, 10_000, defaults.writeJitterMaxMs),
       maxWritePaceWaitMs: clampInt(send.maxWritePaceWaitMs, 1000, 120_000, defaults.maxWritePaceWaitMs),
+      lightStateMaxPerGroup5Min: clampInt(send.lightStateMaxPerGroup5Min, 0, 120, defaults.lightStateMaxPerGroup5Min),
       dedupWindowMs: clampInt(send.dedupWindowMs, 0, 3_600_000, defaults.dedupWindowMs),
       dedupMaxTargets: clampInt(send.dedupMaxTargets, 0, 50, defaults.dedupMaxTargets)
     };
@@ -2630,6 +2632,7 @@ async function startBot() {
     maxWritePaceWaitMs: runtimeAntiRisk.maxWritePaceWaitMs,
     globalMaxPerMinute: runtimeAntiRisk.globalMaxPerMinute,
     globalMaxPerHour: runtimeAntiRisk.globalMaxPerHour,
+    lightStateMaxPerGroup5Min: runtimeAntiRisk.lightStateMaxPerGroup5Min,
     highRiskWriteMinGapMs: runtimeAntiRisk.highRiskWriteMinGapMs,
     highRiskDailyCap: runtimeAntiRisk.highRiskDailyCap,
     dedupWindowMs: runtimeAntiRisk.dedupWindowMs,

@@ -344,6 +344,34 @@ final class DeployWizardScreen extends Screen {
                             : "当前没有空闲核心，将通过国内镜像自动下载最新推荐核心",
                     coreReady, "一键下载推荐核心", () -> runDownloadCore());
         }
+
+        // 检查项 4：Android 电池优化白名单（防止锁屏后系统杀后台导致频繁掉线）
+        if (!RemoteBridge.isRemote() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            boolean batteryOk = false;
+            try {
+                android.os.PowerManager pm = (android.os.PowerManager) activity.getSystemService(android.content.Context.POWER_SERVICE);
+                batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(activity.getPackageName());
+            } catch (Throwable ignored) {}
+            card.addView(Ui.divider(activity, t));
+            addCheckRow(card, "电池优化白名单（强烈建议）",
+                    batteryOk ? "已加入系统后台白名单，锁屏不易被杀进程"
+                            : "未放行电池优化时锁屏几分钟可能被系统杀掉后台导致掉线",
+                    batteryOk, "去开启后台白名单", () -> {
+                        try {
+                            android.content.Intent intent = new android.content.Intent(
+                                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    android.net.Uri.parse("package:" + activity.getPackageName()));
+                            activity.startActivity(intent);
+                        } catch (Throwable ex) {
+                            try {
+                                activity.startActivity(new android.content.Intent(
+                                        android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                            } catch (Throwable ignored2) {
+                                host().toast("请在系统设置 → 电池中将本应用设为无限制");
+                            }
+                        }
+                    });
+        }
     }
 
     private void addCheckRow(LinearLayout parent, String title, String sub, boolean ready,
@@ -834,6 +862,29 @@ final class DeployWizardScreen extends Screen {
                 }
             });
             wlCard.addView(saveWlBtn, topMargin(dp(Theme.S2)));
+
+            TextView testSendBtn = Ui.button(activity, t, "发送首条测试消息验证（向首个群问好）", false);
+            testSendBtn.setOnClickListener(v -> {
+                java.util.List<String> groups = parseGroupIds(etGroups.getText().toString());
+                if (groups.isEmpty()) {
+                    host().toast("请先在上方填写或勾选至少 1 个测试群号");
+                    return;
+                }
+                final String targetGroup = groups.get(0);
+                host().toast("正在向群 " + targetGroup + " 发送测试问候…");
+                new Thread(() -> {
+                    String payload = "{\"chatKey\":\"group:" + targetGroup + "\",\"wakeNote\":\"向导测试：请简短自然地跟大家打个招呼确认已上线\"}";
+                    DashApi.Resp r = DashApi.post(DashApi.port(activity), "/api/chats/wake", payload, 15000);
+                    activity.runOnUiThread(() -> {
+                        if (r != null && r.ok()) {
+                            host().toast("测试唤醒已触发！请切到 QQ 群 " + targetGroup + " 查看回复");
+                        } else {
+                            host().toast("尚未连上已登录的核心（请先点上方「去 QQ 启动与上线」完成扫码）");
+                        }
+                    });
+                }, "whale-wizard-test-msg").start();
+            });
+            wlCard.addView(testSendBtn, topMargin(dp(Theme.S1)));
         }
     }
 

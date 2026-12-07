@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiJson, callPeerConsole, callPeerRpc, osBadge } from '../api.js';
 import ConfigEditor from './ConfigEditor.jsx';
 import MarketPage from './MarketPage.jsx';
+import ToolsManagePanel, { mergeToolsSnippetIntoRoleText } from './ToolsManagePanel.jsx';
 import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
 
@@ -377,6 +378,9 @@ export default function BotDetailPage({
         <button role="tab" aria-selected={sectionTab === 'market'} className={`segmented-btn ${sectionTab === 'market' ? 'active' : ''}`} onClick={() => setSectionTab('market')}>
           📦 插件/技能/MCP 市场
         </button>
+        <button role="tab" aria-selected={sectionTab === 'tools'} className={`segmented-btn ${sectionTab === 'tools' ? 'active' : ''}`} onClick={() => setSectionTab('tools')}>
+          🧰 工具列表与开关
+        </button>
         <button role="tab" aria-selected={sectionTab === 'global-config'} className={`segmented-btn ${sectionTab === 'global-config' ? 'active' : ''}`} onClick={() => setSectionTab('global-config')}>
           ⚙️ 全局设置
         </button>
@@ -684,7 +688,33 @@ export default function BotDetailPage({
               placeholder="在此编写或微调角色性格、说话风格与边界…"
             />
           </label>
+          <ToolsManagePanel
+            mode="picker"
+            peerId={peerId}
+            botId={botId}
+            config={config}
+            onInsertPrompt={(selectedItems) => {
+              const merged = mergeToolsSnippetIntoRoleText(config?.persona?.roleText || '', selectedItems);
+              setConfig({ ...config, persona: { ...(config?.persona || {}), templateId: '', roleText: merged } });
+              setDirty(true);
+            }}
+          />
         </section>
+      )}
+
+      {/* 独立子视图：工具列表与自由开关（内置工具 + MCP 单个工具 + 插件单个工具，与 MCP/插件配置分离） */}
+      {sectionTab === 'tools' && (
+        <ToolsManagePanel
+          mode="toggle"
+          peerId={peerId}
+          botId={botId}
+          config={config}
+          onSaveDisabled={async (nextDisabled) => {
+            const nextCfg = { ...config, tools: { ...(config?.tools || {}), disabled: nextDisabled } };
+            setConfig(nextCfg);
+            await handleSaveConfig(nextCfg, '更新工具开关');
+          }}
+        />
       )}
 
       {/* 子视图 2c：联网搜索（默认免密免费搜索 + 付费引擎切换） */}

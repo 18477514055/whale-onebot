@@ -2,12 +2,23 @@
 // （从 console/app.js 拆出，2026-10-31 结构整治 M3）。
 // 破坏性删除一律 confirm 门槛；整理动作异步入队，进度通过 memory-update 事件回报。
 import { idList } from '../../core/list.js';
+import { DATA_DIR } from '../../core/config.js';
+import { runSelectiveForget } from '../../memory/selective-forget.js';
+import {
+  listLearningBatches,
+  listLearningSignals,
+  rollbackLearningBatch,
+  evaluateCanaryBatches
+} from '../../learning/self-learning.js';
 
 export function registerMemoryRoutes(router, deps = {}) {
   const json = deps.json;
   const readBody = deps.readBody;
   const getConfig = deps.getConfig;
   const memory = deps.memory;
+  const livingMemory = deps.livingMemory || null;
+  const store = deps.store || null;
+  const dataDir = deps.dataDir || DATA_DIR;
   const orchestrator = deps.orchestrator;
   const emit = deps.emit;
   if (!router || !json || !readBody || !getConfig || !memory || !orchestrator || !emit) {
@@ -206,6 +217,76 @@ export function registerMemoryRoutes(router, deps = {}) {
     memory.removeMember(chatKey, params[3]);
     emit('memory-update', { chatKey });
     return json(res, 200, { ok: true });
+  });
+
+  // ── 4 场景手动选择性遗忘（Dry-Run 预览 + 显式确认执行） ──
+  router.add('POST', '/api/memory/forget/preview', async (req, res) => {
+    const body = await readBody(req).catch(() => ({}));
+    try {
+      const result = runSelectiveForget({ ...body, dryRun: true }, { dataDir, memory, livingMemory, store });
+      return json(res, 200, result);
+    } catch (error) {
+      return json(res, 400, { ok: false, error: String(error?.message || error) });
+    }
+  });
+
+  router.add('POST', '/api/memory/forget/execute', async (req, res) => {
+    const body = await readBody(req).catch(() => ({}));
+    if (body?.confirm !== true) {
+      return json(res, 409, { ok: false, error: '执行选择性遗忘必须传入 confirm === true' });
+    }
+    try {
+      const result = runSelectiveForget({ ...body, dryRun: false }, { dataDir, memory, livingMemory, store });
+      emit('memory-update', { chatKey: String(body.chatKey || ''), phase: 'selective-forget', kind: result.kind, totalDeleted: result.totalDeleted });
+      return json(res, 200, result);
+    } catch (error) {
+      return json(res, 400, { ok: false, error: String(error?.message || error) });
+    }
+  });
+
+  // ── 自我学习信号、灰度批次与一键回滚 ──
+  router.add('GET', '/api/learning/batches', async (req, res, params, url) => {
+    const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 30));
+    try {
+      const livingStore = livingMemory?.serviceInstance?.({ create: false })?.store || null;
+      const canary = evaluateCanaryBatches({ dataDir, livingMemoryStore: livingStore });
+      const batches = listLearningBatches(dataDir, { limit });
+      return json(res, 200, { ok: true, batches, canary });
+    } catch (error) {
+      return json(res, 500, { ok: false, error: String(error?.message || error) });
+    }
+  });
+
+  router.add('POST', '/api/learning/rollback', async (req, res) => {
+    const body = await readBody(req).catch(() => ({}));
+    const batchId = String(body?.batchId || '').trim();
+    if (!batchId) return json(res, 400, { ok: false, error: 'batchId 不能为空' });
+    try {
+      const livingStore = livingMemory?.serviceInstance?.({ create: false })?.store || null;
+      const result = rollbackLearningBatch({
+        dataDir,
+        batchId,
+        reason: String(body?.reason || 'console_manual_rollback').slice(0, 120),
+        livingMemoryStore: livingStore
+      });
+      if (!result.ok) return json(res, 404, result);
+      emit('memory-update', { chatKey: '', phase: 'learning-rollback', batchId });
+      return json(res, 200, result);
+    } catch (error) {
+      return json(res, 400, { ok: false, error: String(error?.message || error) });
+    }
+  });
+
+  router.add('GET', '/api/learning/signals', async (req, res, params, url) => {
+    const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 50));
+    const type = String(url.searchParams.get('type') || '').trim();
+    const chatKey = String(url.searchParams.get('chatKey') || '').trim();
+    try {
+      const signals = listLearningSignals(dataDir, { limit, type, chatKey });
+      return json(res, 200, { ok: true, signals });
+    } catch (error) {
+      return json(res, 500, { ok: false, error: String(error?.message || error) });
+    }
   });
 
 }

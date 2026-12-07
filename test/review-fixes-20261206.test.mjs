@@ -96,7 +96,7 @@ test('R3: HIGH_RISK_WRITE_ACTIONS 拦截批量踢人与头衔设置；图片/转
     highRiskWriteMinGapMs: 3000,
     highRiskDailyCap: 20,
     dedupWindowMs: 600_000,
-    dedupMaxTargets: 2
+    dedupMaxTargets: 1
   });
   t.after(() => core.close());
 
@@ -106,7 +106,7 @@ test('R3: HIGH_RISK_WRITE_ACTIONS 拦截批量踢人与头衔设置；图片/转
   const kick2 = await core.dispatch({ action: 'set_group_kick_members', params: { group_id: 900002, user_ids: [333] } });
   assert.equal(kick2.retcode, 1429, '3s 内第二次批量踢人必须触发高危限流');
 
-  // 2) 图片跨群重复触发去重闸门（dedupMaxTargets=2 => 第 2 个目标群拦截）
+  // 2) 图片跨群重复触发去重闸门（dedupMaxTargets=1 => 允许 1 个群，第 2 个目标群拦截）
   now += 5000;
   const imgSeg = [{ type: 'image', data: { file: 'https://cdn.example.invalid/pic-abc.png' } }];
   assert.equal((await core.dispatch({ action: 'send_group_msg', params: { group_id: 910001, message: imgSeg } })).retcode, 0);

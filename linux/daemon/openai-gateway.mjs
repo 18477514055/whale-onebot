@@ -19,7 +19,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
 
-const DEFAULT_PORT = 41919;
+const DEFAULT_PORT = 41929;
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
@@ -804,7 +804,13 @@ export class LocalOpenAiGateway {
     let generatedBotKey = '';
     let generatedBotTarget = '';
 
+    const wasEnabled = this.config.enabled === true;
     if (typeof patch.enabled === 'boolean') this.config.enabled = patch.enabled;
+    // 首次启用网关且尚未设置全局 Key 时，自动生成随机 Key 防跨站无密盗刷（用户仍可显式传入空串清空）
+    if (!wasEnabled && this.config.enabled === true && !this.config.apiKey && patch.apiKey === undefined && patch.regenerateKey !== true) {
+      this.config.apiKey = `whale-sk-${crypto.randomBytes(18).toString('hex')}`;
+      generatedApiKey = this.config.apiKey;
+    }
     if (patch.port !== undefined) {
       const p = Number(patch.port);
       if (!Number.isInteger(p) || p < 1024 || p > 65535) {

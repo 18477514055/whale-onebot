@@ -479,13 +479,14 @@ export const DEFAULT_CONFIG = {
     minGapMs: 1000,         // 相邻两条消息最小间隔（拟人化可调）
     maxGapMs: 3000,         // 最大间隔
     byLengthMs: 20,         // 按字数附加的间隔（毫秒/字）
-    maxPerMinute: 10,       // 单会话每分钟上限（可调）
-    maxPerHour: 1000,       // 单会话每小时上限（可调）
+    maxPerMinute: 6,        // 单会话每分钟上限（默认对齐日常轻量群友，可调）
+    maxPerHour: 80,         // 单会话每小时上限（可调）
     globalMaxPerMinute: 10, // 全账号跨群每分钟硬上限（可调）
-    globalMaxPerHour: 1000, // 全账号跨群每小时硬上限（可调）
+    globalMaxPerHour: 180,  // 全账号跨群每小时硬上限（默认 180，多千人大群进阶预设为 360，可调）
     minimumWriteIntervalMs: 850,   // 协议端最小写间隔（ms，可调）
     writeJitterMaxMs: 950,         // 协议端随机抖动上限（ms，可调）
     maxWritePaceWaitMs: 30000,     // 多气泡排队等待上限（ms，避免 2/3 条气泡撞 5s 被 1429 Busy 丢掉）
+    lightStateMaxPerGroup5Min: 12, // 单群 5 分钟内轻状态写（贴表情/标已读）上限，防千人大群状态风暴
     dedupWindowMs: 600000,  // 跨会话 10 分钟相似文案去重窗口（防群发特征）
     dedupMaxTargets: 3,     // 10 分钟内相同文案触达 >=3 个不同会话自动拦截
     queueWhenLimited: true, // 触顶优先短排队平滑释放
@@ -519,6 +520,10 @@ export const DEFAULT_CONFIG = {
     preset: 'active',
     // 角色卡优先（behaviorProfile='card'）时，平台不再用状态行/助手腔过滤去改卡的语气。
     respectPersonaCard: true,
+    // 闲聊句末句号松弛化（对 <=35 字短口语气泡按约 75% 去掉末尾正式句号，严肃场景自动豁免）
+    casualPunctuation: true,
+    // 两段式追补节奏（约 15% 概率先发 3~8 字即时短反应 -> 停顿 1.8~3.2s -> 再补展开句）
+    twoStageReply: true,
     // 回复前的等待：按本轮总字数模拟"读完再打字"的时间，夹在 [minMs,maxMs] 内再叠加字数。
     replyDelay: {
       enabled: true,
@@ -1018,11 +1023,15 @@ export const DEFAULT_CONFIG = {
     kbWriteEnabled: false,
     retentionDays: 90
   },
-  // 群管理动作（禁言/踢人/撤回/设管理员）：只对全局管理员开放。
+  // 群管理动作（禁言/踢人/撤回/设管理员）：最小权限默认关闭，按需在详细设置中显式开启。
   moderation: {
-    enabled: true,
-    actions: { ban: true, kick: true, recall: true, admin: true },
+    enabled: false,
+    actions: { ban: false, kick: false, recall: false, admin: false },
     groups: []
+  },
+  // 独立工具自由开关（详细设置 -> 工具列表；支持禁掉任意内置工具、单个 MCP 工具或插件工具）
+  tools: {
+    disabled: []
   },
   // 轻量知识库：读取 data/knowledge 下的 .md/.txt，按关键词/中文二元组检索。
   // 默认关闭；不做向量库，只有明确语料时才开。
@@ -1122,8 +1131,8 @@ export const DEFAULT_CONFIG = {
     useChatModel: true,                   // true = 整理模型跟随聊天模型；false = 使用下方专用模型
     provider: '',                         // 专用模型所属提供商 id（useChatModel=false 时生效）
     model: '',                            // 专用模型 id（useChatModel=false 时生效）
-    // 记忆可见性（#13）：默认与历史行为逐字一致（global + 不隐藏），切换必须显式操作
-    visibility: { mode: 'global', hidePrivateInGroup: false },
+    // 记忆可见性：默认跨群认人，但硬隔离私聊来源记忆不穿入公共群聊
+    visibility: { mode: 'global', hidePrivateInGroup: true },
     // 私聊上下文共享（issue #14）：默认关，保持每个私聊各自的历史/交接。
     // 打开后只在**读取**侧把最近私聊消息与交接合并；写入、发送目标、群聊都不变。
     privateSharedContext: false,
@@ -1131,11 +1140,17 @@ export const DEFAULT_CONFIG = {
     // 的最近消息与交接合并，消息标明来源；写入、发送目标、长记忆可见性都不变。
     crossScopeSharedContext: false
   },
-  // 心情与精力引擎（默认开启；P1 升级为 PAD 三维情感 + 睡眠压力 S + 社交电量 B + 3 项硬调制）
+  // 心情与精力引擎（默认开启；按累计在线时长驱动作息周期，默认清醒 16h / 休眠 7h）
   moodEngine: {
     enabled: true,
     perChat: true,
     affectParticipation: true,
+    // 作息模式：uptime = 按累计在线时长循环（默认）；clock = 按现实钟点
+    sleepMode: 'uptime',
+    awakeHours: 16,
+    sleepHours: 7,
+    // 休眠期被 @ / 私聊时的半梦半醒延迟与简短困倦语态
+    drowsyReplyEnabled: true,
     // 低社交电量时的群聊回复概率倍率（基于用户当前群回复概率乘算，默认 50%，允许 0~100%）
     lowBatteryReplyPercent: 50,
     // PAD 情绪波动倍率（0.2~2.5，默认 1.0）
@@ -1601,6 +1616,9 @@ export function normalizePersonaPerChat(raw) {
     if (selfNickname) entry.selfNickname = selfNickname;
     if (['legacy', 'grounded', 'card'].includes(value.behaviorProfile)) entry.behaviorProfile = value.behaviorProfile;
     if (['low', 'medium', 'high'].includes(value.participation)) entry.participation = value.participation;
+    if (['off', 'light', 'normal', 'heavy'].includes(value.memeUseLevel)) entry.memeUseLevel = value.memeUseLevel;
+    const maxBubbles = Number(value.maxBubbles);
+    if (Number.isInteger(maxBubbles) && maxBubbles >= 1 && maxBubbles <= 8) entry.maxBubbles = maxBubbles;
     const customRules = text(value.customRules, PERSONA_OVERRIDE_RULE_CAP);
     if (customRules) entry.customRules = customRules;
     // 内部字段：这张覆盖最后一次改变的时间（控制台保存时写，用于"刚换过人设"的提醒）

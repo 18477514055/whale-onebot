@@ -186,7 +186,8 @@ test('linked project root, invalid limits and mutable configuration are refused'
   const linkParent = path.join(parent, 'alias'); fs.mkdirSync(linkParent);
   const link = path.join(linkParent, 'qq-onebot'); fs.symlinkSync(root, link, process.platform === 'win32' ? 'junction' : 'dir');
   assert.throws(() => new ImageStore({ projectRoot: link }), { code: 'UNSAFE_PATH' });
-  assert.throws(() => new ImageStore({ projectRoot: parent }), { code: 'INVALID_ROOT' });
+  assert.throws(() => new ImageStore({ projectRoot: path.parse(root).root }), { code: 'INVALID_ROOT' });
+  assert.throws(() => new ImageStore({ projectRoot: 'relative/qq-state' }), { code: 'INVALID_ROOT' });
   for (const maxBytes of [0, 63, NaN, Infinity, 64 * 1024 * 1024 + 1]) assert.throws(() => new ImageStore({ projectRoot: root, maxBytes }), { code: 'INVALID_LIMIT' });
   assert.throws(() => { store.root = parent; }, TypeError);
 });

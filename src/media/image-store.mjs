@@ -124,7 +124,7 @@ function safeName(filename) {
 export class ImageStore {
   #decoder;
   constructor({ projectRoot, maxBytes = 10 * MiB } = {}) {
-    if (typeof projectRoot !== 'string' || !path.isAbsolute(projectRoot) || path.basename(path.resolve(projectRoot)).toLowerCase() !== 'qq-onebot') fail('INVALID_ROOT', 'An absolute independent qq-onebot project root is required');
+    if (typeof projectRoot !== 'string' || !path.isAbsolute(projectRoot) || path.dirname(path.resolve(projectRoot)) === path.resolve(projectRoot)) fail('INVALID_ROOT', 'An absolute non-root project directory is required');
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 64 || maxBytes > 64 * MiB) fail('INVALID_LIMIT', 'maxBytes must be between 64 bytes and 64 MiB');
     this.projectRoot = path.resolve(projectRoot);
     physicalDirectories(this.projectRoot);

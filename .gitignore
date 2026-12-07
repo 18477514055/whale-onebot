@@ -62,7 +62,10 @@ experiments/phone-arm64-firstload/*.bin
 /snapshots/
 
 # ---- 记忆库（含真实账号、内网、对话细节，只在本地保留）----
-/qq-onebot-ledger-memory/
+# ★ 排除「目录内容」而不是「目录」：目录级排除下 ! 例外永远不生效（同上一个 assets 的教训）
+qq-onebot-ledger-memory/*
+# 例外：根本原则是规范文档（不含密钥与账号），随仓走以便接手与对外审计
+!qq-onebot-ledger-memory/PRINCIPLES.md
 
 # 构建时从 android/*.mjs 复制进来的资产副本（源头在 android/ 下，不要提交两份）
 # ★ 必须写成 `android/app/assets/*` 而不是 `android/app/assets/`：

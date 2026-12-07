@@ -61,6 +61,7 @@ import { registerSessionRoutes } from './routes/sessions.js';
 import { registerStatusRoutes } from './routes/status.js';
 import { registerConfigRoutes } from './routes/config.js';
 import { registerMemoryRoutes } from './routes/memory.js';
+import { buildFullToolCatalog, buildToolsPromptSnippet, PROTECTED_TOOLS } from '../tools/tool-catalog.js';
 import { registerMediaSettingsRoutes } from './routes/media-settings.js';
 import { registerPriceRoutes } from './routes/prices.js';
 import { registerOnebotRoutes } from './routes/onebot.js';
@@ -2934,6 +2935,59 @@ function buildApp({
   registerKnowledgeRoutes(router, { json, readBody, getConfig });
   registerMemeRoutes(router, { json, readBody });
   registerMcpRoutes(router, { json, readBody, mcpManager });
+
+  // ── 独立「工具列表与自由开关」+「人设内置工具填充」API（与 MCP/插件配置页解耦） ──
+  router.add('GET', '/api/tools/catalog', async (req, res) => {
+    try {
+      const catalog = buildFullToolCatalog({ cfg: getConfig(), mcpManager, pluginRegistry });
+      return json(res, 200, catalog);
+    } catch (error) {
+      return json(res, 500, { ok: false, error: String(error?.message || error) });
+    }
+  });
+
+  router.add('PUT', '/api/tools/toggles', async (req, res) => {
+    try {
+      const body = await readBody(req).catch(() => ({}));
+      const curCfg = getConfig() || {};
+      const nextSet = new Set(Array.isArray(curCfg.tools?.disabled) ? curCfg.tools.disabled.map(String) : []);
+      if (Array.isArray(body?.disabled)) {
+        nextSet.clear();
+        for (const item of body.disabled) {
+          const k = String(item || '').trim();
+          if (k && !PROTECTED_TOOLS.has(k)) nextSet.add(k);
+        }
+      } else if (body?.tool) {
+        const k = String(body.tool).trim();
+        if (!k) return json(res, 400, { ok: false, error: 'tool 不能为空' });
+        if (PROTECTED_TOOLS.has(k) && body.enabled === false) {
+          return json(res, 400, { ok: false, error: `核心工具 ${k} 不可关闭` });
+        }
+        if (body.enabled === false) nextSet.add(k);
+        else nextSet.delete(k);
+      } else {
+        return json(res, 400, { ok: false, error: '请传入 disabled 数组或 { tool, enabled }' });
+      }
+      const nextDisabled = [...nextSet].sort();
+      updateConfig({ tools: { disabled: { __replace__: nextDisabled } } });
+      auditWrite?.({ action: 'tools.toggles', disabledCount: nextDisabled.length });
+      return json(res, 200, { ok: true, disabled: nextDisabled, catalog: buildFullToolCatalog({ cfg: getConfig(), mcpManager, pluginRegistry }) });
+    } catch (error) {
+      return json(res, 400, { ok: false, error: String(error?.message || error) });
+    }
+  });
+
+  router.add('POST', '/api/tools/prompt-snippet', async (req, res) => {
+    try {
+      const body = await readBody(req).catch(() => ({}));
+      const tools = Array.isArray(body?.tools) ? body.tools : [];
+      const catalog = buildFullToolCatalog({ cfg: getConfig(), mcpManager, pluginRegistry });
+      const snippet = buildToolsPromptSnippet(tools, catalog);
+      return json(res, 200, { ok: true, snippet, count: tools.length });
+    } catch (error) {
+      return json(res, 400, { ok: false, error: String(error?.message || error) });
+    }
+  });
   registerPluginRoutes(router, {
     json, readBody, getConfig, updateConfig, auditWrite, log, dataDir: DATA_DIR,
     hostVersion: PKG.version, pluginRegistry,
@@ -2945,7 +2999,7 @@ function buildApp({
   // 技能路由（skills/market 必须先于 :id 注册，顺序由模块内部保证）
   registerSkillRoutes(router, { json, readBody, getConfig, updateConfig, auditWrite, emit });
 
-  registerMemoryRoutes(router, { json, readBody, getConfig, memory, orchestrator, emit });
+  registerMemoryRoutes(router, { json, readBody, getConfig, memory, livingMemory, store, dataDir: DATA_DIR, orchestrator, emit });
 
   // 长期语义记忆（scope 归一化与路由都在模块内）
   registerLivingMemoryRoutes(router, { json, readBody, getConfig, livingMemory, emit, auditWrite });

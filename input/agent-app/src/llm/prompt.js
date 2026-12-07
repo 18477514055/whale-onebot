@@ -1344,7 +1344,7 @@ export function buildUserPrompt(ctx) {
         chatKey: ctx.chatKey,
         blocks: memoryBlocks,
         maxTokens: isPrivateChat ? (Number(wmCfg.privateMaxTokens) || 1800) : (Number(wmCfg.groupMaxTokens) || 1200),
-        hidePrivateInGroup: wmCfg.hidePrivateInGroup !== false && cfg.memory?.hidePrivateInGroup !== false,
+        hidePrivateInGroup: wmCfg.hidePrivateInGroup !== false && cfg.memory?.visibility?.hidePrivateInGroup !== false,
         annotateClarity: wmCfg.annotateClarity !== false,
         annotateSource: wmCfg.annotateSource !== false
       });

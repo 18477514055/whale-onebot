@@ -104,7 +104,20 @@ export default function App() {
   const [hostPairTicket, setHostPairTicket] = useState(null);
   const [pairMsg, setPairMsg] = useState('');
   const [globalAlertBanner, setGlobalAlertBanner] = useState('');
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authTokenInput, setAuthTokenInput] = useState('');
+  const [qqInstallAlert, setQqInstallAlert] = useState('');
   const notifiedSigsRef = useRef(new Map());
+
+  // 监听全局 401 鉴权弹窗事件（Docker / 远程 Web 控制台首登 Token 输入）+ 检测 Docker 首启 QQ 安装异常
+  useEffect(() => {
+    const onAuthReq = () => setAuthModalOpen(true);
+    window.addEventListener('whale-auth-required', onAuthReq);
+    apiJson('/api/qq-install-status').then((r) => {
+      if (r?.hasError && r?.error?.message) setQqInstallAlert(r.error.message);
+    }).catch(() => {});
+    return () => window.removeEventListener('whale-auth-required', onAuthReq);
+  }, []);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
 
@@ -843,6 +856,17 @@ export default function App() {
         </aside>
 
         <main className="workspace-scroll">
+          {qqInstallAlert && (
+            <div className="workspace-inner" style={{ paddingBottom: 0 }}>
+              <div className="f-card" style={{ borderColor: 'var(--statusWarnFg, #d97706)', padding: '10px 16px', marginBottom: 8 }}>
+                <div className="row-between">
+                  <span style={{ fontWeight: 600 }}>⚠ 容器 QQ 运行时提示：{qqInstallAlert}</span>
+                  <button className="f-btn sm" onClick={() => setQqInstallAlert('')}>知道了</button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {globalAlertBanner && (
             <div className="workspace-inner" style={{ paddingBottom: 0 }}>
               <div className="f-card" style={{ borderColor: 'var(--statusErrFg)', padding: '10px 16px', marginBottom: 8 }}>
@@ -872,6 +896,42 @@ export default function App() {
 
       {/* 命令面板 Ctrl+K */}
       <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} actions={cmdActions} />
+
+      {/* Docker / 远程 Web 控制台 401 访问令牌弹窗 */}
+      {authModalOpen && (
+        <div className="f-backdrop" role="dialog" aria-modal="true" aria-label="输入控制台访问令牌">
+          <div className="f-dialog" style={{ maxWidth: 480 }}>
+            <div className="f-card-header">
+              <h2 className="f-card-title">🔐 请输入控制台访问令牌（Daemon Token）</h2>
+              <button className="f-btn sm" onClick={() => setAuthModalOpen(false)}>关闭</button>
+            </div>
+            <div className="caption" style={{ marginBottom: 10 }}>
+              Docker / 远程主机默认开启访问令牌保护。可在宿主机或容器内执行 <code>whale auth-url</code> 获取带令牌直达链接，或粘贴令牌到下方：
+            </div>
+            <div className="row" style={{ gap: 8 }}>
+              <input
+                className="f-input"
+                type="password"
+                style={{ flex: 1 }}
+                placeholder="粘贴 daemon:token…"
+                value={authTokenInput}
+                onChange={(e) => setAuthTokenInput(e.target.value)}
+              />
+              <button
+                className="f-btn primary"
+                disabled={!authTokenInput.trim()}
+                onClick={() => {
+                  window.localStorage.setItem('whale_daemon_token', authTokenInput.trim());
+                  setAuthModalOpen(false);
+                  window.location.reload();
+                }}
+              >
+                保存并重连
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 双向加密配对弹窗 */}
       {showPairModal && (

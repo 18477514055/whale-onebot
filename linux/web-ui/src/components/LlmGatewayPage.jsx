@@ -19,7 +19,7 @@ export default function LlmGatewayPage({ peers = [], allBots = [], tabId, onRefr
   const [toast, setToast] = useState('');
 
   // 全局表单草稿
-  const [gwPort, setGwPort] = useState(41919);
+  const [gwPort, setGwPort] = useState(41929);
   const [gwKeyInput, setGwKeyInput] = useState('');
   const [freshGlobalKey, setFreshGlobalKey] = useState('');
 
@@ -50,7 +50,7 @@ export default function LlmGatewayPage({ peers = [], allBots = [], tabId, onRefr
       const res = await apiJson('/api/llm-gateway');
       if (res?.gateway) {
         setGateway(res.gateway);
-        setGwPort(res.gateway.port || 41919);
+        setGwPort(res.gateway.port || 41929);
       }
     } catch (err) {
       notify(`加载本地模型网关失败：${err.message}`);
@@ -79,7 +79,7 @@ export default function LlmGatewayPage({ peers = [], allBots = [], tabId, onRefr
       const res = await apiJson('/api/llm-gateway', { method: 'POST', body: JSON.stringify(patch) });
       if (res?.gateway) {
         setGateway(res.gateway);
-        setGwPort(res.gateway.port || 41919);
+        setGwPort(res.gateway.port || 41929);
         if (res.gateway.generatedApiKey) setFreshGlobalKey(res.gateway.generatedApiKey);
         if (res.gateway.generatedBotKey && res.gateway.generatedBotTarget) {
           setFreshBotKeys((prev) => ({
@@ -225,7 +225,7 @@ export default function LlmGatewayPage({ peers = [], allBots = [], tabId, onRefr
                   type="checkbox"
                   disabled={busy}
                   checked={Boolean(gateway?.enabled)}
-                  onChange={(e) => updateGateway({ enabled: e.target.checked, port: Number(gwPort) || 41919 }, e.target.checked ? '开启全局模型网关' : '关闭全局模型网关')}
+                  onChange={(e) => updateGateway({ enabled: e.target.checked, port: Number(gwPort) || 41929 }, e.target.checked ? '开启全局模型网关' : '关闭全局模型网关')}
                 />
               </div>
 
@@ -244,7 +244,7 @@ export default function LlmGatewayPage({ peers = [], allBots = [], tabId, onRefr
                     <button
                       className="f-btn sm"
                       disabled={busy}
-                      onClick={() => updateGateway({ port: Number(gwPort) || 41919 }, `修改监听端口为 ${gwPort}`)}
+                      onClick={() => updateGateway({ port: Number(gwPort) || 41929 }, `修改监听端口为 ${gwPort}`)}
                     >
                       应用端口
                     </button>

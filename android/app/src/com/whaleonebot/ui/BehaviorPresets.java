@@ -33,118 +33,210 @@ final class BehaviorPresets {
 
     static final Preset[] BUILTIN = new Preset[] {
             new Preset(
-                    "daily-friend",
-                    "日常群友（默认）",
-                    "推荐",
-                    "平时安静潜水，被 @ 立刻自然回复，偶尔 5% 顺嘴搭话；记忆、情绪、表情包、防风控与免密搜索全开。",
+                    "starter-safe",
+                    "纯新手安全起步",
+                    "新号必选",
+                    "前 48~72h 冷启动安全垫：仅回 @/私聊、全局 5/分·60/时、关主动/表情包/群管与空间互动、每日预算 ¥5。",
                     "{"
-                            + "\"behaviorPreset\":\"daily-friend\","
-                            + "\"runtime\":{\"mode\":\"active\"},"
-                            + "\"store\":{\"contextSliderPos\":5,\"contextTier\":3,\"randomPercent\":5,\"unifiedTier\":false},"
-                            + "\"groupDefaults\":{\"randomPercent\":5,\"mentionCooldownSec\":60,\"pokeCooldownSec\":60,\"replyCooldownSec\":0},"
-                            + "\"privateChat\":{\"enabled\":true,\"replyCooldownSec\":0,\"proactiveEnabled\":false,\"allowVoice\":true,\"allowImage\":true,\"maxMessagesPerRun\":3},"
-                            + "\"send\":{\"minGapMs\":1000,\"maxGapMs\":3000,\"byLengthMs\":20,\"maxPerMinute\":10,\"maxPerHour\":1000,\"globalMaxPerMinute\":10,\"globalMaxPerHour\":1000,\"minimumWriteIntervalMs\":850,\"writeJitterMaxMs\":950,\"maxWritePaceWaitMs\":30000,\"queueWhenLimited\":true,\"maxQueueWaitMs\":50000,\"typingIndicator\":true},"
-                            + "\"antiRisk\":{\"enabled\":true,\"coldStartHours\":48,\"highRiskWriteMinGapMs\":3000,\"highRiskDailyCap\":20},"
-                            + "\"humanize\":{\"enabled\":true,\"preset\":\"active\",\"respectPersonaCard\":true,\"shape\":{\"enabled\":true,\"maxBubbles\":3,\"maxChars\":60},\"memeUse\":{\"level\":\"heavy\"}},"
-                            + "\"proactive\":{\"enabled\":true,\"probability\":0.2,\"dailyCapPerChat\":1,\"groupEnabled\":true,\"privateEnabled\":false},"
-                            + "\"sticker\":{\"enabled\":true,\"autoCollect\":true,\"encourage\":2},"
-                            + "\"moodEngine\":{\"enabled\":true,\"perChat\":true,\"affectParticipation\":true},"
-                            + "\"livingMemory\":{\"enabled\":true,\"mode\":\"active\",\"shadowWrite\":true,\"injectPrivate\":true,\"injectGlobal\":true},"
-                            + "\"webSearch\":{\"enabled\":true,\"provider\":\"free\"},"
-                            + "\"admin\":{\"sendErrorsToAdmin\":false}"
-                            + "}",
-                    true
-            ),
-            new Preset(
-                    "quiet-assistant",
-                    "安静助手",
-                    "克制",
-                    "几乎不主动插话（随机插话 0%），仅在被 @ 或私聊时响应；关闭主动发帖与群游戏，适合工作群/技术群。",
-                    "{"
-                            + "\"behaviorPreset\":\"quiet-assistant\","
-                            + "\"runtime\":{\"mode\":\"active\"},"
+                            + "\"behaviorPreset\":\"starter-safe\","
+                            + "\"runtime\":{\"mode\":\"active\",\"paused\":false},"
                             + "\"store\":{\"contextSliderPos\":0,\"contextTier\":1,\"randomPercent\":0,\"unifiedTier\":true},"
-                            + "\"groupDefaults\":{\"randomPercent\":0,\"mentionCooldownSec\":30,\"pokeCooldownSec\":120,\"replyCooldownSec\":0},"
-                            + "\"privateChat\":{\"enabled\":true,\"replyCooldownSec\":0,\"proactiveEnabled\":false,\"allowVoice\":false,\"allowImage\":true,\"maxMessagesPerRun\":2},"
-                            + "\"send\":{\"maxPerMinute\":8,\"maxPerHour\":300,\"globalMaxPerMinute\":10,\"globalMaxPerHour\":500,\"minimumWriteIntervalMs\":850,\"writeJitterMaxMs\":950,\"maxWritePaceWaitMs\":30000},"
-                            + "\"humanize\":{\"enabled\":true,\"preset\":\"calm\",\"shape\":{\"enabled\":true,\"maxBubbles\":2,\"maxChars\":120},\"memeUse\":{\"level\":\"light\"}},"
-                            + "\"proactive\":{\"enabled\":false,\"probability\":0,\"dailyCapPerChat\":0,\"groupEnabled\":false,\"privateEnabled\":false},"
-                            + "\"sticker\":{\"enabled\":true,\"autoCollect\":false,\"encourage\":0},"
+                            + "\"groupDefaults\":{\"replySliderPos\":0,\"randomPercent\":0,\"mentionCooldownSec\":90,\"pokeCooldownSec\":120,\"replyCooldownSec\":0,\"proactiveEnabled\":false},"
+                            + "\"privateChat\":{\"enabled\":true,\"replyMode\":\"always\",\"directWakeDelayMs\":600,\"cooldownSec\":5,\"replyCooldownSec\":5,\"maxBubbles\":2,\"proactiveEnabled\":false,\"autoReadReceipt\":true},"
+                            + "\"send\":{\"minGapMs\":1800,\"maxGapMs\":4200,\"byLengthMs\":25,\"maxPerMinute\":4,\"maxPerHour\":50,\"globalMaxPerMinute\":5,\"globalMaxPerHour\":60,\"minimumWriteIntervalMs\":1200,\"writeJitterMaxMs\":1400,\"maxWritePaceWaitMs\":30000,\"lightStateMaxPerGroup5Min\":6,\"typingIndicator\":true},"
+                            + "\"antiRisk\":{\"enabled\":true,\"coldStartHours\":72,\"highRiskWriteMinGapMs\":5000,\"highRiskDailyCap\":5,\"autoReadReceipt\":{\"enabled\":true,\"silentAbsorbProb\":0.2},\"sleepPresence\":{\"enabled\":true}},"
+                            + "\"pacing\":{\"enabled\":false,\"scope\":\"group\",\"instantOnMention\":true,\"defaultWakeMinutes\":20,\"minWakeMinutes\":5,\"maxSilenceMinutes\":45},"
+                            + "\"humanize\":{\"enabled\":true,\"preset\":\"natural\",\"shape\":{\"enabled\":true,\"maxBubbles\":2,\"maxChars\":90},\"memeUse\":{\"level\":\"off\"}},"
+                            + "\"proactive\":{\"enabled\":false,\"probability\":0,\"dailyCapPerChat\":1,\"groupEnabled\":false,\"privateEnabled\":false,\"followUpEnabled\":false,\"selfWakeEnabled\":false,\"careEnabled\":false,\"interestShareEnabled\":false},"
+                            + "\"groupDynamics\":{\"enabled\":false,\"reactionOnlyEnabled\":false,\"reactionOnlyChance\":0,\"backchannelEnabled\":false,\"backchannelChance\":0},"
+                            + "\"sticker\":{\"enabled\":false,\"autoCollect\":false,\"encourage\":0,\"promptMaxStickers\":0,\"minMatchScore\":0.4},"
+                            + "\"messageTypes\":{\"images\":true,\"videoFrames\":false,\"expandForward\":false},"
+                            + "\"memory\":{\"consolidateEnabled\":false,\"visibility\":{\"mode\":\"perChat\",\"hidePrivateInGroup\":true}},"
+                            + "\"workingMemory\":{\"hidePrivateInGroup\":true},"
+                            + "\"livingMemory\":{\"enabled\":false,\"mode\":\"shadow\",\"shadowSemantic\":false,\"allowPrivate\":true,\"allowGlobal\":false},"
                             + "\"moodEngine\":{\"enabled\":false,\"affectParticipation\":false},"
-                            + "\"livingMemory\":{\"enabled\":true,\"mode\":\"active\",\"shadowWrite\":true,\"injectPrivate\":true,\"injectGlobal\":true},"
-                            + "\"webSearch\":{\"enabled\":true,\"provider\":\"free\"},"
-                            + "\"admin\":{\"sendErrorsToAdmin\":false}"
-                            + "}",
-                    true
-            ),
-            new Preset(
-                    "active-companion",
-                    "活跃群宠",
-                    "热闹",
-                    "更积极地参与群聊（随机搭话 18%）、主动关心群友、爱发表情包与接梗，适合熟人吹水小群。",
-                    "{"
-                            + "\"behaviorPreset\":\"active-companion\","
-                            + "\"runtime\":{\"mode\":\"active\"},"
-                            + "\"store\":{\"contextSliderPos\":18,\"contextTier\":3,\"randomPercent\":18,\"unifiedTier\":false},"
-                            + "\"groupDefaults\":{\"randomPercent\":18,\"mentionCooldownSec\":20,\"pokeCooldownSec\":30,\"replyCooldownSec\":0},"
-                            + "\"privateChat\":{\"enabled\":true,\"replyCooldownSec\":0,\"proactiveEnabled\":true,\"allowVoice\":true,\"allowImage\":true,\"maxMessagesPerRun\":4},"
-                            + "\"send\":{\"maxPerMinute\":10,\"maxPerHour\":1000,\"globalMaxPerMinute\":10,\"globalMaxPerHour\":1000,\"minimumWriteIntervalMs\":850,\"writeJitterMaxMs\":950,\"maxWritePaceWaitMs\":30000},"
-                            + "\"humanize\":{\"enabled\":true,\"preset\":\"active\",\"shape\":{\"enabled\":true,\"maxBubbles\":4,\"maxChars\":50},\"memeUse\":{\"level\":\"heavy\"}},"
-                            + "\"proactive\":{\"enabled\":true,\"probability\":0.35,\"dailyCapPerChat\":3,\"groupEnabled\":true,\"privateEnabled\":true},"
-                            + "\"sticker\":{\"enabled\":true,\"autoCollect\":true,\"encourage\":3},"
-                            + "\"moodEngine\":{\"enabled\":true,\"perChat\":true,\"affectParticipation\":true},"
-                            + "\"livingMemory\":{\"enabled\":true,\"mode\":\"active\",\"shadowWrite\":true,\"injectPrivate\":true,\"injectGlobal\":true},"
-                            + "\"webSearch\":{\"enabled\":true,\"provider\":\"free\"},"
-                            + "\"admin\":{\"sendErrorsToAdmin\":false}"
-                            + "}",
-                    true
-            ),
-            new Preset(
-                    "minimal-safe",
-                    "极简省流",
-                    "低耗",
-                    "只保留最基础 @ 对话，关闭主动发言、表情包自动收集、情绪与深度长期记忆，极省 Token 与流量。",
-                    "{"
-                            + "\"behaviorPreset\":\"minimal-safe\","
-                            + "\"runtime\":{\"mode\":\"active\"},"
-                            + "\"store\":{\"contextSliderPos\":0,\"contextTier\":1,\"randomPercent\":0,\"unifiedTier\":true},"
-                            + "\"groupDefaults\":{\"randomPercent\":0,\"mentionCooldownSec\":60,\"pokeCooldownSec\":120,\"replyCooldownSec\":0},"
-                            + "\"privateChat\":{\"enabled\":true,\"replyCooldownSec\":5,\"proactiveEnabled\":false,\"allowVoice\":false,\"allowImage\":false,\"maxMessagesPerRun\":1},"
-                            + "\"send\":{\"maxPerMinute\":6,\"maxPerHour\":120,\"globalMaxPerMinute\":8,\"globalMaxPerHour\":200,\"minimumWriteIntervalMs\":1000,\"writeJitterMaxMs\":1000,\"maxWritePaceWaitMs\":30000},"
-                            + "\"humanize\":{\"enabled\":false,\"preset\":\"off\"},"
-                            + "\"proactive\":{\"enabled\":false,\"probability\":0,\"dailyCapPerChat\":0},"
-                            + "\"sticker\":{\"enabled\":false,\"autoCollect\":false,\"encourage\":0},"
-                            + "\"moodEngine\":{\"enabled\":false,\"affectParticipation\":false},"
-                            + "\"livingMemory\":{\"enabled\":false,\"mode\":\"off\",\"shadowWrite\":false,\"injectPrivate\":false,\"injectGlobal\":false},"
+                            + "\"intimacy\":{\"scoring\":{\"enabled\":false}},"
+                            + "\"moderation\":{\"enabled\":false,\"actions\":{\"ban\":false,\"kick\":false,\"recall\":false,\"admin\":false}},"
                             + "\"webSearch\":{\"enabled\":false,\"provider\":\"free\"},"
-                            + "\"admin\":{\"sendErrorsToAdmin\":false}"
+                            + "\"api\":{\"budget\":{\"enabled\":true,\"dailyYuan\":5,\"onExceed\":\"degrade\",\"notify\":true}},"
+                            + "\"admin\":{\"sendErrorsToAdmin\":false},"
+                            + "\"groupDigest\":{\"enabled\":false},"
+                            + "\"dailyMoments\":{\"enabled\":false},"
+                            + "\"qzoneInteractions\":{\"enabled\":false}"
+                            + "}",
+                    true
+            ),
+            new Preset(
+                    "quiet-tool",
+                    "安静问答工具助手",
+                    "省 Token",
+                    "仅被 @/私聊整段清晰回复，不插话不刷梗；全局 8/分·120/时，开免费联网搜索，适合技术/学习群。",
+                    "{"
+                            + "\"behaviorPreset\":\"quiet-tool\","
+                            + "\"runtime\":{\"mode\":\"active\",\"paused\":false},"
+                            + "\"store\":{\"contextSliderPos\":0,\"contextTier\":1,\"randomPercent\":0,\"unifiedTier\":false},"
+                            + "\"groupDefaults\":{\"replySliderPos\":0,\"randomPercent\":0,\"mentionCooldownSec\":20,\"pokeCooldownSec\":60,\"replyCooldownSec\":0,\"proactiveEnabled\":false},"
+                            + "\"privateChat\":{\"enabled\":true,\"replyMode\":\"always\",\"directWakeDelayMs\":300,\"cooldownSec\":2,\"replyCooldownSec\":2,\"maxBubbles\":1,\"proactiveEnabled\":false,\"autoReadReceipt\":true},"
+                            + "\"send\":{\"minGapMs\":1000,\"maxGapMs\":2200,\"byLengthMs\":15,\"maxPerMinute\":6,\"maxPerHour\":90,\"globalMaxPerMinute\":8,\"globalMaxPerHour\":120,\"minimumWriteIntervalMs\":900,\"writeJitterMaxMs\":1000,\"maxWritePaceWaitMs\":30000,\"lightStateMaxPerGroup5Min\":8,\"typingIndicator\":true},"
+                            + "\"antiRisk\":{\"enabled\":true,\"coldStartHours\":48,\"highRiskWriteMinGapMs\":3500,\"highRiskDailyCap\":10,\"autoReadReceipt\":{\"enabled\":true,\"silentAbsorbProb\":0.25},\"sleepPresence\":{\"enabled\":true}},"
+                            + "\"pacing\":{\"enabled\":false,\"scope\":\"group\",\"instantOnMention\":true,\"defaultWakeMinutes\":20,\"minWakeMinutes\":5,\"maxSilenceMinutes\":45},"
+                            + "\"humanize\":{\"enabled\":false,\"preset\":\"quiet\",\"shape\":{\"enabled\":false,\"maxBubbles\":1,\"maxChars\":500},\"memeUse\":{\"level\":\"off\"}},"
+                            + "\"proactive\":{\"enabled\":false,\"probability\":0,\"dailyCapPerChat\":1,\"groupEnabled\":false,\"privateEnabled\":false,\"followUpEnabled\":false,\"selfWakeEnabled\":false,\"careEnabled\":false,\"interestShareEnabled\":false},"
+                            + "\"groupDynamics\":{\"enabled\":true,\"reactionOnlyEnabled\":false,\"reactionOnlyChance\":0,\"backchannelEnabled\":false,\"backchannelChance\":0},"
+                            + "\"sticker\":{\"enabled\":false,\"autoCollect\":false,\"encourage\":0,\"promptMaxStickers\":0,\"minMatchScore\":0.4},"
+                            + "\"messageTypes\":{\"images\":true,\"videoFrames\":false,\"expandForward\":true},"
+                            + "\"memory\":{\"consolidateEnabled\":true,\"visibility\":{\"mode\":\"perChat\",\"hidePrivateInGroup\":true}},"
+                            + "\"workingMemory\":{\"hidePrivateInGroup\":true},"
+                            + "\"livingMemory\":{\"enabled\":false,\"mode\":\"shadow\",\"shadowSemantic\":false,\"allowPrivate\":true,\"allowGlobal\":false},"
+                            + "\"moodEngine\":{\"enabled\":false,\"affectParticipation\":false},"
+                            + "\"intimacy\":{\"scoring\":{\"enabled\":false}},"
+                            + "\"moderation\":{\"enabled\":false,\"actions\":{\"ban\":false,\"kick\":false,\"recall\":false,\"admin\":false}},"
+                            + "\"webSearch\":{\"enabled\":true,\"provider\":\"free\"},"
+                            + "\"api\":{\"budget\":{\"enabled\":true,\"dailyYuan\":10,\"onExceed\":\"degrade\",\"notify\":true}},"
+                            + "\"admin\":{\"sendErrorsToAdmin\":false},"
+                            + "\"groupDigest\":{\"enabled\":false},"
+                            + "\"dailyMoments\":{\"enabled\":false},"
+                            + "\"qzoneInteractions\":{\"enabled\":false}"
+                            + "}",
+                    true
+            ),
+            new Preset(
+                    "daily-balanced",
+                    "日常轻量群友（推荐主力）",
+                    "推荐",
+                    "5% 自然接话、3 气泡短句、全局 10/分·180/时（单群 6/分·80/时）、完整记忆+私聊不穿群、情绪与免费搜索全开。",
+                    "{"
+                            + "\"behaviorPreset\":\"daily-balanced\","
+                            + "\"runtime\":{\"mode\":\"active\",\"paused\":false},"
+                            + "\"store\":{\"contextSliderPos\":5,\"contextTier\":3,\"randomPercent\":5,\"unifiedTier\":false},"
+                            + "\"groupDefaults\":{\"replySliderPos\":5,\"randomPercent\":5,\"mentionCooldownSec\":60,\"pokeCooldownSec\":60,\"replyCooldownSec\":0,\"proactiveEnabled\":true},"
+                            + "\"privateChat\":{\"enabled\":true,\"replyMode\":\"always\",\"directWakeDelayMs\":300,\"cooldownSec\":0,\"replyCooldownSec\":0,\"maxBubbles\":3,\"proactiveEnabled\":false,\"autoReadReceipt\":true},"
+                            + "\"send\":{\"minGapMs\":1100,\"maxGapMs\":3200,\"byLengthMs\":20,\"maxPerMinute\":6,\"maxPerHour\":80,\"globalMaxPerMinute\":10,\"globalMaxPerHour\":180,\"minimumWriteIntervalMs\":850,\"writeJitterMaxMs\":950,\"maxWritePaceWaitMs\":30000,\"lightStateMaxPerGroup5Min\":12,\"typingIndicator\":true},"
+                            + "\"antiRisk\":{\"enabled\":true,\"coldStartHours\":48,\"highRiskWriteMinGapMs\":3000,\"highRiskDailyCap\":15,\"autoReadReceipt\":{\"enabled\":true,\"silentAbsorbProb\":0.35},\"sleepPresence\":{\"enabled\":true}},"
+                            + "\"pacing\":{\"enabled\":false,\"scope\":\"group\",\"instantOnMention\":true,\"defaultWakeMinutes\":20,\"minWakeMinutes\":5,\"maxSilenceMinutes\":45},"
+                            + "\"humanize\":{\"enabled\":true,\"preset\":\"active\",\"shape\":{\"enabled\":true,\"maxBubbles\":3,\"maxChars\":60},\"memeUse\":{\"level\":\"normal\"}},"
+                            + "\"proactive\":{\"enabled\":true,\"probability\":0.15,\"dailyCapPerChat\":1,\"minGroupIntimacy\":45,\"groupEnabled\":true,\"privateEnabled\":false,\"followUpEnabled\":true,\"selfWakeEnabled\":true,\"careEnabled\":true,\"interestShareEnabled\":false},"
+                            + "\"groupDynamics\":{\"enabled\":true,\"reactionOnlyEnabled\":true,\"reactionOnlyChance\":20,\"backchannelEnabled\":true,\"backchannelChance\":15},"
+                            + "\"sticker\":{\"enabled\":true,\"autoCollect\":true,\"encourage\":1,\"promptMaxStickers\":8,\"minMatchScore\":0.35},"
+                            + "\"messageTypes\":{\"images\":true,\"videoFrames\":true,\"expandForward\":true},"
+                            + "\"memory\":{\"consolidateEnabled\":true,\"visibility\":{\"mode\":\"global\",\"hidePrivateInGroup\":true}},"
+                            + "\"workingMemory\":{\"hidePrivateInGroup\":true},"
+                            + "\"livingMemory\":{\"enabled\":true,\"mode\":\"active\",\"shadowSemantic\":false,\"allowPrivate\":true,\"allowGlobal\":true},"
+                            + "\"moodEngine\":{\"enabled\":true,\"affectParticipation\":true},"
+                            + "\"intimacy\":{\"scoring\":{\"enabled\":true}},"
+                            + "\"moderation\":{\"enabled\":false,\"actions\":{\"ban\":false,\"kick\":false,\"recall\":false,\"admin\":false}},"
+                            + "\"webSearch\":{\"enabled\":true,\"provider\":\"free\"},"
+                            + "\"api\":{\"budget\":{\"enabled\":true,\"dailyYuan\":15,\"onExceed\":\"degrade\",\"notify\":true}},"
+                            + "\"admin\":{\"sendErrorsToAdmin\":false},"
+                            + "\"groupDigest\":{\"enabled\":false},"
+                            + "\"dailyMoments\":{\"enabled\":false},"
+                            + "\"qzoneInteractions\":{\"enabled\":false}"
+                            + "}",
+                    true
+            ),
+            new Preset(
+                    "companion-rich",
+                    "熟人深度陪伴",
+                    "高活跃",
+                    "12% 随机接话、4 气泡短句、全局 10/分·240/时（单群 8/分·120/时）、开熟人牵挂与完整记忆/表情包，适合熟人小群。",
+                    "{"
+                            + "\"behaviorPreset\":\"companion-rich\","
+                            + "\"runtime\":{\"mode\":\"active\",\"paused\":false},"
+                            + "\"store\":{\"contextSliderPos\":12,\"contextTier\":3,\"randomPercent\":12,\"unifiedTier\":false},"
+                            + "\"groupDefaults\":{\"replySliderPos\":12,\"randomPercent\":12,\"mentionCooldownSec\":20,\"pokeCooldownSec\":45,\"replyCooldownSec\":0,\"proactiveEnabled\":true},"
+                            + "\"privateChat\":{\"enabled\":true,\"replyMode\":\"always\",\"directWakeDelayMs\":300,\"cooldownSec\":0,\"replyCooldownSec\":0,\"maxBubbles\":4,\"proactiveEnabled\":true,\"autoReadReceipt\":true},"
+                            + "\"send\":{\"minGapMs\":900,\"maxGapMs\":2600,\"byLengthMs\":18,\"maxPerMinute\":8,\"maxPerHour\":120,\"globalMaxPerMinute\":10,\"globalMaxPerHour\":240,\"minimumWriteIntervalMs\":850,\"writeJitterMaxMs\":950,\"maxWritePaceWaitMs\":30000,\"lightStateMaxPerGroup5Min\":12,\"typingIndicator\":true},"
+                            + "\"antiRisk\":{\"enabled\":true,\"coldStartHours\":48,\"highRiskWriteMinGapMs\":3000,\"highRiskDailyCap\":15,\"autoReadReceipt\":{\"enabled\":true,\"silentAbsorbProb\":0.4},\"sleepPresence\":{\"enabled\":true}},"
+                            + "\"pacing\":{\"enabled\":false,\"scope\":\"group\",\"instantOnMention\":true,\"defaultWakeMinutes\":20,\"minWakeMinutes\":5,\"maxSilenceMinutes\":45},"
+                            + "\"humanize\":{\"enabled\":true,\"preset\":\"companion\",\"shape\":{\"enabled\":true,\"maxBubbles\":4,\"maxChars\":55},\"memeUse\":{\"level\":\"heavy\"}},"
+                            + "\"proactive\":{\"enabled\":true,\"probability\":0.25,\"dailyCapPerChat\":2,\"minGroupIntimacy\":30,\"groupEnabled\":true,\"privateEnabled\":true,\"followUpEnabled\":true,\"selfWakeEnabled\":true,\"careEnabled\":true,\"interestShareEnabled\":true},"
+                            + "\"groupDynamics\":{\"enabled\":true,\"reactionOnlyEnabled\":true,\"reactionOnlyChance\":30,\"backchannelEnabled\":true,\"backchannelChance\":20},"
+                            + "\"sticker\":{\"enabled\":true,\"autoCollect\":true,\"encourage\":2,\"promptMaxStickers\":12,\"minMatchScore\":0.3},"
+                            + "\"messageTypes\":{\"images\":true,\"videoFrames\":true,\"expandForward\":true},"
+                            + "\"memory\":{\"consolidateEnabled\":true,\"visibility\":{\"mode\":\"global\",\"hidePrivateInGroup\":true}},"
+                            + "\"workingMemory\":{\"hidePrivateInGroup\":true},"
+                            + "\"livingMemory\":{\"enabled\":true,\"mode\":\"active\",\"shadowSemantic\":false,\"allowPrivate\":true,\"allowGlobal\":true},"
+                            + "\"moodEngine\":{\"enabled\":true,\"affectParticipation\":true},"
+                            + "\"intimacy\":{\"scoring\":{\"enabled\":true}},"
+                            + "\"moderation\":{\"enabled\":false,\"actions\":{\"ban\":false,\"kick\":false,\"recall\":false,\"admin\":false}},"
+                            + "\"webSearch\":{\"enabled\":true,\"provider\":\"free\"},"
+                            + "\"api\":{\"budget\":{\"enabled\":true,\"dailyYuan\":25,\"onExceed\":\"degrade\",\"notify\":true}},"
+                            + "\"admin\":{\"sendErrorsToAdmin\":false},"
+                            + "\"groupDigest\":{\"enabled\":false},"
+                            + "\"dailyMoments\":{\"enabled\":false},"
+                            + "\"qzoneInteractions\":{\"enabled\":false}"
+                            + "}",
+                    true
+            ),
+            new Preset(
+                    "multi-group-pro",
+                    "多群大群进阶运营",
+                    "千人大群",
+                    "专为多个 2000 人大群与几百人大群打造：全局 15/分·360/时、单群 8/分·100/时、自主节奏错峰与大群状态写限频。",
+                    "{"
+                            + "\"behaviorPreset\":\"multi-group-pro\","
+                            + "\"runtime\":{\"mode\":\"active\",\"paused\":false},"
+                            + "\"store\":{\"contextSliderPos\":8,\"contextTier\":3,\"randomPercent\":8,\"unifiedTier\":false},"
+                            + "\"groupDefaults\":{\"replySliderPos\":8,\"randomPercent\":8,\"mentionCooldownSec\":30,\"pokeCooldownSec\":60,\"replyCooldownSec\":0,\"proactiveEnabled\":true},"
+                            + "\"privateChat\":{\"enabled\":true,\"replyMode\":\"always\",\"directWakeDelayMs\":300,\"cooldownSec\":2,\"replyCooldownSec\":2,\"maxBubbles\":3,\"proactiveEnabled\":false,\"autoReadReceipt\":true},"
+                            + "\"send\":{\"minGapMs\":950,\"maxGapMs\":2800,\"byLengthMs\":18,\"maxPerMinute\":8,\"maxPerHour\":100,\"globalMaxPerMinute\":15,\"globalMaxPerHour\":360,\"minimumWriteIntervalMs\":850,\"writeJitterMaxMs\":1100,\"maxWritePaceWaitMs\":45000,\"lightStateMaxPerGroup5Min\":10,\"typingIndicator\":true},"
+                            + "\"antiRisk\":{\"enabled\":true,\"coldStartHours\":48,\"highRiskWriteMinGapMs\":4000,\"highRiskDailyCap\":15,\"autoReadReceipt\":{\"enabled\":true,\"silentAbsorbProb\":0.3},\"sleepPresence\":{\"enabled\":true}},"
+                            + "\"pacing\":{\"enabled\":true,\"scope\":\"group\",\"instantOnMention\":true,\"defaultWakeMinutes\":15,\"minWakeMinutes\":5,\"maxSilenceMinutes\":45},"
+                            + "\"humanize\":{\"enabled\":true,\"preset\":\"active\",\"shape\":{\"enabled\":true,\"maxBubbles\":3,\"maxChars\":65},\"memeUse\":{\"level\":\"normal\"}},"
+                            + "\"proactive\":{\"enabled\":true,\"probability\":0.2,\"dailyCapPerChat\":1,\"minGroupIntimacy\":45,\"groupEnabled\":true,\"privateEnabled\":false,\"followUpEnabled\":false,\"selfWakeEnabled\":true,\"careEnabled\":true,\"interestShareEnabled\":true},"
+                            + "\"groupDynamics\":{\"enabled\":true,\"reactionOnlyEnabled\":true,\"reactionOnlyChance\":20,\"backchannelEnabled\":true,\"backchannelChance\":15},"
+                            + "\"sticker\":{\"enabled\":true,\"autoCollect\":true,\"encourage\":1,\"promptMaxStickers\":10,\"minMatchScore\":0.35},"
+                            + "\"messageTypes\":{\"images\":true,\"videoFrames\":true,\"expandForward\":true},"
+                            + "\"memory\":{\"consolidateEnabled\":true,\"visibility\":{\"mode\":\"global\",\"hidePrivateInGroup\":true}},"
+                            + "\"workingMemory\":{\"hidePrivateInGroup\":true},"
+                            + "\"livingMemory\":{\"enabled\":true,\"mode\":\"active\",\"shadowSemantic\":false,\"allowPrivate\":true,\"allowGlobal\":true},"
+                            + "\"moodEngine\":{\"enabled\":true,\"affectParticipation\":true},"
+                            + "\"intimacy\":{\"scoring\":{\"enabled\":true}},"
+                            + "\"moderation\":{\"enabled\":false,\"actions\":{\"ban\":false,\"kick\":false,\"recall\":false,\"admin\":false}},"
+                            + "\"webSearch\":{\"enabled\":true,\"provider\":\"free\"},"
+                            + "\"api\":{\"budget\":{\"enabled\":true,\"dailyYuan\":40,\"onExceed\":\"degrade\",\"notify\":true}},"
+                            + "\"admin\":{\"sendErrorsToAdmin\":false},"
+                            + "\"groupDigest\":{\"enabled\":false},"
+                            + "\"dailyMoments\":{\"enabled\":false},"
+                            + "\"qzoneInteractions\":{\"enabled\":false}"
                             + "}",
                     true
             )
     };
 
     private static final String[] SAFE_EXPORT_TOP_KEYS = new String[] {
-            "runtime", "store", "groupDefaults", "privateChat", "send", "antiRisk",
-            "humanize", "proactive", "groupDynamics", "sticker", "moodEngine",
+            "runtime", "store", "groupDefaults", "privateChat", "send", "antiRisk", "pacing",
+            "humanize", "proactive", "groupDynamics", "sticker", "messageTypes", "moodEngine",
             "memoryCognition", "workingMemory", "livingMemory", "intimacy",
             "conversation", "groupGame", "reminders", "webSearch"
     };
 
     private BehaviorPresets() {}
 
+    static String resolveAlias(String id) {
+        if (id == null) return "daily-balanced";
+        String s = id.trim();
+        if ("minimal-safe".equals(s)) return "starter-safe";
+        if ("quiet-assistant".equals(s)) return "quiet-tool";
+        if ("daily-friend".equals(s)) return "daily-balanced";
+        if ("active-companion".equals(s)) return "companion-rich";
+        return s.isEmpty() ? "daily-balanced" : s;
+    }
+
     static Preset findBuiltin(String id) {
-        if (id == null) return BUILTIN[0];
+        String key = resolveAlias(id);
         for (Preset p : BUILTIN) {
-            if (p.id.equals(id)) return p;
+            if (p.id.equals(key)) return p;
         }
-        return BUILTIN[0];
+        return BUILTIN[2]; // 默认返回第 3 档日常轻量群友
     }
 
     static String activePresetName(Object configRoot) {
         String id = ModelsScreen.U.s(BotConfigJson.get(configRoot, "behaviorPreset")).trim();
-        if (id.isEmpty()) return BUILTIN[0].name;
+        if (id.isEmpty()) return BUILTIN[2].name;
+        String key = resolveAlias(id);
         for (Preset p : BUILTIN) {
-            if (p.id.equals(id)) return p.name;
+            if (p.id.equals(key)) return p.name;
         }
         List<Preset> custom = readCustomPresets(configRoot);
         for (Preset p : custom) {

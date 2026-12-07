@@ -34,10 +34,12 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
   const [roleText, setRoleText] = useState(PERSONA_PRESETS[0].roleText);
   const [behaviorPresets, setBehaviorPresets] = useState([]);
   const [builtinPersonas, setBuiltinPersonas] = useState([]);
-  const [behaviorPreset, setBehaviorPreset] = useState('daily-friend');
+  const [behaviorPreset, setBehaviorPreset] = useState('daily-balanced');
   const [allowGroupsText, setAllowGroupsText] = useState('');
   const [platforms, setPlatforms] = useState(['qq']);
   const [creating, setCreating] = useState(false);
+  const [createdBot, setCreatedBot] = useState(null);
+  const [testMsgStatus, setTestMsgStatus] = useState('');
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -163,15 +165,30 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
           modelChannelId: activeChoice?.channelId || '',
           modelId: activeChoice?.modelId || '',
           platforms,
-          autoStartAgent: true
+          autoStartAgent: true,
+          autoStartProtocol: platforms.includes('qq')
         })
       });
       emitSettingSaved({ scope: 'bots', peerId: targetPeerId, botId: res.bot?.id || '', tabId, summary: `新建机器人「${name.trim()}」` });
-      if (onCreated) await onCreated(targetPeerId, res.bot);
+      setCreatedBot({ bot: res.bot, txId: res.txId || '', allowGroups, warning: res.warning || '' });
     } catch (err) {
       setError(err.message);
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleRollbackCreated = async () => {
+    if (!createdBot?.bot?.id) return;
+    try {
+      await apiJson('/api/wizard/rollback', {
+        method: 'POST',
+        body: JSON.stringify({ botId: createdBot.bot.id })
+      });
+      setCreatedBot(null);
+      setTestMsgStatus('');
+    } catch (err) {
+      setError(`回滚失败：${err.message}`);
     }
   };
 
@@ -277,10 +294,11 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
             <label className="caption">行为场景预设（决定回复节奏、防风控与记忆深度，自动切为 active 立即可用）</label>
             <div className="row" style={{ marginTop: 4, flexWrap: 'wrap', gap: 6 }}>
               {(behaviorPresets.length ? behaviorPresets : [
-                { id: 'daily-friend', name: '日常群友（默认）', summary: '平时潜水、@ 立刻回复、5% 顺嘴搭话' },
-                { id: 'quiet-assistant', name: '安静助手', summary: '仅 @ 回复、零随机插话' },
-                { id: 'active-companion', name: '活跃群宠', summary: '18% 积极搭话与表情包互动' },
-                { id: 'minimal-safe', name: '极简省流', summary: '最低 Token 消耗' }
+                { id: 'starter-safe', name: '新手体验（最保守）', summary: '新号首日 5/分 60/时，仅被 @ 回复' },
+                { id: 'quiet-tool', name: '安静工具人', summary: '工作/学习群仅 @ 回复、零随机插话' },
+                { id: 'daily-balanced', name: '日常群友（默认）', summary: '平时潜水、@ 立刻回复、5% 顺嘴搭话' },
+                { id: 'companion-rich', name: '活跃群宠', summary: '15% 积极搭话与表情包互动' },
+                { id: 'multi-group-pro', name: '多群运营（2000人大群）', summary: '15/分 360/时 + 自主节奏防刷屏' }
               ]).map((bp) => (
                 <button
                   key={bp.id}
@@ -381,12 +399,34 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
         </div>
       )}
 
-      <footer className="f-card row-between">
-        <span className="caption">将在「{selectedPeer?.name || targetPeerId}」的独立实例槽位创建机器人，创建后直接进入机器人详情页。</span>
-        <button className="f-btn primary" disabled={creating} onClick={handleCreate}>
-          {creating ? '正在部署并启动…' : '✨ 一键部署并进入机器人详情'}
-        </button>
-      </footer>
+      {createdBot ? (
+        <section className="f-card col" style={{ gap: 10, borderColor: 'var(--statusOkFg, #107c10)' }}>
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              <h2 className="f-card-title" style={{ margin: 0 }}>✅ 机器人「{createdBot.bot?.name || name}」已创建并启动核心</h2>
+              <div className="caption">
+                {createdBot.warning ? `⚠ ${createdBot.warning}` : '你可以直接进入机器人详情页扫码登录 QQ 并测试首条消息；如果刚才填错了也可一键回滚清理。'}
+              </div>
+            </div>
+            <div className="row" style={{ gap: 8 }}>
+              {targetPeerId === 'local' && createdBot.bot?.id && (
+                <button className="f-btn sm" onClick={handleRollbackCreated}>↩ 放弃并回滚清理</button>
+              )}
+              <button className="f-btn primary" onClick={() => onCreated && onCreated(targetPeerId, createdBot.bot)}>
+                🚀 进入机器人详情（扫码 / 首条消息验证）→
+              </button>
+            </div>
+          </div>
+          {testMsgStatus && <div className="caption">{testMsgStatus}</div>}
+        </section>
+      ) : (
+        <footer className="f-card row-between">
+          <span className="caption">将在「{selectedPeer?.name || targetPeerId}」的独立实例槽位创建机器人，并应用所选 5 档行为预设。</span>
+          <button className="f-btn primary" disabled={creating} onClick={handleCreate}>
+            {creating ? '正在部署并启动…' : '✨ 一键部署并启动核心'}
+          </button>
+        </footer>
+      )}
     </div>
   );
 }

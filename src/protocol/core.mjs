@@ -31,8 +31,8 @@ const READ_FAILURES = new Map([
 //   只覆盖**真正会产生 outbox 行**的动作（消息/转发/戳一戳）；像 `send_like`、`set_group_kick`
 //   这类不进 outbox 的写不套用——对它们谎报成功才是真的危险。
 const ACCEPT_WITHOUT_RECEIPT = action => typeof action === 'string' &&
-  (['send_msg', 'send_private_msg', 'send_group_msg', 'send_group_forward_msg',
-    'send_private_forward_msg'].includes(action) || action.endsWith('_poke'));
+  (['send_msg', 'send_private_msg', 'send_group_msg', 'send_forward_msg',
+    'send_group_forward_msg', 'send_private_forward_msg'].includes(action) || action.endsWith('_poke'));
 
 // 高危写动作（群管/加好友/删人等）：需要比普通聊天更长的随机抖动间隔（3~8s）与每日安全配额
 const HIGH_RISK_WRITE_ACTIONS = new Set([
@@ -122,6 +122,7 @@ export class OneBotCore extends EventEmitter {
   #globalWriteMinute = [];
   #globalWriteHour = [];
   #lightStateMinute = [];
+  #lightStatePerGroup5Min = new Map();
   #dedupRecords = new Map(); // fingerprint -> Map<chatKey, lastTs>
   #lastHighRiskWrite = -Infinity;
   #highRiskDayKey = '';
@@ -130,7 +131,7 @@ export class OneBotCore extends EventEmitter {
   #rateScale = 1.0;
   #writePaceChain = Promise.resolve();
   #lastPaceAt = -Infinity;
-  constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 850, writeJitterMaxMs, maxWritePaceWaitMs, globalMaxPerMinute, globalMaxPerHour, lightStateMaxPerMinute, dedupWindowMs = 600000, dedupMaxTargets, highRiskWriteMinGapMs, highRiskDailyCap, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock, outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected', onOutbound, onHealthEvent} = {}) {
+  constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 850, writeJitterMaxMs, maxWritePaceWaitMs, globalMaxPerMinute, globalMaxPerHour, lightStateMaxPerMinute, lightStateMaxPerGroup5Min: options_lightStateMaxPerGroup5Min, dedupWindowMs = 600000, dedupMaxTargets, highRiskWriteMinGapMs, highRiskDailyCap, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock, outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected', onOutbound, onHealthEvent} = {}) {
     super();
     const hasCustomClock = typeof clock === 'function';
     const resolvedClock = hasCustomClock ? clock : () => performance.now();
@@ -167,6 +168,10 @@ export class OneBotCore extends EventEmitter {
     this.lightStateMaxPerMinute = Number.isSafeInteger(lightStateMaxPerMinute) && lightStateMaxPerMinute >= 0
       ? lightStateMaxPerMinute
       : (minimumWriteIntervalMs > 0 ? 60 : 0);
+    // 单群 5 分钟内轻状态写上限（防多个 2000 人大群贴表情/标已读风暴；默认 12 次/5分，0=关闭）
+    this.lightStateMaxPerGroup5Min = Number.isSafeInteger(options_lightStateMaxPerGroup5Min) && options_lightStateMaxPerGroup5Min >= 0
+      ? options_lightStateMaxPerGroup5Min
+      : (minimumWriteIntervalMs > 0 ? 12 : 0);
     this.dedupWindowMs = Number.isSafeInteger(dedupWindowMs) && dedupWindowMs >= 0 ? dedupWindowMs : 600000;
     this.dedupMaxTargets = Number.isSafeInteger(dedupMaxTargets) && dedupMaxTargets >= 0
       ? dedupMaxTargets
@@ -234,6 +239,15 @@ export class OneBotCore extends EventEmitter {
           return { blocked: true, retcode: 1429, wording: `Light state sync rate cap reached (${this.lightStateMaxPerMinute}/min)` };
         }
       }
+      if (this.lightStateMaxPerGroup5Min > 0 && writeKey && writeKey.startsWith('group:')) {
+        const list = (this.#lightStatePerGroup5Min.get(writeKey) || []).filter((t) => now - t < 300_000);
+        if (list.length) this.#lightStatePerGroup5Min.set(writeKey, list);
+        else this.#lightStatePerGroup5Min.delete(writeKey);
+        if (list.length >= this.lightStateMaxPerGroup5Min) {
+          this.metrics.riskBlocked++;
+          return { blocked: true, retcode: 1429, wording: `Group light state cap reached (${this.lightStateMaxPerGroup5Min}/5min)` };
+        }
+      }
       return { blocked: false };
     }
     if (this.#riskDefenseLevel === 'red') {
@@ -285,7 +299,7 @@ export class OneBotCore extends EventEmitter {
           }
           if (!targets.size) this.#dedupRecords.delete(norm);
         }
-        if (targets && !targets.has(writeKey) && targets.size >= this.dedupMaxTargets - 1) {
+        if (targets && !targets.has(writeKey) && targets.size >= this.dedupMaxTargets) {
           this.metrics.dedupBlocked++;
           return { blocked: true, retcode: 1429, wording: 'Cross-chat duplicate broadcast blocked by anti-risk gate' };
         }
@@ -296,6 +310,11 @@ export class OneBotCore extends EventEmitter {
   #recordAntiRiskWrite(action, params, writeKey, now) {
     if (LIGHT_STATE_ACTIONS.has(action)) {
       if (this.lightStateMaxPerMinute > 0) this.#lightStateMinute.push(now);
+      if (this.lightStateMaxPerGroup5Min > 0 && writeKey && writeKey.startsWith('group:')) {
+        const list = (this.#lightStatePerGroup5Min.get(writeKey) || []).filter((t) => now - t < 300_000);
+        list.push(now);
+        this.#lightStatePerGroup5Min.set(writeKey, list);
+      }
       return;
     }
     if (this.globalMaxPerMinute > 0) this.#globalWriteMinute.push(now);
@@ -673,6 +692,10 @@ export class OneBotCore extends EventEmitter {
       return result(1429, null, 'Busy; action not submitted');
     }
     let dispatchNow = this.clock();
+    if (mutation) {
+      const antiRiskPre = this.#checkAntiRiskWrite(action, params, writeKey, dispatchNow);
+      if (antiRiskPre.blocked) return result(antiRiskPre.retcode, null, antiRiskPre.wording);
+    }
     if (mutation && !isLightState) {
       const lastRef = Math.max(this.#lastWrite, this.#lastPaceAt);
       if (this.maxWritePaceWaitMs > 0 && this.#nextWriteGapMs > 0) {
@@ -701,6 +724,8 @@ export class OneBotCore extends EventEmitter {
             return result(1429, null, 'Busy; action not submitted');
           }
           dispatchNow = this.clock();
+          const antiRiskPost = this.#checkAntiRiskWrite(action, params, writeKey, dispatchNow);
+          if (antiRiskPost.blocked) return result(antiRiskPost.retcode, null, antiRiskPost.wording);
           this.#lastPaceAt = dispatchNow;
         } finally {
           releasePace();
@@ -708,10 +733,6 @@ export class OneBotCore extends EventEmitter {
       } else if (dispatchNow - lastRef < this.#nextWriteGapMs) {
         return result(1429, null, 'Busy; action not submitted');
       }
-    }
-    if (mutation) {
-      const antiRisk = this.#checkAntiRiskWrite(action, params, writeKey, dispatchNow);
-      if (antiRisk.blocked) return result(antiRisk.retcode, null, antiRisk.wording);
     }
     this.#active++; if (mutation && !isLightState) this.#mutatingChats.add(writeKey);
     const controller=new AbortController();
@@ -726,6 +747,17 @@ export class OneBotCore extends EventEmitter {
     const hasMediaSegment = Array.isArray(params?.message) &&
       params.message.some(seg => seg && ['image', 'record', 'video'].includes(seg.type));
     let mediaSubmittedToNative = false;
+    let antiRiskRecorded = false;
+    const commitWriteAccounting = () => {
+      if (antiRiskRecorded || !mutation) return;
+      antiRiskRecorded = true;
+      const writeTs = this.clock();
+      if (!isLightState) {
+        this.#lastWrite = writeTs;
+        this.#rollNextWriteGap();
+      }
+      this.#recordAntiRiskWrite(action, params, writeKey, writeTs);
+    };
     try {
       const operation=async()=>{
         const identity=await this.#verify(controller.signal,probeSequence);
@@ -747,20 +779,18 @@ export class OneBotCore extends EventEmitter {
             }
           }
           submitted = true;
-          const writeTs = this.clock();
-          if (!isLightState) {
-            this.#lastWrite = writeTs;
-            this.#rollNextWriteGap();
-          }
-          this.#recordAntiRiskWrite(action, params, writeKey, writeTs);
+          // 含媒体发送延后到 onBeforeSubmit（真正提交原生 sendMsg 前一刻）再记配额与去重，
+          // 防止媒体下载/转码失败白耗配额与污染去重表；普通文本/写动作立即记账。
+          if (!hasMediaSegment) commitWriteAccounting();
         }
         else reading=true;
         // ★ D290：提交前打点 OUTBOUND_ATTEMPT；「发送类」判定复用 ACCEPT_WITHOUT_RECEIPT 集合语义。
         //   只打点：不新增 await、不改超时、不改重试。
         if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_ATTEMPT', { action, mutation, latching, submitted, epoch });
         const data=await this.#bridge.call(action,params,{signal:controller.signal,
-          ...(hasMediaSegment?{onBeforeSubmit:()=>{mediaSubmittedToNative=true;}}:{}),
+          ...(hasMediaSegment?{onBeforeSubmit:()=>{mediaSubmittedToNative=true;commitWriteAccounting();}}:{}),
           ...(quickGuard?{shouldSubmit:()=>this.#quickValid(quickGuard)}:{})});
+        if(hasMediaSegment) commitWriteAccounting();
         if(controller.signal.aborted || epoch!==this.#epoch) throw new Error('Session changed');
         return data;
       };
@@ -867,7 +897,7 @@ export class OneBotCore extends EventEmitter {
       controller.abort();
       this.#controllers.delete(controller);
       if (mutation && !isLightState) {
-        if (submitted) this.#lastWrite = this.clock();
+        if (submitted && antiRiskRecorded) this.#lastWrite = this.clock();
         this.#mutatingChats.delete(writeKey);
       }
       const release=()=>{

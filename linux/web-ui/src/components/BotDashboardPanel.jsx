@@ -243,6 +243,10 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
   const [callLoading, setCallLoading] = useState(false);
   const [callInspectTab, setCallInspectTab] = useState('overview'); // overview | input | thinking | tools | json
   const [liveActivity, setLiveActivity] = useState('');
+  const [learningBatches, setLearningBatches] = useState([]);
+  const [forgetKind, setForgetKind] = useState('time-range');
+  const [forgetArg, setForgetArg] = useState('24');
+  const [forgetRes, setForgetRes] = useState(null);
 
   // 3b. 群友人物档案直达目标
   const [dossierActorId, setDossierActorId] = useState('');
@@ -330,13 +334,15 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
       } else if (targetTab === 'ops') {
         const sub = opts.opsSub || opsSub;
         if (sub === 'obs') {
-          const [ov, idp, slp, inp] = await Promise.allSettled([
+          const [ov, idp, slp, inp, lb] = await Promise.allSettled([
             callGet('api/assets/overview'),
             callGet('api/identity-pilot/status'),
             callGet('api/slang-pilot/status'),
-            callGet('api/incident-pilot/status')
+            callGet('api/incident-pilot/status'),
+            callGet('api/learning/batches', 'limit=20')
           ]);
           if (ov.status === 'fulfilled') setAssetsOverview(ov.value);
+          if (lb.status === 'fulfilled') setLearningBatches(Array.isArray(lb.value?.batches) ? lb.value.batches : []);
           setPilots({
             identity: idp.status === 'fulfilled' ? idp.value : null,
             slang: slp.status === 'fulfilled' ? slp.value : null,
@@ -1092,11 +1098,126 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
           </div>
 
           {opsSub === 'obs' && (
-            <div className="grid-2" style={{ gap: 12 }}>
-              <ScalarGrid title="🖼️ 贴纸资产" data={assetsOverview?.stickers} />
-              <ScalarGrid title="🗣️ 群梗黑话" data={{ active: assetsOverview?.slang?.active, total: assetsOverview?.slang?.total, ...(assetsOverview?.slang?.counts || {}) }} />
-              <ScalarGrid title="🧠 记忆与画像" data={assetsOverview?.memory} />
-              <ScalarGrid title="🪪 身份与试点状态" data={{ ...(assetsOverview?.identity || {}), identityPilot: pilots.identity?.status?.state || pilots.identity?.ok, slangPilot: pilots.slang?.status?.state || pilots.slang?.ok, incidentPilot: pilots.incident?.status?.state || pilots.incident?.ok }} />
+            <div className="col" style={{ gap: 12 }}>
+              <div className="grid-2" style={{ gap: 12 }}>
+                <ScalarGrid title="🖼️ 贴纸资产" data={assetsOverview?.stickers} />
+                <ScalarGrid title="🗣️ 群梗黑话" data={{ active: assetsOverview?.slang?.active, total: assetsOverview?.slang?.total, ...(assetsOverview?.slang?.counts || {}) }} />
+                <ScalarGrid title="🧠 记忆与画像" data={assetsOverview?.memory} />
+                <ScalarGrid title="🪪 身份与试点状态" data={{ ...(assetsOverview?.identity || {}), identityPilot: pilots.identity?.status?.state || pilots.identity?.ok, slangPilot: pilots.slang?.status?.state || pilots.slang?.ok, incidentPilot: pilots.incident?.status?.state || pilots.incident?.ok }} />
+              </div>
+
+              <div className="grid-2" style={{ gap: 12 }}>
+                <section className="f-card col" style={{ gap: 8 }}>
+                  <div className="row-between">
+                    <h3 className="f-card-title" style={{ margin: 0 }}>🧹 手动选择性遗忘（先预览后清理）</h3>
+                    <span className="f-pill">默认永久保留</span>
+                  </div>
+                  <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                    <select className="f-select" style={{ width: 'auto' }} value={forgetKind} onChange={(e) => { setForgetKind(e.target.value); setForgetRes(null); }}>
+                      <option value="time-range">按时间段（近 N 小时）</option>
+                      <option value="filter-low">清理已归档 / 低显著旧卡片</option>
+                      <option value="filter-learn">回滚近 7 天自我学习批次</option>
+                      <option value="person">按 QQ 号清理自动印象</option>
+                      <option value="chat">按会话清理（group:群号）</option>
+                    </select>
+                    {(forgetKind === 'time-range' || forgetKind === 'person' || forgetKind === 'chat') && (
+                      <input
+                        className="f-input"
+                        style={{ flex: 1, minWidth: 140 }}
+                        value={forgetArg}
+                        onChange={(e) => setForgetArg(e.target.value)}
+                        placeholder={forgetKind === 'time-range' ? '小时数（如 24 或 168）' : (forgetKind === 'person' ? '输入 QQ 号' : '输入 group:123456')}
+                      />
+                    )}
+                    <button
+                      className="f-btn sm"
+                      disabled={busy}
+                      onClick={async () => {
+                        const payload = forgetKind === 'time-range'
+                          ? { kind: 'time-range', recentHours: Math.max(1, Number(forgetArg) || 24) }
+                          : forgetKind === 'filter-low'
+                            ? { kind: 'filter', preset: 'archived-low-salience' }
+                            : forgetKind === 'filter-learn'
+                              ? { kind: 'filter', preset: 'recent-learning-batches', days: 7 }
+                              : forgetKind === 'person'
+                                ? { kind: 'person', userId: forgetArg.trim(), level: 'auto-only' }
+                                : { kind: 'chat', chatKey: forgetArg.trim() };
+                        try {
+                          const r = await callPeerConsole(peerId, `api/memory/forget/preview${botId ? `?botId=${encodeURIComponent(botId)}` : ''}`, { method: 'POST', body: payload });
+                          setForgetRes({ payload, result: r });
+                        } catch (err) { notify(`预演失败：${err.message}`); }
+                      }}
+                    >
+                      预演统计
+                    </button>
+                  </div>
+                  {forgetRes && (
+                    <div className="f-list-row row-between" style={{ gap: 8 }}>
+                      <div className="caption">
+                        命中 {forgetRes.result?.totalMatched || 0} 条：
+                        {Object.entries(forgetRes.result?.breakdown || {}).filter(([, v]) => v?.matched > 0).map(([k, v]) => `${k} ${v.matched}`).join('、') || '无命中'}
+                      </div>
+                      <button
+                        className="f-btn primary sm"
+                        disabled={busy || !(forgetRes.result?.totalMatched > 0)}
+                        onClick={async () => {
+                          try {
+                            const r = await callPeerConsole(peerId, `api/memory/forget/execute${botId ? `?botId=${encodeURIComponent(botId)}` : ''}`, {
+                              method: 'POST',
+                              body: { ...forgetRes.payload, confirm: true }
+                            });
+                            setForgetRes(null);
+                            notify(`已选择性遗忘 ${r?.totalDeleted || 0} 条记录`);
+                            loadTab('ops', { opsSub: 'obs' });
+                          } catch (err) { notify(`清理失败：${err.message}`); }
+                        }}
+                      >
+                        确认执行清理
+                      </button>
+                    </div>
+                  )}
+                </section>
+
+                <section className="f-card col" style={{ gap: 8 }}>
+                  <div className="row-between">
+                    <h3 className="f-card-title" style={{ margin: 0 }}>🧬 自我学习灰度批次（48h 观察 & 一键回滚）</h3>
+                    <span className="f-pill">{learningBatches.length} 批</span>
+                  </div>
+                  {!learningBatches.length ? (
+                    <div className="caption">暂无自动生成的学习批次（睡眠期复盘产生 A/B 级改进后将显示在此，支持随时一键回滚与 14 天冷却）。</div>
+                  ) : learningBatches.slice(0, 6).map((b) => (
+                    <div key={b.batchId} className="f-list-row row-between" style={{ gap: 8 }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="row" style={{ gap: 6 }}>
+                          <span className={`f-pill ${b.status === 'rolled_back' ? 'warn' : (b.status === 'graduated' ? 'ok' : '')}`}>
+                            {b.status === 'rolled_back' ? '已回滚' : (b.status === 'graduated' ? '已转正' : '灰度中')}
+                          </span>
+                          <strong>[{b.tier}级] {b.summary || b.batchId}</strong>
+                        </div>
+                        <div className="caption">{b.scopeKey || 'global'} · {ago(b.createdAt)}{b.rollbackReason ? ` · ${b.rollbackReason}` : ''}</div>
+                      </div>
+                      {b.status !== 'rolled_back' && (
+                        <button
+                          className="f-btn sm"
+                          disabled={busy}
+                          onClick={async () => {
+                            try {
+                              await callPeerConsole(peerId, `api/learning/rollback${botId ? `?botId=${encodeURIComponent(botId)}` : ''}`, {
+                                method: 'POST',
+                                body: { batchId: b.batchId, reason: 'dashboard_manual_rollback' }
+                              });
+                              notify(`已一键回滚批次 ${b.batchId}（14 天内不重复写入）`);
+                              loadTab('ops', { opsSub: 'obs' });
+                            } catch (err) { notify(`回滚失败：${err.message}`); }
+                          }}
+                        >
+                          一键回滚
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </section>
+              </div>
             </div>
           )}
 

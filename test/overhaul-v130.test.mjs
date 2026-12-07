@@ -16,14 +16,15 @@ import { recordExternalPlatformSession } from '../input/agent-app/src/core/sessi
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
-test('行为预设：4 套内置预设与默认日常群友模板对齐且导出/导入严格脱敏', () => {
-  assert.equal(BEHAVIOR_PRESETS.length, 4);
-  const def = BEHAVIOR_PRESETS.find((p) => p.id === 'daily-friend');
+test('行为预设：5 套内置预设与默认日常群友模板对齐且导出/导入严格脱敏', () => {
+  assert.equal(BEHAVIOR_PRESETS.length, 5);
+  const def = BEHAVIOR_PRESETS.find((p) => p.id === 'daily-balanced');
   assert.ok(def);
   assert.equal(def.patch.runtime.mode, 'active');
   assert.equal(def.patch.store.randomPercent, 5);
-  assert.equal(def.patch.send.maxPerMinute, 10);
-  assert.equal(def.patch.send.maxPerHour, 1000);
+  assert.equal(def.patch.send.maxPerMinute, 6);
+  assert.equal(def.patch.send.maxPerHour, 80);
+  assert.equal(def.patch.send.globalMaxPerHour, 180);
   assert.equal(def.patch.webSearch.provider, 'free');
   assert.equal(def.patch.admin.sendErrorsToAdmin, false);
 
@@ -40,7 +41,7 @@ test('行为预设：4 套内置预设与默认日常群友模板对齐且导出
   assert.deepEqual(applied.allow.groups, ['999999']);
   assert.equal(applied.persona.botName, '测试人格');
   assert.equal(applied.store.randomPercent, 0);
-  assert.equal(applied.behaviorPreset, 'quiet-assistant');
+  assert.equal(applied.behaviorPreset, 'quiet-tool');
 
   const exported = exportSanitizedPreset(cfgWithSecrets, { name: '我的模板' });
   const rawStr = JSON.stringify(exported);

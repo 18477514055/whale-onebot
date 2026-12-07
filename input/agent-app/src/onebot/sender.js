@@ -6,7 +6,9 @@
 import { getConfig, DEFAULT_CONFIG } from '../core/config.js';
 import { sleep, sleepAbortable, randInt, createSendChain, formatClockTime, todayKey } from '../core/util.js';
 import { mdToPlain, splitForQQ } from '../llm/md-to-plain.js';
-import { shapeBubbles } from '../llm/bubble-shape.js';
+import { shapeBubbles, splitTwoStageReply } from '../llm/bubble-shape.js';
+import { isBotSleepingNow } from '../features/mood-engine.js';
+import { DATA_DIR } from '../core/config.js';
 import { assertCanSend, chatAllowed } from '../core/access.js';
 import { isTimeActive } from '../core/time-gate.js';
 import { platformToolAllowed, privateFileMaxKiB } from '../core/platform-gates.js';
@@ -440,30 +442,22 @@ export class SendQueue {
   }
 
   /**
-   * P1 防风控行为闭环：按作息时间窗（默认 00:00–07:00）低频切换在线/离开状态，打破 24×7 机械在线曲线。
+   * P1 防风控行为闭环：联动 mood-engine 唯一睡眠真源（默认累计在线 16h 清醒 / 7h 休眠，也支持 clock 钟点模式），
+   * 低频切换在线/离开状态，打破 24×7 机械在线曲线。
    */
   async syncSleepPresence(nowDate = new Date()) {
-    const ar = getConfig().antiRisk || {};
+    const cfg = getConfig() || {};
+    const ar = cfg.antiRisk || {};
     if (ar.enabled === false || ar.sleepPresence?.enabled === false) return { changed: false, sleeping: false };
-    const parseHm = (s, fallback) => {
-      const m = String(s || '').match(/^(\d{1,2}):(\d{2})$/);
-      return m ? (Number(m[1]) * 60 + Number(m[2])) : fallback;
-    };
-    const startMin = parseHm(ar.sleepPresence?.sleepStart, 0);
-    const endMin = parseHm(ar.sleepPresence?.sleepEnd, 7 * 60);
-    // 统一按 Asia/Shanghai（UTC+8）计算作息时间窗，避免海外/UTC 宿主机白天误切「离开」
-    const shanghaiDate = new Date(nowDate.getTime() + 8 * 3_600_000);
-    const nowMin = shanghaiDate.getUTCHours() * 60 + shanghaiDate.getUTCMinutes();
-    const sleeping = startMin <= endMin
-      ? (nowMin >= startMin && nowMin < endMin)
-      : (nowMin >= startMin || nowMin < endMin);
-    if (this._lastSleepPresence === sleeping) return { changed: false, sleeping };
+    const sleepState = isBotSleepingNow(DATA_DIR, nowDate.getTime(), cfg);
+    const sleeping = sleepState.sleeping === true;
+    if (this._lastSleepPresence === sleeping) return { changed: false, sleeping, mode: sleepState.mode };
     this._lastSleepPresence = sleeping;
     if (typeof this.onebot?.call === 'function') {
       // OneBot set_online_status: status=10(在线)/30(离开)
       await this.onebot.call('set_online_status', { status: sleeping ? 30 : 10, ext_status: 0, battery_status: 0 }, 8000).catch(() => {});
     }
-    return { changed: true, sleeping };
+    return { changed: true, sleeping, mode: sleepState.mode };
   }
 
   #gap(text, isLast, voice) {
@@ -634,13 +628,26 @@ export class SendQueue {
     // 气泡整形只作用于"人格回复"（send_message 路径传 persona:true）。
     // 日报/群游戏结算/管理员简报/插件代发这类系统文本有自己的格式，按卡的每条字数硬拆只会拆坏。
     // 整形在 Markdown 转换之前做：代码围栏、URL、行内代码还在原文里，拆分器能整段保护它们。
-    const shaped = humanizeCfg?.enabled === true && humanizeCfg?.shape?.enabled !== false
+    const casualPunc = humanizeCfg?.casualPunctuation !== false && options.persona === true;
+    const perChatPersona = getConfig()?.personaPerChat?.[chatKey] || {};
+    const maxBubblesOverride = Number(perChatPersona.maxBubbles) > 0
+      ? Number(perChatPersona.maxBubbles)
+      : (options.voice?.maxBubbles ?? humanizeCfg?.shape?.maxBubbles);
+    let shaped = humanizeCfg?.enabled === true && humanizeCfg?.shape?.enabled !== false
       && options.persona === true
       ? shapeBubbles(list, {
-        maxBubbles: options.voice?.maxBubbles ?? humanizeCfg?.shape?.maxBubbles,
-        maxChars: options.voice?.maxChars ?? humanizeCfg?.shape?.maxChars
+        maxBubbles: maxBubblesOverride,
+        maxChars: options.voice?.maxChars ?? humanizeCfg?.shape?.maxChars,
+        casualPunctuation: casualPunc,
+        serious: options.serious === true
       })
       : list;
+    let twoStagePauseMs = 0;
+    if (humanizeCfg?.enabled === true && humanizeCfg?.twoStageReply !== false && options.persona === true) {
+      const two = splitTwoStageReply(shaped, { enabled: true, serious: options.serious === true });
+      shaped = two.bubbles;
+      twoStagePauseMs = two.twoStagePauseMs || 0;
+    }
     const hardSplitAt = Number(getConfig().send?.hardSplitAt) || 0;
     const parts = [];
     for (const m of shaped) {
@@ -692,6 +699,9 @@ export class SendQueue {
         // 兼容未开三段式延迟的旧路径
         const lead = i === 0 ? this.#leadDelay(parts) : null;
         typingMs = i === 0 ? (lead ?? 0) : this.#gap(text, false, options.voice);
+      }
+      if (i === 1 && twoStagePauseMs > 0) {
+        preTypingMs = Math.max(preTypingMs, twoStagePauseMs);
       }
       const mentionParts = mentionMembers.length && text.includes('@')
         ? buildMentionParts(text, mentionMembers) : null;

@@ -69,11 +69,48 @@ function chunksOf(message, charLimit) {
 }
 
 /**
+ * 口语化句末标点松弛：≤35 字的非严肃短气泡，按 ~75% 概率去掉末尾生硬的句号「。」
+ * （严格保留 ？/！/…/~/代码/链接，不破坏情绪与格式）。
+ */
+export function relaxCasualPunctuation(bubbles, { enabled = false, serious = false, randFn = Math.random } = {}) {
+  if (!enabled || serious || !Array.isArray(bubbles)) return bubbles;
+  return bubbles.map((raw) => {
+    const s = String(raw || '').trim();
+    if (!s || [...s].length > 35) return s;
+    if (/```|`[^`]+`|https?:\/\//i.test(s)) return s;
+    if (!s.endsWith('。') || s.endsWith('。。') || s.endsWith('…。')) return s;
+    // 多句段落不剥句号，只松弛单句日常短气泡
+    if ((s.match(/[。！？!?]/g) || []).length > 1) return s;
+    return randFn() < 0.75 ? s.slice(0, -1) : s;
+  });
+}
+
+/**
+ * 两段式拟人回复节律（~15% 概率）：把带短感叹/起手词的单条中长闲聊拆成
+ * 「短反应气泡（3~8字）」→ 1.8~3.2s 停顿 → 「后续展开气泡」，模拟真人边想边发。
+ */
+export function splitTwoStageReply(bubbles, { enabled = false, serious = false, randFn = Math.random } = {}) {
+  if (!enabled || serious || !Array.isArray(bubbles) || bubbles.length !== 1) {
+    return { bubbles, twoStagePauseMs: 0 };
+  }
+  const single = String(bubbles[0] || '').trim();
+  const len = [...single].length;
+  if (len < 18 || len > 110 || /```|https?:\/\//i.test(single)) {
+    return { bubbles, twoStagePauseMs: 0 };
+  }
+  const m = /^([^，,！!？?。\n]{2,8}[！!？?…~～]*)[，,\s]+(.{10,})$/.exec(single);
+  if (!m) return { bubbles, twoStagePauseMs: 0 };
+  if (randFn() >= 0.15) return { bubbles, twoStagePauseMs: 0 };
+  const pauseMs = Math.round(1800 + randFn() * 1400);
+  return { bubbles: [m[1].trim(), m[2].trim()], twoStagePauseMs: pauseMs };
+}
+
+/**
  * @param {string|string[]} messages 模型给的文本或数组
- * @param {{maxBubbles?: number, maxChars?: number, preserveCode?: boolean}} options
+ * @param {{maxBubbles?: number, maxChars?: number, preserveCode?: boolean, casualPunctuation?: boolean, serious?: boolean, randFn?: Function}} options
  * @returns {string[]} 1–maxBubbles 条气泡
  */
-export function shapeBubbles(messages, { maxBubbles = 3, maxChars = 60 } = {}) {
+export function shapeBubbles(messages, { maxBubbles = 3, maxChars = 60, casualPunctuation = false, serious = false, randFn = Math.random } = {}) {
   const list = (Array.isArray(messages) ? messages : [messages])
     .map((item) => String(item ?? '').trim())
     .filter(Boolean);
@@ -82,10 +119,14 @@ export function shapeBubbles(messages, { maxBubbles = 3, maxChars = 60 } = {}) {
   const charLimit = Math.max(10, Math.min(2000, Math.round(Number(maxChars) || 60)));
   // 模型已经主动分好条、且每条都不超长时，尊重它的分条，不再按短句重新打包。
   if (list.length > 1 && list.every((item) => [...item].length <= charLimit)) {
-    if (list.length <= bubbleLimit) return list.slice(0, bubbleLimit);
-    let tail = list[bubbleLimit - 1];
-    for (let i = bubbleLimit; i < list.length; i += 1) tail = joinChunks(tail, list[i]);
-    return [...list.slice(0, bubbleLimit - 1), tail];
+    let out;
+    if (list.length <= bubbleLimit) out = list.slice(0, bubbleLimit);
+    else {
+      let tail = list[bubbleLimit - 1];
+      for (let i = bubbleLimit; i < list.length; i += 1) tail = joinChunks(tail, list[i]);
+      out = [...list.slice(0, bubbleLimit - 1), tail];
+    }
+    return relaxCasualPunctuation(out, { enabled: casualPunctuation, serious, randFn });
   }
 
   const chunks = [];
@@ -111,5 +152,6 @@ export function shapeBubbles(messages, { maxBubbles = 3, maxChars = 60 } = {}) {
       };
     }
   }
-  return bubbles.map((bubble) => bubble.text.trim()).filter(Boolean).slice(0, bubbleLimit);
+  const finalList = bubbles.map((bubble) => bubble.text.trim()).filter(Boolean).slice(0, bubbleLimit);
+  return relaxCasualPunctuation(finalList, { enabled: casualPunctuation, serious, randFn });
 }

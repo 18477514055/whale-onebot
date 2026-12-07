@@ -99,9 +99,13 @@ public final class ExportSchemaDriver {
                     BotConfigSchema.Field f = s.fields[fi];
                     totalFields++;
                     if (fi > 0) groupsJson.append(',');
+                    boolean isReadOnly = "store.contextTier".equals(f.path)
+                        || "store.randomPercent".equals(f.path)
+                        || "store.sliderMode".equals(f.path);
                     groupsJson.append("{\\"type\\":").append(esc(typeName(f.type)))
                         .append(",\\"path\\":").append(esc(f.path))
                         .append(",\\"tier\\":").append(esc(BotConfigSchema.isBasicField(f.path) ? "basic" : "advanced"))
+                        .append(",\\"readOnly\\":").append(isReadOnly)
                         .append(",\\"label\\":").append(esc(f.label))
                         .append(",\\"hint\\":").append(esc(f.hint))
                         .append(",\\"placeholder\\":").append(esc(f.placeholder))

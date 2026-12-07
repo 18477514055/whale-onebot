@@ -7,6 +7,7 @@
 import { asText, clampInt, now, parseJson, uuid } from './util.js';
 import { syncEdgesForMemory } from './memory-kg.js';
 import { recordLifeEvent } from '../memory/life-stream.js';
+import { runSleepBehaviorReview } from '../learning/self-learning.js';
 const cleanText = (v, n) => asText(String(v ?? '').replace(/\s+/g, ' ').trim(), n);
 
 function localDay(ts = Date.now()) {
@@ -334,8 +335,26 @@ export async function runSleepConsolidation({
     } catch { /* ignore */ }
   }
 
+  // 5. 自我学习每日睡眠复盘 & 48h 灰度批次自动评估（A/B 级安全闭环）
+  let selfLearning = null;
+  if (dataDir) {
+    try {
+      selfLearning = await runSleepBehaviorReview({
+        dataDir,
+        livingMemoryStore: store,
+        livingMemoryService: service,
+        chatCompletionFn,
+        nowMs
+      });
+      stats.learningBatchesCreated = selfLearning?.createdBatches?.length || 0;
+      stats.learningBatchesRolledBack = selfLearning?.canary?.rolledBack?.length || 0;
+    } catch { /* 自我学习复盘异常不影响睡眠巩固主流程 */ }
+  }
+
   const dayKey = localDay(nowMs);
-  const summaryText = `梳理 ${stats.scopesProcessed} 个作用域：抽象 ${stats.abstractedCards} 张语义卡、建 ${stats.linksCreated} 条双向链接、内化 ${stats.kbInternalized} 条知识、柔化老化 ${stats.softAged} 条旧琐事`;
+  const summaryText = `梳理 ${stats.scopesProcessed} 个作用域：抽象 ${stats.abstractedCards} 张语义卡、建 ${stats.linksCreated} 条双向链接、内化 ${stats.kbInternalized} 条知识、柔化老化 ${stats.softAged} 条旧琐事`
+    + (stats.learningBatchesCreated ? `、复盘新增 ${stats.learningBatchesCreated} 批改进` : '')
+    + (stats.learningBatchesRolledBack ? `、自动回滚 ${stats.learningBatchesRolledBack} 批异常改进` : '');
   const recId = `sleep-${nowMs.toString(36)}`;
   db.prepare(`
     INSERT INTO sleep_consolidations (id, day_key, mode, status, summary, stats_json, created_at)
@@ -356,5 +375,5 @@ export async function runSleepConsolidation({
     } catch { /* ignore */ }
   }
 
-  return { ok: true, id: recId, dayKey, mode: manual ? 'manual' : 'auto', summary: summaryText, stats };
+  return { ok: true, id: recId, dayKey, mode: manual ? 'manual' : 'auto', summary: summaryText, stats, selfLearning };
 }

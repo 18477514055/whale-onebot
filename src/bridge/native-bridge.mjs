@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -30,8 +31,14 @@ const MESSAGE_ID_SEED = (() => {
   const seed = Math.floor(Date.now() / 1000) % 1_000_000_000;
   return seed > 100000 ? seed : 100000;
 })();
-// 对外报的版本号（OneBot get_version_info 用）。改版本只改这里。
-const VERSION = '1.0.0';
+// 对外报的版本号（OneBot get_version_info 用），与 protocol/package.json 同源。
+const VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../../protocol/package.json', import.meta.url), 'utf8'));
+    if (pkg?.version) return String(pkg.version).trim();
+  } catch {}
+  return '1.1.0';
+})();
 // 语音/视频/文件发送上限（字节）。超限在提交前拒绝，不做截断。
 const MEDIA_SEND_LIMITS = Object.freeze({ ptt: 30 * 1024 * 1024, video: 100 * 1024 * 1024, file: 200 * 1024 * 1024 });
 const isOneBotMessageId = value => ['string', 'number'].includes(typeof value) &&

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, getConfig, updateConfig } from '../core/config.js';
 import { todayKey, sanitizeUserText, ZONE_OFFSET_MS } from '../core/util.js';
+import { redactSecretValue } from '../core/redact.js';
 import { cappedByTokenSaver, tokenSaverCapsOf } from '../core/token-saver.js';
 import { primaryImpressions } from './legacy-companion-read.js';
 import { GlobalPersonMemoryStore, relationshipLabel, memoryLimits } from './global-person-memory-store.js';
@@ -274,7 +275,7 @@ export class MemoryStore {
     }
     const userId = String(opts.userId || '').trim();
     const target = clean(opts.target || opts.name, 60);
-    const bodyText = String(text ?? '').trim();
+    const bodyText = redactSecretValue(String(text ?? '').trim());
     if ((!userId && !target) || !bodyText) return null;
     const origin = String(opts.origin || '').trim() || 'model';
     const res = this.people.append(chatKey, userId, target || userId, bodyText, Date.now(), origin);
@@ -347,7 +348,10 @@ export class MemoryStore {
   // options 要透传：memory.js 的子类会传 { origin }（整理=consolidated / 控制台手动=manual），
   // 少写这个形参会让调用方传的来源被静默丢掉，只剩存储层默认值恰好对得上（整理那条）。
   replaceMember(chatKey, userId, name, contents, options = {}) {
-    const member = this.people.replace(chatKey, userId, name, contents, options);
+    const safeContents = Array.isArray(contents)
+      ? contents.map((item) => (typeof item === 'string' ? redactSecretValue(item) : item))
+      : contents;
+    const member = this.people.replace(chatKey, userId, name, safeContents, options);
     // 整理或人工改写后，后台静默异步刷新该人的纯 SQLite 语义向量
     if (member && member.userId && Array.isArray(member.impressions) && member.impressions.length) {
       Promise.resolve().then(() => syncImpressionsAsync(__localDataDir, member.impressions.map((imp) => ({

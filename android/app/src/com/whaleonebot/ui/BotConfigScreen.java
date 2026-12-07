@@ -424,6 +424,10 @@ public final class BotConfigScreen extends Screen {
         if (expertExpanded) {
             // 详细功能卡（与核心配置同款视觉）
             LinearLayout detailCard = Ui.addCard(col, activity, t, Theme.S2);
+            addConfigRow(detailCard, IconView.TUNE, "工具列表与自由开关",
+                    "独立查看并自由开关全部内置工具、MCP 单个工具与插件单个工具",
+                    "可单控", v -> shell.pushToolsManage());
+            detailCard.addView(Ui.divider(activity, t));
             addConfigRow(detailCard, IconView.GLOBE, "联网搜索",
                     "默认已启用免密免费搜索，可按需切换 Tavily / Brave / 秘塔等付费引擎",
                     "免密默认", v -> shell.pushWebSearch());
@@ -660,7 +664,7 @@ public final class BotConfigScreen extends Screen {
     private void confirmResetRecommendedDefaults() {
         new android.app.AlertDialog.Builder(activity)
                 .setTitle("恢复默认行为预设（日常群友）")
-                .setMessage("将发信限频（10/分、1000/时、850ms+950ms 抖动）、防风控、拟人化、记忆、免密搜索与默认行为恢复为「日常群友（默认）」预设。\n\n你的 API Key、模型供应商、白名单/黑名单、人设、管理员库、固定回复、MCP 与插件均完整保留。")
+                .setMessage("将发信限频（10/分、180/时、单群 6/分 80/时、850ms+950ms 抖动）、防风控、拟人化、记忆、免密搜索与默认行为恢复为「日常群友（默认）」预设。\n\n你的 API Key、模型供应商、白名单/黑名单、人设、管理员库、固定回复、MCP 与插件均完整保留。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("确认恢复", (d, w) -> applyBehaviorPreset(BehaviorPresets.BUILTIN[0]))
                 .show();

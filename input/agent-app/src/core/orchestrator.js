@@ -42,6 +42,9 @@ import { runPostTurnLearning } from '../learning/post-turn-learner.js';
 import { videoGenConfigured } from '../llm/video-gen.js';
 import { readErrorReceiver, sendPlatformErrorNotice } from './notify-owner.js';
 import { isAnyPlatformAdmin } from './admin-registry.js';
+import { executeForgetCommand } from '../memory/selective-forget.js';
+import { recordLearningSignal } from '../learning/self-learning.js';
+import { isBotSleepingNow } from '../features/mood-engine.js';
 // ── 主动开话题的时间段：窗口外不主动开口（聊天回复不受影响）──
 
 // 主动开话题的"上次判定时间"要落盘：否则服务一重启，15 秒后的第一个 tick 就又能开一次话题，
@@ -137,6 +140,7 @@ import { getChatRankingFused } from '../features/intimacy-fused.js';
 import { buildSystemPrompt, buildUserPrompt, isAtMe, resolveContextTier } from '../llm/prompt.js';
 import { chatCompletion, chatCompletionWithRetry, addUsage, emptyUsage, isRetryableError } from '../llm/llm.js';
 import { buildToolDefs, toOpenAiTools, executeTool, platformToolAllowed } from '../tools/tools.js';
+import { isToolDisabled } from '../tools/tool-catalog.js';
 import { activePlatformModule } from './platform-modules.js';
 import { normalizeMid } from '../tools/tools-core.js';
 import { skillGateMessage } from '../skills/registry.js';
@@ -897,6 +901,39 @@ export class Orchestrator {
   onIncoming(chatKey, incoming = null) {
     if (this.paused || this.aborted || !canRun(chatKey)) return;
     if (!this.#chatRuntimeDecision(chatKey).allowed) return;
+    // 选择性遗忘 /forget 聊天指令直通（不消耗 LLM Token，默认 Dry-Run 预览，带「确认」才执行）
+    if (incoming && !incoming.self && typeof incoming.text === 'string' && incoming.text.trim().startsWith('/forget')) {
+      const cfgNow = getConfig();
+      const senderId = String(incoming.senderId || incoming.userId || '').trim();
+      const isAdmin = isAnyPlatformAdmin(cfgNow, senderId, 'qq');
+      const forgetRes = executeForgetCommand({
+        text: incoming.text,
+        senderId,
+        chatKey,
+        isAdmin,
+        deps: { dataDir: DATA_DIR, memory: this.memory, livingMemory: this.livingMemory, store: this.store }
+      });
+      if (forgetRes?.handled) {
+        try { this.store.markRead?.(chatKey, incoming.mid || incoming.id); } catch { /* ignore */ }
+        Promise.resolve(this.sender?.sendTextBatch?.(chatKey, [forgetRes.reply], {})).catch(() => {});
+        return;
+      }
+    }
+    // 轻量反馈信号采集（仅在私聊或 @ 互动里匹配明确纠错/表扬词，零阻塞）
+    if (incoming && !incoming.self && typeof incoming.text === 'string') {
+      const txt = incoming.text.trim();
+      if (txt.length >= 2 && txt.length <= 200) {
+        const senderId = String(incoming.senderId || incoming.userId || '').trim();
+        const isDirect = chatKey.startsWith('private:') || mentionsOrPokesBot(incoming, this.onebot.selfId);
+        if (isDirect) {
+          if (/(?:说错了|答错了|胡说|不对吧|瞎编|别胡说|记错了|太像人机|好官腔|像客服)/.test(txt)) {
+            try { recordLearningSignal(DATA_DIR, { type: 'negative_feedback', chatKey, userId: senderId, detail: txt }); } catch { /* ignore */ }
+          } else if (/(?:说得好|答得真好|太准确了|帮大忙了|厉害了|靠谱)/.test(txt)) {
+            try { recordLearningSignal(DATA_DIR, { type: 'positive_feedback', chatKey, userId: senderId, detail: txt }); } catch { /* ignore */ }
+          }
+        }
+      }
+    }
     if (this.runningChats.has(chatKey)) return;   // 运行结束后 drain 会接管
     // 直接互动（私聊 / @ / 拍一拍 / 引用机器人）走短聚批；普通群消息仍按 8-12 秒攒批。
     // 拍一拍/贴表情等事件调用方可能不传 payload，此时从当前未读里判断是否直接互动。
@@ -915,6 +952,15 @@ export class Orchestrator {
         this.#ensurePacedWake(chatKey);
         return;
       }
+    }
+    // 累计在线作息周期联动：休眠期普通群聊不插话；被 @ 或私聊走「半梦半醒 15-45s 滞后简短回复」
+    const sleepState = getConfig().moodEngine?.enabled !== false ? isBotSleepingNow(DATA_DIR, Date.now(), getConfig()) : null;
+    if (sleepState?.sleeping === true) {
+      if (!direct) return;
+      if (sleepState.drowsyReplyEnabled === false) return;
+      const drowsyDelay = 15000 + Math.floor(Math.random() * 30000);
+      this.scheduleWake(chatKey, drowsyDelay, { direct: true });
+      return;
     }
     const directDelay = Math.max(0, Math.min(2000, Number(getConfig().directWakeDelayMs) || 300));
     this.scheduleWake(chatKey, direct ? directDelay : null, { direct });
@@ -2595,9 +2641,13 @@ export class Orchestrator {
     // 授权由注册表自己收口（总开关 / enabledIds / 进程状态 / manifest 声明，默认拒）——
     // 内置工具的默认是"放行"（platformToolAllowed 对未登记工具返回 true），插件绝不能沿用那个默认。
     toolDefs.push(...await adapter.toolDefs(this.onebot, { kind, proactive, signal }));
-    const pluginToolDefs = this.getPlugins?.()?.toolDefsFor?.() ?? [];
-    const mcpToolDefs = this.getMcp?.()?.toolDefsFor?.() ?? [];
-    const builtinToolDefs = toolDefs;   // 前缀哈希用它（见下），插件/MCP 工具只按名字参与
+    const pluginToolDefs = (this.getPlugins?.()?.toolDefsFor?.() ?? []).filter((d) => !isToolDisabled(cfg, d.name));
+    const mcpToolDefs = (this.getMcp?.()?.toolDefsFor?.() ?? []).filter((d) => !isToolDisabled(cfg, d.name));
+    // 内置工具按 config.tools.disabled 过滤（finish/send_message 受保护不误关）
+    const filteredBuiltins = toolDefs.filter((d) => !isToolDisabled(cfg, d.name));
+    toolDefs.length = 0;
+    toolDefs.push(...filteredBuiltins);
+    const builtinToolDefs = [...toolDefs];   // 前缀哈希用它（见下），插件/MCP 工具只按名字参与
     if (pluginToolDefs.length) toolDefs.push(...pluginToolDefs);
     if (mcpToolDefs.length) toolDefs.push(...mcpToolDefs);
     const openAiTools = toOpenAiTools(toolDefs);
@@ -2625,11 +2675,17 @@ export class Orchestrator {
       log.warn(`[living-memory] ${chatKey} 召回异常，已跳过：`, error?.message ?? error);
     }
     const triggerText = (triggerEntries || []).map((entry) => String(entry?.text || '')).join('\n');
+    const chatMemeLevel = String(cfg?.personaPerChat?.[chatKey]?.memeUseLevel || '').trim() || cfg?.humanize?.memeUse?.level;
+    const sleepNow = cfg?.moodEngine?.enabled !== false ? isBotSleepingNow(DATA_DIR, Date.now(), cfg) : null;
+    const drowsyHint = sleepNow?.sleeping === true
+      ? '【作息状态】你正处于休息/犯困时段，被叫醒了才迷迷糊糊回一下；回复简短一点、带点困意，说完可以自然去接着睡。'
+      : '';
     const humanLines = [
       personaStateLine,
+      drowsyHint,
       livingRecall.text,
-      memeDensityPrompt(cfg),
-      memesForPrompt(chatKey, triggerText, { level: cfg?.humanize?.memeUse?.level }),
+      memeDensityPrompt(cfg, chatMemeLevel),
+      memesForPrompt(chatKey, triggerText, { level: chatMemeLevel }),
       lessonsForPrompt(chatKey, triggerText, { limit: 4 })
     ].filter(Boolean).join('\n\n');
     const systemPrompt = baseSystemPrompt;
@@ -3176,6 +3232,14 @@ export class Orchestrator {
             sessionId: session.id,
             details: { tool: name }
           });
+          try {
+            recordLearningSignal(DATA_DIR, {
+              type: 'tool_failure',
+              chatKey,
+              detail: `${name}: ${redactText(String(result.content || '工具执行失败'), 160)}`,
+              meta: { tool: name }
+            });
+          } catch { /* ignore */ }
         }
         // 工具结果：文本走 tool 消息；图片（parts 数组）不能塞进 tool 消息——
         // 很多 OpenAI 兼容端点不接受。做法：tool 消息只带文本，图片随后以 user 消息补发
@@ -3233,6 +3297,14 @@ export class Orchestrator {
       messages.push(...toolResults.map(({ role, tool_call_id, name, content }) => ({ role, tool_call_id, content, name })));
       // 图片消息跟随在全部 tool 结果之后（OpenAI 校验要求每个 tool_call 都有对应 tool 消息）
       messages.push(...imageUserMessages);
+      // 工具链后人设回正锚点（≤30 字）：查完搜索/知识库后拉回角色口吻，防退化为客服报告腔
+      const usedInfoTool = toolResults.some((tr) => /^(?:web_search|web_fetch|kb_search|kb_|memory_query|fetch_|bili_)/.test(tr.name));
+      if (usedInfoTool && !finish && !imageUserMessages.length) {
+        messages.push({
+          role: 'user',
+          content: '[提醒：保持你当前角色口吻自然聊出来，别切回客服汇报腔]'
+        });
+      }
       // 给 UI 的简化消息流（跳过纯 tool 结果的重复展示）
     }
 

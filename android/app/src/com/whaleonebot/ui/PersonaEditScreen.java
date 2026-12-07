@@ -174,6 +174,10 @@ final class PersonaEditScreen extends Screen {
         });
         topCard.addView(modeBtn, mt(dp(Theme.S2)));
 
+        TextView toolPickBtn = Ui.button(activity, t, "🧰 选择内置工具并一键填充进人设提示词", false);
+        toolPickBtn.setOnClickListener(v -> openBuiltinToolPicker());
+        topCard.addView(toolPickBtn, mt(dp(Theme.S1)));
+
         // 正文编辑区（10 段结构化 vs 整文）
         if (rawMode) {
             LinearLayout rawCard = Ui.addCard(col, activity, t, Theme.S2);
@@ -227,6 +231,41 @@ final class PersonaEditScreen extends Screen {
 
         final int y = savedScrollY;
         if (y > 0) scrollView.post(() -> { if (scrollView != null) scrollView.scrollTo(0, y); });
+    }
+
+    /** 弹出全部内置工具中文清单多选框，勾选后一键无重复填充进人设提示词与「七、工具与机制习惯」。 */
+    private void openBuiltinToolPicker() {
+        captureInputs();
+        final List<ToolsManageScreen.ToolItem> items = ToolsManageScreen.builtinFallbackSpecs();
+        final CharSequence[] labels = new CharSequence[items.size()];
+        final boolean[] checked = new boolean[items.size()];
+        String currentText = rawMode ? draftRawText : (sections[6] + "\n" + draftRawText);
+        for (int i = 0; i < items.size(); i++) {
+            ToolsManageScreen.ToolItem it = items.get(i);
+            labels[i] = it.zhName + " [" + it.id + "]\n" + it.summary;
+            checked[i] = currentText.contains(it.id) || "send_message".equals(it.id) || "get_message_images".equals(it.id) || "web_search".equals(it.id);
+        }
+        new android.app.AlertDialog.Builder(activity)
+                .setTitle("勾选要填充进人设的内置工具")
+                .setMultiChoiceItems(labels, checked, (dialog, which, isChecked) -> checked[which] = isChecked)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("一键填充进提示词", (dialog, which) -> {
+                    List<ToolsManageScreen.ToolItem> picked = new ArrayList<>();
+                    for (int i = 0; i < items.size(); i++) {
+                        if (checked[i]) picked.add(items.get(i));
+                    }
+                    String snippet = ToolsManageScreen.buildPromptSnippet(picked);
+                    if (rawMode) {
+                        draftRawText = ToolsManageScreen.mergeSnippetIntoText(draftRawText, snippet);
+                        splitMarkdownToSections(draftRawText, sections);
+                    } else {
+                        sections[6] = ToolsManageScreen.mergeSnippetIntoText(sections[6], snippet);
+                        draftRawText = composeMarkdownFromSections(sections);
+                    }
+                    ModelsScreen.W.toast(activity, "已将 " + picked.size() + " 项内置工具说明填充进人设提示词");
+                    render();
+                })
+                .show();
     }
 
     @SuppressWarnings("unchecked")

@@ -18,6 +18,14 @@ const SEVERE_RULES = [
   {
     label: '英文 AI 自指',
     re: /as an? (?:AI|artificial intelligence|language model)[^.!?\n]*[.!?]?/gi
+  },
+  {
+    label: '现代客服开场',
+    re: /^(?:当然可以|没问题，我很乐意|非常乐意为您解答|很高兴为您解答|我完全理解您的感受|完全理解你的感受)[！!，,。.\s]*/g
+  },
+  {
+    label: '现代客服收尾',
+    re: /(?:如果您?还有(?:任何|其他)?问题|如有(?:任何|其他)?(?:疑问|需要)|随时告诉我|欢迎随时(?:联系|提问|问我))[，,。！!]*(?:我随时为您解答|请随时告诉我|我会尽力帮您)?[。！!]?$/g
   }
 ];
 
@@ -28,10 +36,13 @@ const SOFT_RULES = [
   [/总之[，,]\s*/g, '反正，'],
   [/综上所述[，,]\s*/g, ''],
   [/总的来说[，,]\s*/g, ''],
+  [/总而言之[，,]\s*/g, '反正，'],
   [/需要注意的是[，,]\s*/g, ''],
   [/值得一提的是[，,]\s*/g, ''],
   [/值得注意的一点是[，,]\s*/g, ''],
-  [/需要指出的是[，,]\s*/g, '']
+  [/需要指出的是[，,]\s*/g, ''],
+  [/从某种意义上(?:来说|来讲)[，,]\s*/g, ''],
+  [/换句话说[，,]\s*/g, '就是说，']
 ];
 
 function matchesOf(text, rule) {
@@ -69,9 +80,9 @@ export function normalizeMemeUseLevel(value) {
  * 本轮注入 user 消息的梗密度提示（不拼 system，避免改设置就让前缀缓存失效）。
  * 只在拟人化表达总开关打开时生效；技术/学习/情绪严肃场景的“不用梗”仍由系统提示兜底。
  */
-export function memeDensityPrompt(cfg) {
+export function memeDensityPrompt(cfg, overrideLevel = '') {
   if (cfg?.humanize?.enabled !== true) return '';
-  const level = normalizeMemeUseLevel(cfg?.humanize?.memeUse?.level);
+  const level = normalizeMemeUseLevel(overrideLevel || cfg?.humanize?.memeUse?.level);
   if (level === 'off') {
     return '【梗密度】关闭：这轮不要主动用网络梗；别人用梗时只按含义理解，不接梗、不复读。';
   }
@@ -85,10 +96,10 @@ export function memeDensityPrompt(cfg) {
 }
 
 /**
- * 去掉固定 AI 味说法。正常聊天基本不受影响；删完只剩空串时返回空串，由调用方决定是否补一句。
+ * 去掉固定 AI 味说法。正常聊天基本不受影响；严肃技术/学习场景自动豁免软规则与列点检测。
  * @returns {{text:string, tells:Array, changed:boolean, severe:boolean}}
  */
-export function humanizeText(text, { enabled = true, soft = true } = {}) {
+export function humanizeText(text, { enabled = true, soft = true, seriousScene = false } = {}) {
   const source = String(text ?? '');
   if (!enabled) return { text: source, tells: [], changed: false, severe: false };
   const tells = findAiTells(source);
@@ -96,8 +107,10 @@ export function humanizeText(text, { enabled = true, soft = true } = {}) {
   if (!tells.length) return { text: source, tells, changed: false, severe: false };
   let out = source;
   for (const rule of SEVERE_RULES) out = out.replace(rule.re, '');
-  // grounded（自然可靠）档保留"首先/其次"这类结构词：那是该档要的可靠表达。
-  if (soft) for (const [re, replacement] of SOFT_RULES) out = out.replace(re, replacement);
+  // grounded（自然可靠）档与严肃技术/学习场景保留结构词，不误伤条理化回答。
+  if (soft && !seriousScene) {
+    for (const [re, replacement] of SOFT_RULES) out = out.replace(re, replacement);
+  }
   out = out
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/[ \t]+([，。！？!?,.;；：:])/g, '$1')
@@ -108,4 +121,24 @@ export function humanizeText(text, { enabled = true, soft = true } = {}) {
     changed: out !== source,
     severe: tells.some((tell) => tell.severity === 'severe')
   };
+}
+
+/**
+ * 5 轮口癖频控：若近期多轮回复已经高频出现某些招牌口癖（如「喵」「哈哈哈哈」），
+ * 超出上限时温柔削减末尾重复口癖，避免人设变成复读机。
+ */
+export function limitCatchphraseFrequency(text, recentReplies = [], phrases = ['喵', '呜呜', '笑死', '哈哈哈哈'], { windowTurns = 5, maxHits = 2 } = {}) {
+  let out = String(text ?? '');
+  if (!out) return out;
+  const recent = (Array.isArray(recentReplies) ? recentReplies : []).slice(-windowTurns).map((s) => String(s || ''));
+  for (const phrase of phrases) {
+    if (!phrase || !out.includes(phrase)) continue;
+    const prevHits = recent.filter((r) => r.includes(phrase)).length;
+    if (prevHits >= maxHits) {
+      // 仅去掉句尾冗余口癖（如「…喵~」「…喵！」），保留正文语义
+      const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      out = out.replace(new RegExp(`[，,~～\\s]*${escaped}[~～！!。.]*$`), '').trim() || out;
+    }
+  }
+  return out;
 }

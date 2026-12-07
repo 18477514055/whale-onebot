@@ -1,7 +1,8 @@
 import { Embedder, readLivingMemoryEmbeddingConfig } from './embedding.js';
 import { LivingMemoryStore } from './store.js';
 import { asText, clampInt, now, redactionReason } from './util.js';
-import { embedTexts, expandSemanticTerms } from '../core/semantic-engine.js';
+import { embedTexts, expandSemanticTerms, semanticEngineStatus } from '../core/semantic-engine.js';
+import { redactSecretValue } from '../core/redact.js';
 import { computeActrActivation, isHistoricalQuery, formatYearMonth } from './cognition.js';
 import { multiHopRecall } from './memory-kg.js';
 import { getMemoryLinks } from './sleep-consolidator.js';
@@ -47,34 +48,48 @@ export class LivingMemoryService {
   }
 
   health() {
+    const shared = semanticEngineStatus();
+    const embedReady = this.embedder.ready();
+    const sharedReady = shared.activeTier !== 'fts-synonym';
+    const configured = embedReady || sharedReady;
+    const model = embedReady
+      ? (this.embeddingConfig.model || '')
+      : (shared.online?.configured ? shared.online.model : (shared.activeTier === 'local-onnx' ? (getConfig()?.embedding?.model || 'local-onnx') : (shared.offline?.installed ? `offline-zh-${shared.offline.dim}d` : '')));
     return {
       ok: true,
-      storage: { kind: 'sqlite', ok: true },
+      storage: { kind: 'sqlite', ok: true, vecLoaded: Boolean(this.store.vecLoaded) },
       embedding: {
-        configured: this.embedder.ready(),
-        model: this.embeddingConfig.model || '',
-        dimensions: this.embeddingConfig.dimensions || 0
+        configured,
+        model,
+        dimensions: this.embeddingConfig.dimensions || shared.offline?.dim || 0,
+        tier: embedReady ? 'dedicated' : shared.activeTier,
+        label: embedReady ? `独立向量模型（${this.embeddingConfig.model}）` : shared.activeLabel
       },
       stats: this.store.stats()
     };
   }
 
   async upsertMemory(raw) {
-    // 服务层自己始终做敏感信息检查；allowSensitive 只用于内部迁移，不能从控制台传进来。
+    // 服务层自己始终做敏感信息检查 + 值形态脱敏；allowSensitive 只用于内部迁移，不能从控制台传进来。
+    const sanitized = raw && typeof raw === 'object' ? {
+      ...raw,
+      summary: raw.summary != null ? redactSecretValue(raw.summary) : raw.summary,
+      content: raw.content != null ? redactSecretValue(raw.content) : raw.content
+    } : raw;
     const redactionText = [
-      raw?.summary || '', raw?.content || '',
-      ...(Array.isArray(raw?.tags) ? raw.tags : []),
-      ...(Array.isArray(raw?.entities) ? raw.entities : [])
+      sanitized?.summary || '', sanitized?.content || '',
+      ...(Array.isArray(sanitized?.tags) ? sanitized.tags : []),
+      ...(Array.isArray(sanitized?.entities) ? sanitized.entities : [])
     ].join('\n');
     const rejected = redactionReason(redactionText);
     if (rejected) throw new Error(`拒绝保存：${rejected}`);
-    const duplicate = raw?.id ? null : this.store.findDuplicate({
-      scopeKey: raw?.scopeKey,
-      type: raw?.type,
-      summary: raw?.summary,
-      content: raw?.content
+    const duplicate = sanitized?.id ? null : this.store.findDuplicate({
+      scopeKey: sanitized?.scopeKey,
+      type: sanitized?.type,
+      summary: sanitized?.summary,
+      content: sanitized?.content
     });
-    const memory = this.store.upsertMemory(raw, { id: raw?.id || duplicate?.id || '' });
+    const memory = this.store.upsertMemory(sanitized, { id: sanitized?.id || duplicate?.id || '' });
 
     // 自动新替旧（P2-Q3）：同 scope+type 存在状态变更旧卡时，自动将旧卡标为 superseded 留痕不删
     if (memory.status === 'active' && !raw?.skipSupersede) {
@@ -148,9 +163,10 @@ export class LivingMemoryService {
       ranked.set(item.memory.id, { memory: item.memory, lexical: item.score, semantic: 0, graph: 0 });
     }
 
-    // 路 2：语义向量召回（优先独立 embedder，否则自动走共用三层语义引擎）
+    // 路 2：语义向量召回（优先独立 embedder，否则自动走共用三层语义引擎；索引层优先 sqlite-vec vec0，否则纯 JS 扫描）
     let vectorError = '';
     let semanticUsed = false;
+    let vectorBackend = 'none';
     const deadline = boundedDeadlineMs(deadlineMs);
     const startedAt = now();
     const remainingMs = () => deadline ? Math.max(0, deadline - (now() - startedAt)) : 0;
@@ -173,19 +189,38 @@ export class LivingMemoryService {
             }
           }
           if (queryVector && vecModel) {
-            const candidates = this.store.vectorCandidates({
-              scopeKeys,
-              model: vecModel,
-              dimensions: queryVector.length,
-              limit: this.embeddingConfig.vectorScanLimit
-            });
-            if (candidates.length) {
+            let best = null;
+            // 双轨加速：优先使用 sqlite-vec vec0 ANN 索引，不可用或无命中时平滑回退纯 JS Float32 扫描
+            if (typeof this.store.searchVectorIndex === 'function' && this.store.vecLoaded) {
+              const vecHits = this.store.searchVectorIndex({
+                scopeKeys,
+                vector: queryVector,
+                model: vecModel,
+                limit: 32
+              });
+              if (Array.isArray(vecHits) && vecHits.length) {
+                best = vecHits.filter((item) => item.score > 0);
+                if (best.length) vectorBackend = 'sqlite-vec';
+              }
+            }
+            if (!best || !best.length) {
+              const candidates = this.store.vectorCandidates({
+                scopeKeys,
+                model: vecModel,
+                dimensions: queryVector.length,
+                limit: this.embeddingConfig.vectorScanLimit
+              });
+              if (candidates.length) {
+                best = candidates
+                  .map((item) => ({ id: item.id, score: cosineSimilarity(queryVector, item.vector) }))
+                  .filter((item) => item.score > 0)
+                  .sort((a, b) => b.score - a.score)
+                  .slice(0, 32);
+                if (best.length) vectorBackend = 'js-scan';
+              }
+            }
+            if (best && best.length) {
               semanticUsed = true;
-              const best = candidates
-                .map((item) => ({ id: item.id, score: cosineSimilarity(queryVector, item.vector) }))
-                .filter((item) => item.score > 0)
-                .sort((a, b) => b.score - a.score)
-                .slice(0, 32);
               const memories = this.store.getMemories(best.map((item) => item.id));
               const byId = new Map(memories.map((memory) => [memory.id, memory]));
               for (const match of best) {
@@ -303,8 +338,8 @@ export class LivingMemoryService {
       ? 'lexical'
       : !semanticUsed
         ? (vectorError ? 'hybrid-degraded' : 'lexical-synonym-graph')
-        : 'hybrid-4way';
-    return { entries, vectorError, mode };
+        : (vectorBackend === 'sqlite-vec' ? 'hybrid-4way-vec0' : 'hybrid-4way');
+    return { entries, vectorError, mode, vectorBackend };
   }
 
   listSuperseded({ scopeKeys = null, limit = 50 } = {}) {
@@ -325,24 +360,45 @@ export class LivingMemoryService {
    * normal startup never turns an Embedding provider into an unbounded job.
    */
   async reindexVectors({ limit = 100000, batchSize = 8, timeoutMs = 0, force = false, fn = null } = {}) {
-    const report = { configured: this.embedder.ready(), candidates: 0, attempted: 0, ready: 0, failed: 0 };
-    if (!this.embedder.ready()) return { ...report, reason: 'Embedding 未配置' };
-    const items = this.store.vectorWork({ model: this.embeddingConfig.model, limit, force });
+    const dedicatedReady = this.embedder.ready();
+    const sharedStatus = semanticEngineStatus();
+    const sharedReady = !dedicatedReady && sharedStatus.activeTier !== 'fts-synonym';
+    const configured = dedicatedReady || sharedReady;
+    const activeModel = dedicatedReady
+      ? this.embeddingConfig.model
+      : (sharedStatus.online?.configured
+        ? sharedStatus.online.model
+        : (sharedStatus.activeTier === 'local-onnx'
+          ? (getConfig()?.embedding?.model || 'local-onnx')
+          : (sharedStatus.offline?.installed ? `offline-zh-${sharedStatus.offline.dim}d` : '')));
+    const report = { configured, model: activeModel, candidates: 0, attempted: 0, ready: 0, failed: 0 };
+    if (!configured || !activeModel) return { ...report, reason: 'Embedding 未配置（请在模型库配置向量模型或下载离线中文向量包）' };
+    const items = this.store.vectorWork({ model: activeModel, limit, force });
     report.candidates = items.length;
     const size = clampInt(batchSize, 1, 64, 8);
     const effectiveTimeoutMs = clampInt(timeoutMs, 0, 120000, 0);
     const notify = () => {
       if (typeof fn === 'function') fn({ ...report });
     };
+    const embedBatch = async (texts) => {
+      if (dedicatedReady) return this.embedder.embed(texts, { timeoutMs: effectiveTimeoutMs });
+      const res = await embedTexts(texts, { timeoutMs: effectiveTimeoutMs });
+      if (!res?.vectors) throw new Error('共用语义引擎未返回向量');
+      return res.vectors;
+    };
     const saveReady = (memory, vector) => {
+      if (!vector || !vector.length) {
+        saveError(memory, new Error('空向量'));
+        return;
+      }
       this.store.setVectorState(memory.id, {
-        status: 'ready', model: this.embeddingConfig.model, vector, preserveUpdatedAt: true
+        status: 'ready', model: activeModel, vector, preserveUpdatedAt: true
       });
       report.ready += 1;
     };
     const saveError = (memory, error) => {
       this.store.setVectorState(memory.id, {
-        status: 'error', error: String(error?.message || error), model: this.embeddingConfig.model, preserveUpdatedAt: true
+        status: 'error', error: String(error?.message || error), model: activeModel, preserveUpdatedAt: true
       });
       report.failed += 1;
     };
@@ -352,7 +408,7 @@ export class LivingMemoryService {
       report.attempted += batch.length;
       const text = batch.map((memory) => embeddingText(memory));
       try {
-        const vectors = await this.embedder.embed(text, { timeoutMs: effectiveTimeoutMs });
+        const vectors = await embedBatch(text);
         if (vectors.length !== batch.length) throw new Error('Embedding 返回数量不匹配');
         batch.forEach((memory, index) => saveReady(memory, vectors[index]));
       } catch (batchError) {
@@ -360,7 +416,7 @@ export class LivingMemoryService {
         this.log.warn?.('[living-memory] 批量向量回填失败，改为逐条尝试：', batchError?.message || batchError);
         for (const memory of batch) {
           try {
-            const [vector] = await this.embedder.embed(embeddingText(memory), { timeoutMs: effectiveTimeoutMs });
+            const [vector] = await embedBatch([embeddingText(memory)]);
             saveReady(memory, vector);
           } catch (error) {
             saveError(memory, error);

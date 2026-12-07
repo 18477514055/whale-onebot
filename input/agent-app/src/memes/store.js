@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from '../core/config.js';
+import { redactSecretValue } from '../core/redact.js';
 import { sanitizeUserText } from '../core/util.js';
 
 const FILE = path.join(DATA_DIR, 'memes.json');
@@ -123,20 +124,21 @@ export function memesForPrompt(chatKey, text = '', { level = 'normal' } = {}) {
   ].join('\n');
 }
 
-export function rememberMeme({ chatKey, term, meaning, usage = '', aliases = [], createdBy = '' } = {}) {
+export function rememberMeme({ chatKey, term, meaning, usage = '', aliases = [], createdBy = '', learnBatchId = '' } = {}) {
   const key = String(chatKey || '').trim();
   if (!validChatKey(key)) throw new Error('chatKey 必须是 group:<群号> 或 private:<QQ号>');
-  const normalizedTerm = clean(term, MAX_TERM);
-  const normalizedMeaning = clean(meaning, MAX_MEANING);
+  const normalizedTerm = clean(redactSecretValue(term), MAX_TERM);
+  const normalizedMeaning = clean(redactSecretValue(meaning), MAX_MEANING);
   if (!normalizedTerm) throw new Error('梗/黑话名称不能为空');
   if (!normalizedMeaning) throw new Error('含义不能为空');
   const aliasList = (Array.isArray(aliases) ? aliases : String(aliases || '').split(/[,，、]/))
-    .map((alias) => clean(alias, MAX_ALIAS))
+    .map((alias) => clean(redactSecretValue(alias), MAX_ALIAS))
     .filter(Boolean)
     .filter((alias, index, arr) => arr.indexOf(alias) === index && alias !== normalizedTerm)
     .slice(0, MAX_ALIASES);
-  const normalizedUsage = clean(usage, MAX_USAGE);
+  const normalizedUsage = clean(redactSecretValue(usage), MAX_USAGE);
   const normalizedBy = clean(createdBy, MAX_CREATED_BY);
+  const normalizedBatch = clean(learnBatchId, 64);
   const db = readDb();
   const now = Date.now();
   const newNames = [normalizedTerm, ...aliasList].map((name) => name.toLowerCase());
@@ -176,6 +178,7 @@ export function rememberMeme({ chatKey, term, meaning, usage = '', aliases = [],
       meaning: normalizedMeaning,
       usage: normalizedUsage,
       createdBy: normalizedBy,
+      learnBatchId: normalizedBatch,
       createdAt: now,
       updatedAt: now
     };
@@ -205,4 +208,26 @@ export function deleteMeme(id) {
   if (db.entries.length === before) return false;
   writeDb(db);
   return true;
+}
+
+/** 按条件批量删除或预演（供 4 场景手动选择性遗忘与自我学习批次回滚使用）。 */
+export function removeMemesByFilter({ chatKey = '', sinceMs = 0, untilMs = 0, learnBatchId = '', dryRun = true } = {}) {
+  const db = readDb();
+  const match = (e) => {
+    if (chatKey && e.chatKey !== chatKey) return false;
+    if (learnBatchId && String(e.learnBatchId || '') !== String(learnBatchId)) return false;
+    const ts = Number(e.updatedAt || e.createdAt || 0);
+    if (Number(sinceMs) > 0 && ts < Number(sinceMs)) return false;
+    if (Number(untilMs) > 0 && ts > Number(untilMs)) return false;
+    return true;
+  };
+  if (!chatKey && !sinceMs && !untilMs && !learnBatchId) return { matched: 0, deleted: 0 };
+  const hits = db.entries.filter(match);
+  if (dryRun || !hits.length) {
+    return { matched: hits.length, deleted: 0, samples: hits.slice(0, 5).map((e) => e.term) };
+  }
+  const dropIds = new Set(hits.map((e) => e.id));
+  db.entries = db.entries.filter((e) => !dropIds.has(e.id));
+  writeDb(db);
+  return { matched: hits.length, deleted: hits.length };
 }

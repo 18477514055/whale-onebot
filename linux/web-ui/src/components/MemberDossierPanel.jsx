@@ -75,6 +75,8 @@ export default function MemberDossierPanel({ peerId = 'local', botId = '', platf
   const [editingImpVal, setEditingImpVal] = useState('');
   const [newEvKind, setNewEvKind] = useState('help');
   const [newEvNote, setNewEvNote] = useState('');
+  const [forgetPreview, setForgetPreview] = useState(null);
+  const [forgetBusy, setForgetBusy] = useState(false);
   const [toast, setToast] = useState('');
 
   const notify = (msg) => {
@@ -276,6 +278,26 @@ export default function MemberDossierPanel({ peerId = 'local', botId = '', platf
                     <button className="f-btn sm" onClick={() => setEditingNote((v) => !v)}>✏️ 改备注</button>
                     <button className="f-btn sm" onClick={() => setEditingStatus((v) => !v)}>📝 改近况</button>
                     <button
+                      className="f-btn sm"
+                      disabled={forgetBusy}
+                      onClick={async () => {
+                        setForgetBusy(true);
+                        try {
+                          const r = await callPeerConsole(peerId, `api/memory/forget/preview?${qPrefix}`, {
+                            method: 'POST',
+                            body: { kind: 'person', userId: String(hdr.actorId || '').replace(/^qq:/i, ''), level: 'auto-only' }
+                          });
+                          setForgetPreview({ userId: String(hdr.actorId || '').replace(/^qq:/i, ''), level: 'auto-only', result: r });
+                        } catch (err) {
+                          notify(`预演失败：${err.message || err}`);
+                        } finally {
+                          setForgetBusy(false);
+                        }
+                      }}
+                    >
+                      🧹 遗忘 TA（预览）
+                    </button>
+                    <button
                       className="f-btn primary sm"
                       onClick={() => mutate('POST', '/refresh-ai', {}, '已触发后台 AI 刷新该人画像与印象')}
                     >
@@ -283,6 +305,59 @@ export default function MemberDossierPanel({ peerId = 'local', botId = '', platf
                     </button>
                   </div>
                 </div>
+
+                {forgetPreview && (
+                  <div className="f-card col" style={{ padding: '10px 12px', gap: 6, border: '1px solid var(--colorPaletteRedBorder2, #d13438)' }}>
+                    <div className="row-between">
+                      <strong>🧹 选择性遗忘预演（QQ {forgetPreview.userId} · {forgetPreview.level === 'full' ? '全量清理含备注' : '仅清理自动提取，保留手动印象'}）</strong>
+                      <button className="f-btn sm subtle" onClick={() => setForgetPreview(null)}>关闭</button>
+                    </div>
+                    <div className="caption">
+                      共命中 {forgetPreview.result?.totalMatched || 0} 条：
+                      {Object.entries(forgetPreview.result?.breakdown || {}).filter(([, v]) => v?.matched > 0).map(([k, v]) => `${k} ${v.matched} 条`).join('、') || '暂无可清理条目'}
+                    </div>
+                    <div className="row" style={{ gap: 6 }}>
+                      <button
+                        className="f-btn sm"
+                        disabled={forgetBusy}
+                        onClick={async () => {
+                          const nextLv = forgetPreview.level === 'full' ? 'auto-only' : 'full';
+                          setForgetBusy(true);
+                          try {
+                            const r = await callPeerConsole(peerId, `api/memory/forget/preview?${qPrefix}`, {
+                              method: 'POST',
+                              body: { kind: 'person', userId: forgetPreview.userId, level: nextLv }
+                            });
+                            setForgetPreview({ ...forgetPreview, level: nextLv, result: r });
+                          } finally { setForgetBusy(false); }
+                        }}
+                      >
+                        切换为「{forgetPreview.level === 'full' ? '仅清理自动提取' : '全量清理含备注'}」
+                      </button>
+                      <button
+                        className="f-btn primary sm"
+                        disabled={forgetBusy || !(forgetPreview.result?.totalMatched > 0)}
+                        onClick={async () => {
+                          setForgetBusy(true);
+                          try {
+                            const r = await callPeerConsole(peerId, `api/memory/forget/execute?${qPrefix}`, {
+                              method: 'POST',
+                              body: { kind: 'person', userId: forgetPreview.userId, level: forgetPreview.level, confirm: true }
+                            });
+                            setForgetPreview(null);
+                            notify(`已完成选择性遗忘，共清理 ${r?.totalDeleted || 0} 条`);
+                            await loadDossier(selectedId);
+                            loadDirectory();
+                          } catch (err) {
+                            notify(`遗忘失败：${err.message || err}`);
+                          } finally { setForgetBusy(false); }
+                        }}
+                      >
+                        确认清理 ({forgetPreview.result?.totalMatched || 0} 条)
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {editingNote && (
                   <div className="row" style={{ gap: 6 }}>

@@ -209,6 +209,15 @@ function openDb(dataDir) {
         ts       INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_mood_origin_ts ON mood_origin(ts DESC);
+      -- 累计在线作息周期表（sleepMode = 'uptime' 唯一真源：默认清醒 16h + 休眠 7h）
+      CREATE TABLE IF NOT EXISTS uptime_cycle (
+        id               INTEGER PRIMARY KEY CHECK (id = 1),
+        phase            TEXT NOT NULL DEFAULT 'awake',
+        phase_elapsed_ms INTEGER NOT NULL DEFAULT 0,
+        total_online_ms  INTEGER NOT NULL DEFAULT 0,
+        last_tick_at     INTEGER NOT NULL DEFAULT 0,
+        updated_at       INTEGER NOT NULL DEFAULT 0
+      );
     `);
     return db;
   } catch {
@@ -235,13 +244,15 @@ export function moodScopeOf(chatKey = '') {
   return cleaned || 'global';
 }
 
-/** 睡眠窗口判定（沿用上游的语义：00:00–07:00）。 */
-function sleepingNow(now) {
-  const cfg = getConfig()?.humanize?.personaState || {};
-  const start = String(cfg.sleepStart || '00:00');
-  const end = String(cfg.sleepEnd || '07:00');
+/** 固定钟点睡眠窗口判定（当 sleepMode === 'clock' 时使用）。 */
+function clockSleepingNow(now, rootCfg = null) {
+  const root = rootCfg || getConfig() || {};
+  const arSleep = root?.antiRisk?.sleepPresence || {};
+  const ps = root?.humanize?.personaState || {};
+  const start = String(arSleep.sleepStart || ps.sleepStart || '00:00');
+  const end = String(arSleep.sleepEnd || ps.sleepEnd || '07:00');
   const parse = (v, fb) => {
-    const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(v);
+    const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(v);
     return m ? Number(m[1]) * 60 + Number(m[2]) : fb;
   };
   const s = parse(start, 0);
@@ -249,6 +260,121 @@ function sleepingNow(now) {
   const minute = minuteOfDayInZone(now);
   if (s === e) return false;
   return s < e ? (minute >= s && minute < e) : (minute >= s || minute < e);
+}
+
+/**
+ * 累计在线时间作息周期推进器（单机不规则开机友好）：
+ * - 两次 tick 间隔 <= 30 分钟：视为持续在线，累加 phase_elapsed_ms 与 total_online_ms；
+ * - 两次 tick 间隔 > 30 分钟：视为曾经离线关机；若离线时长 >= sleepHours，直接视为已充分休息切回 awake(0)；
+ *   否则保持原 phase 进度不丢失（不因短暂重启清零）；
+ * - awake 累计满 awakeHours → 自动切入 sleeping；sleeping 累计满 sleepHours → 自动醒来切回 awake。
+ */
+export function tickUptimeCycle(dataDir, nowMs = Date.now(), rootCfg = null) {
+  const cfg = (rootCfg || getConfig() || {}).moodEngine || {};
+  const awakeHours = Math.max(4, Math.min(48, Number(cfg.awakeHours) || 16));
+  const sleepHours = Math.max(1, Math.min(18, Number(cfg.sleepHours) || 7));
+  const awakeMs = awakeHours * HOUR_MS;
+  const sleepMs = sleepHours * HOUR_MS;
+  const now = Number(nowMs) || Date.now();
+  const db = openDb(dataDir);
+  if (!db) {
+    return {
+      mode: 'uptime', phase: 'awake', sleeping: false,
+      phaseElapsedMs: 0, remainingMs: awakeMs, totalOnlineMs: 0,
+      awakeHours, sleepHours, drowsyReplyEnabled: cfg.drowsyReplyEnabled !== false
+    };
+  }
+  try {
+    let row = db.prepare('SELECT * FROM uptime_cycle WHERE id = 1').get();
+    let phase = row?.phase === 'sleeping' ? 'sleeping' : 'awake';
+    let elapsed = Math.max(0, Number(row?.phase_elapsed_ms) || 0);
+    let totalOnline = Math.max(0, Number(row?.total_online_ms) || 0);
+    const lastTick = Number(row?.last_tick_at) || 0;
+
+    if (lastTick > 0 && now > lastTick) {
+      const gap = now - lastTick;
+      if (gap <= 30 * 60 * 1000) {
+        // 持续在线：累加当前阶段时长
+        elapsed += gap;
+        totalOnline += gap;
+      } else if (gap >= sleepMs) {
+        // 长时间离线关机超过完整睡眠时长：视为已休息充分，清醒重开
+        phase = 'awake';
+        elapsed = 0;
+      } else if (phase === 'sleeping') {
+        // 休眠期间离线同样计入休息恢复
+        elapsed += gap;
+      }
+      // 状态流转（防止极端大 gap 跨多周期）
+      let guard = 0;
+      while (guard < 8) {
+        guard += 1;
+        const cap = phase === 'sleeping' ? sleepMs : awakeMs;
+        if (elapsed < cap) break;
+        elapsed -= cap;
+        phase = phase === 'sleeping' ? 'awake' : 'sleeping';
+      }
+    }
+
+    db.prepare(`
+      INSERT INTO uptime_cycle (id, phase, phase_elapsed_ms, total_online_ms, last_tick_at, updated_at)
+      VALUES (1, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        phase = excluded.phase,
+        phase_elapsed_ms = excluded.phase_elapsed_ms,
+        total_online_ms = excluded.total_online_ms,
+        last_tick_at = excluded.last_tick_at,
+        updated_at = excluded.updated_at
+    `).run(phase, Math.round(elapsed), Math.round(totalOnline), now, now);
+
+    const cap = phase === 'sleeping' ? sleepMs : awakeMs;
+    return {
+      mode: 'uptime',
+      phase,
+      sleeping: phase === 'sleeping',
+      phaseElapsedMs: Math.round(elapsed),
+      remainingMs: Math.max(0, Math.round(cap - elapsed)),
+      totalOnlineMs: Math.round(totalOnline),
+      awakeHours,
+      sleepHours,
+      drowsyReplyEnabled: cfg.drowsyReplyEnabled !== false
+    };
+  } catch {
+    return {
+      mode: 'uptime', phase: 'awake', sleeping: false,
+      phaseElapsedMs: 0, remainingMs: awakeMs, totalOnlineMs: 0,
+      awakeHours, sleepHours, drowsyReplyEnabled: cfg.drowsyReplyEnabled !== false
+    };
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
+/** 唯一睡眠作息真源（mood-engine / antiRisk.sleepPresence / orchestrator 共享）。 */
+export function isBotSleepingNow(dataDir = '', nowMs = Date.now(), rootCfg = null) {
+  const root = rootCfg || getConfig() || {};
+  const me = root.moodEngine || {};
+  const mode = String(me.sleepMode || 'uptime').trim().toLowerCase() === 'clock' ? 'clock' : 'uptime';
+  const drowsyReplyEnabled = me.drowsyReplyEnabled !== false;
+  if (mode === 'clock' || !dataDir) {
+    const sleeping = clockSleepingNow(nowMs, root);
+    return {
+      mode: 'clock',
+      phase: sleeping ? 'sleeping' : 'awake',
+      sleeping,
+      phaseElapsedMs: 0,
+      remainingMs: 0,
+      awakeHours: Number(me.awakeHours) || 16,
+      sleepHours: Number(me.sleepHours) || 7,
+      drowsyReplyEnabled
+    };
+  }
+  return tickUptimeCycle(dataDir, nowMs, root);
+}
+
+/** 睡眠窗口判定（兼容旧内部调用：默认按 clock / 传 dataDir 时按唯一真源）。 */
+function sleepingNow(now, dataDir = '') {
+  return isBotSleepingNow(dataDir, now).sleeping;
 }
 
 /**

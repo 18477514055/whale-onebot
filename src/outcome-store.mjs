@@ -18,7 +18,7 @@ export class OutcomeStore {
     this.adoptForeign = options.adoptForeign === true;
     if(typeof projectRoot!=='string'||!path.isAbsolute(projectRoot))throw new TypeError('Absolute project root required');
     const root=fs.realpathSync(projectRoot);
-    if(path.basename(root).toLowerCase()!=='qq-onebot')throw new Error('Dedicated qq-onebot project required');
+    if(!root||path.dirname(root)===root)throw new Error('Dedicated non-root project directory required');
     this.root=root;
     this.dir=path.join(root,'runtime','outcomes');
     for(const dir of [path.join(root,'runtime'),this.dir]){
@@ -102,7 +102,7 @@ export function releaseExitedChildLock(projectRoot, pid, instance) {
   if (!Number.isSafeInteger(pid) || pid < 1 || typeof instance !== 'string')
     throw new TypeError('Expected the identity of an exited child');
   const root = fs.realpathSync(projectRoot);
-  if (path.basename(root).toLowerCase() !== 'qq-onebot') throw new Error('Dedicated qq-onebot project required');
+  if (!root || path.dirname(root) === root) throw new Error('Dedicated non-root project directory required');
   const lock = path.join(root, 'runtime', 'outcomes', 'owner.lock');
   const state = fs.lstatSync(lock, { throwIfNoEntry: false });
   if (!state) return;

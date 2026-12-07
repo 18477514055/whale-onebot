@@ -63,6 +63,7 @@ function rowToMemory(row) {
     validTo: Number(row.valid_to) || 0,
     ingestedAt: Number(row.ingested_at) || Number(row.created_at) || 0,
     invalidatedAt: Number(row.invalidated_at) || 0,
+    learnBatchId: String(row.learn_batch_id || ''),
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
     expiresAt: Number(row.expires_at) || 0,
@@ -104,11 +105,51 @@ export class LivingMemoryStore {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.file = file;
     this.turnRetentionDays = Math.max(1, Math.min(365, Math.round(Number(turnRetentionDays) || 7)));
-    // 统一走 src/core/sqlite.js：缺 node:sqlite 时由它在真正打开时给人话错误，
-    // 而不是让整个进程在模块加载期抛裸栈。
-    this.db = openDatabase(file);
+    // 统一走 src/core/sqlite.js：开启 allowExtension 以便自动检测并启用 sqlite-vec（vec0）加速，
+    // 缺失 vec0 原生扩展时静默回退纯 JS Float32 扫描 + 词法召回，确保全平台零崩溃。
+    this.db = openDatabase(file, { allowExtension: true });
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.vecLoaded = false;
+    this.vecDim = 0;
+    this.#tryLoadVecExtension();
     this.#migrate();
+  }
+
+  #tryLoadVecExtension() {
+    const ext = process.platform === 'win32' ? 'vec0.dll' : 'vec0.so';
+    const dataDir = path.dirname(path.dirname(this.file));
+    const candidates = [
+      process.env.WHALE_SQLITE_VEC_PATH || '',
+      path.join(dataDir, 'native', ext),
+      path.join(path.dirname(this.file), 'native', ext),
+      path.join(process.cwd(), 'data', 'native', ext),
+      path.join('/agent/data/native', ext)
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      try {
+        if (!fs.existsSync(candidate)) continue;
+        this.db.loadExtension(candidate);
+        this.vecLoaded = true;
+        return;
+      } catch { /* 平台不兼容或扩展损坏时安全降级纯 JS 扫描 */ }
+    }
+  }
+
+  #ensureVecTable(dim) {
+    if (!this.vecLoaded || !Number.isInteger(dim) || dim < 8 || dim > 4096) return false;
+    if (this.vecDim === dim) return true;
+    try {
+      const existing = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='memories_vec'").get();
+      if (existing?.sql && !String(existing.sql).includes(`float[${dim}]`)) {
+        this.db.exec('DROP TABLE IF EXISTS memories_vec');
+      }
+      this.db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(memory_id TEXT PRIMARY KEY, embedding float[${dim}])`);
+      this.vecDim = dim;
+      return true;
+    } catch {
+      this.vecLoaded = false;
+      return false;
+    }
   }
 
   #migrate() {
@@ -179,6 +220,8 @@ export class LivingMemoryStore {
     if (!columns.has('valid_to')) this.db.exec('ALTER TABLE memories ADD COLUMN valid_to INTEGER NOT NULL DEFAULT 0');
     if (!columns.has('ingested_at')) this.db.exec('ALTER TABLE memories ADD COLUMN ingested_at INTEGER NOT NULL DEFAULT 0');
     if (!columns.has('invalidated_at')) this.db.exec('ALTER TABLE memories ADD COLUMN invalidated_at INTEGER NOT NULL DEFAULT 0');
+    if (!columns.has('learn_batch_id')) this.db.exec("ALTER TABLE memories ADD COLUMN learn_batch_id TEXT NOT NULL DEFAULT ''");
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_memories_batch ON memories(learn_batch_id)');
     ensureKgTables(this.db);
     ensureSleepTables(this.db);
   }
@@ -203,7 +246,8 @@ export class LivingMemoryStore {
       entities: jsonArray(raw?.entities, 32, 80),
       relations: Array.isArray(raw?.relations) ? raw.relations.slice(0, 64) : [],
       expiresAt: Math.max(0, Number(raw?.expiresAt) || 0),
-      embeddingModel: asText(raw?.embeddingModel, 200)
+      embeddingModel: asText(raw?.embeddingModel, 200),
+      learnBatchId: asText(raw?.learnBatchId || raw?.learn_batch_id, 64)
     };
     if (!scopeList([memory.scopeKey]).length) throw new Error('scopeKey 必须是 group:<QQ号>、private:<QQ号> 或 owner-global');
     if (!memory.summary || !memory.content) throw new Error('记忆摘要与正文不能为空');
@@ -238,8 +282,8 @@ export class LivingMemoryStore {
         vector_status, vector_error, embedding_model, vector_blob, vector_dimensions,
         access_timestamps_json, salience_score, affect_valence, affect_arousal,
         valid_from, valid_to, ingested_at, invalidated_at,
-        created_at, updated_at, expires_at, archived_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        created_at, updated_at, expires_at, archived_at, learn_batch_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         scope_key=excluded.scope_key, type=excluded.type, status=excluded.status,
         summary=excluded.summary, content=excluded.content, importance=excluded.importance,
@@ -252,7 +296,8 @@ export class LivingMemoryStore {
         affect_valence=excluded.affect_valence, affect_arousal=excluded.affect_arousal,
         valid_from=excluded.valid_from, valid_to=excluded.valid_to,
         ingested_at=excluded.ingested_at, invalidated_at=excluded.invalidated_at,
-        updated_at=excluded.updated_at, expires_at=excluded.expires_at, archived_at=excluded.archived_at
+        updated_at=excluded.updated_at, expires_at=excluded.expires_at, archived_at=excluded.archived_at,
+        learn_batch_id=CASE WHEN excluded.learn_batch_id != '' THEN excluded.learn_batch_id ELSE memories.learn_batch_id END
     `).run(
       data.id, data.scopeKey, data.type, data.status, data.summary, data.content,
       data.importance, data.confidence, stableJson(data.tags), stableJson(data.source),
@@ -260,7 +305,7 @@ export class LivingMemoryStore {
       data.vectorStatus, data.vectorError, data.embeddingModel, data.vectorBlob, data.vectorDimensions,
       stableJson(data.accessTimestamps), data.salienceScore, data.affectValence, data.affectArousal,
       data.validFrom, data.validTo, data.ingestedAt, data.invalidatedAt,
-      data.createdAt, data.updatedAt, data.expiresAt, data.archivedAt
+      data.createdAt, data.updatedAt, data.expiresAt, data.archivedAt, data.learnBatchId
     );
     const saved = this.getMemory(data.id);
     try { syncEdgesForMemory(this.db, saved); } catch { /* 图谱同步失败不影响主存储 */ }
@@ -533,6 +578,89 @@ export class LivingMemoryStore {
     return rows.map(rowToMemory);
   }
 
+  /** 双轨向量召回：已加载 sqlite-vec 时走 vec0 ANN 索引，未加载或失败时返回 null 由上层回退纯 JS 扫描。 */
+  searchVectorIndex({ scopeKeys, vector, model = '', dimensions = 0, limit = 32 } = {}) {
+    if (!this.vecLoaded || !Array.isArray(vector) || !vector.length) return null;
+    const scopes = scopeList(scopeKeys);
+    const dim = clampInt(dimensions || vector.length, 8, 4096, 0);
+    if (!scopes.length || !dim || !this.#ensureVecTable(dim)) return null;
+    try {
+      const packed = packVector(vector);
+      if (!packed) return null;
+      const topK = clampInt(limit * 3, 16, 200, 96);
+      const knn = this.db.prepare('SELECT memory_id, distance FROM memories_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance ASC').all(packed, topK);
+      if (!knn.length) return [];
+      const ids = knn.map((r) => String(r.memory_id || '')).filter(Boolean);
+      const distById = new Map(knn.map((r) => [String(r.memory_id || ''), Number(r.distance) || 0]));
+      const rows = this.db.prepare(`
+        SELECT id FROM memories
+        WHERE id IN (${ids.map(() => '?').join(', ')})
+          AND scope_key IN (${scopes.map(() => '?').join(', ')})
+          AND status = 'active'
+          AND (expires_at = 0 OR expires_at > ?)
+          ${model ? 'AND embedding_model = ?' : ''}
+      `).all(...ids, ...scopes, now(), ...(model ? [asText(model, 200)] : []));
+      return rows
+        .map((r) => {
+          const id = String(r.id || '');
+          const dist = distById.get(id) ?? 1;
+          // L2/cosine 距离映射为 (0, 1] 相似度分
+          const score = 1 / (1 + Math.max(0, dist));
+          return { id, score };
+        })
+        .sort((a, b) => b.score - a.score)
+        .slice(0, clampInt(limit, 1, 64, 32));
+    } catch {
+      return null;
+    }
+  }
+
+  /** 按条件批量删除或预演（供 4 场景手动选择性遗忘与自我学习批次回滚使用）。 */
+  deleteByFilter({ scopeKey = '', actorId = '', sinceMs = 0, untilMs = 0, learnBatchId = '', statusFilter = '', salienceBelow = null, dryRun = true } = {}) {
+    const conds = [];
+    const vals = [];
+    if (scopeKey) { conds.push('scope_key = ?'); vals.push(normalizeChatKey(scopeKey)); }
+    if (actorId) {
+      const aid = String(actorId).trim();
+      conds.push('(scope_key = ? OR entities_json LIKE ? OR source_json LIKE ? OR summary LIKE ? OR content LIKE ?)');
+      vals.push(`private:${aid}`, `%${aid}%`, `%${aid}%`, `%${aid}%`, `%${aid}%`);
+    }
+    if (Number(sinceMs) > 0) { conds.push('created_at >= ?'); vals.push(Number(sinceMs)); }
+    if (Number(untilMs) > 0) { conds.push('created_at <= ?'); vals.push(Number(untilMs)); }
+    if (learnBatchId) { conds.push('learn_batch_id = ?'); vals.push(String(learnBatchId).trim()); }
+    if (statusFilter) { conds.push('status = ?'); vals.push(String(statusFilter).trim()); }
+    if (salienceBelow !== null && Number.isFinite(Number(salienceBelow))) {
+      conds.push("type != 'rule' AND salience_score < ?");
+      vals.push(Number(salienceBelow));
+    }
+    if (!conds.length) return { matched: 0, deleted: 0, sampleIds: [] };
+    const where = conds.join(' AND ');
+    const rows = this.db.prepare(`SELECT id, summary FROM memories WHERE ${where}`).all(...vals);
+    const ids = rows.map((r) => String(r.id || '')).filter(Boolean);
+    if (dryRun || !ids.length) {
+      return { matched: ids.length, deleted: 0, sampleIds: ids.slice(0, 10), samples: rows.slice(0, 5).map((r) => r.summary) };
+    }
+    const ph = ids.map(() => '?').join(', ');
+    this.db.prepare(`DELETE FROM memories WHERE id IN (${ph})`).run(...ids);
+    try { this.db.prepare(`DELETE FROM memory_links WHERE source_id IN (${ph}) OR target_id IN (${ph})`).run(...ids, ...ids); } catch {}
+    try { this.db.prepare(`DELETE FROM kg_edges WHERE memory_id IN (${ph})`).run(...ids); } catch {}
+    if (this.vecLoaded && this.vecDim > 0) {
+      try { this.db.prepare(`DELETE FROM memories_vec WHERE memory_id IN (${ph})`).run(...ids); } catch {}
+    }
+    try { this.db.exec('PRAGMA incremental_vacuum'); } catch {}
+    return { matched: ids.length, deleted: ids.length, sampleIds: ids.slice(0, 10) };
+  }
+
+  /** 将指定自我学习批次的记忆标记回滚（不再参与检索）。 */
+  rollbackBatch(batchId) {
+    const bid = String(batchId || '').trim();
+    if (!bid) return { rolledBack: 0 };
+    const rows = this.db.prepare('SELECT id FROM memories WHERE learn_batch_id = ?').all(bid);
+    if (!rows.length) return { rolledBack: 0 };
+    const res = this.db.prepare("UPDATE memories SET status = 'archived', updated_at = ? WHERE learn_batch_id = ?").run(now(), bid);
+    return { rolledBack: Number(res?.changes || rows.length) };
+  }
+
   setVectorState(id, { status, error = '', model = '', vector = null, preserveUpdatedAt = false } = {}) {
     const nextStatus = ['pending', 'ready', 'stale', 'error', 'none'].includes(status) ? status : 'error';
     const packed = nextStatus === 'ready' ? packVector(vector) : null;
@@ -547,6 +675,12 @@ export class LivingMemoryStore {
       SET vector_status = ?, vector_error = ?, embedding_model = ?, vector_blob = ?, vector_dimensions = ?${updatedClause}
       WHERE id = ?`)
       .run(...values);
+    if (packed && dimensions > 0 && this.vecLoaded && this.#ensureVecTable(dimensions)) {
+      try {
+        this.db.prepare('DELETE FROM memories_vec WHERE memory_id = ?').run(asText(id, 100));
+        this.db.prepare('INSERT INTO memories_vec(memory_id, embedding) VALUES (?, ?)').run(asText(id, 100), packed);
+      } catch { /* 向量虚表写入失败不影响主表 BLOB */ }
+    }
     return this.getMemory(id);
   }
 

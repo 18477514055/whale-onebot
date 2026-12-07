@@ -13,6 +13,7 @@ import { runSleepConsolidation, shouldTriggerSleepConsolidation } from './sleep-
 import { listInternalizationCandidates } from '../features/knowledge-lib.js';
 import { createKnowledgeHub } from '../features/bili-behavior/knowledge-hub.mjs';
 import { DATA_DIR, getConfig } from '../core/config.js';
+import { semanticEngineStatus } from '../core/semantic-engine.js';
 import { reportAgentHealthError } from '../core/health-reporter.js';
 
 const SENSITIVE = /(?:密码|口令|验证码|密钥|token|api[ _-]?key|access[ _-]?key|secret|pass(?:word)?|cvv|银行卡|卡号|身份证|护照|家庭住址|详细地址|病历|诊断|病情|政治立场|投票意向)/i;
@@ -367,13 +368,35 @@ export class LivingMemoryRuntime {
     const service = this.#service({ create: false });
     if (service) return service.health();
     const embedding = readLivingMemoryEmbeddingConfig();
+    const shared = semanticEngineStatus(this.dataDir);
+    const configured = Boolean(embedding.enabled || shared.activeTier !== 'fts-synonym');
+    const model = embedding.enabled
+      ? embedding.model
+      : (shared.online?.configured ? shared.online.model : (shared.offline?.installed ? `offline-zh-${shared.offline.dim}d` : ''));
     return {
       ok: true,
       initialized: false,
-      storage: { kind: 'sqlite', ok: true },
-      embedding: { configured: embedding.enabled, model: embedding.model, dimensions: embedding.dimensions },
+      storage: { kind: 'sqlite', ok: true, vecLoaded: false },
+      embedding: {
+        configured,
+        model,
+        dimensions: embedding.dimensions || shared.offline?.dim || 0,
+        tier: embedding.enabled ? 'dedicated' : shared.activeTier,
+        label: embedding.enabled ? `独立向量模型（${embedding.model}）` : shared.activeLabel
+      },
       stats: emptyStats()
     };
+  }
+
+  /** 供选择性遗忘、自我学习等内部模块安全获取 LivingMemoryService 实例。 */
+  serviceInstance({ create = false } = {}) {
+    return this.#service({ create });
+  }
+
+  async reindexVectors(options = {}) {
+    const service = this.#service({ create: false });
+    if (!service) return { configured: false, candidates: 0, attempted: 0, ready: 0, failed: 0, reason: '长期记忆库尚未初始化' };
+    return service.reindexVectors(options);
   }
 
   list(options) {

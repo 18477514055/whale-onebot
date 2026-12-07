@@ -53,6 +53,7 @@ final class MemoryScreen extends Screen {
     private Object importJobsTree;
     private Object sleepStatusTree;
     private Object kgStatusTree;
+    private Object learningBatchesTree;
     private boolean toolBusy;
     private String toolNote;
     private String searchQuery = "";
@@ -1119,6 +1120,7 @@ final class MemoryScreen extends Screen {
                 final Object imp = DashApi.json(activity, "api/local/import/status", 10000);
                 final Object slp = DashApi.json(activity, "api/living-memory/sleep/status", 10000);
                 final Object kg = DashApi.json(activity, "api/living-memory/kg/status", 10000);
+                final Object lb = DashApi.json(activity, "api/learning/batches?limit=15", 10000);
                 activity.runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -1128,6 +1130,7 @@ final class MemoryScreen extends Screen {
                         if (imp != null) importJobsTree = imp;
                         if (slp != null) sleepStatusTree = slp;
                         if (kg != null) kgStatusTree = kg;
+                        if (lb != null) learningBatchesTree = lb;
                         render();
                     }
                 });
@@ -1321,7 +1324,158 @@ final class MemoryScreen extends Screen {
         kgRow.addView(kgPauseBtn, kLp);
         kgCard.body.addView(kgRow, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
         col.addView(kgCard.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+
+        // 卡 6：4 场景手动选择性遗忘（默认永久保留，支持先 Dry-Run 预览再确认清理）
+        DashKit.Card fCard = DashKit.card(activity, t, "选择性遗忘（先预览后清理）", "默认永久保留");
+        DashKit.kv(activity, t, fCard.body, "说明", "机器人默认永不自动删除老记忆；如需清理，可按时间段或条件先预览命中条数，确认后再清理。");
+        TextView fg24Btn = Ui.button(activity, t, "预览：清理近 24 小时新写入的记忆", false);
+        Ui.enabled(fg24Btn, !toolBusy);
+        fg24Btn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                previewAndConfirmForget("{\"kind\":\"time-range\",\"recentHours\":24}", "近 24 小时记忆");
+            }
+        });
+        fCard.body.addView(fg24Btn, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        TextView fgLowBtn = Ui.button(activity, t, "预览：清理已归档 / 低显著琐事卡片", false);
+        Ui.enabled(fgLowBtn, !toolBusy);
+        fgLowBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                previewAndConfirmForget("{\"kind\":\"filter\",\"preset\":\"archived-low-salience\"}", "已归档/低显著旧卡片");
+            }
+        });
+        fCard.body.addView(fgLowBtn, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
+        col.addView(fCard.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+
+        // 卡 7：自我学习灰度批次与一键回滚
+        List<Map<String, Object>> batches = DashApi.objects(BotConfigJson.get(learningBatchesTree, "batches"));
+        DashKit.Card lbCard = DashKit.card(activity, t, "自我学习灰度批次（48h 观察）", batches.size() + " 批");
+        if (batches.isEmpty()) {
+            DashKit.kv(activity, t, lbCard.body, "状态", "暂无自动生成的学习批次（睡眠期复盘产生 A/B 级改进后会显示在此，支持随时一键回滚）。");
+        } else {
+            int maxB = Math.min(batches.size(), 6);
+            for (int i = 0; i < maxB; i++) {
+                if (i > 0) DashKit.divider(activity, t, lbCard.body);
+                final Map<String, Object> b = batches.get(i);
+                final String bid = DashApi.str(b, "batchId");
+                String st = DashApi.str(b, "status");
+                String stZh = "rolled_back".equals(st) ? "已回滚" : ("graduated".equals(st) ? "已转正" : "灰度中");
+                String title = "[" + DashApi.str(b, "tier") + "级 · " + stZh + "] " + DashKit.cut(DashApi.str(b, "summary"), 36);
+                String sub = DashApi.str(b, "scopeKey") + " · " + DashApi.ago((long) DashApi.num(b, "createdAt"));
+                boolean canRollback = !"rolled_back".equals(st);
+                DashKit.row(activity, t, lbCard.body, title, sub, canRollback ? "回滚" : null, canRollback, canRollback ? new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        rollbackLearningBatch(bid);
+                    }
+                } : null);
+            }
+        }
+        col.addView(lbCard.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
         return col;
+    }
+
+    private void previewAndConfirmForget(final String jsonBody, final String label) {
+        if (toolBusy) return;
+        toolBusy = true;
+        toolNote = "正在预演选择性遗忘（" + label + "）…";
+        render();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final DashApi.Resp resp = DashApi.post(DashApi.port(activity), "/api/memory/forget/preview", jsonBody, 15000);
+                activity.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        toolBusy = false;
+                        if (resp == null || !resp.ok()) {
+                            toolNote = "预演失败：" + (resp == null ? "连不上运行端" : resp.reason());
+                            render();
+                            return;
+                        }
+                        Object parsed = BotConfigJson.parse(resp.body);
+                        final long matched = (long) DashApi.num(parsed, "totalMatched");
+                        if (matched <= 0) {
+                            toolNote = "预演完成（" + label + "）：命中 0 条，无需清理。";
+                            ModelsScreen.W.toast(activity, "没有可清理的条目");
+                            render();
+                            return;
+                        }
+                        toolNote = "预演命中 " + matched + " 条（" + label + "）。";
+                        render();
+                        new android.app.AlertDialog.Builder(activity)
+                                .setTitle("确认选择性遗忘")
+                                .setMessage("预演结果（" + label + "）：共命中 " + matched + " 条记录。\n确认要立即清理这些记录吗？")
+                                .setNegativeButton("取消", null)
+                                .setPositiveButton("确认清理", new android.content.DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(android.content.DialogInterface d, int which) {
+                                        executeForgetConfirmed(jsonBody, label);
+                                    }
+                                })
+                                .show();
+                    }
+                });
+            }
+        }, "dm-mem-forget-preview").start();
+    }
+
+    private void executeForgetConfirmed(final String jsonBody, final String label) {
+        toolBusy = true;
+        toolNote = "正在执行选择性遗忘（" + label + "）…";
+        render();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String body = jsonBody.endsWith("}") ? jsonBody.substring(0, jsonBody.length() - 1) + ",\"confirm\":true}" : jsonBody;
+                final DashApi.Resp resp = DashApi.post(DashApi.port(activity), "/api/memory/forget/execute", body, 20000);
+                activity.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        toolBusy = false;
+                        if (resp != null && resp.ok()) {
+                            Object parsed = BotConfigJson.parse(resp.body);
+                            long deleted = (long) DashApi.num(parsed, "totalDeleted");
+                            toolNote = "已完成选择性遗忘（" + label + "），共清理 " + deleted + " 条。";
+                            ModelsScreen.W.toast(activity, "已清理 " + deleted + " 条");
+                            loadToolsData();
+                        } else {
+                            toolNote = "清理失败：" + (resp == null ? "连不上运行端" : resp.reason());
+                            render();
+                        }
+                    }
+                });
+            }
+        }, "dm-mem-forget-exec").start();
+    }
+
+    private void rollbackLearningBatch(final String batchId) {
+        if (toolBusy || batchId == null || batchId.length() == 0) return;
+        toolBusy = true;
+        toolNote = "正在回滚学习批次 " + batchId + "…";
+        render();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String payload = "{\"batchId\":" + JSONObject.quote(batchId) + ",\"reason\":\"android_manual_rollback\"}";
+                final DashApi.Resp resp = DashApi.post(DashApi.port(activity), "/api/learning/rollback", payload, 15000);
+                activity.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        toolBusy = false;
+                        if (resp != null && resp.ok()) {
+                            toolNote = "已一键回滚批次 " + batchId + "（14 天内不会重复写入）。";
+                            ModelsScreen.W.toast(activity, "批次已回滚");
+                            loadToolsData();
+                        } else {
+                            toolNote = "回滚失败：" + (resp == null ? "连不上运行端" : resp.reason());
+                            render();
+                        }
+                    }
+                });
+            }
+        }, "dm-learn-rollback").start();
     }
 
     private void runManualSleepConsolidation() {

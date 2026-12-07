@@ -8,6 +8,7 @@
  * 3. 可挂载 M2 双向对等 P2P 引擎（被控端 41988 监听 + 多节点并发主控池 ControllerPool），让单一浏览器同时分页面/分标签/分屏操控本机 + 多台 Android / Linux / Windows 节点；
  * 4. 托管 M3 React + Vite 多设备 Web SPA（linux/web-ui/dist/）与共享 141 项配置 Schema / 6 套主题。
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -702,10 +703,28 @@ export class WhaleLinuxDaemon {
             return sendJson(res, 400, { ok: false, error: createRes.error || '远端创建机器人失败' });
           }
           const createdId = createRes.botId || createRes.activeBotId || createRes.bot?.id || '';
+          const presetId = String(effectiveBody.behaviorPreset || 'daily-balanced').trim() || 'daily-balanced';
+          const allowGroups = Array.isArray(effectiveBody.allowGroups)
+            ? effectiveBody.allowGroups.map((x) => String(x).trim()).filter((x) => /^\d{5,15}$/.test(x))
+            : [];
+          const allowPrivate = Array.isArray(effectiveBody.allowPrivate)
+            ? effectiveBody.allowPrivate.map((x) => String(x).trim()).filter((x) => /^\d{5,15}$/.test(x))
+            : [];
+          let configWarning = '';
           try {
             const loaded = await this.controllerPool.callRpc(targetPeerId, 'config.load', { botId: createdId }, 10000);
-            const curCfg = loaded?.config || (loaded?.json ? JSON.parse(loaded.json) : {});
+            let curCfg = loaded?.config || (loaded?.json ? JSON.parse(loaded.json) : {});
+            try {
+              curCfg = applyBehaviorPreset(curCfg, presetId, Array.isArray(effectiveBody.customPresets) ? effectiveBody.customPresets : []);
+            } catch {
+              curCfg = applyBehaviorPreset(curCfg, 'daily-balanced', []);
+            }
             curCfg.persona = { ...(curCfg.persona || {}), botName, roleText: String(effectiveBody.roleText || curCfg.persona?.roleText || '') };
+            curCfg.allow = {
+              ...(curCfg.allow || {}),
+              groups: [...new Set([...(Array.isArray(curCfg.allow?.groups) ? curCfg.allow.groups : []), ...allowGroups])],
+              private: [...new Set([...(Array.isArray(curCfg.allow?.private) ? curCfg.allow.private : []), ...allowPrivate])]
+            };
             if (effectiveBody.baseUrl || effectiveBody.apiKey || effectiveBody.model) {
               curCfg.llm = {
                 ...(curCfg.llm || {}),
@@ -729,16 +748,23 @@ export class WhaleLinuxDaemon {
               config: curCfg,
               json: JSON.stringify(curCfg, null, 2)
             }, 10000);
-          } catch {}
+          } catch (cfgErr) {
+            configWarning = `远端配置写入未完全成功：${cfgErr?.message || cfgErr}`;
+          }
           if (effectiveBody.autoStartAgent !== false) {
             try { await this.controllerPool.callRpc(targetPeerId, 'bots.start', { botId: createdId }, 10000); } catch {}
           }
           if (this.deployManager) this.deployManager.markOnboarded();
-          return sendJson(res, 200, { ok: true, bot: createRes.bot || { id: createdId, name: botName } });
+          return sendJson(res, 200, {
+            ok: true,
+            bot: createRes.bot || { id: createdId, name: botName },
+            ...(configWarning ? { warning: configWarning } : {})
+          });
         }
         const botName = String(effectiveBody.name || '我的新机器人').trim();
         const platforms = Array.isArray(effectiveBody.platforms) && effectiveBody.platforms.length ? effectiveBody.platforms : ['qq'];
-        const presetId = String(effectiveBody.behaviorPreset || 'daily-friend').trim() || 'daily-friend';
+        const presetId = String(effectiveBody.behaviorPreset || 'daily-balanced').trim() || 'daily-balanced';
+        const txId = `tx_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
         const allowGroups = Array.isArray(effectiveBody.allowGroups)
           ? effectiveBody.allowGroups.map((x) => String(x).trim()).filter((x) => /^\d{5,15}$/.test(x))
           : [];
@@ -777,13 +803,63 @@ export class WhaleLinuxDaemon {
         }
         const cfg = baseCfg;
         fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
-        fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2), 'utf8');
+        const stagingTmp = `${cfgFile}.staging-${txId}`;
+        fs.writeFileSync(stagingTmp, JSON.stringify(cfg, null, 2), 'utf8');
+        fs.renameSync(stagingTmp, cfgFile);
         let started = null;
+        let qqStarted = null;
         if (effectiveBody.autoStartAgent !== false) {
           try { started = this.supervisor.startAgent(bot.id); } catch {}
         }
+        if (effectiveBody.autoStartProtocol === true && platforms.includes('qq')) {
+          try { qqStarted = this.supervisor.startProtocol?.(bot.id) ?? null; } catch {}
+        }
         if (this.deployManager) this.deployManager.markOnboarded();
-        return sendJson(res, 200, { ok: true, bot: this.supervisor.getBotStatus(bot.id), started });
+        return sendJson(res, 200, { ok: true, txId, bot: this.supervisor.getBotStatus(bot.id), started, qqStarted });
+      }
+
+      // 6a-2. 向导事务回滚（中途放弃创建时干净移除刚创建的半成品机器人）
+      if (p === '/api/wizard/rollback' && method === 'POST') {
+        const body = await readBody(req);
+        const botId = String(body?.botId || '').trim();
+        if (!botId) return sendJson(res, 400, { ok: false, error: 'botId 不能为空' });
+        try {
+          try { await this.supervisor.stopAll?.(botId); } catch {}
+          const deleted = this.supervisor.deleteBot ? this.supervisor.deleteBot(botId) : false;
+          return sendJson(res, 200, { ok: true, botId, deleted: Boolean(deleted) });
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+        }
+      }
+
+      // 6a-3. 轻重置机器人行为参数（保留登录态、模型库、API Key、白名单与人设）
+      const resetMatch = /^\/api\/bots\/([^/]+)\/reset$/.exec(p);
+      if (resetMatch && method === 'POST') {
+        const botId = decodeURIComponent(resetMatch[1]);
+        const body = await readBody(req);
+        const presetId = String(body?.presetId || 'daily-balanced').trim();
+        const bot = this.supervisor.getBot?.(botId);
+        if (!bot) return sendJson(res, 404, { ok: false, error: '未找到该机器人' });
+        try {
+          const bp = this.supervisor.botPaths(bot);
+          const cfgFile = path.join(bp.dataDir, 'config.json');
+          const curCfg = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {};
+          const nextCfg = applyBehaviorPreset(curCfg, presetId, []);
+          fs.writeFileSync(cfgFile, JSON.stringify(nextCfg, null, 2), 'utf8');
+          return sendJson(res, 200, { ok: true, botId, presetId });
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+        }
+      }
+
+      // 6a-4. Docker/Linux 首启 QQ 自动安装异常状态（供 Web UI 顶栏告警展示）
+      if (p === '/api/qq-install-status' && method === 'GET') {
+        const errFile = path.join(this.paths.home, '.qq-install-error.json');
+        let installError = null;
+        try {
+          if (fs.existsSync(errFile)) installError = JSON.parse(fs.readFileSync(errFile, 'utf8'));
+        } catch {}
+        return sendJson(res, 200, { ok: true, hasError: Boolean(installError), error: installError });
       }
 
       // 6b. 行为场景预设与内置 9 款角色卡目录（供桌面端向导与配置页统一消费）

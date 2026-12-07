@@ -36,11 +36,14 @@ export function assertSqliteAvailable() {
  *   不该捆绑（2026-09-30 审查修正，偏离方案 §3 #11 的"统一 WAL"，理由如上）。
  * - 只读连接：只设 busy_timeout（写类 PRAGMA 在只读句柄上无效或多余）
  */
-export function openDatabase(file, { readOnly = false } = {}) {
+export function openDatabase(file, { readOnly = false, allowExtension = false } = {}) {
   assertSqliteAvailable();
   let db;
   try {
-    db = new nodeSqlite.DatabaseSync(file, readOnly ? { readOnly: true } : {});
+    const opts = {};
+    if (readOnly) opts.readOnly = true;
+    if (allowExtension) opts.allowExtension = true;
+    db = new nodeSqlite.DatabaseSync(file, opts);
   } catch (error) {
     // 只抛 "unable to open database file" 时运维看不出是哪个目录/什么权限（2026-10-31 审查 P2）：
     // 补上路径与可操作提示，并保留原始 error 作为 cause。

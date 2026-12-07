@@ -31,7 +31,7 @@
 #include <unistd.h>
 
 #ifndef WHALE_FAKE_HOST
-#define WHALE_FAKE_HOST "ubuntu-workstation"
+#define WHALE_FAKE_HOST "debian-workstation"
 #endif
 
 #ifndef WHALE_FAKE_REL
@@ -51,8 +51,8 @@
 static char g_host[128] = WHALE_FAKE_HOST;
 static char g_rel[128] = WHALE_FAKE_REL;
 static char g_ver[192] = WHALE_FAKE_VER;
-static unsigned char g_mac[6] = { 0x02, 0x3a, 0x7f, 0x19, 0xc4, 0x52 };
-static char g_mac_str[24] = "02:3a:7f:19:c4:52\n";
+static unsigned char g_mac[6] = { 0xa8, 0xa1, 0x59, 0x19, 0xc4, 0x52 };
+static char g_mac_str[24] = "a8:a1:59:19:c4:52\n";
 static int g_has_mac = 0;
 static int g_inited = 0;
 
@@ -90,20 +90,28 @@ static int parse_mac_str(const char *s, unsigned char out[6]) {
         if (i < 5 && s[i * 3 + 2] != ':' && s[i * 3 + 2] != '-') return 0;
         out[i] = (unsigned char)((hi << 4) | lo);
     }
-    /* 强制本地管理单播 MAC 位，避免被识别为非法广播/多播地址 */
-    out[0] = (unsigned char)((out[0] & 0xFE) | 0x02);
+    /* 仅清除多播位（bit 0），保留真实厂商 OUI 的全局单播属性（不再强制置 0x02 LAA 虚拟网卡位） */
+    out[0] = (unsigned char)(out[0] & 0xFE);
     return 1;
 }
 
 static void derive_mac_from_host(const char *host, unsigned char out[6]) {
+    /* 常见桌面物理网卡厂商 OUI（Intel / Realtek / ASUSTeK / Micro-Star，均非 LAA 虚拟位） */
+    static const unsigned char REAL_OUIS[4][3] = {
+        { 0xa8, 0xa1, 0x59 },
+        { 0x00, 0xe0, 0x4c },
+        { 0xd8, 0xbb, 0xc1 },
+        { 0x70, 0x8b, 0xcd }
+    };
     uint32_t h1 = 2166136261u, h2 = 0x811c9dc5u;
     for (const unsigned char *p = (const unsigned char *)host; p && *p; p++) {
         h1 = (h1 ^ *p) * 16777619u;
         h2 = ((h2 << 5) + h2) ^ *p;
     }
-    out[0] = (unsigned char)(((h1 >> 24) & 0xFE) | 0x02);
-    out[1] = (unsigned char)((h1 >> 16) & 0xFF);
-    out[2] = (unsigned char)((h1 >> 8) & 0xFF);
+    const unsigned char *oui = REAL_OUIS[(h1 >> 24) & 3u];
+    out[0] = oui[0];
+    out[1] = oui[1];
+    out[2] = oui[2];
     out[3] = (unsigned char)(h1 & 0xFF);
     out[4] = (unsigned char)((h2 >> 8) & 0xFF);
     out[5] = (unsigned char)(h2 & 0xFF);
@@ -227,9 +235,38 @@ static int is_sys_net_mac(const char *path) {
     return 1;
 }
 
+static int is_proc_filtered_target(const char *path) {
+    return is_proc_self_file(path, "maps")
+        || is_proc_self_file(path, "smaps")
+        || is_proc_self_file(path, "environ")
+        || is_proc_self_file(path, "mounts")
+        || is_proc_self_file(path, "mountinfo");
+}
+
+static int resolve_openat_path(int dirfd, const char *path, char *buf, size_t buf_sz) {
+    if (!path || !buf || buf_sz < 16) return 0;
+    if (path[0] == '/') {
+        copy_str(buf, buf_sz, path, "");
+        return 1;
+    }
+    if (dirfd == AT_FDCWD) {
+        char cwd[256];
+        if (!getcwd(cwd, sizeof(cwd))) return 0;
+        snprintf(buf, buf_sz, "%s/%s", cwd, path);
+        return 1;
+    }
+    char fdlink[64], dirpath[256];
+    snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
+    ssize_t n = readlink(fdlink, dirpath, sizeof(dirpath) - 1);
+    if (n <= 0) return 0;
+    dirpath[n] = '\0';
+    snprintf(buf, buf_sz, "%s/%s", dirpath, path);
+    return 1;
+}
+
 static int filter_proc_fd(const char *path, int raw_fd) {
     if (raw_fd < 0) return raw_fd;
-    if (is_proc_self_file(path, "maps")) {
+    if (is_proc_self_file(path, "maps") || is_proc_self_file(path, "smaps")) {
         size_t len = 0;
         char *src = read_all_fd(raw_fd, &len);
         close(raw_fd);
@@ -238,12 +275,17 @@ static int filter_proc_fd(const char *path, int raw_fd) {
         if (!out) { free(src); return -1; }
         size_t olen = 0;
         char *p = src;
+        int is_smaps = is_proc_self_file(path, "smaps");
+        int hiding_smap_block = 0;
         while (*p) {
             char *nl = strchr(p, '\n');
             size_t llen = nl ? (size_t)(nl - p + 1) : strlen(p);
             char saved = p[llen];
             p[llen] = '\0';
-            int hide = (strstr(p, "libwhale-device") != NULL
+            int is_header = (!is_smaps) || (strchr(p, '-') != NULL && isxdigit((unsigned char)p[0]));
+            int hide = 0;
+            if (is_header) {
+                hide = (strstr(p, "libwhale-device") != NULL
                         || strstr(p, "libonebot-node-host") != NULL
                         || strstr(p, "/opt/whale/") != NULL
                         || strstr(p, "loader.node") != NULL
@@ -251,6 +293,10 @@ static int filter_proc_fd(const char *path, int raw_fd) {
                         || strstr(p, "com.whaleonebot") != NULL
                         || strstr(p, "native-cache") != NULL
                         || strstr(p, "native-shim") != NULL);
+                hiding_smap_block = is_smaps ? hide : 0;
+            } else {
+                hide = hiding_smap_block;
+            }
             p[llen] = saved;
             if (!hide) {
                 memcpy(out + olen, p, llen);
@@ -299,6 +345,18 @@ static int filter_proc_fd(const char *path, int raw_fd) {
             "tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,mode=755 0 0\n"
             "tmpfs /tmp tmpfs rw,nosuid,nodev,relatime 0 0\n";
         return make_mem_fd(clean_mounts, sizeof(clean_mounts) - 1);
+    }
+    if (is_proc_self_file(path, "mountinfo")) {
+        close(raw_fd);
+        static const char clean_mountinfo[] =
+            "26 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro\n"
+            "27 26 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw\n"
+            "28 26 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:3 - sysfs sysfs rw\n"
+            "29 26 0:5 / /dev rw,nosuid,relatime shared:4 - devtmpfs udev rw,mode=755\n"
+            "30 29 0:23 / /dev/pts rw,nosuid,noexec,relatime shared:5 - devpts devpts rw,gid=5,mode=620,ptmxmode=000\n"
+            "31 26 0:24 / /run rw,nosuid,nodev,noexec,relatime shared:6 - tmpfs tmpfs rw,mode=755\n"
+            "32 26 0:25 / /tmp rw,nosuid,nodev,relatime shared:7 - tmpfs tmpfs rw\n";
+        return make_mem_fd(clean_mountinfo, sizeof(clean_mountinfo) - 1);
     }
     return raw_fd;
 }
@@ -382,7 +440,7 @@ int open(const char *path, int flags, ...) {
     }
     if ((flags & O_ACCMODE) == O_RDONLY && path) {
         if (is_sys_net_mac(path)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
-        if (is_proc_self_file(path, "maps") || is_proc_self_file(path, "environ") || is_proc_self_file(path, "mounts")) {
+        if (is_proc_filtered_target(path)) {
             int raw = real_open(path, flags, mode);
             return filter_proc_fd(path, raw);
         }
@@ -402,7 +460,7 @@ int open64(const char *path, int flags, ...) {
     }
     if ((flags & O_ACCMODE) == O_RDONLY && path) {
         if (is_sys_net_mac(path)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
-        if (is_proc_self_file(path, "maps") || is_proc_self_file(path, "environ") || is_proc_self_file(path, "mounts")) {
+        if (is_proc_filtered_target(path)) {
             int raw = (real_open64 ? real_open64 : real_open)(path, flags, mode);
             return filter_proc_fd(path, raw);
         }
@@ -420,11 +478,15 @@ int openat(int dirfd, const char *path, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    if ((flags & O_ACCMODE) == O_RDONLY && path && path[0] == '/') {
-        if (is_sys_net_mac(path)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
-        if (is_proc_self_file(path, "maps") || is_proc_self_file(path, "environ") || is_proc_self_file(path, "mounts")) {
-            int raw = real_openat(dirfd, path, flags, mode);
-            return filter_proc_fd(path, raw);
+    if ((flags & O_ACCMODE) == O_RDONLY && path) {
+        char resolved[512];
+        const char *full = (path[0] == '/') ? path : (resolve_openat_path(dirfd, path, resolved, sizeof(resolved)) ? resolved : NULL);
+        if (full) {
+            if (is_sys_net_mac(full)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
+            if (is_proc_filtered_target(full)) {
+                int raw = real_openat(dirfd, path, flags, mode);
+                return filter_proc_fd(full, raw);
+            }
         }
     }
     return real_openat(dirfd, path, flags, mode);
@@ -440,11 +502,15 @@ int openat64(int dirfd, const char *path, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    if ((flags & O_ACCMODE) == O_RDONLY && path && path[0] == '/') {
-        if (is_sys_net_mac(path)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
-        if (is_proc_self_file(path, "maps") || is_proc_self_file(path, "environ") || is_proc_self_file(path, "mounts")) {
-            int raw = (real_openat64 ? real_openat64 : real_openat)(dirfd, path, flags, mode);
-            return filter_proc_fd(path, raw);
+    if ((flags & O_ACCMODE) == O_RDONLY && path) {
+        char resolved[512];
+        const char *full = (path[0] == '/') ? path : (resolve_openat_path(dirfd, path, resolved, sizeof(resolved)) ? resolved : NULL);
+        if (full) {
+            if (is_sys_net_mac(full)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
+            if (is_proc_filtered_target(full)) {
+                int raw = (real_openat64 ? real_openat64 : real_openat)(dirfd, path, flags, mode);
+                return filter_proc_fd(full, raw);
+            }
         }
     }
     return (real_openat64 ? real_openat64 : real_openat)(dirfd, path, flags, mode);

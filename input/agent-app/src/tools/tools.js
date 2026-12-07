@@ -1,6 +1,7 @@
 // 原工具实现完整保存在 tools-core.js。
 // 本文件只提供“实验工具调度器”的薄包装：关闭时直接委托原实现，保持现有行为。
 import { getConfig } from '../core/config.js';
+import { isToolDisabled } from './tool-catalog.js';
 import { skillGateMessage } from '../skills/registry.js';
 import {
   recordMultimodalToolResult
@@ -112,6 +113,13 @@ function observeMultimodalResult(ctx, name, argsJson, result, cfg) {
  */
 export async function executeTool(defs, ctx, name, argsJson) {
   const cfg = getConfig();
+  if (isToolDisabled(cfg, name)) {
+    return {
+      content: `工具 ${name} 已被管理员在「工具列表」中关闭，请改用其他方式或直接自然回答。`,
+      isError: true,
+      reportIncident: false
+    };
+  }
   const settings = experimentalToolSchedulerConfig(cfg);
   if (!settings.enabled) {
     const result = await coreExecuteTool(defs, ctx, name, argsJson);
