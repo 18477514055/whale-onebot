@@ -141,17 +141,17 @@ async function main() {
         : path.join(REPO_ROOT, 'linux', 'native', process.arch === 'arm64' ? 'arm64' : 'x64'))
     });
     printDoctor(report);
-    const qqDir = findInstalledQqAppDir(paths.home);
-    if (!qqDir) {
+    const qqInfo = findInstalledQqAppDir(paths.home);
+    if (!qqInfo || !qqInfo.ready) {
       console.log('⚠️  尚未检测到 QQ 客户端，正在尝试自动免 root 安装...');
       try {
-        await installOfficialQq({ whaleHome: paths.home });
+        await installOfficialQq(paths.home, { onLog: (m) => console.log(`   ${m}`) });
         console.log('✅ QQ 客户端安装就绪');
       } catch (e) {
         console.log(`⚠️  QQ 自动安装跳过（${e?.message || e}），可稍后运行 whale qq-install`);
       }
     } else {
-      console.log(`✅ QQ 客户端已就绪：${qqDir}`);
+      console.log(`✅ QQ 客户端已就绪：${qqInfo.appDir} (${qqInfo.version || 'unknown'})`);
     }
     const botName = flag('name', '我的小鲸机器人');
     const preset = flag('preset', 'daily-balanced');

@@ -102,8 +102,14 @@ final class BindingControl {
             //   此处改用真实活体探针（bot.json phase + /proc/<pid> + 端口 LISTEN）核验，不再只信静态 Map。
             int liveOnebotPort = 0;
             int liveAgentPid = 0;
-            if (!"external".equals(state) && ("stopped".equals(state) || "stale".equals(state))
-                    && "whale-1".equals(bot) && legacy(c.getFilesDir(), false)) {
+            boolean isPrimaryLocal = "whale-1".equals(bot) && legacy(c.getFilesDir(), false);
+            if (!isPrimaryLocal) {
+                try {
+                    com.whaleonebot.ui.BotRegistry.Bot p = com.whaleonebot.ui.BotRegistry.primary();
+                    isPrimaryLocal = p != null && bot != null && bot.equals(p.id);
+                } catch (Throwable ignored) {}
+            }
+            if (!"external".equals(state) && ("stopped".equals(state) || "stale".equals(state)) && isPrimaryLocal) {
                 ContainerService.LiveRuntimeProbe probe = ContainerService.probeLiveRuntime(c.getFilesDir());
                 liveOnebotPort = probe.onebotPort;
                 liveAgentPid = probe.agentPid;

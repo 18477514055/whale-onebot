@@ -84,6 +84,7 @@ final class NewBotScreen extends Screen {
         idCard.addView(Ui.strong(activity, "基本信息", Theme.T_CARD, t.textPrimary));
         EditText name = field(idCard, "机器人名称", "给机器人起个唯一名字", true);
         EditText persona = field(idCard, "人设提示词（选填）", "描述说话风格与角色设定，后续随时可改", false);
+        idCard.addView(ToolsManageScreen.buildQuickInsertBar(activity, t, () -> persona), topMargin(Theme.S1));
 
         // 卡 2：核心与平台
         LinearLayout coreCard = Ui.addCard(col, activity, t, Theme.S3);

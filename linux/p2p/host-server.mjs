@@ -54,10 +54,11 @@ export const ALL_SUPPORTED_RPCS = Object.freeze([
   'console_http', 'host.info', 'host.doctor'
 ]);
 
-function localHttpRequest(port, method, reqPath, bodyStr = null, timeoutMs = 10000) {
+function localHttpRequest(port, method, reqPath, bodyStr = null, timeoutMs = 10000, bearerToken = '') {
   return new Promise((resolve, reject) => {
     const payload = bodyStr != null ? Buffer.from(String(bodyStr), 'utf8') : null;
-    const headers = { Accept: 'application/json' };
+    const headers = { Accept: 'application/json', Host: `127.0.0.1:${port}` };
+    if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
     if (payload) {
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = payload.length;
@@ -409,14 +410,24 @@ export class P2pHostServer {
         return { ok: true, archive: this.daemon.archive.summary({ botId: p.botId }) };
       case 'health.annotate':
         return { ok: true, event: this.daemon.archive.annotateEvent(p.eventId || p.incidentKey, p.labelId || p.label || 'other', p.note || '') };
-      case 'health.exportBundle':
+      case 'health.exportBundle': {
+        const allBots = sup.listBots();
+        const logs = {};
+        for (const b of allBots) {
+          const pref = allBots.length > 1 ? `${b.id}:` : '';
+          logs[`${pref}agent`] = sup.getLogs(b.id, 'agent', 200);
+          logs[`${pref}qq`] = sup.getLogs(b.id, 'qq', 200);
+          logs[`${pref}bilibili`] = sup.getLogs(b.id, 'bili', 120);
+        }
         return {
           ok: true,
           bundleText: this.daemon.archive.exportDesensitizedBundle({
             doctor: runLinuxDoctor({ whaleHome: sup.paths.home, repoRoot: this.daemon.repoRoot, nativeDir: sup.nativeDir }),
-            bots: sup.listBots()
+            bots: allBots,
+            logs
           })
         };
+      }
       case 'health.clearTraffic':
         return { ok: true, removed: 0 };
       case 'bots.syncWrite':
@@ -712,7 +723,16 @@ export class P2pHostServer {
         fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
         const content = typeof p.json === 'string' ? p.json : JSON.stringify(p.config || {}, null, 2);
         fs.writeFileSync(cfgFile, content, 'utf8');
-        return { ok: true, reloaded: true, updatedAt: Date.now() };
+        let reloaded = false;
+        let consoleTok = '';
+        try { consoleTok = String(JSON.parse(content)?.server?.token || '').trim(); } catch {}
+        if (activeBot.agentPort) {
+          try {
+            const rr = await localHttpRequest(activeBot.agentPort, 'POST', '/api/config/reload', '{}', 5000, consoleTok);
+            reloaded = rr.status >= 200 && rr.status < 300;
+          } catch {}
+        }
+        return { ok: true, reloaded, updatedAt: Date.now() };
       }
       case 'bots.update': {
         const botId = p.botId || activeBot?.id;
@@ -738,17 +758,20 @@ export class P2pHostServer {
         return await this.daemon._dispatchLocalModelLibrary(method, p);
       case 'dash.get': {
         if (!activeBot) return { ok: false, body: '' };
-        const r = await localHttpRequest(activeBot.agentPort, 'GET', p.path || '/api/status', null, Number(p.timeoutMs || 8000));
+        const tok = this.daemon?._readBotAgentToken?.(activeBot) || '';
+        const r = await localHttpRequest(activeBot.agentPort, 'GET', p.path || '/api/status', null, Number(p.timeoutMs || 8000), tok);
         return { ok: r.status >= 200 && r.status < 300, status: r.status, body: r.body };
       }
       case 'dash.post': {
         if (!activeBot) return { code: 503, body: '' };
-        const r = await localHttpRequest(activeBot.agentPort, 'POST', p.path || '/', p.body || '{}', Number(p.timeoutMs || 10000));
+        const tok = this.daemon?._readBotAgentToken?.(activeBot) || '';
+        const r = await localHttpRequest(activeBot.agentPort, 'POST', p.path || '/', p.body || '{}', Number(p.timeoutMs || 10000), tok);
         return { code: r.status, body: r.body };
       }
       case 'console_http': {
         if (!activeBot) return { status: 503, body: JSON.stringify({ error: 'No active bot' }) };
-        return await localHttpRequest(activeBot.agentPort, p.method || 'GET', p.path || '/api/status', p.body || null, 15000);
+        const tok = this.daemon?._readBotAgentToken?.(activeBot) || '';
+        return await localHttpRequest(activeBot.agentPort, p.method || 'GET', p.path || '/api/status', p.body || null, 15000, tok);
       }
       case 'kb.load':
       case 'kb.saveLibs':
@@ -771,7 +794,7 @@ export class P2pHostServer {
       case 'cores.storage':
         return { ok: true, cores: sup.loadRegistry().cores };
       case 'version.status':
-        return this.daemon.updater ? await this.daemon.updater.checkUpdates() : { ok: true, currentVersion: '1.2.30' };
+        return this.daemon.updater ? await this.daemon.updater.checkUpdates() : { ok: true, currentVersion: sup._detectCoreVersion?.() || '1.3.2' };
       case 'version.setAuto':
       case 'version.downloadAppApk':
       case 'backup.releaseCore':

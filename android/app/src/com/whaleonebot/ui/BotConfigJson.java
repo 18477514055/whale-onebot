@@ -26,7 +26,7 @@ import java.util.Map;
  * 与空数组 {@code []} 内联、非 ASCII 不转义）。所以「解析→不改→序列化」得到的文本与原文件
  * 相同，这正是「不动的地方不要动」的验证方式。
  */
-final class BotConfigJson {
+public final class BotConfigJson {
 
     private BotConfigJson() {
     }
@@ -89,7 +89,7 @@ final class BotConfigJson {
     }
 
     @SuppressWarnings("unchecked")
-    static Map<String, Object> asObject(Object v) {
+    public static Map<String, Object> asObject(Object v) {
         return v instanceof Map ? (Map<String, Object>) v : null;
     }
 
@@ -115,7 +115,7 @@ final class BotConfigJson {
     // ---------------------------------------------------------------- 路径读写
 
     /** 按 {@code a.b.c} 取；取不到返回 {@link #MISSING}。 */
-    static Object get(Object root, String path) {
+    public static Object get(Object root, String path) {
         Object cur = root;
         int i = 0;
         while (true) {
@@ -208,7 +208,7 @@ final class BotConfigJson {
 
     // ---------------------------------------------------------------- 解析
 
-    static Object parse(String text) {
+    public static Object parse(String text) {
         if (text == null) throw new IllegalArgumentException("配置文本是空的");
         String s = text;
         if (s.length() > 0 && s.charAt(0) == '\uFEFF') s = s.substring(1); // 去掉 BOM
@@ -414,7 +414,7 @@ final class BotConfigJson {
 
     // ---------------------------------------------------------------- 序列化
 
-    static String write(Object v) {
+    public static String write(Object v) {
         StringBuilder sb = new StringBuilder(1 << 18);
         writeValue(sb, v, 0);
         return sb.toString();

@@ -387,7 +387,13 @@ final class BoundStartScreen extends Screen {
                     host().toast("已为本机器人打开 QQ");
                 }
                 new Thread(() -> {
-                    RemoteBridge.startBot(activity);
+                    BotRegistry.Bot primary = BotRegistry.primary();
+                    boolean isPrimary = primary != null && bot.id.equals(primary.id);
+                    if (isPrimary) {
+                        RemoteBridge.startBot(activity);
+                        activity.runOnUiThread(() -> host().toast("已启动本机 QQ 协议端与内置运行端"));
+                        return;
+                    }
                     try {
                         RemoteBridge.startInstalledPlatform(activity, bot.id, BotRegistry.P_QQ);
                     } catch (Exception e) {
@@ -592,11 +598,32 @@ final class BoundStartScreen extends Screen {
                 .append(" kernel=").append(auth.kernelRelease).append("\n\n");
         sb.append("--- bot.log (tail ").append(botLines).append(") ---\n")
                 .append(tail(host().loginLog(botLines))).append("\n\n");
+        sb.append("--- agent-stderr.log (tail 120) ---\n")
+                .append(readAgentStderrTail()).append("\n\n");
         sb.append("--- blackbox.log (tail ").append(bbLines).append(") ---\n")
                 .append(tail(host().blackboxLog(bbLines))).append("\n\n");
         sb.append("--- container.log (tail ").append(containerLines).append(") ---\n")
                 .append(tail(host().containerLog(containerLines))).append("\n");
-        return sb.toString();
+        return sb.toString()
+                .replaceAll("(?i)\"(token|accessToken|httpAccessToken|apiKey|api_key|password|secret|cookie)\"\\s*:\\s*\"[^\"]*\"", "\"$1\":\"***\"")
+                .replaceAll("(?i)(sk-[A-Za-z0-9_-]{12,}|Bearer\\s+[A-Za-z0-9._-]{12,})", "***");
+    }
+
+    private String readAgentStderrTail() {
+        try {
+            java.io.File f = new java.io.File(activity.getFilesDir(), "rootfs/qq-onebot/runtime/agent-stderr.log");
+            if (!f.isFile() || f.length() == 0) return "（暂无 agent-stderr.log）";
+            long max = 32 * 1024;
+            long len = f.length();
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+                if (len > max) raf.seek(len - max);
+                byte[] buf = new byte[(int) Math.min(len, max)];
+                raf.readFully(buf);
+                return tail(new String(buf, java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) {
+            return "（读取 agent-stderr.log 失败）";
+        }
     }
 
     private void copyDiagnosticLogs() {
@@ -734,6 +761,9 @@ final class BoundStartScreen extends Screen {
 
     static String summary(String state) {
         if ("running".equals(state)) return "运行中";
+        if ("protocol_only".equals(state)) return "协议端在线（核心待连）";
+        if ("partial".equals(state)) return "部分通道运行中";
+        if ("waiting".equals(state)) return "等待通道就绪";
         if ("starting".equals(state)) return "启动中";
         if ("stopping".equals(state)) return "停止中";
         if ("failed".equals(state)) return "异常退出";

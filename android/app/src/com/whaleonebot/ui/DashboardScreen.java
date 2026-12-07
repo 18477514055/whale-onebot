@@ -313,6 +313,8 @@ final class DashboardScreen extends Screen {
     private View liveCard() {
         Object onebot = BotConfigJson.get(status, "onebot");
         boolean connected = ModelsScreen.U.truthy(BotConfigJson.get(onebot, "connected"));
+        String selfUid = ModelsScreen.U.s(BotConfigJson.get(onebot, "self.user_id")).trim();
+        boolean verified = connected && !selfUid.isEmpty();
         long lastEvent = (long) BotConfigJson.numOf(BotConfigJson.get(onebot, "lastEventAt"));
         long lastBeat = (long) BotConfigJson.numOf(BotConfigJson.get(onebot, "lastHeartbeatAt"));
         String onebotError = ModelsScreen.U.s(BotConfigJson.get(onebot, "error")).trim();
@@ -322,8 +324,13 @@ final class DashboardScreen extends Screen {
         int sessions = sizeOf(BotConfigJson.get(status, "orchestrator.activeSessions"));
         int running = sizeOf(BotConfigJson.get(status, "orchestrator.running"));
 
-        Card c = card("实时", connected ? "在线" : "离线");
-        addRow(c.body, "连接", connected ? "在线" : (onebotError.length() > 0 ? onebotError : "离线"));
+        String badge = verified ? "在线" : (connected ? "已连未验身" : "离线");
+        Card c = card("实时", badge);
+        String connVal = verified ? ("在线 (" + selfUid + ")")
+                : (connected
+                    ? (onebotError.length() > 0 ? ("已连但验身失败：" + onebotError) : "WS 已连但未验身（请查令牌或 QQ 登录）")
+                    : (onebotError.length() > 0 ? onebotError : "离线"));
+        addRow(c.body, "连接", connVal);
         addRow(c.body, "心跳", ago(lastBeat));
         addRow(c.body, "最后事件", ago(lastEvent));
         addRow(c.body, "模型", model.length() == 0 ? "未设置" : model);

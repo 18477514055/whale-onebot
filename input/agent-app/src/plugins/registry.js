@@ -843,8 +843,8 @@ export class PluginRegistry {
     const cfg = this.getConfig() || {};
     const onebot = cfg.onebot && typeof cfg.onebot === 'object' ? cfg.onebot : {};
     const fallback = await sendOwnerText({
-      httpUrl: String(onebot.httpUrl || ''),
-      token: String(onebot.httpAccessToken || onebot.accessToken || ''),
+      httpUrl: String(process.env.WHALE_ONEBOT_HTTP_URL || onebot.httpUrl || ''),
+      token: String(process.env.WHALE_ONEBOT_TOKEN || onebot.httpAccessToken || onebot.accessToken || ''),
       ownerUin: owner,
       text
     }).catch((error) => ({ ok: false, detail: String(error?.message ?? error) }));

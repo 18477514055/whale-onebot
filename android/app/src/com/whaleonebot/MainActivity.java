@@ -704,29 +704,62 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
         return use.equals("whale-1") && BindingControl.legacy(getFilesDir(), false);
     }
 
-    /** 一次性安全迁移：旧版因 isLiveBot 写死 whale-1 导致新主机器人把配置错存进 instance-data，若活配置无有效 provider/key 则自动救回。 */
+    /** 一次性安全迁移：旧版因 isLiveBot 写死 whale-1 导致新主机器人把配置错存进 instance-data，若活配置无有效模型/Key 则按字段安全合并救回（绝不覆盖 live.onebot 令牌）。 */
+    @SuppressWarnings("unchecked")
     private String loadLiveWithLegacyRescue(String botId) {
         File live = liveConfigFile();
         String liveText = live.isFile() ? readUtf8(live) : null;
         if (botId != null && !botId.isEmpty() && !"whale-1".equals(botId)) {
             File own = botConfigFile(botId);
             if (own.isFile() && own.length() > 8) {
-                boolean liveHasKey = liveText != null
-                        && (liveText.contains("\"apiKey\":\"") && !liveText.contains("\"apiKey\":\"\"")
-                            || liveText.contains("\"apiKey\": \"") && !liveText.contains("\"apiKey\": \"\"")
-                            || liveText.contains("\"providerKeys\":{") && !liveText.contains("\"providerKeys\":{}")
-                            || liveText.contains("\"providerKeys\": {") && !liveText.contains("\"providerKeys\": {}"));
-                if (!liveHasKey) {
-                    String ownText = readUtf8(own);
-                    if (ownText != null && ownText.trim().startsWith("{") && ownText.length() > 20) {
-                        writeUtf8Quietly(live, ownText);
-                        requestAgentConfigReload(ownText);
-                        return ownText;
+                try {
+                    Object liveDoc = (liveText != null && liveText.trim().startsWith("{"))
+                            ? com.whaleonebot.ui.BotConfigJson.parse(liveText)
+                            : new java.util.LinkedHashMap<String, Object>();
+                    boolean liveHasModelOrKey = hasConfiguredModelOrKey(liveDoc);
+                    if (!liveHasModelOrKey) {
+                        String ownText = readUtf8(own);
+                        if (ownText != null && ownText.trim().startsWith("{") && ownText.length() > 20) {
+                            Object ownDoc = com.whaleonebot.ui.BotConfigJson.parse(ownText);
+                            if (hasConfiguredModelOrKey(ownDoc) && ownDoc instanceof java.util.Map && liveDoc instanceof java.util.Map) {
+                                java.util.Map<String, Object> ownMap = (java.util.Map<String, Object>) ownDoc;
+                                java.util.Map<String, Object> liveMap = (java.util.Map<String, Object>) liveDoc;
+                                // 保留活配置中的 onebot（含最新 accessToken / wsUrl / httpUrl）与 server 端口，合并其余用户业务配置
+                                Object savedOnebot = liveMap.get("onebot");
+                                Object savedServer = liveMap.get("server");
+                                for (java.util.Map.Entry<String, Object> entry : ownMap.entrySet()) {
+                                    String k = entry.getKey();
+                                    if ("onebot".equals(k) && savedOnebot != null) continue;
+                                    if ("server".equals(k) && savedServer != null) continue;
+                                    liveMap.put(k, entry.getValue());
+                                }
+                                String merged = com.whaleonebot.ui.BotConfigJson.write(liveMap);
+                                writeUtf8Quietly(live, merged);
+                                requestAgentConfigReload(merged);
+                                return merged;
+                            }
+                        }
                     }
-                }
+                } catch (Throwable ignored) {}
             }
         }
         return liveText;
+    }
+
+    private static boolean hasConfiguredModelOrKey(Object doc) {
+        if (doc == null) return false;
+        Object model = com.whaleonebot.ui.BotConfigJson.get(doc, "api.model");
+        if (model != null && !String.valueOf(model).trim().isEmpty()) return true;
+        Object apiKey = com.whaleonebot.ui.BotConfigJson.get(doc, "api.apiKey");
+        if (apiKey != null && !String.valueOf(apiKey).trim().isEmpty() && !"******".equals(String.valueOf(apiKey).trim())) return true;
+        java.util.Map<String, Object> pkeys = com.whaleonebot.ui.BotConfigJson.asObject(
+                com.whaleonebot.ui.BotConfigJson.get(doc, "providerKeys"));
+        if (pkeys != null) {
+            for (Object v : pkeys.values()) {
+                if (v != null && !String.valueOf(v).trim().isEmpty() && !"******".equals(String.valueOf(v).trim())) return true;
+            }
+        }
+        return false;
     }
 
     private final java.util.concurrent.ConcurrentHashMap<String, String> remoteConfigCache =

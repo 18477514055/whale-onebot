@@ -1,7 +1,7 @@
 // [LOCAL-ONLY] 跨平台账号与会话标识统一规范（QQ / B站 / 抖音通用，默认按平台隔离，100% 向下兼容旧 QQ 纯数字）
 //
 // 规范约定：
-// - QQ 用户：沿用历史纯数字（如 "100000002"），也接受 "qq:100000002" 并归一为纯数字以 100% 兼容老库；
+// - QQ 用户：沿用历史纯数字（如 "100000001"），也接受 "qq:100000001" 并归一为纯数字以 100% 兼容老库；
 // - 其他平台用户：带明确平台前缀 "<platform>:<id>"（如 "bili:123456"、"douyin:MS4wLjAB..."），
 //   天然与 QQ 及其他平台隔离、绝不串号；
 // - 会话标识 chatKey：
@@ -34,7 +34,7 @@ export const PLATFORM_LABELS = Object.freeze({
 
 /**
  * 归一化跨平台用户 ID：
- * - "100000002" / "qq:100000002" => "100000002"（与历史 QQ 库 100% 兼容）
+ * - "100000001" / "qq:100000001" => "100000001"（与历史 QQ 库 100% 兼容）
  * - "bili:12345" / "bilibili:12345" => "bilibili:12345"
  * - "dy:abc" / "douyin:abc" => "douyin:abc"
  * 非法返回空串。
@@ -100,7 +100,7 @@ export function samePlatform(a, b) {
   return platformOfActor(a) === platformOfActor(b);
 }
 
-/** 给界面和日志展示用的友好标签，例如 "B站 · 12345" 或 "QQ · 100000002"。 */
+/** 给界面和日志展示用的友好标签，例如 "B站 · 12345" 或 "QQ · 100000001"。 */
 export function formatActorBadge(raw) {
   const norm = normalizeActorId(raw);
   if (!norm) return String(raw ?? '').trim();

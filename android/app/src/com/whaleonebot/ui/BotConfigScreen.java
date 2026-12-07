@@ -1222,6 +1222,10 @@ public final class BotConfigScreen extends Screen {
             }
         });
 
+        if (multiline && ("persona.roleText".equals(f.path) || "persona.customRules".equals(f.path))) {
+            col.addView(ToolsManageScreen.buildQuickInsertBar(activity, t, () -> e),
+                    marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
+        }
         col.addView(e, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
         return col;
     }

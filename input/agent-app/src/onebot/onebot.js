@@ -234,9 +234,21 @@ class LocalUpstreamOneBotClient {
         if (!isCurrent(socket) || this.selfId) return;
         try {
           this.selfInfo = await this.call('get_login_info');
+          if (this.lastConnectError) {
+            this.lastConnectError = '';
+            this.#setStatus(true);
+          } else {
+            // 身份验身落稳后额外广播一次状态，让控制台与 IncidentPilot 自动收敛历史守卫/鉴权事故
+            this.#setStatus(true);
+          }
         } catch (error) {
+          const reason = this.#redactToken(error?.message ?? error);
+          if (reason && this.lastConnectError !== reason) {
+            this.lastConnectError = reason;
+            this.#setStatus(this.connected);
+          }
           if (attempt >= 10) {
-            console.error(`[onebot] 获取登录信息已连续失败 ${attempt} 次，60 秒后继续重试:`, error?.message ?? error);
+            console.error(`[onebot] 获取登录信息已连续失败 ${attempt} 次，60 秒后继续重试:`, reason);
             setTimeout(() => { fetchLoginInfo(1); }, 60000).unref?.();
             return;
           }
@@ -393,17 +405,37 @@ class LocalUpstreamOneBotClient {
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
     });
     if (!res.ok) {
+      let errRetcode = null;
+      let errWording = '';
+      try {
+        const errJson = await readJsonBounded(res, 64 * 1024);
+        if (errJson && typeof errJson === 'object') {
+          if (errJson.retcode !== undefined && errJson.retcode !== null) errRetcode = Number(errJson.retcode);
+          errWording = String(errJson.wording || errJson.msg || errJson.message || '').trim();
+        }
+      } catch { /* 非 JSON 错误体直接忽略 */ }
       const hint = res.status === 426
         ? '（HTTP 426：httpUrl 可能指向了 WebSocket 端口，请检查 onebot.httpUrl）'
-        : '';
+        : (res.status === 401 || res.status === 403 || errRetcode === 1401 || errRetcode === 1403
+          ? '（OneBot 令牌缺失或不匹配，请核对 WHALE_ONEBOT_TOKEN / onebot.accessToken）'
+          : '');
+      const extra = [errRetcode !== null ? `retcode=${errRetcode}` : '', errWording].filter(Boolean).join(' ');
       // 4xx = 请求被对方拒绝（令牌错、参数错、路径错、被限频），可以确定没有投递，
       // 不能标成 unknown —— 那会把整批消息压成 held 等人工核对。
       // 5xx / 网络中断才是真正"不知道对方有没有收到"。
-      throw new OneBotActionError(`OneBot ${action} HTTP ${res.status}${hint}`, {
-        action,
-        outcome: res.status >= 400 && res.status < 500 ? 'failed' : 'unknown',
-        httpStatus: res.status
-      });
+      const actionErr = new OneBotActionError(
+        `OneBot ${action} HTTP ${res.status}${extra ? ` (${extra})` : ''}${hint}`,
+        {
+          action,
+          outcome: res.status >= 400 && res.status < 500 ? 'failed' : 'unknown',
+          httpStatus: res.status,
+          retcode: errRetcode
+        }
+      );
+      if (res.status === 401 || res.status === 403 || errRetcode === 1401 || errRetcode === 1403) {
+        actionErr.code = 'ONEBOT_AUTH_FAILED';
+      }
+      throw actionErr;
     }
     let body;
     try {

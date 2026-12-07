@@ -1275,10 +1275,20 @@ function buildApp({
   // OneBot 连接状态推送
   onebot.onStatus((status) => {
     emit('onebot-status', status);
-    if (status.connected) incidentPilot?.resumeNotifications();
-    if (status.connected) autoUpdate?.resumeNotifications();
-    // 连上（含重连）就补一次：把重启/断线期间漏掉的消息捞回来
-    if (status.connected) scheduleCatchUp();
+    if (status.connected) {
+      incidentPilot?.resumeNotifications();
+      autoUpdate?.resumeNotifications();
+      scheduleCatchUp();
+      // 只有在确实完成身份验身（selfId 非空）后才自动收敛历史守卫/鉴权/断连事故
+      if (onebot.selfId) {
+        try {
+          incidentPilot?.autoResolveByCodes(
+            ['LOCAL_ACCOUNT_GUARD', 'LOCAL_ACCOUNT_MISMATCH', 'ONEBOT_AUTH_FAILED', 'SEND_SOCKET_CLOSED'],
+            `OneBot 已在线并验身（${onebot.selfId}），系统自动收敛`
+          );
+        } catch { /* ignore */ }
+      }
+    }
   });
 
   // ── 入站事件处理 ──
@@ -2730,7 +2740,7 @@ function buildApp({
       consolePort: Number(cfgNow.server?.port) || Number(process.env.QQ_AGENT_SERVER_PORT) || 3210,
       onebotHttpPort: onebotPort,
       onebotHttpUrl,
-      onebotToken: String(cfgNow.onebot?.httpAccessToken || cfgNow.onebot?.accessToken || process.env.WHALE_ONEBOT_TOKEN || ''),
+      onebotToken: String(process.env.WHALE_ONEBOT_TOKEN || cfgNow.onebot?.httpAccessToken || cfgNow.onebot?.accessToken || ''),
       containerRuntime: isContainerRuntime(),
       snowlumaDir: '',
       service: '',

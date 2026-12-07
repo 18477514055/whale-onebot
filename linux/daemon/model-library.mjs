@@ -1043,7 +1043,15 @@ export class ModelLibraryStore {
     const modelObj = (ch.models || []).find((m) => m.id === modelId) || classifyModelId(modelId);
 
     const providerPatch = {
-      providers: [{ id: ch.id, name: ch.name || ch.id, protocol: ch.protocol || 'openai', baseUrl: ch.baseUrl }],
+      providers: [{
+        id: ch.id,
+        name: ch.name || ch.id,
+        displayName: ch.name || ch.id,
+        protocol: ch.protocol || 'openai',
+        api: ch.protocol || 'openai',
+        baseURL: ch.baseUrl,
+        baseUrl: ch.baseUrl
+      }],
       ...(key ? { providerKeys: { [ch.id]: key } } : {})
     };
     switch (slot) {

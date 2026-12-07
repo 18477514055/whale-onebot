@@ -185,12 +185,33 @@ public final class BundledEnvironment {
      * 绝不覆盖已有文件及核心运行期数据目录（data/ / config.json，遵守 P13）。
      */
     private static void ensureBundledAgentApp(android.content.Context ctx, File rootfs) {
+        syncBundledAgentAppIfNewer(ctx, rootfs, "");
+    }
+
+    /**
+     * [layer: shell-android] 受控增量升级内置运行端（根治 v1.2.45 → v1.3.x 升级后继续跑旧 1.2.43 核心的问题）：
+     * - 当 rootfs 缺运行端源码 OR APK 版本印记（apkStamp）更新时，从 APK 内置 {@code bundled/core.zip}
+     *   同步更新 {@code rootfs/input/agent-app/} 下的程序源码；
+     * - 严格遵守 P13 禁改区：绝不覆盖/触碰 {@code data/}、{@code config.json}、{@code node_modules/} 与用户记忆库。
+     */
+    public static void syncBundledAgentAppIfNewer(android.content.Context ctx, File rootfs, String apkStamp) {
         if (ctx == null || rootfs == null || !rootfs.isDirectory()) return;
         File agentRoot = new File(rootfs, "input/agent-app");
         File supervisor = new File(agentRoot, "src/binding-supervisor.mjs");
-        if (supervisor.isFile() && supervisor.length() > 0) return;
+        File stampFile = new File(agentRoot, ".whale-bundled-stamp");
+        String wantStamp = apkStamp == null ? "" : apkStamp.trim();
+        String prevStamp = "";
+        try {
+            if (stampFile.isFile()) {
+                prevStamp = new String(java.nio.file.Files.readAllBytes(stampFile.toPath()), java.nio.charset.StandardCharsets.UTF_8).trim();
+            }
+        } catch (Throwable ignored) {}
+        boolean missingCode = !(supervisor.isFile() && supervisor.length() > 0);
+        boolean stampChanged = !wantStamp.isEmpty() && !wantStamp.equals(prevStamp);
+        if (!missingCode && !stampChanged) return;
 
-        android.util.Log.i("WhaleEnv", "ensure: rootfs 缺内置运行端，开始从 bundled/core.zip 释放 → " + agentRoot.getAbsolutePath());
+        android.util.Log.i("WhaleEnv", "syncBundledAgentApp: missing=" + missingCode + " stampChanged=" + stampChanged
+                + " prev=" + prevStamp + " want=" + wantStamp + " -> " + agentRoot.getAbsolutePath());
         int extracted = 0;
         try (java.util.zip.ZipInputStream zin = new java.util.zip.ZipInputStream(
                 new java.io.BufferedInputStream(ctx.getAssets().open("bundled/core.zip")))) {
@@ -206,26 +227,41 @@ public final class BundledEnvironment {
                 if (name.startsWith("payload/")) name = name.substring("payload/".length());
                 else if (name.startsWith("agent-app/")) name = name.substring("agent-app/".length());
                 if (name.isEmpty() || name.startsWith("/") || name.equals("manifest.json") || name.equals(".bot-module.json")) continue;
-                // P13 禁改区保护：绝不写入/覆盖核心运行期数据目录与用户配置
-                if (name.equals("data") || name.startsWith("data/") || name.endsWith("/config.json") || name.equals("config.json")) continue;
+                // P13 禁改区保护：绝不写入/覆盖核心运行期数据目录、用户配置与依赖目录
+                if (name.equals("data") || name.startsWith("data/") || name.endsWith("/config.json") || name.equals("config.json")
+                        || name.equals("node_modules") || name.startsWith("node_modules/")) continue;
                 File dest = new File(agentRoot, name);
                 if (!dest.getCanonicalPath().startsWith(baseCanonical + File.separator)) continue;
                 if (entry.isDirectory()) {
                     if (!dest.isDirectory()) dest.mkdirs();
                 } else {
-                    if (dest.isFile() && dest.length() > 0) continue; // 不覆盖既有文件
+                    if (!stampChanged && dest.isFile() && dest.length() > 0) continue;
                     File parent = dest.getParentFile();
                     if (parent != null && !parent.isDirectory()) parent.mkdirs();
-                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(dest)) {
+                    File tmp = new File(parent, dest.getName() + ".upd.tmp");
+                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
                         int n;
                         while ((n = zin.read(buf)) > 0) fos.write(buf, 0, n);
+                    }
+                    if (!tmp.renameTo(dest)) {
+                        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(dest);
+                             java.io.FileInputStream fis = new java.io.FileInputStream(tmp)) {
+                            int n;
+                            while ((n = fis.read(buf)) > 0) fos.write(buf, 0, n);
+                        }
+                        tmp.delete();
                     }
                     extracted++;
                 }
             }
-            android.util.Log.i("WhaleEnv", "ensure: 内置运行端释放完成，文件数=" + extracted + " supervisor=" + supervisor.isFile());
+            if (!wantStamp.isEmpty() && extracted > 0) {
+                try {
+                    java.nio.file.Files.write(stampFile.toPath(), (wantStamp + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                } catch (Throwable ignored) {}
+            }
+            android.util.Log.i("WhaleEnv", "syncBundledAgentApp: 完成，文件数=" + extracted + " supervisor=" + supervisor.isFile());
             // 同步以相对路径补齐 /input/agent-app/node_modules -> ../../opt/whale/node_modules，
-            // 避免新机首装解压完 bundled/core.zip 后运行端因缺 ws 依赖立即 exit 1。
+            // 避免新机首装/升级解压完 bundled/core.zip 后运行端因缺 ws 依赖立即 exit 1。
             File optNm = new File(rootfs, "opt/whale/node_modules");
             File agentNm = new File(agentRoot, "node_modules");
             if (optNm.isDirectory() && !new File(agentNm, "ws").exists()) {
@@ -241,12 +277,12 @@ public final class BundledEnvironment {
                     try {
                         android.system.Os.symlink("../../opt/whale/node_modules", agentNm.getAbsolutePath());
                     } catch (Throwable linkErr) {
-                        android.util.Log.w("WhaleEnv", "ensure: 建 /input/agent-app/node_modules 相对软链失败", linkErr);
+                        android.util.Log.w("WhaleEnv", "syncBundledAgentApp: 建 /input/agent-app/node_modules 相对软链失败", linkErr);
                     }
                 }
             }
         } catch (Throwable e) {
-            android.util.Log.w("WhaleEnv", "ensure: 从 bundled/core.zip 释放运行端失败", e);
+            android.util.Log.w("WhaleEnv", "syncBundledAgentApp: 从 bundled/core.zip 同步运行端失败", e);
         }
     }
 

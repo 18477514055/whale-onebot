@@ -146,57 +146,99 @@ export function channelUrlOf(pin) {
  *   「Signed release pointer expired」，看起来像签名坏了，其实是拿了个旧文件。
  *   客户端如果长期读旧指针，就等于渠道永远滚不动。
  */
-export async function fetchChannelPointer(channelUrl, { fetchImpl = globalThis.fetch, timeoutMs = 15000 } = {}) {
-  if (typeof fetchImpl !== 'function') throw new Error('No fetch implementation available');
-  if (!isTrustedReleaseUrl(channelUrl)) throw new Error(`Untrusted channel URL: ${channelUrl}`);
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    // cache-buster 用 URL 对象追加，避免破坏 isTrustedReleaseUrl 的前缀校验语义
-    const bust = new URL(channelUrl);
-    bust.searchParams.set('_ts', String(Date.now()));
-    const res = await fetchImpl(bust.toString(), {
-      signal: ctl.signal,
-      redirect: 'follow',
-      cache: 'no-store',
-      headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
-    });
-    if (!res.ok) throw new Error(`Channel unavailable: HTTP ${res.status}`);
-    const text = await res.text();
-    if (!text || text.length > 64 * 1024) throw new Error('Channel payload size out of bounds');
-    return JSON.parse(text);
-  } finally {
-    clearTimeout(timer);
+const DEFAULT_MIRROR_PREFIXES = [
+  'https://gh-proxy.org/',
+  'https://gh-proxy.com/',
+  'https://ghfast.top/',
+  'https://hk.gh-proxy.org/',
+  'https://cdn.gh-proxy.org/'
+];
+
+function buildCandidateFetchUrls(officialUrl, networkOptions = null) {
+  const bust = new URL(officialUrl);
+  bust.searchParams.set('_ts', String(Date.now()));
+  const raw = bust.toString();
+  const out = [];
+  const add = (u) => { if (u && !out.includes(u)) out.push(u); };
+  const custom = String(networkOptions?.customMirror || '').trim();
+  const preset = String(networkOptions?.mirrorPreset || 'auto').trim().toLowerCase();
+  const normPrefix = (p) => (p ? (p.endsWith('/') ? p : `${p}/`) : '');
+  if (custom && /^https?:\/\//i.test(custom)) add(`${normPrefix(custom)}${raw}`);
+  if (preset === 'official') {
+    add(raw);
+    for (const m of DEFAULT_MIRROR_PREFIXES) add(`${m}${raw}`);
+  } else if (preset === 'china' || preset === 'mirror') {
+    for (const m of DEFAULT_MIRROR_PREFIXES) add(`${m}${raw}`);
+    add(raw);
+  } else {
+    add(raw);
+    for (const m of DEFAULT_MIRROR_PREFIXES) add(`${m}${raw}`);
   }
+  return out;
 }
 
-/** 抓索引原始字节并核 SHA-256。
- *  ★ 同样要绕 CDN 缓存：索引随每次发版重新上传，不带 cache-buster 会拿到旧字节，
- *    然后报 "Index SHA-256 mismatch" —— 看着像被篡改，其实只是读了个旧文件。 */
-export async function fetchIndexVerified(indexUrl, expectedSha256, { fetchImpl = globalThis.fetch, timeoutMs = 20000 } = {}) {
-  if (!isTrustedReleaseUrl(indexUrl)) throw new Error(`Untrusted release URL: ${indexUrl}`);
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const bust = new URL(indexUrl);
-    bust.searchParams.set('_ts', String(Date.now()));
-    const res = await fetchImpl(bust.toString(), {
-      signal: ctl.signal,
-      redirect: 'follow',
-      cache: 'no-store',
-      headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
-    });
-    if (!res.ok) throw new Error(`Index unavailable: HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > 8 * 1024 * 1024) throw new Error('Index payload too large');
-    const got = crypto.createHash('sha256').update(buf).digest('hex');
-    if (got.toLowerCase() !== String(expectedSha256).toLowerCase()) {
-      throw new Error(`Index SHA-256 mismatch: expected ${expectedSha256}, got ${got}`);
+export async function fetchChannelPointer(channelUrl, { fetchImpl = globalThis.fetch, timeoutMs = 15000, networkOptions = null } = {}) {
+  if (typeof fetchImpl !== 'function') throw new Error('No fetch implementation available');
+  if (!isTrustedReleaseUrl(channelUrl)) throw new Error(`Untrusted channel URL: ${channelUrl}`);
+  const urls = buildCandidateFetchUrls(channelUrl, networkOptions);
+  let lastErr = null;
+  for (let i = 0; i < urls.length; i++) {
+    const targetUrl = urls[i];
+    const perTimeout = i === 0 && urls.length > 1 ? Math.min(timeoutMs, 5000) : timeoutMs;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), perTimeout);
+    try {
+      const res = await fetchImpl(targetUrl, {
+        signal: ctl.signal,
+        redirect: 'follow',
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
+      });
+      if (!res.ok) throw new Error(`Channel unavailable: HTTP ${res.status}`);
+      const text = await res.text();
+      if (!text || text.length > 64 * 1024) throw new Error('Channel payload size out of bounds');
+      return JSON.parse(text);
+    } catch (e) {
+      lastErr = e;
+    } finally {
+      clearTimeout(timer);
     }
-    return JSON.parse(buf.toString('utf8'));
-  } finally {
-    clearTimeout(timer);
   }
+  throw lastErr || new Error('Channel unavailable');
+}
+
+/** 抓索引原始字节并核 SHA-256（支持国内镜像自动容灾，始终强校验 SHA-256 完整性）。 */
+export async function fetchIndexVerified(indexUrl, expectedSha256, { fetchImpl = globalThis.fetch, timeoutMs = 20000, networkOptions = null } = {}) {
+  if (!isTrustedReleaseUrl(indexUrl)) throw new Error(`Untrusted release URL: ${indexUrl}`);
+  const urls = buildCandidateFetchUrls(indexUrl, networkOptions);
+  let lastErr = null;
+  for (let i = 0; i < urls.length; i++) {
+    const targetUrl = urls[i];
+    const perTimeout = i === 0 && urls.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), perTimeout);
+    try {
+      const res = await fetchImpl(targetUrl, {
+        signal: ctl.signal,
+        redirect: 'follow',
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
+      });
+      if (!res.ok) throw new Error(`Index unavailable: HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 8 * 1024 * 1024) throw new Error('Index payload too large');
+      const got = crypto.createHash('sha256').update(buf).digest('hex');
+      if (got.toLowerCase() !== String(expectedSha256).toLowerCase()) {
+        throw new Error(`Index SHA-256 mismatch: expected ${expectedSha256}, got ${got}`);
+      }
+      return JSON.parse(buf.toString('utf8'));
+    } catch (e) {
+      lastErr = e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr || new Error('Index unavailable');
 }
 
 export function isTrustedReleaseUrl(urlStr) {
@@ -344,7 +386,7 @@ export class LinuxCoreUpdater {
     let pointer;
     try {
       // 渠道文件是信封 {payload, signature}，必须先解码再验签
-      pointer = decodeChannelEnvelope(await fetchChannelPointer(base.channelUrl, { fetchImpl }));
+      pointer = decodeChannelEnvelope(await fetchChannelPointer(base.channelUrl, { fetchImpl, networkOptions: this.networkOptions }));
     } catch (e) {
       return { ...base, ok: false, stage: 'channel', error: e.message };
     }
@@ -361,7 +403,7 @@ export class LinuxCoreUpdater {
 
     let index;
     try {
-      index = await fetchIndexVerified(target.url, target.sha256, { fetchImpl });
+      index = await fetchIndexVerified(target.url, target.sha256, { fetchImpl, networkOptions: this.networkOptions });
     } catch (e) {
       return { ...base, ok: false, stage: 'index', error: e.message };
     }

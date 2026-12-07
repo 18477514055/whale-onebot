@@ -763,6 +763,15 @@ public final class AndroidModelLibrary {
             java.nio.file.Files.write(cfgFile.toPath(), cfg.toString(2).getBytes(StandardCharsets.UTF_8));
             tmp.delete();
         }
+        // 同步完渠道与 Key 后在后台轻触发热重载，避免运行中核心继续持旧 Key/地址
+        final int port = cfg.optJSONObject("server") != null ? cfg.optJSONObject("server").optInt("port", 41907) : 41907;
+        new Thread(() -> {
+            try {
+                if (com.whaleonebot.ContainerService.botRunning(ctx)) {
+                    DashApi.postLocal(port > 0 ? port : 41907, "/api/config/reload", "{}", 5000);
+                }
+            } catch (Throwable ignored) {}
+        }, "mlib-reload-agent").start();
     }
 
     private static void removeProviderFromLegacyConfig(Context ctx, String id) throws Exception {
@@ -791,6 +800,15 @@ public final class AndroidModelLibrary {
             java.nio.file.Files.write(cfgFile.toPath(), cfg.toString(2).getBytes(StandardCharsets.UTF_8));
             tmp.delete();
         }
+        // 同步完渠道与 Key 后在后台轻触发热重载，避免运行中核心继续持旧 Key/地址
+        final int port = cfg.optJSONObject("server") != null ? cfg.optJSONObject("server").optInt("port", 41907) : 41907;
+        new Thread(() -> {
+            try {
+                if (com.whaleonebot.ContainerService.botRunning(ctx)) {
+                    DashApi.postLocal(port > 0 ? port : 41907, "/api/config/reload", "{}", 5000);
+                }
+            } catch (Throwable ignored) {}
+        }, "mlib-reload-agent").start();
     }
 
     /** 自动归集所有本机机器人 config.json 的 providers[] / providerKeys / api / embedding / rerank / tts / asr / imageGen / videoGen。 */
@@ -801,6 +819,16 @@ public final class AndroidModelLibrary {
         File botsDir = new File(ctx.getFilesDir(), "rootfs/agent/data/bots");
         if (botsDir.isDirectory()) {
             File[] subs = botsDir.listFiles();
+            if (subs != null) {
+                for (File sub : subs) {
+                    File cf = new File(sub, "config.json");
+                    if (cf.isFile() && cf.length() > 0) candidates.add(cf);
+                }
+            }
+        }
+        File instDir = new File(ctx.getFilesDir(), "rootfs/opt/whale/instance-data");
+        if (instDir.isDirectory()) {
+            File[] subs = instDir.listFiles();
             if (subs != null) {
                 for (File sub : subs) {
                     File cf = new File(sub, "config.json");

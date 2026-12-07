@@ -69,6 +69,7 @@ final class PersonaEditScreen extends Screen {
     private final EditText[] etSections = new EditText[SECTION_TITLES.length];
     private EditText etRaw;
     private EditText etRules;
+    private EditText activePromptEdit;
 
     PersonaEditScreen(AppShell shell, BotConfigHost host, String editId) {
         super(shell);
@@ -174,9 +175,14 @@ final class PersonaEditScreen extends Screen {
         });
         topCard.addView(modeBtn, mt(dp(Theme.S2)));
 
-        TextView toolPickBtn = Ui.button(activity, t, "🧰 选择内置工具并一键填充进人设提示词", false);
-        toolPickBtn.setOnClickListener(v -> openBuiltinToolPicker());
-        topCard.addView(toolPickBtn, mt(dp(Theme.S1)));
+        // 工具名光标处快速填充栏（点击任意工具芯片直接把纯英文工具名插入当前光标所在处）
+        View quickToolsBar = ToolsManageScreen.buildQuickInsertBar(activity, t, () -> resolveActivePromptEdit());
+        topCard.addView(quickToolsBar, mt(dp(Theme.S2)));
+
+        activePromptEdit = null;
+        final View.OnFocusChangeListener trackFocus = (v, hasFocus) -> {
+            if (hasFocus && v instanceof EditText) activePromptEdit = (EditText) v;
+        };
 
         // 正文编辑区（10 段结构化 vs 整文）
         if (rawMode) {
@@ -185,8 +191,9 @@ final class PersonaEditScreen extends Screen {
             etRaw = new EditText(activity);
             etRaw.setSingleLine(false);
             etRaw.setMinLines(12);
-            etRaw.setHint("以 ## 分段编写角色设定…");
+            etRaw.setHint("以 ## 分段编写角色设定；需要工具名时点上方快捷按钮即可插入光标处…");
             etRaw.setText(draftRawText);
+            etRaw.setOnFocusChangeListener(trackFocus);
             Ui.styleInput(etRaw, activity, t);
             rawCard.addView(etRaw, mt(dp(Theme.S1)));
         } else {
@@ -200,6 +207,7 @@ final class PersonaEditScreen extends Screen {
                 et.setMinLines(2);
                 et.setHint(SECTION_HINTS[i]);
                 et.setText(sections[i]);
+                et.setOnFocusChangeListener(trackFocus);
                 Ui.styleInput(et, activity, t);
                 etSections[i] = et;
                 secCard.addView(et, mt(dp(6)));
@@ -216,6 +224,7 @@ final class PersonaEditScreen extends Screen {
         etRules.setMinLines(3);
         etRules.setHint("可选，留空表示无额外规则");
         etRules.setText(draftCustomRules);
+        etRules.setOnFocusChangeListener(trackFocus);
         Ui.styleInput(etRules, activity, t);
         ruleCard.addView(etRules, mt(dp(Theme.S1)));
 
@@ -233,39 +242,15 @@ final class PersonaEditScreen extends Screen {
         if (y > 0) scrollView.post(() -> { if (scrollView != null) scrollView.scrollTo(0, y); });
     }
 
-    /** 弹出全部内置工具中文清单多选框，勾选后一键无重复填充进人设提示词与「七、工具与机制习惯」。 */
-    private void openBuiltinToolPicker() {
-        captureInputs();
-        final List<ToolsManageScreen.ToolItem> items = ToolsManageScreen.builtinFallbackSpecs();
-        final CharSequence[] labels = new CharSequence[items.size()];
-        final boolean[] checked = new boolean[items.size()];
-        String currentText = rawMode ? draftRawText : (sections[6] + "\n" + draftRawText);
-        for (int i = 0; i < items.size(); i++) {
-            ToolsManageScreen.ToolItem it = items.get(i);
-            labels[i] = it.zhName + " [" + it.id + "]\n" + it.summary;
-            checked[i] = currentText.contains(it.id) || "send_message".equals(it.id) || "get_message_images".equals(it.id) || "web_search".equals(it.id);
+    /** 定位当前或最近聚焦的提示词输入框（未点选过时默认落到整文框或「七、工具与机制习惯」）。 */
+    private EditText resolveActivePromptEdit() {
+        if (activePromptEdit != null && activePromptEdit.isAttachedToWindow()) {
+            return activePromptEdit;
         }
-        new android.app.AlertDialog.Builder(activity)
-                .setTitle("勾选要填充进人设的内置工具")
-                .setMultiChoiceItems(labels, checked, (dialog, which, isChecked) -> checked[which] = isChecked)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("一键填充进提示词", (dialog, which) -> {
-                    List<ToolsManageScreen.ToolItem> picked = new ArrayList<>();
-                    for (int i = 0; i < items.size(); i++) {
-                        if (checked[i]) picked.add(items.get(i));
-                    }
-                    String snippet = ToolsManageScreen.buildPromptSnippet(picked);
-                    if (rawMode) {
-                        draftRawText = ToolsManageScreen.mergeSnippetIntoText(draftRawText, snippet);
-                        splitMarkdownToSections(draftRawText, sections);
-                    } else {
-                        sections[6] = ToolsManageScreen.mergeSnippetIntoText(sections[6], snippet);
-                        draftRawText = composeMarkdownFromSections(sections);
-                    }
-                    ModelsScreen.W.toast(activity, "已将 " + picked.size() + " 项内置工具说明填充进人设提示词");
-                    render();
-                })
-                .show();
+        if (rawMode && etRaw != null) return etRaw;
+        if (etSections[6] != null) return etSections[6];
+        if (etSections[0] != null) return etSections[0];
+        return etRules;
     }
 
     @SuppressWarnings("unchecked")

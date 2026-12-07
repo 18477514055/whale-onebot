@@ -1,4 +1,5 @@
-import { ACTIONS, ALIASES, EXPECTED_ACCOUNT, NON_LATCHING_ACTIONS, PROTECTED_ACCOUNT, validateParams } from '../actions.mjs';
+import { ACTIONS, ALIASES, NON_LATCHING_ACTIONS, PROTECTED_ACCOUNT, validateParams } from '../actions.mjs';
+import { currentBotUin } from '../config/account.mjs';
 import { planQuickOperations, snapshotQuickContext } from '../quick-operations.mjs';
 
 // Small, audited name/ID fallback. No image assets or account data.
@@ -18,9 +19,10 @@ export const qqOneBot11Profile = Object.freeze({
   localActions,
   validateParams,
   acceptIdentity(proof) {
-    if (String(proof.user_id) !== EXPECTED_ACCOUNT) return null;
+    const expected = currentBotUin();
+    if (String(proof.user_id) !== expected) return null;
     return {
-      user_id: Number(EXPECTED_ACCOUNT),
+      user_id: Number(expected),
       nickname: typeof proof.nickname === 'string' ? proof.nickname : '',
     };
   },

@@ -49,7 +49,7 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 final class VersionScreen extends Screen {
 
     private static final String RELEASES_PATH =
-            "/repos/18477514055/whale-onebot/releases?per_page=30";
+            "/repos/18477514055/whale-onebot/releases?per_page=100";
     private static final String RELEASES_PAGE_URL =
             "https://github.com/18477514055/whale-onebot/releases";
     private static final String PIN_ASSET = "core-release-pin.json";
@@ -183,6 +183,18 @@ final class VersionScreen extends Screen {
         oneTapBtn.setEnabled(!oneTapRunning);
         oneTapBtn.setOnClickListener(v -> startOneTapCheckAndUpdate());
         summaryCard.addView(oneTapBtn, topMargin(dp(Theme.S2)));
+
+        TextView forceRefreshBtn = Ui.button(activity, t, "🔄 强制刷新全部版本与签名渠道", false);
+        forceRefreshBtn.setOnClickListener(v -> {
+            indexForceRefreshPending = true;
+            cachedReleases = null;
+            cachedErr = null;
+            loadAppReleases();
+            loadCoreVersions();
+            loadComponents();
+            host().toast("正在强制从最新渠道刷新全部版本列表…");
+        });
+        summaryCard.addView(forceRefreshBtn, topMargin(dp(Theme.S1)));
 
         // ---------------- A. App 版本 ----------------
         col.addView(sectionLabel("App 版本"));
@@ -735,6 +747,12 @@ final class VersionScreen extends Screen {
             }
             items.add(item);
         }
+        // 按语义化版本号降序排序，确保最新版本始终置顶（避免 GitHub 返回顺序或静态索引错序）
+        java.util.Collections.sort(items, (a, b) -> {
+            int cmp = com.whaleonebot.install.ComponentIndex.compare(normalizeVersion(b.tag), normalizeVersion(a.tag));
+            if (cmp != 0) return cmp;
+            return String.valueOf(b.date).compareTo(String.valueOf(a.date));
+        });
         return items;
     }
 
@@ -881,6 +899,12 @@ final class VersionScreen extends Screen {
             }
             items.add(item);
         }
+        // 按语义化版本号降序排序，确保最新版本始终置顶（避免 GitHub 返回顺序或静态索引错序）
+        java.util.Collections.sort(items, (a, b) -> {
+            int cmp = com.whaleonebot.install.ComponentIndex.compare(normalizeVersion(b.tag), normalizeVersion(a.tag));
+            if (cmp != 0) return cmp;
+            return String.valueOf(b.date).compareTo(String.valueOf(a.date));
+        });
         return items;
     }
 

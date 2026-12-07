@@ -192,11 +192,14 @@ final class BotDetailScreen extends Screen {
         col.addView(sectionLabel("QQ 平台"));
         LinearLayout qqCard = Ui.addCard(col, activity, t, 0);
         boolean contRun = host().containerRunning();
+        BotRegistry.Bot primaryBot = BotRegistry.primary();
+        boolean isPrimaryBot = primaryBot == null || bot.id.equals(primaryBot.id);
         QqAuthState qqState = host().qqAuthState();
-        String qqSub = !contRun ? "容器未启动 · 点击进入扫码或免扫码上线"
-                : (qqState.isOnline() ? ("在线 · QQ " + host().loginUin()) : ("容器运行中 · " + qqState.shortBadge(true)));
+        String qqSub = !isPrimaryBot ? "独立机器人实例 · 点击管理账号绑定与启停"
+                : (!contRun ? "容器未启动 · 点击进入扫码或免扫码上线"
+                : (qqState.isOnline() ? ("在线 · QQ " + host().loginUin()) : ("容器运行中 · " + qqState.shortBadge(true))));
         addUnifiedRow(qqCard, IconView.PLAY, "QQ 登录与启停", qqSub,
-                qqState.isOnline() && contRun ? "在线" : "管理",
+                isPrimaryBot && qqState.isOnline() && contRun ? "在线" : "管理",
                 v -> shell.pushBotStart(bot.id));
         qqCard.addView(Ui.divider(activity, t));
         addUnifiedRow(qqCard, IconView.CHECK, "白名单与黑名单",

@@ -36,7 +36,7 @@ public final class HealthBundle {
     private static final int MAX_TRAFFIC_BYTES = 24 * 1024;
     private static final int MAX_LOG_BYTES = 64 * 1024;
     private static final Pattern SECRET_LINE = Pattern.compile(
-            "(?i)\"(token|password|passwd|secret|apikey|api_key|psk|skey|cookie)\"\\s*:\\s*\"[^\"]*\"");
+            "(?i)\"(token|accessToken|httpAccessToken|password|passwd|secret|apikey|api_key|psk|skey|cookie)\"\\s*:\\s*\"[^\"]*\"");
     private static final Pattern SECRET_TOKEN = Pattern.compile(
             "(?i)(sk-[A-Za-z0-9_-]{12,}|Bearer\\s+[A-Za-z0-9._-]{12,})");
 
@@ -130,17 +130,38 @@ public final class HealthBundle {
         sb.append("\n--- [2c] 高频收发 1 分钟汇总 traffic-*.jsonl（尾部 24KB）---\n");
         appendLatestRaw(sb, healthDir, "traffic-", MAX_TRAFFIC_BYTES);
 
-        // 2d) 聊天与 AI 执行错误汇总（来自改造后 incident-pilot.sqlite，含三层 cause 真因，Q7 拍板）
-        sb.append("\n--- [2d] 聊天与 AI 执行错误汇总（来自 incident-pilot · 最近 ").append(safeDays).append(" 天）---\n");
+        // 2d) 聊天与 AI 执行错误汇总 + 运行端实时状态 + 原始事故 + 脱敏配置摘要
+        sb.append("\n--- [2d] 运行端实时状态 /api/status 与聊天执行错误 ---\n");
         try {
-            int port = readAgentConsolePort(files);
+            AgentEndpoint ep = readAgentEndpoint(files);
+            String statusJson = fetchLocalHttp(
+                    "http://127.0.0.1:" + ep.port + "/api/status",
+                    ep.port, ep.token, 2500);
+            sb.append("[/api/status] ")
+                    .append(statusJson == null ? "不可达（运行端未启动或端口未监听）\n" : (redact(statusJson) + "\n"));
             String groupedJson = fetchLocalHttp(
-                    "http://127.0.0.1:" + port + "/api/incidents/grouped?days=" + safeDays + "&limit=30",
-                    2500);
+                    "http://127.0.0.1:" + ep.port + "/api/incidents/grouped?days=" + safeDays + "&limit=30",
+                    ep.port, ep.token, 2500);
             sb.append(redact(HealthArchiveEngine.formatChatIncidentsForBundle(groupedJson)));
+            String rawInc = fetchLocalHttp(
+                    "http://127.0.0.1:" + ep.port + "/api/incidents?state=open&limit=20",
+                    ep.port, ep.token, 2500);
+            if (rawInc != null && !rawInc.trim().isEmpty()) {
+                sb.append("[/api/incidents?state=open] ").append(redact(rawInc)).append('\n');
+            }
+            sb.append("[config-summary] ").append(redact(ep.configSummary)).append('\n');
         } catch (Throwable t) {
-            sb.append("读取聊天错误库失败（不影响其它段落）：").append(String.valueOf(t)).append('\n');
+            sb.append("读取运行端状态/错误库失败（不影响其它段落）：").append(String.valueOf(t)).append('\n');
         }
+
+        // 2e) 内置核心版本印记核查（用于识别升级后核心是否已更新）
+        sb.append("\n--- [2e] 内置核心版本与同步印记 ---\n");
+        try {
+            String corePkg = readTail(new File(files, "rootfs/input/agent-app/package.json"), 2048);
+            String stamp = readTail(new File(files, "rootfs/input/agent-app/.whale-bundled-stamp"), 256);
+            sb.append("bundled-stamp: ").append(stamp == null ? "（无印记，旧版未增量升级）" : stamp.trim()).append('\n');
+            sb.append("agent-app/package.json: ").append(corePkg == null ? "缺失\n" : redact(corePkg).trim() + "\n");
+        } catch (Throwable ignored) {}
 
         // 3) 阈值与保活模式配置
         File cfg = new File(qqState, "health-config.json");
@@ -148,10 +169,19 @@ public final class HealthBundle {
         String cfgRaw = readTail(cfg, 8192);
         sb.append(cfgRaw == null ? "读不到（未自定义配置，使用有限模式默认参数）\n" : redact(cfgRaw) + "\n");
 
-        // 4) 日志尾部
+        // 4) 日志尾部（含 agent-stderr / agent-stdout / blackbox）
         sb.append("\n--- [4] bot.log 尾部 ---\n");
         String botLog = readTail(new File(qqState, "bot.log"), MAX_LOG_BYTES);
         sb.append(botLog == null ? "读不到 bot.log\n" : redact(botLog));
+        sb.append("\n--- [4b] agent-stderr.log 尾部 ---\n");
+        String agErr = readTail(new File(files, "rootfs/qq-onebot/runtime/agent-stderr.log"), MAX_LOG_BYTES);
+        sb.append(agErr == null ? "读不到 agent-stderr.log\n" : redact(agErr));
+        sb.append("\n--- [4c] agent-stdout.log 尾部 ---\n");
+        String agOut = readTail(new File(files, "rootfs/qq-onebot/runtime/agent-stdout.log"), 32 * 1024);
+        sb.append(agOut == null ? "读不到 agent-stdout.log\n" : redact(agOut));
+        sb.append("\n--- [4d] blackbox.log 尾部 ---\n");
+        String bbLog = readTail(new File(qqState, "blackbox.log"), 32 * 1024);
+        sb.append(bbLog == null ? "读不到 blackbox.log\n" : redact(bbLog));
         sb.append("\n--- [5] container.log 尾部 ---\n");
         String cLog = readTail(new File(files, "logs/container.log"), MAX_LOG_BYTES);
         sb.append(cLog == null ? "读不到 logs/container.log\n" : redact(cLog));
@@ -268,26 +298,65 @@ public final class HealthBundle {
                 || line.contains("\"code\":\"TRAFFIC_MINUTE\"");
     }
 
-    private static int readAgentConsolePort(File files) {
-        if (files == null) return 41907;
-        try {
-            File cfg = new File(files, "rootfs/agent/data/config.json");
-            String text = readTail(cfg, 64 * 1024);
-            if (text != null) {
-                org.json.JSONObject root = new org.json.JSONObject(text);
-                org.json.JSONObject srv = root.optJSONObject("server");
-                int p = srv != null ? srv.optInt("port", 41907) : 41907;
-                if (p >= 1024 && p <= 65535) return p;
-            }
-        } catch (Throwable ignored) { }
-        return 41907;
+    private static final class AgentEndpoint {
+        final int port;
+        final String token;
+        final String configSummary;
+        AgentEndpoint(int port, String token, String configSummary) {
+            this.port = port;
+            this.token = token;
+            this.configSummary = configSummary;
+        }
     }
 
-    private static String fetchLocalHttp(String urlStr, int timeoutMs) {
+    private static AgentEndpoint readAgentEndpoint(File files) {
+        int port = 41907;
+        String token = "";
+        String summary = "读不到 rootfs/agent/data/config.json";
+        if (files == null) return new AgentEndpoint(port, token, summary);
+        try {
+            File cfg = new File(files, "rootfs/agent/data/config.json");
+            if (cfg.isFile() && cfg.length() > 0 && cfg.length() <= 2 * 1024 * 1024) {
+                String text = new String(java.nio.file.Files.readAllBytes(cfg.toPath()), StandardCharsets.UTF_8);
+                org.json.JSONObject root = new org.json.JSONObject(text);
+                org.json.JSONObject srv = root.optJSONObject("server");
+                if (srv != null) {
+                    int p = srv.optInt("port", 41907);
+                    if (p >= 1024 && p <= 65535) port = p;
+                    token = srv.optString("token", "").trim();
+                }
+                org.json.JSONObject api = root.optJSONObject("api");
+                org.json.JSONObject ob = root.optJSONObject("onebot");
+                org.json.JSONObject rt = root.optJSONObject("runtime");
+                org.json.JSONObject pkeys = root.optJSONObject("providerKeys");
+                String prov = api != null ? api.optString("provider", "") : "";
+                boolean hasKey = (api != null && !api.optString("apiKey", "").trim().isEmpty())
+                        || (pkeys != null && !prov.isEmpty() && !pkeys.optString(prov, "").trim().isEmpty());
+                boolean hasObTok = ob != null && (!ob.optString("accessToken", "").trim().isEmpty()
+                        || !ob.optString("httpAccessToken", "").trim().isEmpty());
+                summary = "port=" + port
+                        + " mode=" + (rt != null ? rt.optString("mode", "active") : "active")
+                        + " provider=" + (prov.isEmpty() ? "(none)" : prov)
+                        + " model=" + (api != null ? api.optString("model", "(none)") : "(none)")
+                        + " hasApiKey=" + hasKey
+                        + " hasOnebotToken=" + hasObTok
+                        + " fileBytes=" + cfg.length();
+            }
+        } catch (Throwable ex) {
+            summary = "解析 config.json 异常: " + ex.getMessage();
+        }
+        return new AgentEndpoint(port, token, summary);
+    }
+
+    private static String fetchLocalHttp(String urlStr, int port, String bearerToken, int timeoutMs) {
         java.net.HttpURLConnection conn = null;
         try {
             conn = (java.net.HttpURLConnection) new java.net.URL(urlStr).openConnection();
             conn.setRequestMethod("GET");
+            conn.setRequestProperty("Host", "127.0.0.1:" + port);
+            if (bearerToken != null && !bearerToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+            }
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
             int code = conn.getResponseCode();

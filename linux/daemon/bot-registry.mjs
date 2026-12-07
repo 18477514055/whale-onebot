@@ -149,9 +149,11 @@ export class BotSupervisor {
             coreId,
             platforms: ['qq', 'bili', 'douyin'],
             botPort: 3001,
+            botWsPort: 3002,
+            biliPort: 3003,
+            bindingPort: 3004,
             agentPort: 3210,
-            biliPort: 3002,
-            bindingPort: 3003,
+            onebotToken: crypto.randomBytes(24).toString('hex'),
             autoStart: false,
             fakeHostname: stableDeviceHostname(`${os.hostname()}:${botId}`),
             createdAt: Date.now()
@@ -182,6 +184,22 @@ export class BotSupervisor {
     // 旧盘上的 standard/enhanced/extreme 一律按「有限」执行；只有用户主动选才写 full。
     const raw = String(reg.keepAliveMode || '').trim().toLowerCase();
     if (raw === 'standard' || raw === 'enhanced' || raw === 'extreme') reg.keepAliveMode = 'limited';
+    // 修复历史 bot-local-1 缺 botWsPort 导致 WS 端口 (3002) 与 biliPort (3002) 撞端口的问题
+    let repaired = false;
+    for (const b of (reg.bots || [])) {
+      if (!b || typeof b !== 'object') continue;
+      if (!b.botWsPort && Number(b.botPort) > 0) {
+        b.botWsPort = Number(b.botPort) + 1;
+        if (Number(b.biliPort) === b.botWsPort) {
+          b.biliPort = b.botWsPort + 1;
+          if (Number(b.bindingPort) === b.biliPort) b.bindingPort = b.biliPort + 1;
+        }
+        repaired = true;
+      }
+    }
+    if (repaired && fs.existsSync(this.registryPath)) {
+      try { writeJsonAtomic(this.registryPath, reg); } catch {}
+    }
     return reg;
   }
 
@@ -243,7 +261,9 @@ export class BotSupervisor {
       agentPort: ports.agentPort,
       biliPort: ports.biliPort,
       bindingPort: ports.bindingPort,
-      ...(typeof onebotToken === 'string' && onebotToken.trim().length >= 16 ? { onebotToken: onebotToken.trim() } : {}),
+      onebotToken: (typeof onebotToken === 'string' && onebotToken.trim().length >= 16)
+        ? onebotToken.trim()
+        : crypto.randomBytes(24).toString('hex'),
       autoStart: false,
       fakeHostname: stableDeviceHostname(`${os.hostname()}:${id}`),
       fakeMac: stableDeviceMac(`${os.hostname()}:${id}`),
@@ -460,13 +480,28 @@ export class BotSupervisor {
     return { alreadyRunning: false, pid: child.pid };
   }
 
-  /** 启动内置 Agent 核心（独立暴露全部 262 条 Headless JSON/SSE API，不依赖 QQ 是否登录；外部核心模式则跳过）。 */
+  /** 确保每个机器人都有持久化的共享 OneBot Token，避免 startAgent 与 startQq 各自失配导致 HTTP 401 / 1401。 */
+  ensureOnebotToken(botId) {
+    const reg = this.loadRegistry();
+    const bot = reg.bots.find((b) => b.id === botId);
+    if (!bot) return '';
+    if (typeof bot.onebotToken === 'string' && bot.onebotToken.trim().length >= 16) {
+      return bot.onebotToken.trim();
+    }
+    const tok = crypto.randomBytes(24).toString('hex');
+    bot.onebotToken = tok;
+    this.saveRegistry(reg);
+    return tok;
+  }
+
+  /** 启动指定机器人的内置核心（agent-app）进程。 */
   startAgent(botId) {
     const bot = this.getBot(botId);
     if (!bot) throw new Error(`Bot not found: ${botId}`);
     if (bot.coreMode === 'external') {
       return { alreadyRunning: false, skipped: true, reason: 'external-core-mode' };
     }
+    const sharedToken = this.ensureOnebotToken(bot.id);
     const bp = this.botPaths(bot);
     const reg = this.loadRegistry();
     const core = reg.cores.find((c) => c.id === bot.coreId);
@@ -477,7 +512,10 @@ export class BotSupervisor {
     if (!fs.existsSync(entryJs)) {
       throw new Error(`Agent entry not found: ${serverJs}`);
     }
-    // 同步确保该机器人的 config.json 里 server.port 与 bot.agentPort 对齐，确保 console/app.js 监听正确端口
+    const botWsPort = Number(bot.botWsPort) || (Number(bot.botPort) + 1);
+    const qqState = readJsonSafe(path.join(bp.stateDir, 'bot.json'), {});
+    const knownUin = String(qqState?.uin || '').trim();
+    // 同步确保该机器人的 config.json 里 server.port 与 onebot 地址/令牌对齐，确保 console/app.js 监听正确端口且不撞 1401
     try {
       const cfgFile = path.join(bp.dataDir, 'config.json');
       let cfg = {};
@@ -485,11 +523,26 @@ export class BotSupervisor {
         try { cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')); } catch {}
       }
       if (!cfg.server || typeof cfg.server !== 'object') cfg.server = {};
+      if (!cfg.onebot || typeof cfg.onebot !== 'object') cfg.onebot = {};
+      const wantHttp = `http://127.0.0.1:${bot.botPort}`;
+      const wantWs = `ws://127.0.0.1:${botWsPort}`;
+      let changed = false;
       if (Number(cfg.server.port) !== Number(bot.agentPort)) {
         cfg.server.port = Number(bot.agentPort);
         cfg.server.host = '127.0.0.1';
-        fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2), 'utf8');
+        changed = true;
       }
+      if (cfg.onebot.httpUrl !== wantHttp || cfg.onebot.wsUrl !== wantWs
+        || (sharedToken && (cfg.onebot.accessToken !== sharedToken || cfg.onebot.httpAccessToken !== sharedToken))) {
+        cfg.onebot.httpUrl = wantHttp;
+        cfg.onebot.wsUrl = wantWs;
+        if (sharedToken) {
+          cfg.onebot.accessToken = sharedToken;
+          cfg.onebot.httpAccessToken = sharedToken;
+        }
+        changed = true;
+      }
+      if (changed) fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2), 'utf8');
     } catch {}
     const runtimeKind = process.platform === 'win32' ? 'windows' : 'linux';
     const env = {
@@ -506,8 +559,9 @@ export class BotSupervisor {
       WEB_HOST: '127.0.0.1',
       ONEBOT_URL: `http://127.0.0.1:${bot.botPort}`,
       WHALE_ONEBOT_HTTP_URL: `http://127.0.0.1:${bot.botPort}`,
-      WHALE_ONEBOT_WS_URL: `ws://127.0.0.1:${bot.botWsPort || (bot.botPort + 1)}`,
-      ...(bot.onebotToken ? { WHALE_ONEBOT_TOKEN: String(bot.onebotToken) } : {}),
+      WHALE_ONEBOT_WS_URL: `ws://127.0.0.1:${botWsPort}`,
+      ...(sharedToken ? { WHALE_ONEBOT_TOKEN: sharedToken } : {}),
+      ...(/^[1-9]\d{4,15}$/.test(knownUin) ? { WHALE_STANDALONE_SELF_ID: knownUin } : {}),
       WHALE_AGENT_ONLY: '1',
       WHALE_NATIVE_DIR: this.nativeDir
     };
@@ -530,6 +584,7 @@ export class BotSupervisor {
   startQq(botId, { staggerDelayMs = 0, manualQr = false, autoStagger = false } = {}) {
     const bot = this.getBot(botId);
     if (!bot) throw new Error(`Bot not found: ${botId}`);
+    const sharedToken = this.ensureOnebotToken(bot.id);
     const bp = this.botPaths(bot);
     // P2-4 防风控：同机同 IP 同时在线 QQ > 2 时发出密度告警，提醒错峰启动
     const otherRunningQq = this.countRunningQq(bot.id);
@@ -578,7 +633,7 @@ export class BotSupervisor {
         ? bot.fakeHostname
         : stableDeviceHostname(bot.id),
       WHALE_FAKE_MAC: bot.fakeMac || stableDeviceMac(bot.id),
-      ...(bot.onebotToken ? { WHALE_ONEBOT_TOKEN: bot.onebotToken } : {})
+      ...(sharedToken ? { WHALE_ONEBOT_TOKEN: sharedToken } : {})
     };
     const preloadList = [];
     if (process.platform === 'linux' && fs.existsSync(deviceSo)) {
@@ -777,14 +832,27 @@ export class BotSupervisor {
     const bot = this.getBot(botId);
     if (!bot) return [];
     const bp = this.botPaths(bot);
+    if (role === 'qq') {
+      // container-bot.mjs 的实际业务日志写在 state/<botId>/bot.log，子进程 stdout/stderr 在 logs/<botId>/bot.log
+      const stateBotLog = path.join(bp.stateDir, 'bot.log');
+      const primary = tailLines(stateBotLog, maxLines);
+      const secondary = tailLines(bp.botLog, Math.max(30, Math.floor(maxLines / 2)));
+      if (primary.length && secondary.length) {
+        return [...primary.slice(-maxLines), '--- process stdout/stderr ---', ...secondary.slice(-40)];
+      }
+      return primary.length ? primary : secondary;
+    }
+    if (role === 'agent') {
+      const main = tailLines(bp.agentLog, maxLines);
+      const stderrFile = path.join(bp.stateDir, 'agent-stderr.log');
+      const errTail = tailLines(stderrFile, Math.max(40, Math.floor(maxLines / 2)));
+      if (errTail.length) {
+        return [...main.slice(-maxLines), '--- agent-stderr.log ---', ...errTail];
+      }
+      return main;
+    }
     const douyinLog = path.join(bp.logDir, 'douyin.log');
-    const file = role === 'qq'
-      ? bp.botLog
-      : role === 'bili'
-        ? bp.biliLog
-        : role === 'douyin'
-          ? douyinLog
-          : bp.agentLog;
+    const file = role === 'bili' ? bp.biliLog : douyinLog;
     return tailLines(file, maxLines);
   }
 }

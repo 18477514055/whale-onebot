@@ -44,7 +44,7 @@ public final class MirrorFetch {
     private static final String PROBE_TARGET_GITHUB =
             "https://github.com/18477514055/whale-onebot/raw/main/runtime-index/app-releases.json";
     private static final String PROBE_TARGET_FALLBACK =
-            "https://github.com/18477514055/whale-onebot/releases/download/v1.2.6/SHA256SUMS";
+            "https://github.com/18477514055/whale-onebot/releases/download/core-channel-v1/channel.json";
 
     /**
      * 实测可用的国内 GitHub 镜像前缀池（空串代表官方直连）。
@@ -358,7 +358,9 @@ public final class MirrorFetch {
     public static String getAppReleasesJson(String fallbackApiPath) throws IOException {
         String staticErr = "";
         try {
-            String body = getText(APP_RELEASES_RAW_URL, READ_TIMEOUT_MS);
+            // 附加时间戳参数绕过国内反代镜像边缘缓存（jsDelivr URL 转换时会自动剥离 query，不破坏 CDN 路由）
+            String bustedUrl = APP_RELEASES_RAW_URL + "?_ts=" + System.currentTimeMillis();
+            String body = getText(bustedUrl, READ_TIMEOUT_MS);
             if (body != null && body.trim().startsWith("[")) {
                 return body;
             }

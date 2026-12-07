@@ -1464,7 +1464,7 @@ export function moodLog(dataDir, { scope = '', limit = 30 } = {}) {
  * @param {object} o
  * @param {number|null} o.mood    目标心情（null = 不改）
  * @param {number|null} o.energy  目标精力（null = 不改）
- * @param {string} [o.by]         谁改的（写进日志，如 'console' / 'admin:3072766705'）
+ * @param {string} [o.by]         谁改的（写进日志，如 'console' / 'admin:100000001'）
  * @returns {{ok:boolean, before?:object, after?:object, reason?:string}}
  */
 export function setMoodAbsolute(dataDir, { chatKey = '', mood = null, energy = null, by = 'console', now = Date.now() } = {}) {

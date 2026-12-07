@@ -53,8 +53,8 @@ export async function sendPlatformErrorNotice({
   if (platform === 'qq') {
     return sendOwnerText({
       httpPort,
-      httpUrl: httpUrl || String(config?.onebot?.httpUrl || process.env.WHALE_ONEBOT_HTTP_URL || ''),
-      token: token || String(config?.onebot?.httpAccessToken || config?.onebot?.accessToken || process.env.WHALE_ONEBOT_TOKEN || ''),
+      httpUrl: httpUrl || String(process.env.WHALE_ONEBOT_HTTP_URL || config?.onebot?.httpUrl || ''),
+      token: token || String(process.env.WHALE_ONEBOT_TOKEN || config?.onebot?.httpAccessToken || config?.onebot?.accessToken || ''),
       ownerUin: receiver.accountId,
       text,
       fetchImpl

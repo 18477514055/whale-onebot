@@ -202,13 +202,36 @@ export class HealthArchiveEngine {
     };
   }
 
-  exportDesensitizedBundle({ doctor, bots, logs = {} } = {}) {
+  exportDesensitizedBundle({ doctor, bots, logs = {}, agentSnapshots = {} } = {}) {
+    const SECRET_KEY_RE = /(?:token|secret|apikey|api_key|password|passwd|cookie|sessdata|bili_jct|authorization|providerkeys|privatekey|refresh_token)/i;
+    const sanitizeNode = (val, depth = 0) => {
+      if (depth > 10 || val === null || val === undefined) return val;
+      if (typeof val === 'string') return desensitizeText(val);
+      if (Array.isArray(val)) return val.map((item) => sanitizeNode(item, depth + 1));
+      if (typeof val === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(val)) {
+          if (SECRET_KEY_RE.test(k)) {
+            if (v && typeof v === 'object' && !Array.isArray(v)) {
+              out[k] = Object.fromEntries(Object.keys(v).map((sub) => [sub, v[sub] ? '[REDACTED]' : '']));
+            } else {
+              out[k] = v ? '[REDACTED]' : '';
+            }
+          } else {
+            out[k] = sanitizeNode(v, depth + 1);
+          }
+        }
+        return out;
+      }
+      return val;
+    };
     const bundle = {
       exportedAt: new Date().toISOString(),
-      schema: 'whale-health-diag-v1',
-      doctor,
-      bots,
-      archive: this.summary({ limit: 200 }),
+      schema: 'whale-health-diag-v2',
+      doctor: sanitizeNode(doctor),
+      bots: sanitizeNode(bots),
+      agentSnapshots: sanitizeNode(agentSnapshots),
+      archive: sanitizeNode(this.summary({ limit: 200 })),
       logs: Object.fromEntries(
         Object.entries(logs).map(([k, arr]) => [k, (Array.isArray(arr) ? arr : []).map(desensitizeText)])
       )

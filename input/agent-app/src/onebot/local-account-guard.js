@@ -2,10 +2,13 @@
 // WHALE_STANDALONE_SELF_ID at startup (managed bindings use withExplicitQqGuard instead).
 // The upstream OneBot class is injected by account-guard.patch.js; do not import
 // onebot.js here (that would introduce a loader cycle).
-export function resolveStandaloneExpectedAccountId(env = process.env) {
+export function resolveExplicitStandaloneAccountId(env = process.env) {
   const raw = String(env?.WHALE_STANDALONE_SELF_ID || '').trim();
   if (/^[1-9]\d{4,15}$/.test(raw) && Number.isSafeInteger(Number(raw))) return raw;
-  return '100000001';
+  return '';
+}
+export function resolveStandaloneExpectedAccountId(env = process.env) {
+  return resolveExplicitStandaloneAccountId(env) || '100000001';
 }
 export const EXPECTED_ACCOUNT_ID = resolveStandaloneExpectedAccountId();
 const HTTP_BODY_SAFE_MAX = 1536 * 1024;
@@ -16,7 +19,9 @@ const RECOVERY_MAX_BYTES = 2 * 1024 * 1024;
 const OPEN = 1;
 
 export function withLocalAccountGuard(UpstreamClient, ActionError) {
-  return guardedClient(UpstreamClient, ActionError, EXPECTED_ACCOUNT_ID, 'qq');
+  // 未显式注入 WHALE_STANDALONE_SELF_ID 时传空串，改为按当前已鉴权连接首次 get_login_info 动态锁定，
+  // 避免桌面端 / Linux / Docker 或先启 Agent 后登 QQ 场景被默认占位号 '100000001' 永久拦截。
+  return guardedClient(UpstreamClient, ActionError, resolveExplicitStandaloneAccountId(process.env), 'qq');
 }
 
 export function withExplicitQqGuard(UpstreamClient, ActionError, selfId) {
@@ -33,10 +38,21 @@ export function withBiliAccountGuard(UpstreamClient, ActionError, selfId) {
 
 function guardedClient(UpstreamClient, ActionError, expected, platform) {
   const verifyOnly = platform === 'bilibili' && process.env.QQ_AGENT_LEGACY_COMPANION === '1' && !process.env.WHALE_BINDING_PEER_ID;
+  const validAccountId = (v) => {
+    if (typeof v !== 'string' && typeof v !== 'number') return false;
+    const s = String(v);
+    return /^[1-9]\d{4,15}$/.test(s) && Number.isSafeInteger(Number(s));
+  };
+  const platformMatches = (obj) => Boolean(obj)
+    && (obj.platform === platform || (platform === 'qq' && obj.platform === undefined));
   // Old QQ implementations do not expose a platform. A different *explicit*
   // platform, even with the identical decimal account ID, is never QQ.
-  const matches = (obj, field) => obj && (obj[field] === expected || obj[field] === Number(expected)) &&
-    (obj.platform === platform || (platform === 'qq' && obj.platform === undefined));
+  const matches = (client, obj, field) => {
+    if (!platformMatches(obj)) return false;
+    const want = expected || state(client).latchedAccount || '';
+    if (want) return obj[field] === want || obj[field] === Number(want);
+    return validAccountId(obj[field]);
+  };
   // Capture the actual low-level implementations, never this.call (recursive)
   // and never a caller-supplied probe function. Both use this controlled instance.
   const rawHttp = UpstreamClient.prototype.call;
@@ -45,7 +61,7 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
   function state(client) {
     let s = states.get(client);
     if (!s) {
-      s = { epoch: 0, socket: null, info: null, wsProof: null, callback: () => {}, tail: Promise.resolve(), config: {}, cancelledProbeEchoes: new Map() };
+      s = { epoch: 0, socket: null, info: null, wsProof: null, latchedAccount: '', callback: () => {}, tail: Promise.resolve(), config: {}, cancelledProbeEchoes: new Map() };
       states.set(client, s);
     }
     return s;
@@ -55,6 +71,7 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
     s.epoch += 1;
     s.info = null;
     s.wsProof = null;
+    if (!expected) s.latchedAccount = '';
     const wasVerified = !!s.dualProof;
     s.dualProof = null;
     if (wasVerified) client.onBindingProofRevoked?.();
@@ -92,8 +109,10 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
     if (typeof cause !== 'object') return String(cause).slice(0, 240);
     const head = `${cause.name || 'Error'}${cause.code ? ` ${cause.code}` : ''}`;
     const addr = cause.address ? `${cause.address}${cause.port ? `:${cause.port}` : ''}` : '';
+    const httpStatus = cause.httpStatus ?? cause.status;
     const transport = [cause.syscall && `syscall=${cause.syscall}`, addr && `addr=${addr}`,
-      cause.status !== undefined && cause.status !== null ? `status=${cause.status}` : null]
+      httpStatus !== undefined && httpStatus !== null ? `status=${httpStatus}` : null,
+      cause.retcode !== undefined && cause.retcode !== null ? `retcode=${cause.retcode}` : null]
       .filter(Boolean)
       .join(' ');
     const raw = typeof cause.message === 'string' ? cause.message.trim() : '';
@@ -139,9 +158,9 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
     return Object.freeze({ user_id: String(info.user_id), nickname: typeof info.nickname === 'string' ? info.nickname : '',
       ...(info.platform !== undefined ? { platform: info.platform } : {}) });
   }
-  function isExpected(info) {
+  function isExpected(client, info) {
     // No coercible objects, whitespace, leading zeros or alternate representations.
-    return matches(info, 'user_id');
+    return matches(client, info, 'user_id');
   }
 
   class GuardedOneBotClient extends UpstreamClient {
@@ -184,7 +203,7 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
         }
         // Validate BEFORE recovery as well as in the verified path. A mismatch
         // must fence probes/business already in flight in this generation.
-        if (!matches(frame, 'self_id')) {
+        if (!matches(this, frame, 'self_id')) {
           revoke(this);
           return;
         }
@@ -250,7 +269,7 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
             while (recovery.frames.length && s.recovery === recovery && current(this, recovery.snap) && s.wsProof) {
               const entry = recovery.frames.shift();
               recovery.bytes -= entry.bytes;
-              if (!matches(entry.frame, 'self_id')) {
+              if (!matches(this, entry.frame, 'self_id')) {
                 revoke(this);
                 break;
               }
@@ -321,6 +340,22 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
         if (current(this, snap)) revoke(this, true);
         const detail = describeCause(cause);
         console.warn(`[onebot] ${transport} 身份探针失败：${detail || 'unknown'}`);
+        const httpStatus = Number(cause?.httpStatus ?? cause?.status ?? 0) || null;
+        const retcode = cause?.retcode !== undefined && cause?.retcode !== null ? Number(cause.retcode) : null;
+        const isAuthFail = httpStatus === 401 || httpStatus === 403 || retcode === 1401 || retcode === 1403
+          || /HTTP 40[13]|retcode=140[13]|Authentication required|invalid.*token/i.test(detail);
+        if (isAuthFail) {
+          const authErr = new ActionError(`OneBot authentication failed (${transport}): ${detail || 'HTTP 401 / retcode=1401'}`, {
+            action,
+            outcome: 'failed',
+            httpStatus,
+            retcode
+          });
+          authErr.code = 'ONEBOT_AUTH_FAILED';
+          authErr.authFailure = true;
+          authErr.probeCause = detail;
+          throw authErr;
+        }
         const error = denied(action, `${transport} identity probe failed${detail ? `: ${detail}` : ''}`);
         // Marks "we never got an identity answer" (as opposed to "the answer was
         // a different account"), which is the only case a channel switch may fix.
@@ -329,9 +364,17 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
         throw error;
       }
       check(this, snap, action, signal);
-      if (!isExpected(info)) {
+      if (!isExpected(this, info)) {
+        const want = expected || state(this).latchedAccount || '';
+        const got = info?.user_id !== undefined && info?.user_id !== null ? String(info.user_id) : 'null';
         revoke(this);
-        throw denied(action, `${transport} identity is missing or not the fixed expected account`);
+        const reason = want && validAccountId(got)
+          ? `${transport} identity account mismatch (got=${got} expected=${want})`
+          : `${transport} identity is missing or not the fixed expected account`;
+        throw denied(action, reason);
+      }
+      if (!expected && validAccountId(info?.user_id)) {
+        state(this).latchedAccount = String(info.user_id);
       }
       if (transport === 'ws') {
         state(this).wsProof = snap;

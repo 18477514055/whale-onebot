@@ -238,8 +238,8 @@ export function resolveByMessageIds({ chatKey, ids = [], messagesDbPath, who = '
 /**
  * QQ 号 → **当前这个会话里的昵称**（展示侧唯一入口）。
  *
- * ★ 为什么必须按会话：同一个人在不同群名字不一样（实测「测试群友」在
- *   group:200000003 叫这个、在 group:200000004 叫「测试群友A」）。
+ * ★ 为什么必须按会话：同一个人在不同群名字不一样（例如同一群友在
+ *   group:200000001 与 group:200000002 使用不同群名片）。
  *   拿别群的昵称在当前群喊人，等于叫错名字。
  * ★ 顺序：本群最近一条消息的 sender_name → 身份库 primary_name → QQ 号本身。
  *

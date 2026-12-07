@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiJson, callPeerConsole, callPeerRpc, osBadge } from '../api.js';
 import ConfigEditor from './ConfigEditor.jsx';
 import MarketPage from './MarketPage.jsx';
-import ToolsManagePanel, { mergeToolsSnippetIntoRoleText } from './ToolsManagePanel.jsx';
+import ToolsManagePanel, { ToolQuickInsertBar, insertTextAtCursor } from './ToolsManagePanel.jsx';
 import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
 
@@ -62,6 +62,9 @@ export default function BotDetailPage({
   const [dirty, setDirty] = useState(false);
   const [conflictNotice, setConflictNotice] = useState(null);
   const [sectionTab, setSectionTab] = useState('overview'); // 'overview' | 'models' | 'admin' | 'canned' | 'work-partition' | 'global-config'
+  const roleTextRef = useRef(null);
+  const customRulesRef = useRef(null);
+  const activePromptRef = useRef('roleText');
   // 管理员与报错分流 / 固定回复编辑草稿状态
   const [newAdmin, setNewAdmin] = useState({ platform: 'qq', accountId: '', label: '', primary: true });
   const [newRule, setNewRule] = useState({
@@ -216,7 +219,17 @@ export default function BotDetailPage({
       if (!res?.patch) return;
       const next = structuredClone(config || {});
       for (const [k, v] of Object.entries(res.patch)) {
-        if (v && typeof v === 'object' && !Array.isArray(v)) {
+        if (k === 'providers' && Array.isArray(v)) {
+          // 按 provider.id 合并而不是整数组覆写，避免分配一个模型抹掉其他已配置渠道
+          const curArr = Array.isArray(next.providers) ? [...next.providers] : [];
+          for (const item of v) {
+            if (!item?.id) continue;
+            const idx = curArr.findIndex((x) => x?.id === item.id);
+            if (idx >= 0) curArr[idx] = { ...curArr[idx], ...item };
+            else curArr.push(item);
+          }
+          next.providers = curArr;
+        } else if (v && typeof v === 'object' && !Array.isArray(v)) {
           next[k] = { ...(next[k] || {}), ...v };
         } else {
           next[k] = v;
@@ -410,7 +423,9 @@ export default function BotDetailPage({
               {consoleStatus && (
                 <div className="caption" style={{ marginTop: 4 }}>
                   {connectedPlatforms.includes('qq') && consoleStatus.onebot
-                    ? `OneBot：${consoleStatus.onebot.connected ? '在线' : '离线'}`
+                    ? `OneBot：${consoleStatus.onebot.connected
+                      ? (consoleStatus.onebot.self?.user_id ? `在线 (${consoleStatus.onebot.self.user_id})` : '⚠️ 已连未验身/鉴权异常')
+                      : '离线'}`
                     : (consoleStatus.paused ? '核心已暂停' : '核心运行中')}
                   {consoleStatus.incidents?.open ? ` · 未处置异常 ${consoleStatus.incidents.open}` : ''}
                 </div>
@@ -675,30 +690,57 @@ export default function BotDetailPage({
               <input className="f-input" readOnly value={config?.persona?.templateId || '自定义'} />
             </label>
           </div>
+          <ToolQuickInsertBar
+            peerId={peerId}
+            botId={botId}
+            config={config}
+            onPickTool={(toolId) => {
+              const targetField = activePromptRef.current === 'customRules' ? 'customRules' : 'roleText';
+              const el = targetField === 'customRules' ? customRulesRef.current : roleTextRef.current;
+              const cur = config?.persona?.[targetField] || '';
+              insertTextAtCursor(el, cur, toolId, (nextText) => {
+                setConfig((prev) => ({
+                  ...prev,
+                  persona: {
+                    ...(prev?.persona || {}),
+                    ...(targetField === 'roleText' ? { templateId: '' } : {}),
+                    [targetField]: nextText
+                  }
+                }));
+                setDirty(true);
+              });
+            }}
+          />
           <label className="col" style={{ gap: 4 }}>
             <span className="caption">角色设定正文（roleText）</span>
             <textarea
+              ref={roleTextRef}
               className="f-textarea"
               rows={10}
               value={config?.persona?.roleText || ''}
+              onFocus={() => { activePromptRef.current = 'roleText'; }}
               onChange={(e) => {
                 setConfig({ ...config, persona: { ...(config?.persona || {}), roleText: e.target.value } });
                 setDirty(true);
               }}
-              placeholder="在此编写或微调角色性格、说话风格与边界…"
+              placeholder="在此编写或微调角色性格、说话风格与边界；需要引用工具时点击上方工具按钮即可直接插入光标处…"
             />
           </label>
-          <ToolsManagePanel
-            mode="picker"
-            peerId={peerId}
-            botId={botId}
-            config={config}
-            onInsertPrompt={(selectedItems) => {
-              const merged = mergeToolsSnippetIntoRoleText(config?.persona?.roleText || '', selectedItems);
-              setConfig({ ...config, persona: { ...(config?.persona || {}), templateId: '', roleText: merged } });
-              setDirty(true);
-            }}
-          />
+          <label className="col" style={{ gap: 4 }}>
+            <span className="caption">管理员附加规则（customRules，优先级高于普通人设）</span>
+            <textarea
+              ref={customRulesRef}
+              className="f-textarea"
+              rows={4}
+              value={config?.persona?.customRules || ''}
+              onFocus={() => { activePromptRef.current = 'customRules'; }}
+              onChange={(e) => {
+                setConfig({ ...config, persona: { ...(config?.persona || {}), customRules: e.target.value } });
+                setDirty(true);
+              }}
+              placeholder="可选：全局生效的硬性约束，例如遇到特定场景必须调用某个工具…"
+            />
+          </label>
         </section>
       )}
 

@@ -783,7 +783,36 @@ public class ContainerService extends Service {
     }
     public static void stopInstalledBinding(String bot,String binding){InstalledRuntimeHost.stopBinding(bot,binding);}
     public static java.io.Closeable pauseForMaintenance(Context c,String bot)throws java.io.IOException{return InstalledRuntimeHost.pause(c,bot);}
-    public static org.json.JSONObject bindingStatus(Context c,String bot){return InstalledRuntimeHost.core(c.getFilesDir(),bot)!=null?InstalledRuntimeHost.status(c,bot):BindingControl.status(c,bot); }
+    public static org.json.JSONObject bindingStatus(Context c, String bot) {
+        File files = c.getFilesDir();
+        org.json.JSONObject res = InstalledRuntimeHost.core(files, bot) != null
+                ? InstalledRuntimeHost.status(c, bot)
+                : BindingControl.status(c, bot);
+        // 统一状态真源：新建的主机器人（bot-<uuid>）实际由 container-bot.mjs --with-agent 运行，
+        // 若受管宿主/BindingControl 未持有该进程而返回 stopped/stale，回退到真实活体探针，消除同页「已停止 vs 在线」分裂。
+        try {
+            String st = res == null ? "" : res.optString("state", "");
+            if ("stopped".equals(st) || "stale".equals(st) || st.isEmpty()) {
+                com.whaleonebot.ui.BotRegistry.Bot primary = com.whaleonebot.ui.BotRegistry.primary();
+                boolean isPrimary = (primary != null && bot != null && bot.equals(primary.id))
+                        || "whale-1".equals(bot);
+                if (isPrimary) {
+                    LiveRuntimeProbe probe = probeLiveRuntime(files);
+                    if (probe.agentAlive) {
+                        if (res == null) res = new org.json.JSONObject();
+                        res.put("state", "running");
+                        if (probe.onebotPort > 0) res.put("onebotPort", probe.onebotPort);
+                        if (probe.agentPid > 0) res.put("agentPid", probe.agentPid);
+                    } else if (probe.onebotAlive) {
+                        if (res == null) res = new org.json.JSONObject();
+                        res.put("state", "protocol_only");
+                        if (probe.onebotPort > 0) res.put("onebotPort", probe.onebotPort);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return res;
+    }
 
     /** [layer: shell-android] 供远程宿主定位受管核心的实例 config.json（与 MainActivity.botConfigFile 同源）。 */
     public static File managedConfigFile(File files, String botId) {
@@ -858,12 +887,14 @@ public class ContainerService extends Service {
             int agentPid = ag == null ? 0 : ag.optInt("pid", 0);
 
             boolean freshFile = (now - botJson.lastModified()) < 90_000L;
-            boolean pidAlive = agentPid > 1 && new File("/proc/" + agentPid).isDirectory();
+            boolean pidKnown = agentPid > 1;
+            boolean pidAlive = pidKnown && new File("/proc/" + agentPid).isDirectory();
             boolean portListening = obPort > 0 && isTcpPortListening(obPort);
             boolean botProcessAlive = botProc != null && botProc.isAlive();
 
             boolean onebotAlive = (obPort > 0) && (portListening || (freshFile && ("onebot-ready".equals(phase) || "agent-running".equals(phase))));
-            boolean agentAlive = "agent-running".equals(phase) && (pidAlive || portListening || (freshFile && (running || botProcessAlive)));
+            // 若已知确切 agentPid 但 /proc/<pid> 已不存在，不再仅凭 90s 内旧快照误判为活着
+            boolean agentAlive = "agent-running".equals(phase) && (pidAlive || portListening || (!pidKnown && freshFile && (running || botProcessAlive)));
             return new LiveRuntimeProbe(agentAlive, onebotAlive, obPort, agentPid, phase, uin);
         } catch (Throwable ignored) {
             return new LiveRuntimeProbe(false, false, 0, 0, "", "");
@@ -1914,6 +1945,12 @@ public class ContainerService extends Service {
             } else {
                 log("assets stamp matched (" + apkStamp + "), fast-skipped redundant copy");
             }
+            // APK 升级后同步增量升级内置核心源码（仅覆写源码，严格保护 data/、config.json 与 node_modules）
+            try {
+                com.whaleonebot.ui.BundledEnvironment.syncBundledAgentAppIfNewer(this, rootfs, apkStamp);
+            } catch (Throwable syncErr) {
+                log("syncBundledAgentAppIfNewer warn: " + syncErr);
+            }
             // ★ 2026-12-05 全新用户根治：environment.bin 内仅在 /opt/whale/node_modules 安装了 ws，
             //   /qq-onebot/src/transport/server.mjs 位于 /qq-onebot 树下，Node ESM 向上查找不到 /opt/whale/node_modules，
             //   导致新手机首装登录成功后立刻报 ERR_MODULE_NOT_FOUND(ws)！此处无条件补齐软链与 package.json。
@@ -2062,15 +2099,12 @@ public class ContainerService extends Service {
                 // 容器就绪后不再因保活模式、闹钟来源或陈旧快照自动拉起 QQ。
                 // 免扫码登录与二维码都只由用户显式操作触发。
                 final boolean userRequestedQq = pendingUserStartQq && !botStopRequested;
-                boolean autoPullQq = userRequestedQq;
-                if (!managedImage && !autoBotStarted && line.contains("--- container ready ---")
-                        && BindingControl.legacy(files, true) && autoPullQq) {
+                if (!autoBotStarted && line.contains("--- container ready ---") && userRequestedQq) {
                     autoBotStarted = true;
                     pendingUserStartQq = false;
                     log("容器就绪 → 执行用户点击的「打开 QQ」请求");
                     startBot(this);
-                } else if (!managedImage && line.contains("--- container ready ---")
-                        && BindingControl.legacy(files, true) && !autoPullQq && !autoBotStarted) {
+                } else if (!autoBotStarted && line.contains("--- container ready ---") && !userRequestedQq) {
                     autoBotStarted = true;
                     log("容器就绪 → 不自动拉起 QQ（登录仅由用户显式触发）");
                 }
@@ -2282,7 +2316,7 @@ public class ContainerService extends Service {
                 if (s.matches("[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}")) return s.toLowerCase(java.util.Locale.ROOT);
             }
         } catch (Throwable ignored) {}
-        return "02:77:68:61:6c:65";
+        return "3c:97:0e:4a:7b:21";
     }
 
     /** 读 ensureDeviceIdentity() 生成的设备名；没有就退回 debian（不阻塞启动）。 */

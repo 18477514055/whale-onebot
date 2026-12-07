@@ -620,6 +620,7 @@ final class DeployWizardScreen extends Screen {
         etPersona.setMinLines(3);
         etPersona.setText(draftPersona);
         Ui.styleInput(etPersona, activity, t);
+        card.addView(ToolsManageScreen.buildQuickInsertBar(activity, t, () -> etPersona), topMargin(dp(Theme.S1)));
         card.addView(etPersona, topMargin(dp(Theme.S1)));
     }
 
@@ -1101,9 +1102,14 @@ final class DeployWizardScreen extends Screen {
             target.put("id", id);
             providers.add(target);
         }
+        target.put("displayName", name);
         target.put("name", name);
+        target.put("api", "openai");
         target.put("type", "openai");
-        if (!baseUrl.isEmpty()) target.put("baseUrl", baseUrl);
+        if (!baseUrl.isEmpty()) {
+            target.put("baseURL", baseUrl);
+            target.put("baseUrl", baseUrl);
+        }
         java.util.List<Object> models = BotConfigJson.asArray(target.get("models"));
         if (models == null) {
             models = new java.util.ArrayList<Object>();

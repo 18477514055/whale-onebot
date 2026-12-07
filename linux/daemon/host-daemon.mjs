@@ -128,10 +128,11 @@ async function readJsonBody(req) {
   return JSON.parse(buf.toString('utf8'));
 }
 
-function proxyToLocalPort(req, res, port, targetPath) {
+function proxyToLocalPort(req, res, port, targetPath, { bearerToken = '' } = {}) {
   return new Promise((resolve) => {
     const headers = { ...req.headers, host: `127.0.0.1:${port}` };
-    delete headers['authorization'];
+    if (bearerToken) headers['authorization'] = `Bearer ${bearerToken}`;
+    else delete headers['authorization'];
     const upstream = http.request({
       hostname: '127.0.0.1',
       port,
@@ -192,6 +193,19 @@ export class WhaleLinuxDaemon {
     this.deployManager = options.deployManager || null;
     this.server = null;
     this.startedAt = Date.now();
+  }
+
+  /** 读取机器人 config.json 里可选的 server.token，供本地/P2P 代理透传（避免配置了控制台令牌时被剥离导致 401）。 */
+  _readBotAgentToken(bot) {
+    try {
+      if (!bot) return '';
+      const cfgFile = path.join(this.supervisor.botPaths(bot).dataDir, 'config.json');
+      if (!fs.existsSync(cfgFile)) return '';
+      const parsed = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+      return String(parsed?.server?.token || '').trim();
+    } catch {
+      return '';
+    }
   }
 
   attachP2P({ p2pHost, controllerPool } = {}) {
@@ -535,16 +549,51 @@ export class WhaleLinuxDaemon {
         return sendJson(res, 200, { ok: true, event: ev });
       }
       if (p === '/api/host/health-archive/export' && method === 'GET') {
-        const active = this.supervisor.getBot();
+        const allBots = this.supervisor.listBots();
+        const logs = {};
+        const agentSnapshots = {};
+        for (const b of allBots) {
+          const keyPrefix = allBots.length > 1 ? `${b.id}:` : '';
+          logs[`${keyPrefix}agent`] = this.supervisor.getLogs(b.id, 'agent', 200);
+          logs[`${keyPrefix}qq`] = this.supervisor.getLogs(b.id, 'qq', 200);
+          logs[`${keyPrefix}bilibili`] = this.supervisor.getLogs(b.id, 'bili', 120);
+          logs[`${keyPrefix}douyin`] = this.supervisor.getLogs(b.id, 'douyin', 120);
+          const snap = { status: null, incidents: null, configSummary: null };
+          try {
+            const cfgFile = path.join(this.supervisor.botPaths(b).dataDir, 'config.json');
+            if (fs.existsSync(cfgFile)) {
+              const c = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+              snap.configSummary = {
+                runtimeMode: c?.runtime?.mode || '',
+                model: c?.api?.model || '',
+                provider: c?.api?.provider || '',
+                baseUrl: c?.api?.baseUrl || '',
+                hasApiKey: Boolean(c?.api?.apiKey || (c?.api?.provider && c?.providerKeys?.[c.api.provider])),
+                hasOnebotToken: Boolean(c?.onebot?.accessToken || c?.onebot?.httpAccessToken),
+                allowGroupsCount: Array.isArray(c?.allow?.groups) ? c.allow.groups.length : 0,
+                allowPrivateCount: Array.isArray(c?.allow?.private) ? c.allow.private.length : 0
+              };
+            }
+          } catch {}
+          if (b.agentPort) {
+            const tok = this._readBotAgentToken(b);
+            const headers = { Accept: 'application/json', ...(tok ? { Authorization: `Bearer ${tok}` } : {}) };
+            try {
+              const r = await fetch(`http://127.0.0.1:${b.agentPort}/api/status`, { headers, signal: AbortSignal.timeout(2500) });
+              if (r.ok) snap.status = await r.json();
+            } catch {}
+            try {
+              const r = await fetch(`http://127.0.0.1:${b.agentPort}/api/incidents`, { headers, signal: AbortSignal.timeout(2500) });
+              if (r.ok) snap.incidents = await r.json();
+            } catch {}
+          }
+          agentSnapshots[b.id] = snap;
+        }
         const bundle = this.archive.exportDesensitizedBundle({
           doctor: runLinuxDoctor({ whaleHome: this.supervisor.paths.home, repoRoot: this.repoRoot, nativeDir: this.supervisor.nativeDir }),
-          bots: this.supervisor.listBots(),
-          logs: active ? {
-            agent: this.supervisor.getLogs(active.id, 'agent', 200),
-            qq: this.supervisor.getLogs(active.id, 'qq', 200),
-            bilibili: this.supervisor.getLogs(active.id, 'bili', 200),
-            douyin: this.supervisor.getLogs(active.id, 'douyin', 200)
-          } : {}
+          bots: allBots,
+          agentSnapshots,
+          logs
         });
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
@@ -564,7 +613,7 @@ export class WhaleLinuxDaemon {
         const resInfo = await this.backupInterop.exportBackup({
           dataDir: bp.dataDir,
           outputFile: outFile,
-          coreVersion: '1.2.42',
+          coreVersion: this.supervisor._detectCoreVersion?.() || '1.3.2',
           botName: bot.name
         });
         return sendJson(res, 200, { ok: true, ...resInfo });
@@ -812,7 +861,7 @@ export class WhaleLinuxDaemon {
           try { started = this.supervisor.startAgent(bot.id); } catch {}
         }
         if (effectiveBody.autoStartProtocol === true && platforms.includes('qq')) {
-          try { qqStarted = this.supervisor.startProtocol?.(bot.id) ?? null; } catch {}
+          try { qqStarted = this.supervisor.startQq(bot.id); } catch {}
         }
         if (this.deployManager) this.deployManager.markOnboarded();
         return sendJson(res, 200, { ok: true, txId, bot: this.supervisor.getBotStatus(bot.id), started, qqStarted });
@@ -820,12 +869,12 @@ export class WhaleLinuxDaemon {
 
       // 6a-2. 向导事务回滚（中途放弃创建时干净移除刚创建的半成品机器人）
       if (p === '/api/wizard/rollback' && method === 'POST') {
-        const body = await readBody(req);
+        const body = await readJsonBody(req);
         const botId = String(body?.botId || '').trim();
         if (!botId) return sendJson(res, 400, { ok: false, error: 'botId 不能为空' });
         try {
-          try { await this.supervisor.stopAll?.(botId); } catch {}
-          const deleted = this.supervisor.deleteBot ? this.supervisor.deleteBot(botId) : false;
+          try { await this.supervisor.stopBot?.(botId); } catch {}
+          const deleted = this.supervisor.deleteBot ? await this.supervisor.deleteBot(botId) : false;
           return sendJson(res, 200, { ok: true, botId, deleted: Boolean(deleted) });
         } catch (err) {
           return sendJson(res, 400, { ok: false, error: err?.message || String(err) });
@@ -836,7 +885,7 @@ export class WhaleLinuxDaemon {
       const resetMatch = /^\/api\/bots\/([^/]+)\/reset$/.exec(p);
       if (resetMatch && method === 'POST') {
         const botId = decodeURIComponent(resetMatch[1]);
-        const body = await readBody(req);
+        const body = await readJsonBody(req);
         const presetId = String(body?.presetId || 'daily-balanced').trim();
         const bot = this.supervisor.getBot?.(botId);
         if (!bot) return sendJson(res, 404, { ok: false, error: '未找到该机器人' });
@@ -846,7 +895,20 @@ export class WhaleLinuxDaemon {
           const curCfg = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {};
           const nextCfg = applyBehaviorPreset(curCfg, presetId, []);
           fs.writeFileSync(cfgFile, JSON.stringify(nextCfg, null, 2), 'utf8');
-          return sendJson(res, 200, { ok: true, botId, presetId });
+          let reloaded = false;
+          if (bot.agentPort) {
+            try {
+              const tok = this._readBotAgentToken(bot);
+              const r = await fetch(`http://127.0.0.1:${bot.agentPort}/api/config/reload`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
+                body: '{}',
+                signal: AbortSignal.timeout(4000)
+              });
+              reloaded = r.ok;
+            } catch {}
+          }
+          return sendJson(res, 200, { ok: true, botId, presetId, reloaded });
         } catch (err) {
           return sendJson(res, 400, { ok: false, error: err?.message || String(err) });
         }
@@ -854,7 +916,7 @@ export class WhaleLinuxDaemon {
 
       // 6a-4. Docker/Linux 首启 QQ 自动安装异常状态（供 Web UI 顶栏告警展示）
       if (p === '/api/qq-install-status' && method === 'GET') {
-        const errFile = path.join(this.paths.home, '.qq-install-error.json');
+        const errFile = path.join(this.supervisor.paths.home, '.qq-install-error.json');
         let installError = null;
         try {
           if (fs.existsSync(errFile)) installError = JSON.parse(fs.readFileSync(errFile, 'utf8'));
@@ -881,7 +943,7 @@ export class WhaleLinuxDaemon {
         return sendJson(res, 200, { ok: true, presets: BUILTIN_BEHAVIOR_PRESETS, personas });
       }
       if (p === '/api/host/presets/export' && method === 'POST') {
-        const body = await readBody(req);
+        const body = await readJsonBody(req);
         try {
           const exported = exportSanitizedPreset(body?.config || {}, {
             id: body?.id,
@@ -894,7 +956,7 @@ export class WhaleLinuxDaemon {
         }
       }
       if (p === '/api/host/presets/import' && method === 'POST') {
-        const body = await readBody(req);
+        const body = await readJsonBody(req);
         try {
           const preset = sanitizeImportedPreset(body?.preset ?? body?.json ?? body);
           return sendJson(res, 200, { ok: true, preset });
@@ -1050,7 +1112,7 @@ export class WhaleLinuxDaemon {
             const botId = urlObj.searchParams.get('botId') || undefined;
             const bot = this.supervisor.getBot(botId);
             if (!bot) return sendJson(res, 404, { ok: false, error: 'No active local bot' });
-            return await proxyToLocalPort(req, res, bot.agentPort, consoleSubPath);
+            return await proxyToLocalPort(req, res, bot.agentPort, consoleSubPath, { bearerToken: this._readBotAgentToken(bot) });
           }
           if (!this.controllerPool) return sendJson(res, 501, { ok: false, error: 'P2P controller pool not attached' });
           const rawBody = ['GET', 'HEAD'].includes(method) ? '' : (await readBody(req)).toString('utf8');
@@ -1334,7 +1396,7 @@ export class WhaleLinuxDaemon {
                   }
                 } catch {}
               }
-              const agentRunning = Boolean(b?.runtime?.agent?.running || (isActive && snap?.botRunning));
+              const agentRunning = Boolean(b?.runtime?.agent?.running);
               aggregated.push({
                 ...b,
                 peerId: peer.peerId,
@@ -1673,7 +1735,7 @@ export class WhaleLinuxDaemon {
         const bot = this.supervisor.getBot(botId);
         if (!bot) return sendJson(res, 404, { ok: false, error: 'No active local bot' });
         const target = '/api/' + p.slice('/api/console/'.length) + (urlObj.search || '');
-        return await proxyToLocalPort(req, res, bot.agentPort, target);
+        return await proxyToLocalPort(req, res, bot.agentPort, target, { bearerToken: this._readBotAgentToken(bot) });
       }
 
       return sendJson(res, 404, { ok: false, error: `Unknown endpoint: ${method} ${p}` });

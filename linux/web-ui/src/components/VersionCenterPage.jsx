@@ -179,8 +179,18 @@ export default function VersionCenterPage({ onOpenDesktopSettings }) {
                         <button className="f-btn sm" disabled={busyId === item.peerId} onClick={() => handleRemoteAction(item, 'cores.download', { version: '', count: 1 }, '下载最新核心')}>
                           更新核心
                         </button>
-                        <button className="f-btn sm primary" disabled={busyId === item.peerId} onClick={() => handleRemoteAction(item, 'version.downloadAppApk', {}, '下载新版 APK')}>
-                          检查下载 APK
+                        <button
+                          className="f-btn sm primary"
+                          disabled={busyId === item.peerId}
+                          onClick={() => {
+                            if (item.latestApkUrl) {
+                              handleRemoteAction(item, 'version.downloadAppApk', { url: item.latestApkUrl, tag: item.latestAppTag || '' }, '下载新版 APK');
+                            } else {
+                              handleRemoteAction(item, 'version.status', {}, '检查手机版本状态');
+                            }
+                          }}
+                        >
+                          {item.latestApkUrl ? `下载 ${item.latestAppTag || '新版 APK'}` : '刷新手机版本'}
                         </button>
                       </>
                     )}

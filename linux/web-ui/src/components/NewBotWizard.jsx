@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiJson, callPeerRpc, osBadge } from '../api.js';
 import { emitSettingSaved } from '../utils/tabSync.js';
+import { ToolQuickInsertBar, insertTextAtCursor } from './ToolsManagePanel.jsx';
 
 const PERSONA_PRESETS = [
   { id: 'warm', label: '元气日常伙伴', roleText: '你是一个自然、真诚、有点小幽默的日常聊天伙伴，说话简短口语化，不端着也不说教。' },
@@ -32,6 +33,7 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
   const [name, setName] = useState('小鲸新伙伴');
   const [presetId, setPresetId] = useState('warm');
   const [roleText, setRoleText] = useState(PERSONA_PRESETS[0].roleText);
+  const roleTextRef = useRef(null);
   const [behaviorPresets, setBehaviorPresets] = useState([]);
   const [builtinPersonas, setBuiltinPersonas] = useState([]);
   const [behaviorPreset, setBehaviorPreset] = useState('daily-balanced');
@@ -325,9 +327,12 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
               ))}
             </div>
           </div>
-          <div>
+          <div className="col" style={{ gap: 6 }}>
             <label className="caption">跨平台人格描述（后续可在机器人详情页随时微调）</label>
-            <textarea className="f-textarea" rows={4} value={roleText} onChange={(e) => setRoleText(e.target.value)} />
+            <ToolQuickInsertBar
+              onPickTool={(toolId) => insertTextAtCursor(roleTextRef.current, roleText, toolId, setRoleText)}
+            />
+            <textarea ref={roleTextRef} className="f-textarea" rows={4} value={roleText} onChange={(e) => setRoleText(e.target.value)} />
           </div>
           <div>
             <label className="caption">首批允许回复的 QQ 群号（选填，逗号/换行分隔；建完后也可从实时群列表勾选）</label>

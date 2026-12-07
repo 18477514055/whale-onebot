@@ -3127,6 +3127,7 @@ const consoleWatchdog = createAgentConsoleWatchdogState();
 let agentInFlight = false;
 let agentSpawning = false;
 let agentAttachedToken = '';
+let agentAttachedSelfId = '';
 
 // ------------------------------------------------------------------ 运行端依赖兜底
 // 内置核心 bot-core-*.zip 按打包契约不含 node_modules；新装内置环境下必须以相对路径软链指向
@@ -3294,11 +3295,14 @@ async function startAgent(child) {
     log('agent spawn already in progress, skip');
     return;
   }
+  const wantSelfId = cleanUin(state.uin || BOT_UIN || '');
   if (procAlive) {
-    // 关键修复：若 Agent 之前在 qq-detached 态启动（或持旧 OneBot token），
-    // 当 QQ 晚于 Agent 登录并生成新 OneBot token 时，必须平滑重启 Agent 注入新 token，避免永久 401 失联！
-    if (wantToken && wantToken !== agentAttachedToken) {
-      log('AGENT_REATTACH_ON_QQ_LOGIN switching token (prev=' + (agentAttachedToken ? 'stale' : 'detached') + ' -> attached)');
+    // 关键修复：若 Agent 之前在 qq-detached 态启动、持旧 OneBot token、或 QQ 换号导致 selfId 变化，
+    // 必须平滑重启 Agent 注入最新 token 与 WHALE_STANDALONE_SELF_ID，避免永久 401 或 LOCAL_ACCOUNT_GUARD！
+    const tokenChanged = Boolean(wantToken && wantToken !== agentAttachedToken);
+    const selfIdChanged = Boolean(wantSelfId && wantSelfId !== agentAttachedSelfId);
+    if (tokenChanged || selfIdChanged) {
+      log('AGENT_REATTACH_ON_QQ_LOGIN reason=' + (tokenChanged ? 'token' : 'selfId') + ' (prevTok=' + (agentAttachedToken ? 'set' : 'detached') + ' prevSelf=' + (agentAttachedSelfId || 'none') + ')');
       const oldProc = agentProc;
       agentProc = null;
       agentInFlight = false;
@@ -3413,6 +3417,7 @@ async function startAgent(child) {
     agentEnv.WHALE_STANDALONE_SELF_ID = activeSelfId;
   }
   agentAttachedToken = wantToken;
+  agentAttachedSelfId = activeSelfId;
   let proc;
   try {
     proc = spawn(process.execPath, [entry], {
@@ -3457,6 +3462,7 @@ async function startAgent(child) {
     agentProc = null;
     agentInFlight = false;
     agentAttachedToken = '';
+    agentAttachedSelfId = '';
     // Agent 是与登录无关的独立组件：有限/全面允许重启已退出的进程，关闭模式只留证。
     if (!finished && componentPlan().restartExited) {
       const liveChild = (authenticated && onebot) ? { port: onebot.address.port, wsPort: onebot.wsAddress.port } : null;

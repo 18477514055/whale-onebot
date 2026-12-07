@@ -763,11 +763,14 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
 
     private File resolveConfigFile(String botId) {
         File files = ctx.getFilesDir();
-        File managed = ContainerService.managedConfigFile(files, botId);
-        if (managed != null) return managed;
         BotRegistry.Bot primary = BotRegistry.primary();
         String use = (botId == null || botId.isEmpty()) ? (primary == null ? "whale-1" : primary.id) : botId;
-        if ("whale-1".equals(use)) return new File(files, "rootfs/agent/data/config.json");
+        // 与 MainActivity.isLiveBot 对齐：主机器人（无论 whale-1 还是新建 bot-<uuid>）的活配置统一在 rootfs/agent/data/config.json
+        if (primary == null || primary.id == null || primary.id.isEmpty() || use.equals(primary.id) || "whale-1".equals(use)) {
+            return new File(files, "rootfs/agent/data/config.json");
+        }
+        File managed = ContainerService.managedConfigFile(files, use);
+        if (managed != null) return managed;
         return new File(files, "rootfs/agent/data/bots/" + use.replaceAll("[^A-Za-z0-9_-]", "_") + "/config.json");
     }
 
@@ -1027,8 +1030,24 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         JSONObject o = new JSONObject();
         try {
             PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
-            o.put("versionName", nz(pi.versionName));
+            String ver = nz(pi.versionName);
+            o.put("versionName", ver);
+            o.put("appVersionName", ver);
+            o.put("currentVersion", ver);
             o.put("versionCode", pi.versionCode);
+        } catch (Throwable ignored) {
+        }
+        try {
+            byte[] idxBytes = CoreInstaller.indexBytes(ctx, false);
+            if (idxBytes != null && idxBytes.length > 0) {
+                com.whaleonebot.install.ComponentIndex ci = com.whaleonebot.install.ComponentIndex.of(idxBytes);
+                for (com.whaleonebot.install.ComponentIndex.Entry e : ci.all()) {
+                    if ("core".equals(e.id) && e.version != null && !e.version.isEmpty()) {
+                        o.put("latestCoreVersion", e.version);
+                        break;
+                    }
+                }
+            }
         } catch (Throwable ignored) {
         }
         o.put("autoCore", CoreInstaller.auto(ctx.getFilesDir()));

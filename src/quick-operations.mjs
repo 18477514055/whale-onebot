@@ -1,4 +1,5 @@
-import { EXPECTED_ACCOUNT, PROTECTED_ACCOUNT, validateParams } from './actions.mjs';
+import { PROTECTED_ACCOUNT, validateParams } from './actions.mjs';
+import { currentBotUin } from './config/account.mjs';
 import { normalizeMessage } from './segments.mjs';
 
 // Original translation of the fixed OneBot 11 event quick-operation contract.
@@ -13,7 +14,7 @@ export function snapshotQuickContext(event) {
 
 export function planQuickOperations(event, operation) {
   if (!operation || typeof operation!=='object' || Array.isArray(operation)) throw new TypeError('Quick operations must be an object');
-  if (String(event.self_id)!==EXPECTED_ACCOUNT || String(event.user_id)===PROTECTED_ACCOUNT) throw new TypeError('Event identity rejected');
+  if (String(event.self_id)!==currentBotUin() || String(event.user_id)===PROTECTED_ACCOUNT) throw new TypeError('Event identity rejected');
   if(['message','request'].includes(event.post_type))validateParams('get_stranger_info',{user_id:event.user_id});
   for (const key of ['auto_escape','at_sender','delete','kick','ban','approve'])
     if (Object.hasOwn(operation,key) && typeof operation[key]!=='boolean') throw new TypeError('Quick-operation boolean required');

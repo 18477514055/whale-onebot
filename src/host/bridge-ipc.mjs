@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { ACTIONS, EXPECTED_ACCOUNT } from '../actions.mjs';
+import { ACTIONS } from '../actions.mjs';
+import { currentBotUin } from '../config/account.mjs';
 import { BridgeError } from '../bridge/error.mjs';
 
 const protocol = 'whale-qq-bridge-v1';
@@ -250,7 +251,7 @@ export class IPCBridge extends EventEmitter {
         typeof proof.uid === 'string' && /^u_[A-Za-z0-9_-]{1,125}$/.test(proof.uid) &&
         (proof.online_known !== true || typeof proof.online === 'boolean')
       : proof?.online === true;
-    if (!authorized || String(proof?.user_id) !== EXPECTED_ACCOUNT ||
+    if (!authorized || String(proof?.user_id) !== currentBotUin() ||
         typeof proof.sessionId !== 'string' || !proof.sessionId || !Array.isArray(actions) ||
         (generation === this.#generation && (proof.sessionId !== this.#sessionId ||
           (nativeSession && proof.uid !== this.#uid)))) {
@@ -272,7 +273,7 @@ export class IPCBridge extends EventEmitter {
   }
   identityAccepted(proof) {
     if (!this.#requireIdentityCommit || this.#closed || !this.#proofAvailable ||
-        proof?.sessionId !== this.#sessionId || String(proof?.user_id) !== EXPECTED_ACCOUNT ||
+        proof?.sessionId !== this.#sessionId || String(proof?.user_id) !== currentBotUin() ||
         (this.#authorizationPolicy === 'native-session' && (proof?.uid !== this.#uid ||
           proof?.authenticated !== true || proof?.sessionAuthorized !== true))) return;
     try { this.#channel.send(frame('events-ready', { generation: this.#generation }), error => { if (error) this.close(); }); }

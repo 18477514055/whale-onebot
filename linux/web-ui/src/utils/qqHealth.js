@@ -184,7 +184,7 @@ export function parseBotQqHealth(bot, snapshot) {
     return parseRawQqHealth(botRaw, {
       fallbackUin: bot?.runtime?.qq?.uin || (isActive ? snapshot?.loginUin : ''),
       containerRunning: Boolean(bot?.runtime?.qq?.running || (isActive && snapshot?.containerRunning)),
-      botRunning: Boolean(bot?.runtime?.agent?.running || (isActive && snapshot?.botRunning)),
+      botRunning: Boolean(bot?.runtime?.qq?.running || (isActive && snapshot?.botRunning)),
       qqRunning: hasQqRun ? qqRun : undefined,
       snapshotAgeMs: ageMs,
       snapshotStale: Boolean(bot?.runtime?.qq?.snapshotStale || (isActive && snapshot?.snapshotStale))

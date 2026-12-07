@@ -4,7 +4,7 @@ import { OutcomeStore } from './outcome-store.mjs';
 import { createTransport, createWebhook } from './transport/index.mjs';
 import { prepareReverseWebSocket } from './transport/outbound.mjs';
 import { formatAgentPlusActions } from './transport/server.mjs';
-import { EXPECTED_ACCOUNT } from './actions.mjs';
+import { currentBotUin } from './config/account.mjs';
 import { OutboundArchive } from './archive/outbound-archive.mjs';
 import path from 'node:path';
 
@@ -117,7 +117,7 @@ async function startOneBotService({projectRoot,token,host='127.0.0.1',port=13800
     if(!startOffline&&!identity)throw new Error('Verified session unavailable');
     // Transport metadata uses the configured bot identity. Business status
     // still requires successful proof from the bridge.
-    const selfId=identity?.user_id??Number(EXPECTED_ACCOUNT);
+    const selfId=identity?.user_id??Number(currentBotUin());
     const reverseOptions=reverseWebSocket===undefined?[]:Array.isArray(reverseWebSocket)?reverseWebSocket:[reverseWebSocket];
     if(reverseOptions.length>8)throw new TypeError('At most eight reverse WebSocket connections are supported');
     const reverseDispatch=agentPlusCompatibility?formatAgentPlusActions(dispatch):dispatch;

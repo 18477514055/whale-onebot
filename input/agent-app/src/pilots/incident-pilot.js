@@ -57,8 +57,8 @@ export function normalizeIncidentSemantics({ code = '', category = '', source = 
     };
   }
 
-  // 1b. 瞬时网络抖动（DNS/TCP 瞬断、单轮截止超时）：降级为 info 静默落库，不抢占 TOOL_TIMEOUT
-  if (/getaddrinfo\s+EAI_AGAIN|read\s+ECONNABORTED|ECONNRESET|ETIMEDOUT|Run deadline exceeded/i.test(msg)) {
+  // 1b. 瞬时 DNS/连接超时抖动：降级为 info 静默落库（不抢占本地 ECONNRESET 与 RUN_DEADLINE）
+  if (/getaddrinfo\s+EAI_AGAIN|read\s+ECONNABORTED|ETIMEDOUT/i.test(msg)) {
     return {
       semanticCode: 'TRANSIENT_NETWORK_BLIP',
       titleZh: '网络瞬断或请求超时（已自动降级为静默日志）',
@@ -68,15 +68,39 @@ export function normalizeIncidentSemantics({ code = '', category = '', source = 
     };
   }
 
-  // 2. QQ 未在线守卫拦截
-  if (c === 'LOCAL_ACCOUNT_GUARD' || /Local account guard/i.test(msg)) {
+  // 2a. OneBot 鉴权失败（HTTP 401/403 / retcode 1401/1403 / 令牌缺失或不匹配）：必须排在 LOCAL_ACCOUNT_GUARD 之前
+  if (
+    c === 'ONEBOT_AUTH_FAILED'
+    || /OneBot authentication failed|Authentication required|retcode=1401\b|retcode=1403\b|OneBot\s+\S+\s+HTTP\s+40[13]\b/i.test(blob)
+  ) {
+    return {
+      semanticCode: 'ONEBOT_AUTH_FAILED',
+      titleZh: 'OneBot 协议端鉴权失败（令牌缺失或不匹配）',
+      platform: 'qq',
+      severityOverride: 'error',
+      adviceZh: '运行端未携带有效 OneBot 令牌或与协议端不一致（HTTP 401 / retcode 1401）。请重启机器人同步令牌，或核对 onebot.accessToken。'
+    };
+  }
+
+  // 2b. QQ 账号守卫拦截：区分「账号不匹配」与「掉线/重连过渡期」
+  if (c === 'LOCAL_ACCOUNT_GUARD' || c === 'LOCAL_ACCOUNT_MISMATCH' || /Local account guard/i.test(msg)) {
+    const isMismatch = c === 'LOCAL_ACCOUNT_MISMATCH' || /account mismatch|not the fixed expected account|不是固定允许的机器人账号/i.test(msg);
+    if (isMismatch) {
+      return {
+        semanticCode: 'LOCAL_ACCOUNT_MISMATCH',
+        titleZh: 'QQ 账号守卫不匹配（登录号与期望绑定号不一致）',
+        platform: 'qq',
+        severityOverride: 'error',
+        adviceZh: '当前登录 QQ 与运行端守卫期望的账号不一致；请确认已升级至最新内置核心并重启机器人以同步当前账号。'
+      };
+    }
     const isReconnectGrace = /reconnect.?grace|重连过渡期|重连缓冲期/i.test(msg);
     return {
       semanticCode: 'LOCAL_ACCOUNT_GUARD',
       titleZh: isReconnectGrace ? 'QQ 重连过渡期守卫拦截（已降噪）' : 'QQ 未就绪/掉线期间的发信守卫拦截',
       platform: 'qq',
       severityOverride: isReconnectGrace ? 'info' : null,
-      adviceZh: '协议连接尚未就绪或处于重连窗口期；请确认 QQ 登录后自动恢复。'
+      adviceZh: '协议连接尚未就绪或处于重连窗口期；请确认 QQ 已在线且运行端已拿到账号身份，恢复后将自动消除。'
     };
   }
 
@@ -95,7 +119,18 @@ export function normalizeIncidentSemantics({ code = '', category = '', source = 
   const retM = /retcode=(\-?\d+)/i.exec(msg);
   if (retM) {
     const rc = retM[1];
+    if (rc === '1429') {
+      return {
+        semanticCode: 'SEND_RATE_BLOCKED',
+        titleZh: '协议端触发防刷屏限频 (retcode=1429)',
+        platform: 'qq',
+        severityOverride: 'warning',
+        adviceZh: '短时间内发送过密被协议端保护性限流，稍后自动恢复；如确需放宽请调整发送速率上限。'
+      };
+    }
     const mapTitle = {
+      '1401': 'OneBot 鉴权缺失 (retcode=1401)',
+      '1403': 'OneBot 鉴权被拒或风控禁止 (retcode=1403)',
       '1500': 'OneBot 原生操作被拒绝 (retcode=1500)',
       '1502': 'OneBot 原生查询超时或不支持 (retcode=1502)',
       '1400': 'OneBot 请求参数或格式错误 (retcode=1400)',
@@ -163,7 +198,7 @@ export function normalizeIncidentSemantics({ code = '', category = '', source = 
       adviceZh: '请检查「模型库」对应渠道的 API Key、余额及备用兜底模型配置。'
     };
   }
-  if (c === 'AGENT_SEND_BLOCKED' || /发送频率超限|blocked|限流/i.test(blob)) {
+  if (c === 'AGENT_SEND_BLOCKED' || /发送频率超限|rate.?limit.*send|限流保护/i.test(blob)) {
     return {
       semanticCode: 'SEND_RATE_BLOCKED',
       titleZh: '发送频率触达每分钟/每小时保护上限',
@@ -1048,6 +1083,40 @@ export class IncidentPilotManager {
 
   async waitForIdle() {
     await this.notifyChain.catch(() => {});
+  }
+
+  /**
+   * 通道恢复自愈：当 OneBot 重新连接且已成功拿到账号身份（selfId 非空）时，
+   * 自动将历史 open 状态的守卫/鉴权/断连类事故收敛为 resolved，避免旧报错永久挂在看板。
+   */
+  autoResolveByCodes(semanticCodes = [], resolution = '通道已恢复并完成身份验身，系统自动收敛') {
+    if (!this.active || !this.db) return 0;
+    const targets = new Set((Array.isArray(semanticCodes) ? semanticCodes : []).map((s) => String(s || '').trim()).filter(Boolean));
+    if (!targets.size) return 0;
+    const openRows = this.db.prepare(
+      `SELECT id, code, category, source, safe_message, severity FROM incidents WHERE state = 'open'`
+    ).all();
+    const now = this.now();
+    let count = 0;
+    const stmt = this.db.prepare(`
+      UPDATE incidents SET state='resolved', resolved_at=?, resolution=?, version=version+1
+      WHERE id=? AND state='open'
+    `);
+    for (const row of openRows) {
+      const sem = normalizeIncidentSemantics({
+        code: row.code,
+        category: row.category,
+        source: row.source,
+        message: row.safe_message,
+        severity: row.severity
+      });
+      if (targets.has(sem.semanticCode) || targets.has(row.code)) {
+        const res = stmt.run(now, String(resolution || '').slice(0, 240), row.id);
+        if (res.changes > 0) count += 1;
+      }
+    }
+    if (count > 0) this.emit('incident-pilot-update', { autoResolved: count });
+    return count;
   }
 
   #transition(id, state, resolution = '') {

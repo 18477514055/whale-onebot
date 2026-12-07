@@ -1,7 +1,7 @@
 // [LOCAL-ONLY] Fixed-account protection for the separate HTTP owner-notification fallback.
 // This path has no WS connection (ops/approval notices), so it MUST authenticate itself.
 import { readJsonBounded } from '../core/http-body.js';
-import { EXPECTED_ACCOUNT_ID } from './local-account-guard.js';
+import { resolveExplicitStandaloneAccountId } from './local-account-guard.js';
 
 const failed = (detail, code = 'LOCAL_ACCOUNT_GUARD', outcome = 'failed') => ({ ok: false, detail, code, outcome });
 function validBody(body) {
@@ -38,12 +38,22 @@ export async function sendGuardedOwnerText({ httpPort = 3390, httpUrl = '', toke
     const response = await fetchImpl(`${base}/get_login_info`, {
       method: 'POST', headers, body: '{}', redirect: 'error', signal: AbortSignal.timeout(10000)
     });
-    if (!response.ok) return failed('通知账号验身失败');
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        return failed(`OneBot 通知鉴权失败 (HTTP ${response.status}，请检查令牌)`, 'ONEBOT_AUTH_FAILED');
+      }
+      return failed(`通知账号验身失败 (HTTP ${response.status})`);
+    }
     const reply = await readJsonBounded(response, 256 * 1024);
     if (!validBody(reply) || (reply.data?.platform !== undefined && reply.data.platform !== 'qq')) return failed('通知账号验身失败');
     identity = reply.data?.user_id;
   } catch { return failed('通知账号验身失败'); }
-  if (identity !== EXPECTED_ACCOUNT_ID && identity !== Number(EXPECTED_ACCOUNT_ID)) return failed('通知账号不是固定允许的机器人账号');
+  const expectedId = resolveExplicitStandaloneAccountId(process.env);
+  if (expectedId) {
+    if (identity !== expectedId && identity !== Number(expectedId)) return failed('通知账号不是固定允许的机器人账号');
+  } else if (!/^[1-9]\d{4,15}$/.test(String(identity || ''))) {
+    return failed('通知账号验身未返回有效 QQ 号');
+  }
   try {
     const response = await fetchImpl(`${base}/send_private_msg`, {
       method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(15000)

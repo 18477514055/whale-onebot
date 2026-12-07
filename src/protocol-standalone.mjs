@@ -61,7 +61,7 @@ function resolveProtocolVersion() {
       if (v) return String(v);
     }
   } catch {}
-  return '1.1.0';
+  return '1.1.2';
 }
 export const PROTOCOL_VERSION = resolveProtocolVersion();
 

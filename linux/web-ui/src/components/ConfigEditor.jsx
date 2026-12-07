@@ -1,5 +1,28 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiJson } from '../api.js';
+import { ToolQuickInsertBar, insertTextAtCursor } from './ToolsManagePanel.jsx';
+
+const PROMPT_TOOL_PATHS = new Set(['persona.roleText', 'persona.customRules']);
+
+function PromptTextareaWithTools({ value, placeholder, onChange, config }) {
+  const taRef = useRef(null);
+  return (
+    <div className="col" style={{ gap: 6, width: '100%' }}>
+      <ToolQuickInsertBar
+        config={config}
+        onPickTool={(toolId) => insertTextAtCursor(taRef.current, value ?? '', toolId, onChange)}
+      />
+      <textarea
+        ref={taRef}
+        className="f-textarea"
+        rows={5}
+        value={value ?? ''}
+        placeholder={placeholder || ''}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </div>
+  );
+}
 
 function getByPath(obj, dotted) {
   if (!obj || !dotted) return undefined;
@@ -189,6 +212,16 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
     }
 
     if (f.type === 'multi') {
+      if (PROMPT_TOOL_PATHS.has(f.path)) {
+        return (
+          <PromptTextareaWithTools
+            value={raw ?? ''}
+            placeholder={f.placeholder || ''}
+            config={config}
+            onChange={(nextVal) => updateField(f.path, nextVal)}
+          />
+        );
+      }
       return (
         <textarea
           className="f-textarea"

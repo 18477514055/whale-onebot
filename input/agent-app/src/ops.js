@@ -815,9 +815,9 @@ function configToken(cfgJson) {
 }
 
 function onebotToken(cfgJson) {
-  const envToken = envStr('QQ_AGENT_ONEBOT_TOKEN');
+  const envToken = envStr('WHALE_ONEBOT_TOKEN') || envStr('QQ_AGENT_ONEBOT_TOKEN');
   if (envToken) return envToken;
-  return String(cfgJson?.onebot?.accessToken || cfgJson?.onebot?.httpAccessToken || '').trim();
+  return String(cfgJson?.onebot?.httpAccessToken || cfgJson?.onebot?.accessToken || '').trim();
 }
 
 async function fetchJson(url, headers = {}, timeoutMs = 6000) {
@@ -2519,7 +2519,7 @@ async function cmdSnowlumaUpdate(args) {
 function healthCheckContext(cfgBase, dataDir) {
   // 没有配置＝按默认端口探测
   const cfg = loadConfigJson(dataDir) || {};
-  const onebotToken = String(cfg.onebot?.httpAccessToken || cfg.onebot?.accessToken || '');
+  const onebotToken = String(process.env.WHALE_ONEBOT_TOKEN || cfg.onebot?.httpAccessToken || cfg.onebot?.accessToken || '');
   const onebotHttpPort = Number(intEnv('QQ_AGENT_ONEBOT_HTTP_PORT', Number(cfg.onebot?.httpPort) || Number(cfgBase.onebotPort) || 3390));
   // 容器/声明式部署里配置写的是完整 URL（snowluma:3000）；只传端口会去探 127.0.0.1。
   let onebotHttpUrl = String(cfg.onebot?.httpUrl || '').trim();

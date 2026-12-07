@@ -33,8 +33,16 @@ export async function launchBoundHost({bot,tokens,runId,companion=false,installe
     requireValue(typeof installedCoreId==='string'&&/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(installedCoreId)&&!companion&&bot?.bindings?.length===1);
     const b=bot.bindings[0];requireValue(typeof b.id==='string'&&slug.test(b.id)&&['bilibili','qq'].includes(b.platform));
     const receipt=async folder=>JSON.parse(await fs.readFile(path.join(folder,'.bot-module.json'),'utf8'));
-    const plugin=path.join(mountedApp,'src/platform-modules',b.platform);requireValue((await receipt(mountedApp)).id==='core'&&(await receipt(plugin)).id===b.platform);
-    await fs.access(path.join(plugin,'index.mjs'));entry=path.join(mountedApp,'src/binding-supervisor.mjs');
+    requireValue((await receipt(mountedApp)).id==='core');
+    const builtinBridge=path.join(mountedApp,'src/platform-bridges',b.platform,'index.mjs');
+    let hasBuiltinBridge=false;
+    try { await fs.access(builtinBridge); hasBuiltinBridge=true; } catch {}
+    if(!hasBuiltinBridge){
+      const plugin=path.join(mountedApp,'src/platform-modules',b.platform);
+      requireValue((await receipt(plugin)).id===b.platform);
+      await fs.access(path.join(plugin,'index.mjs'));
+    }
+    entry=path.join(mountedApp,'src/binding-supervisor.mjs');
     instance=fixedState?stateBase:path.join(stateBase,installedCoreId);root=path.join(instance,'channels',b.id);
   }
   const reservations=[];

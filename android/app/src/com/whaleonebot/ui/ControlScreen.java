@@ -294,9 +294,13 @@ final class ControlScreen extends Screen {
         boolean qqUpstreamDown = contRun && (qqAuth.isMsfDisconnected()
                 || "degraded".equals(qqAuth.phase)
                 || qqAuth.isOfflineAlert());
-        boolean trulyOnline = connected && !qqUpstreamDown;
+        Object obPreview = statusTree == null ? null : BotConfigJson.get(statusTree, "onebot");
+        String obSelfId = obPreview == null ? "" : DashApi.str(BotConfigJson.get(obPreview, "self"), "user_id");
+        boolean trulyOnline = connected && !qqUpstreamDown && !obSelfId.isEmpty();
         String cardBadge = statusTree == null ? null
-                : (trulyOnline ? "在线" : (connected && qqUpstreamDown ? "上游断开" : "离线"));
+                : (trulyOnline ? "在线"
+                    : (connected && qqUpstreamDown ? "上游断开"
+                        : (connected ? "已连未验身" : "离线")));
         DashKit.Card c = DashKit.card(activity, t, "运行状态", cardBadge);
         if (statusTree == null) {
             c.body.addView(tip(fetching ? "读取中…" : "读不到数据"), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
@@ -310,7 +314,9 @@ final class ControlScreen extends Screen {
         String obError = DashApi.str(ob, "error");
 
         DashKit.kv(activity, t, c.body, "协议端",
-                trulyOnline ? "在线" : (connected && qqUpstreamDown ? "上游断开（本机 WS 已连）" : "离线"));
+                trulyOnline ? ("在线 (" + obSelfId + ")")
+                        : (connected && qqUpstreamDown ? "上游断开（本机 WS 已连）"
+                            : (connected ? "WS 已连但身份未验身（鉴权/账号异常）" : "离线")));
         if (contRun) {
             DashKit.kv(activity, t, c.body, "QQ 通道", qqAuth.shortBadge(true));
         }
