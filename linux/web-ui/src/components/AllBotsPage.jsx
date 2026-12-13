@@ -92,15 +92,15 @@ export default function AllBotsPage({ peers = [], allBots = [], onRefresh, onOpe
                     </div>
                   </div>
                   {(() => {
+                    const coreUp = Boolean(bot.agentRunning || bot.runtime?.agent?.running);
                     const platformOnline = Boolean(bot.qqOnline || bot.biliRunning || bot.douyinVerified);
-                    const coreOnlyUp = !platformOnline && Boolean(bot.agentRunning || bot.runtime?.agent?.running);
                     const hasErr = Boolean((plats.includes('qq') && bot.qqTone === 'err') || (plats.includes('bilibili') && bot.biliTone === 'err') || (plats.includes('douyin') && bot.douyinTone === 'err'));
-                    const pillCls = offline ? '' : (platformOnline ? 'ok' : (hasErr ? 'err' : 'warn'));
+                    const pillCls = offline ? '' : ((coreUp || platformOnline) ? 'ok' : (hasErr ? 'err' : 'warn'));
                     const pillText = offline
                       ? '缓存'
-                      : (platformOnline
-                        ? '运行中'
-                        : (coreOnlyUp ? '核心在线 · 平台待上线' : (plats.includes('qq') && bot.qqBadge ? bot.qqBadge : '未启动')));
+                      : (coreUp
+                        ? (plats.length === 0 ? '核心运行中（纯本体）' : '核心运行中')
+                        : (platformOnline ? '运行中' : (plats.includes('qq') && bot.qqBadge ? bot.qqBadge : '未启动')));
                     return <span className={`f-pill ${pillCls}`}>{pillText}</span>;
                   })()}
                 </div>

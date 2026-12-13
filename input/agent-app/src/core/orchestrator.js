@@ -1521,6 +1521,11 @@ export class Orchestrator {
    * 这次把 add 之前的这一段也圈进来（2026-10-08 审查）。
    */
   #wakePreflight(chatKey, waitingSessionId) {
+    // Q5 防白烧 Token 门禁：QQ 会话在 OneBot 未连接时静默跳过唤醒，绝不先调大模型再发信失败
+    if (/^(group|private):/.test(String(chatKey || '')) && this.onebot && this.onebot.connected === false) {
+      if (waitingSessionId) this.#discardWaiting(waitingSessionId);
+      return false;
+    }
     if (!canRun(chatKey)) { if (waitingSessionId) this.#discardWaiting(waitingSessionId); return false; }
     if (!this.#chatRuntimeDecision(chatKey).allowed) {
       if (waitingSessionId) this.#discardWaiting(waitingSessionId);
@@ -3550,6 +3555,10 @@ export class Orchestrator {
     for (const item of this.reminders.due(now)) {
       if (this.aborted) continue;
       if (this.#remindersInFlight.has(item.id)) continue;
+      // QQ 未上线时延后 QQ 提醒等待上线，不烧 Token 也不耗尽一次性提醒重试额度
+      if (/^(group|private):/.test(String(item.chatKey || '')) && this.onebot && this.onebot.connected === false) {
+        continue;
+      }
       if (!canRun(item.chatKey)) {
         // canRun 含 isTimeActive 与 runtime.mode（access.js）：静默段/观察模式下派不出去。
         // 这里必须顺延而不是干等 —— 干等的话，持续静默超过 12 小时会被上面的 expired()

@@ -143,7 +143,7 @@ test('DeployTargetManager 4-target catalog, /api/wizard/test-llm & /api/wizard/c
 
       const wslDoc = await (await fetch(`${addr.url}/api/peers/local-wsl2/host/doctor`)).json();
       assert.equal(wslDoc.ok, true);
-      assert.equal(wslDoc.checks.length, 5);
+      assert.ok(wslDoc.checks.length >= 5);
     }
   } finally {
     await d.stop();

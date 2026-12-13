@@ -225,16 +225,29 @@ export class DeployTargetManager {
     };
   }
 
-  /** 获取已记录的本机直控 WSL 2 节点（若存在且在线）。 */
+  /** 停止「本机 WSL 2」宿主管家与全部运行中机器人（可选彻底关闭 WSL 2 发行版虚拟机释放内存）。 */
+  async stopLocalWsl2({ distro, terminateDistro = false } = {}) {
+    const targetDistro = distro || this._state.localTargets['local-wsl2']?.distro || undefined;
+    const res = await this.wslBridge.stop({ distro: targetDistro, terminateDistro: Boolean(terminateDistro) });
+    return {
+      ok: true,
+      ...res
+    };
+  }
+
+  /** 获取本机直控 WSL 2 节点（Windows 只要检测到已装 WSL 2 发行版即展示卡片，方便界面一键开关）。 */
   async getLocalWsl2Peer() {
     const rec = this._state.localTargets['local-wsl2'];
     const health = await this.wslBridge.probeHealth();
-    if (!rec && !health.online) return null;
-    const distro = rec?.distro || this.wslBridge.activeDistro || 'Debian';
+    const wslEnv = process.platform === 'win32' ? detectWslEnvironment() : null;
+    const hasWsl2 = Boolean(wslEnv?.wsl2Distros?.length > 0);
+    if (!rec && !health.online && !hasWsl2) return null;
+    const distro = rec?.distro || this.wslBridge.activeDistro || wslEnv?.recommendedDistro || 'Debian';
     return {
       peerId: 'local-wsl2',
       deviceId: health.info?.id || 'local-wsl2',
       name: rec?.name || `本机 WSL 2 (${distro})`,
+      distro,
       os: 'linux',
       isLocal: true,
       controlMode: 'local',

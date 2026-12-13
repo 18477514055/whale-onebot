@@ -4,6 +4,7 @@
 // - Markdown → 纯文本、QQ 硬长度切分、CQ 转义
 // - 发出的每一条记进 ChatStore（self=true，供下一次运行当"自己的发言"）
 import { getConfig, DEFAULT_CONFIG } from '../core/config.js';
+import { isAppChatKey, defaultChannelTransport } from '../core/channel-transport.js';
 import { sleep, sleepAbortable, randInt, createSendChain, formatClockTime, todayKey } from '../core/util.js';
 import { mdToPlain, splitForQQ } from '../llm/md-to-plain.js';
 import { shapeBubbles, splitTwoStageReply } from '../llm/bubble-shape.js';
@@ -312,45 +313,36 @@ export class SendQueue {
     return this.chains.get(chatKey);
   }
 
-  // 群禁言前置检测：被禁言时直接把原因报给模型，而不是发出后吃协议端拒发
-  // （result=120 / retcode 120），模型既不知道失败原因，还会原话重试。
-  // 结果缓存 60 秒：批量发送不应逐条查；查询失败不阻塞发送，交给 QQ 服务端兜底。
+  // 群禁言纯懒检测（2026-12-13 Q4 拍板）：
+  // 不再每 60 秒在发消息前主动连调 get_group_member_info + get_group_info（协议端查单人会全群扫描造成常态读风暴）；
+  // 改为由两路被动信号维护缓存：① 收到 group_ban 通知实时写入/解除；② 真正发送撞上 result=120 / retcode 120 时自动写入 5 分钟冷却缓存。
   #muteCache = new Map(); // chatKey -> { muted: boolean, untilTs: number, checkedAt: number }
+
+  /** 被动写入或解除某群的禁言状态（由 group_ban notice 或撞 120 拒发触发）。 */
+  noteGroupBan(groupId, durationSec = 0, { lift = false } = {}) {
+    const gid = String(groupId || '').trim();
+    if (!gid) return;
+    const chatKey = `group:${gid}`;
+    const now = Date.now();
+    if (lift) {
+      this.#muteCache.delete(chatKey);
+      return;
+    }
+    const sec = Number(durationSec) || 0;
+    const untilTs = sec > 0 ? now + sec * 1000 : now + 5 * 60_000;
+    this.#muteCache.set(chatKey, { muted: true, untilTs, checkedAt: now });
+  }
+
   async #assertNotMuted(chatKey) {
     if (!chatKey.startsWith('group:')) return;
     const cached = this.#muteCache.get(chatKey);
+    if (!cached || !cached.muted) return;
     const now = Date.now();
-    if (cached && now - cached.checkedAt < 60_000) {
-      // 缓存的是"当时被禁言 + 解禁时间"：解禁时间已过就不能再拦，
-      // 否则短禁言（1 分钟级）解除后这一分钟内仍会被拒，而且报的还是已经过去的时间（2026-09-26 审查）。
-      if (cached.muted && (cached.untilTs > now || cached.untilTs === 0)) throw mutedError(cached.untilTs);
-      if (cached.muted) { /* 已到期：往下重新查一次，别用过期的结论 */ }
-      else return;
+    if (cached.untilTs === 0 || cached.untilTs > now) {
+      throw mutedError(cached.untilTs);
     }
-    const entry = { muted: false, untilTs: 0, checkedAt: now };
-    const nowSec = now / 1000;
-    try {
-      const groupId = chatKey.slice('group:'.length);
-      const selfId = this.onebot.selfId;
-      // 两个来源都要看：单独禁言在成员信息上，全员禁言在群信息上，协议端不一定互相带
-      // （2026-09-26 审查：只查成员信息会漏掉"全员禁言"这种它本来就要拦的情形）。
-      // 两边各自兜错：任一个接口缺失或失败，都不该把另一个的结果一起丢掉。
-      const selfInfo = (selfId && typeof this.onebot.getGroupMemberInfo === 'function')
-        ? await this.onebot.getGroupMemberInfo(groupId, selfId).catch(() => null)
-        : null;
-      const groupInfo = typeof this.onebot.getGroupInfo === 'function'
-        ? await this.onebot.getGroupInfo(groupId).catch(() => null)
-        : null;
-      const shut = Math.max(
-        muteUntilMs(selfInfo?.shut_up_timestamp, nowSec),
-        muteUntilMs(groupInfo?.group_all_shut, nowSec)
-      );
-      if (shut > 0) { entry.muted = true; entry.untilTs = shut; }
-      // 全员禁言以标志位形态返回时没有解禁时间：同样要拦，但文案说"解除时间未知"
-      else if (muteMark(groupInfo?.group_all_shut, nowSec) === 'flag') { entry.muted = true; entry.untilTs = 0; }
-    } catch { /* 查询失败不能阻塞正常发送 */ }
-    this.#muteCache.set(chatKey, entry);
-    if (entry.muted) throw mutedError(entry.untilTs);
+    // 已到解禁时间：自动清除旧缓存，放行下一次正常发言
+    this.#muteCache.delete(chatKey);
   }
 
   #checkRate(chatKey, textForDedup = '') {
@@ -529,6 +521,19 @@ export class SendQueue {
   }
 
   async #deliver(chatKey, options, payload, send) {
+    // 路线 A 虚拟本地渠道（app:* / local:*）：直接投递至 ChannelTransportRegistry，不依赖 OneBot
+    if (isAppChatKey(chatKey)) {
+      const id = this.store.beginSend(chatKey, options.runId, payload);
+      try {
+        const data = await defaultChannelTransport.deliver(chatKey, payload);
+        try { this.store.finishSend(id, { messageId: data?.message_id }); } catch {}
+        this.#noteSendResult(true);
+        return data;
+      } catch (err) {
+        try { this.store.finishSend(id, { error: err?.message ?? err, outcome: 'failed' }); } catch {}
+        throw err;
+      }
+    }
     await this.#assertNotMuted(chatKey);
     // gameScoped：只由群游戏管理器对"本局在册玩家"设置（access.assertCanSend 里放宽 allow.private）
     assertCanSend(chatKey, options.signal, { gameScoped: options.gameScoped === true });
@@ -569,6 +574,13 @@ export class SendQueue {
       this.#noteSendResult(true);
       return data;
     } catch (error) {
+      // 命中腾讯群禁言拒发（result=120 / retcode 120）时自动写入懒禁言缓存，避免连续重撞
+      if (chatKey.startsWith('group:')) {
+        const emsg = String(error?.message ?? error);
+        if (Number(error?.retcode) === 120 || /\bresult\s*=\s*120\b|\bretcode\s*[=:]\s*120\b|禁言|shut\s*up/i.test(emsg)) {
+          this.noteGroupBan(chatKey.slice('group:'.length), 300);
+        }
+      }
       // 记账口径与重试判定一致：能证明没送达的算 failed（可被"重试失败批次"捞回来），
       // 其余算 unknown（持有待人工核对）。以前只看 error.outcome —— 那只在 OneBotActionError 上有，
       // 裸 fetch 失败永远落进 unknown：一次"连接被拒"会被记成 critical 未知写入、回复静默丢失。

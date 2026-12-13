@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { apiJson, osBadge } from '../api.js';
+import { apiJson, callPeerRpc, osBadge } from '../api.js';
 import { emitSettingSaved } from '../utils/tabSync.js';
 
 /**
@@ -363,13 +363,37 @@ export default function LlmGatewayPage({ peers = [], allBots = [], tabId, onRefr
                     所在设备：{selectedBot.peerName} · 转发链路：{transportTag(selectedBot)}
                   </div>
                 </div>
-                <div className="row" style={{ gap: 6 }}>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                   <span className={`f-pill ${selectedBot.peerConnected ? 'ok' : 'warn'}`}>
                     {selectedBot.peerConnected ? '设备在线' : '设备离线'}
+                  </span>
+                  <span className={`f-pill ${selectedBot.running ? 'ok' : 'warn'}`}>
+                    {selectedBot.running ? '🧠 核心运行中（无需 QQ）' : '🧠 核心未启动'}
                   </span>
                   <span className={`f-pill ${selectedBot.effectiveEnabled ? 'ok' : ''}`}>
                     {selectedBot.effectiveEnabled ? '网关已就绪' : '网关未启用'}
                   </span>
+                  {selectedBot.peerConnected && (
+                    <button
+                      className={`f-btn sm ${selectedBot.running ? '' : 'primary'}`}
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await callPeerRpc(selectedBot.peerId, selectedBot.running ? 'container.restartAgent' : 'container.start', { botId: selectedBot.botId });
+                          notify(selectedBot.running ? '✅ 已重启机器人本体核心' : '✅ 已启动机器人本体核心（无需登录 QQ）');
+                          if (onRefreshAllBots) onRefreshAllBots();
+                          setTimeout(loadGateway, 900);
+                        } catch (err) {
+                          notify(`操作机器人核心失败：${err.message}`);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      {selectedBot.running ? '↻ 重启核心' : '▶ 启动核心'}
+                    </button>
+                  )}
                 </div>
               </div>
 

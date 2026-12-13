@@ -139,6 +139,104 @@ export function detectFilesystemInfo(targetDir) {
   return { path: resolved, fsType, isDrvFs, freeBytes, totalBytes, walWritable };
 }
 
+export function detectSplitGuiEnv({ whaleHome } = {}) {
+  const home = path.resolve(whaleHome || path.join(os.homedir(), '.local', 'share', 'whale-onebot'));
+  const isLinux = process.platform === 'linux';
+  const installHint = 'sudo apt-get update && sudo apt-get install -y xvfb openbox xdotool xclip scrot wmctrl xauth libgcrypt20 libgnutls30t64 libgssapi-krb5-2 libgtk-3-0t64 libnss3 libgbm1 libasound2t64 libxshmfence1 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 libxtst6 fonts-noto-cjk';
+  if (!isLinux) {
+    return {
+      supported: false,
+      ready: false,
+      platform: process.platform,
+      xvfbPath: '',
+      qqBinPath: '',
+      missingTools: [],
+      missingLibs: [],
+      sandboxReady: false,
+      cleanPath: false,
+      integrityOk: false,
+      reason: process.platform === 'win32'
+        ? 'Windows 宿主机请先一键打开「本机 WSL 2」，在 WSL 2 节点内启用双号零篡改 GUI 模式（完全后台、绝不抢 Windows 键鼠）。'
+        : `当前宿主机 ${process.platform} 暂不支持 Xvfb 虚拟屏 GUI 模式`,
+      installHint
+    };
+  }
+  const reqTools = ['Xvfb', 'openbox', 'xdotool', 'xclip', 'scrot', 'wmctrl'];
+  const toolPaths = {};
+  const missingTools = [];
+  for (const t of reqTools) {
+    const p = execTextSafe('which', [t]);
+    if (p) toolPaths[t] = p;
+    else missingTools.push(t);
+  }
+  const qqInfo = findInstalledQqAppDir(home);
+  // 优先检测标准 /opt/QQ/qq（零 whale-onebot 路径痕迹）
+  const qqBinCandidates = [
+    '/opt/QQ/qq',
+    path.join(os.homedir(), '.local', 'share', 'tencent-qq', 'opt', 'QQ', 'qq'),
+    qqInfo?.appDir ? path.resolve(qqInfo.appDir, '..', '..', 'qq') : '',
+    path.join(home, 'qq-client', 'opt', 'QQ', 'qq')
+  ].filter(Boolean);
+  const qqBinPath = qqBinCandidates.find((p) => fs.existsSync(p)) || '';
+  const missingLibs = [];
+  let integrityOk = false;
+  let sandboxReady = false;
+  let cleanPath = false;
+  let qqVer = qqInfo?.version || '';
+  if (qqBinPath) {
+    const qqRoot = path.dirname(qqBinPath);
+    cleanPath = !/whale-onebot|onebot|napcat|llonebot/i.test(qqBinPath);
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(qqRoot, 'resources', 'app', 'package.json'), 'utf8'));
+      qqVer = String(pkg.version || qqVer);
+      integrityOk = pkg.main === './application.asar/app_launcher/index.js'
+        && !fs.existsSync(path.join(qqRoot, 'resources', 'app', 'whale-electron-entry.cjs'));
+    } catch {}
+    try {
+      const st = fs.statSync(path.join(qqRoot, 'chrome-sandbox'));
+      sandboxReady = st.uid === 0 && (st.mode & 0o4000) !== 0;
+    } catch {}
+    const lddOut = execTextSafe('ldd', [qqBinPath]);
+    for (const line of lddOut.split(/\r?\n/)) {
+      const m = /^\s*([^\s]+)\s*=>\s*not found/i.exec(line);
+      if (m && m[1]) missingLibs.push(m[1]);
+    }
+  }
+  const rawHost = String(os.hostname() || '').trim();
+  const isLocalhost = !rawHost || rawHost.toLowerCase() === 'localhost';
+  const ready = Boolean(missingTools.length === 0 && qqBinPath && integrityOk && missingLibs.length === 0);
+  const reason = !qqBinPath
+    ? '尚未安装官方 Linux QQ 客户端（请先运行 whale qq-install 并复制到 /opt/QQ）'
+    : (!integrityOk
+      ? '官方 QQ package.json 非原版（零篡改门禁要求恢复官方原版 package.json）'
+      : (missingTools.length > 0
+        ? `缺少虚拟屏 X11 工具：${missingTools.join(', ')}`
+        : (missingLibs.length > 0
+          ? `官方 QQ 缺少 ${missingLibs.length} 个图形共享库（如 ${missingLibs.slice(0, 4).join(', ')}）`
+          : (isLocalhost
+            ? '环境已就绪，但当前 Linux 主机名为 localhost（建议在 /etc/wsl.conf 配置英文桌面 hostname）'
+            : `环境已就绪（零篡改原版 ${qqBinPath} · 沙箱 ${sandboxReady ? 'SUID 已启用' : '降级模式'}）`))));
+  return {
+    supported: true,
+    ready,
+    platform: process.platform,
+    hostname: rawHost,
+    isLocalhost,
+    xvfbPath: toolPaths.Xvfb || '',
+    toolPaths,
+    missingTools,
+    qqBinPath,
+    qqVersion: qqVer,
+    missingLibs,
+    sandboxReady,
+    cleanPath,
+    integrityOk,
+    reason,
+    installHint
+  };
+}
+export const detectOfficialElectronEnv = detectSplitGuiEnv;
+
 export function runLinuxDoctor({ whaleHome, repoRoot, nativeDir, nodeBin } = {}) {
   const checks = [];
   const home = path.resolve(whaleHome || path.join(os.homedir(), '.local', 'share', 'whale-onebot'));
@@ -220,6 +318,18 @@ export function runLinuxDoctor({ whaleHome, repoRoot, nativeDir, nodeBin } = {})
     status: nativeOk ? (qqInfo.installed ? 'ok' : 'warn') : 'error',
     detail: `Node ${process.version} (${nodeBin || process.execPath}) · 原生扩展 ${nativeSummary} · QQ ${qqInfo.installed ? (qqInfo.ready ? `已就绪 v${qqInfo.version}` : `缺依赖 ${qqInfo.missingLibs.join(',')}`) : qqInstallHint} · vec0 ${hasVec0 ? '已就绪' : '降级FTS5'} · ffmpeg ${ffmpegPath ? '已装' : '未装(可选)'}`,
     meta: { hasLoader, hasHostSo, hasDeviceSo, hasVec0, qqInfo, ffmpegPath: ffmpegPath || null }
+  });
+
+  // 6. 双号零篡改 GUI 模式（Xvfb + openbox + xdotool + 100% 未改原版 /opt/QQ）
+  const sgEnv = detectSplitGuiEnv({ whaleHome: home });
+  checks.push({
+    id: 'split-gui',
+    name: '双号零篡改 GUI 模式环境（Xvfb + X11 工具链 + 原版 /opt/QQ）',
+    status: sgEnv.ready ? (sgEnv.isLocalhost ? 'warn' : 'ok') : 'info',
+    detail: sgEnv.ready
+      ? `已就绪（${sgEnv.qqBinPath} v${sgEnv.qqVersion} · 零篡改=${sgEnv.integrityOk} · SUID沙箱=${sgEnv.sandboxReady} · 主机名=${sgEnv.hostname}）`
+      : `${sgEnv.reason}${sgEnv.supported && (sgEnv.missingTools.length > 0 || sgEnv.missingLibs.length > 0) ? `；安装指引：${sgEnv.installHint}` : ''}`,
+    meta: sgEnv
   });
 
   const overall = checks.some((c) => c.status === 'error')

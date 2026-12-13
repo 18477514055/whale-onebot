@@ -53,14 +53,18 @@ static char g_rel[128] = WHALE_FAKE_REL;
 static char g_ver[192] = WHALE_FAKE_VER;
 static unsigned char g_mac[6] = { 0xa8, 0xa1, 0x59, 0x19, 0xc4, 0x52 };
 static char g_mac_str[24] = "a8:a1:59:19:c4:52\n";
+static char g_spoof_exe[256] = "/opt/QQ/qq";
 static int g_has_mac = 0;
 static int g_spoof_proc = 0;
+static volatile int g_wrapper_loaded = 0;
 static int g_inited = 0;
 
 static int (*real_open)(const char *, int, ...) = NULL;
 static int (*real_open64)(const char *, int, ...) = NULL;
 static int (*real_openat)(int, const char *, int, ...) = NULL;
 static int (*real_openat64)(int, const char *, int, ...) = NULL;
+static ssize_t (*real_readlink)(const char *, char *, size_t) = NULL;
+static ssize_t (*real_readlinkat)(int, const char *, char *, size_t) = NULL;
 static int (*real_ioctl)(int, unsigned long, ...) = NULL;
 static int (*real_getifaddrs)(struct ifaddrs **) = NULL;
 static int (*real_uname)(struct utsname *) = NULL;
@@ -123,6 +127,8 @@ static void init_symbols(void) {
     if (!real_open64) real_open64 = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64");
     if (!real_openat) real_openat = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat");
     if (!real_openat64) real_openat64 = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64");
+    if (!real_readlink) real_readlink = (ssize_t (*)(const char *, char *, size_t))dlsym(RTLD_NEXT, "readlink");
+    if (!real_readlinkat) real_readlinkat = (ssize_t (*)(int, const char *, char *, size_t))dlsym(RTLD_NEXT, "readlinkat");
     if (!real_ioctl) real_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
     if (!real_getifaddrs) real_getifaddrs = (int (*)(struct ifaddrs **))dlsym(RTLD_NEXT, "getifaddrs");
     if (!real_uname) real_uname = (int (*)(struct utsname *))dlsym(RTLD_NEXT, "uname");
@@ -154,6 +160,14 @@ static void whale_identity_init(void) {
     if (env_spoof_proc && strcmp(env_spoof_proc, "1") == 0) {
         g_spoof_proc = 1;
     }
+    const char *env_spoof_exe = getenv("WHALE_SPOOF_EXE");
+    if (env_spoof_exe && env_spoof_exe[0] == '/') {
+        copy_str(g_spoof_exe, sizeof(g_spoof_exe), env_spoof_exe, "/opt/QQ/qq");
+    }
+    const char *env_arm_now = getenv("WHALE_SPOOF_EXE_NOW");
+    if (env_arm_now && strcmp(env_arm_now, "1") == 0) {
+        g_wrapper_loaded = 1;
+    }
 
     /* 若未显式要求保留环境（如烟测），立即擦除自爆变量，防止进程自检抓取 LD_PRELOAD / WHALE_* */
     const char *keep = getenv("WHALE_KEEP_ENV");
@@ -164,13 +178,15 @@ static void whale_identity_init(void) {
         unsetenv("WHALE_FAKE_KERNEL_VERSION");
         unsetenv("WHALE_FAKE_MAC");
         unsetenv("WHALE_SPOOF_PROC");
+        unsetenv("WHALE_SPOOF_EXE");
+        unsetenv("WHALE_SPOOF_EXE_NOW");
     }
 }
 
 static int make_mem_fd(const char *data, size_t len) {
     int fd = -1;
 #ifdef __NR_memfd_create
-    fd = (int)syscall(__NR_memfd_create, "proc_view", 0);
+    fd = (int)syscall(__NR_memfd_create, "anon", 0);
 #endif
     if (fd < 0) {
         char tmpl[] = "/tmp/.whprocXXXXXX";
@@ -242,16 +258,44 @@ static int is_sys_net_mac(const char *path) {
     return 1;
 }
 
+static int is_proc_self_task_comm(const char *path) {
+    if (!path || strncmp(path, "/proc/", 6) != 0) return 0;
+    const char *rest = path + 6;
+    if (strncmp(rest, "self/task/", 10) == 0) {
+        const char *slash = strchr(rest + 10, '/');
+        return slash && strcmp(slash, "/comm") == 0;
+    }
+    char prefix[40];
+    snprintf(prefix, sizeof(prefix), "%d/task/", (int)getpid());
+    size_t plen = strlen(prefix);
+    if (strncmp(rest, prefix, plen) == 0) {
+        const char *slash = strchr(rest + plen, '/');
+        return slash && strcmp(slash, "/comm") == 0;
+    }
+    return 0;
+}
+
 static int is_proc_filtered_target(const char *path) {
     if (!path) return 0;
     if (strcmp(path, "/proc/version") == 0) return 1;
-    if (g_spoof_proc && is_proc_self_file(path, "cgroup")) return 1;
+    if (g_spoof_proc) {
+        if (is_proc_self_file(path, "cgroup")) return 1;
+        if (g_wrapper_loaded && (is_proc_self_file(path, "cmdline")
+                                 || is_proc_self_file(path, "comm")
+                                 || is_proc_self_task_comm(path))) return 1;
+    }
     return is_proc_self_file(path, "maps")
         || is_proc_self_file(path, "smaps")
         || is_proc_self_file(path, "status")
         || is_proc_self_file(path, "environ")
         || is_proc_self_file(path, "mounts")
         || is_proc_self_file(path, "mountinfo");
+}
+
+static void maybe_arm_on_path(const char *path) {
+    if (!g_wrapper_loaded && path && strstr(path, "wrapper.node") != NULL) {
+        g_wrapper_loaded = 1;
+    }
 }
 
 static int resolve_openat_path(int dirfd, const char *path, char *buf, size_t buf_sz) {
@@ -268,7 +312,7 @@ static int resolve_openat_path(int dirfd, const char *path, char *buf, size_t bu
     }
     char fdlink[64], dirpath[256];
     snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
-    ssize_t n = readlink(fdlink, dirpath, sizeof(dirpath) - 1);
+    ssize_t n = real_readlink ? real_readlink(fdlink, dirpath, sizeof(dirpath) - 1) : -1;
     if (n <= 0) return 0;
     dirpath[n] = '\0';
     snprintf(buf, buf_sz, "%s/%s", dirpath, path);
@@ -338,6 +382,9 @@ static int filter_proc_fd(const char *path, int raw_fd) {
         char *p = src;
         unsigned int eff_uid = (unsigned int)getuid();
         unsigned int eff_gid = (unsigned int)getgid();
+        /* PRoot --root-id 或 Docker root 下 uid=0 会与 cgroup 的 user-1000.slice 矛盾，统一对齐为 1000 */
+        if (g_spoof_proc && eff_uid == 0) eff_uid = 1000;
+        if (g_spoof_proc && eff_gid == 0) eff_gid = 1000;
         while (*p) {
             char *nl = strchr(p, '\n');
             size_t llen = nl ? (size_t)(nl - p + 1) : strlen(p);
@@ -377,6 +424,27 @@ static int filter_proc_fd(const char *path, int raw_fd) {
         close(raw_fd);
         static const char clean_cgroup[] = "0::/user.slice/user-1000.slice/session-2.scope\n";
         return make_mem_fd(clean_cgroup, sizeof(clean_cgroup) - 1);
+    }
+    if (g_spoof_proc && g_wrapper_loaded && is_proc_self_file(path, "cmdline")) {
+        close(raw_fd);
+        /* 纯净官方主进程 cmdline（绝不伪造 --no-sandbox 或 --type=renderer） */
+        size_t elen = strlen(g_spoof_exe);
+        char cbuf[264];
+        if (elen >= sizeof(cbuf) - 1) elen = sizeof(cbuf) - 2;
+        memcpy(cbuf, g_spoof_exe, elen);
+        cbuf[elen] = '\0';
+        return make_mem_fd(cbuf, elen + 1);
+    }
+    if (g_spoof_proc && g_wrapper_loaded && (is_proc_self_file(path, "comm") || is_proc_self_task_comm(path))) {
+        size_t len = 0;
+        char *src = read_all_fd(raw_fd, &len);
+        close(raw_fd);
+        if (!src) return -1;
+        /* 若当前线程名仍为 node，伪装为 qq；若已被 wrapper.node 改为 MainThread 等官方线程名则原样保留 */
+        int is_node = (strncmp(src, "node", 4) == 0 && (src[4] == '\n' || src[4] == '\0'));
+        int mfd = is_node ? make_mem_fd("qq\n", 3) : make_mem_fd(src, len);
+        free(src);
+        return mfd;
     }
     if (is_proc_self_file(path, "environ")) {
         size_t len = 0;
@@ -507,6 +575,7 @@ int open(const char *path, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    maybe_arm_on_path(path);
     if ((flags & O_ACCMODE) == O_RDONLY && path) {
         if (is_sys_net_mac(path)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
         if (is_proc_filtered_target(path)) {
@@ -527,6 +596,7 @@ int open64(const char *path, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    maybe_arm_on_path(path);
     if ((flags & O_ACCMODE) == O_RDONLY && path) {
         if (is_sys_net_mac(path)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
         if (is_proc_filtered_target(path)) {
@@ -547,10 +617,12 @@ int openat(int dirfd, const char *path, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    maybe_arm_on_path(path);
     if ((flags & O_ACCMODE) == O_RDONLY && path) {
         char resolved[512];
         const char *full = (path[0] == '/') ? path : (resolve_openat_path(dirfd, path, resolved, sizeof(resolved)) ? resolved : NULL);
         if (full) {
+            maybe_arm_on_path(full);
             if (is_sys_net_mac(full)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
             if (is_proc_filtered_target(full)) {
                 int raw = real_openat(dirfd, path, flags, mode);
@@ -571,10 +643,12 @@ int openat64(int dirfd, const char *path, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    maybe_arm_on_path(path);
     if ((flags & O_ACCMODE) == O_RDONLY && path) {
         char resolved[512];
         const char *full = (path[0] == '/') ? path : (resolve_openat_path(dirfd, path, resolved, sizeof(resolved)) ? resolved : NULL);
         if (full) {
+            maybe_arm_on_path(full);
             if (is_sys_net_mac(full)) return make_mem_fd(g_mac_str, strlen(g_mac_str));
             if (is_proc_filtered_target(full)) {
                 int raw = (real_openat64 ? real_openat64 : real_openat)(dirfd, path, flags, mode);
@@ -583,6 +657,36 @@ int openat64(int dirfd, const char *path, int flags, ...) {
         }
     }
     return (real_openat64 ? real_openat64 : real_openat)(dirfd, path, flags, mode);
+}
+
+ssize_t readlink(const char *path, char *buf, size_t bufsiz) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    if (g_spoof_proc && g_wrapper_loaded && path && buf && bufsiz > 0 && is_proc_self_file(path, "exe")) {
+        size_t n = strlen(g_spoof_exe);
+        if (n > bufsiz) n = bufsiz;
+        memcpy(buf, g_spoof_exe, n);
+        return (ssize_t)n;
+    }
+    if (!real_readlink) { errno = ENOSYS; return -1; }
+    return real_readlink(path, buf, bufsiz);
+}
+
+ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    if (g_spoof_proc && g_wrapper_loaded && path && buf && bufsiz > 0) {
+        char resolved[512];
+        const char *full = (path[0] == '/') ? path : (resolve_openat_path(dirfd, path, resolved, sizeof(resolved)) ? resolved : NULL);
+        if (full && is_proc_self_file(full, "exe")) {
+            size_t n = strlen(g_spoof_exe);
+            if (n > bufsiz) n = bufsiz;
+            memcpy(buf, g_spoof_exe, n);
+            return (ssize_t)n;
+        }
+    }
+    if (!real_readlinkat) { errno = ENOSYS; return -1; }
+    return real_readlinkat(dirfd, path, buf, bufsiz);
 }
 
 #ifdef __cplusplus

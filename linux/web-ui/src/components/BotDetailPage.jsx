@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiJson, callPeerConsole, callPeerRpc, osBadge } from '../api.js';
 import ConfigEditor from './ConfigEditor.jsx';
 import MarketPage from './MarketPage.jsx';
+import BotCoreDashboardPanel from './BotCoreDashboardPanel.jsx';
 import ToolsManagePanel, { ToolQuickInsertBar, insertTextAtCursor } from './ToolsManagePanel.jsx';
 import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
@@ -61,7 +62,8 @@ export default function BotDetailPage({
   const [config, setConfig] = useState({});
   const [dirty, setDirty] = useState(false);
   const [conflictNotice, setConflictNotice] = useState(null);
-  const [sectionTab, setSectionTab] = useState('overview'); // 'overview' | 'models' | 'admin' | 'canned' | 'work-partition' | 'global-config'
+  const [sectionTab, setSectionTab] = useState('overview'); // 'overview' | 'core-dashboard' | 'models' | 'admin' | 'canned' | 'work-partition' | 'global-config'
+  const [stopCoreModalOpen, setStopCoreModalOpen] = useState(false);
   const roleTextRef = useRef(null);
   const customRulesRef = useRef(null);
   const activePromptRef = useRef('roleText');
@@ -369,6 +371,9 @@ export default function BotDetailPage({
       <div className="segmented" role="tablist" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
         <button role="tab" aria-selected={sectionTab === 'overview'} className={`segmented-btn ${sectionTab === 'overview' ? 'active' : ''}`} onClick={() => setSectionTab('overview')}>
           📊 总览与平台
+        </button>
+        <button role="tab" aria-selected={sectionTab === 'core-dashboard'} className={`segmented-btn ${sectionTab === 'core-dashboard' ? 'active' : ''}`} onClick={() => setSectionTab('core-dashboard')}>
+          🧠 本体运行看板
         </button>
         <button role="tab" aria-selected={sectionTab === 'models'} className={`segmented-btn ${sectionTab === 'models' ? 'active' : ''}`} onClick={() => setSectionTab('models')}>
           🧩 模型分配与预算
@@ -1226,9 +1231,135 @@ export default function BotDetailPage({
         <MarketPage peerId={peerId} botId={bot.id} botName={bot.name || bot.id} />
       )}
 
+      {/* 子视图 1.5：机器人本体 6 卡独立运行看板（零 QQ 登录依赖，Q9） */}
+      {sectionTab === 'core-dashboard' && (
+        <BotCoreDashboardPanel
+          peerId={peerId}
+          botId={bot.id}
+          botName={bot.name || bot.id}
+          onJumpTab={(t) => setSectionTab(t === 'persona' ? 'personas' : (t === 'work' ? 'work-partition' : t))}
+          onStartCore={() => runAction('启动机器人本体核心', () => callPeerRpc(peerId, 'container.start', { botId: bot.id }))}
+          onNotify={notify}
+        />
+      )}
+
       {/* 子视图 6：跨平台全局设置（影响该机器人所有平台） */}
-      {sectionTab === 'global-config' && (
+      {sectionTab === 'global-config' && (() => {
+        const coreRt = config?.core?.runtime || config?.runtime || {};
+        const rtMode = coreRt.mode || config?.runtime?.mode || 'active';
+        const autoStartCore = coreRt.autoStart !== false;
+        const incCfg = config?.core?.incidents || config?.incidentPilot || {};
+        const incEnabled = incCfg.enabled !== false;
+        const coreRunningNow = Boolean(consoleStatus || bot?.runtime?.agent?.running);
+        const saveCorePatch = (patch, label) => handleSaveConfig({ ...config, ...patch }, label);
+        return (
         <div className="col" style={{ gap: 12 }}>
+          {/* 全局设置第一项（Q3 + Q10 拍板）：机器人本体运行开关、核心设置与本体看板入口 */}
+          <section className="f-card col accent-border" style={{ gap: 12 }}>
+            <div className="f-card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <div>
+                <h2 className="f-card-title">🧠 机器人本体运行开关与核心设置</h2>
+                <div className="caption">
+                  机器人本体完全独立于 QQ 等任何社交平台运行——即使未登录 QQ，开启核心即可查看心情、记忆、知识库与使用本地模型网关。
+                </div>
+              </div>
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                <span className={`f-pill ${coreRunningNow ? 'ok' : 'warn'}`}>
+                  {coreRunningNow ? '🟢 核心运行中' : '⚪ 核心未启动'}
+                </span>
+                <button className="f-btn sm" onClick={() => setSectionTab('core-dashboard')}>📊 打开本体运行看板 →</button>
+              </div>
+            </div>
+
+            <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              {!coreRunningNow ? (
+                <button
+                  className="f-btn primary"
+                  disabled={busy}
+                  onClick={() => runAction('启动机器人本体核心', () => callPeerRpc(peerId, 'container.start', { botId: bot.id }))}
+                >
+                  ▶ 启动机器人核心（不拉起 QQ）
+                </button>
+              ) : (
+                <>
+                  <button
+                    className="f-btn sm"
+                    disabled={busy}
+                    onClick={() => runAction('重启机器人本体核心', () => callPeerRpc(peerId, 'container.restartAgent', { botId: bot.id }))}
+                  >
+                    ↻ 重启核心
+                  </button>
+                  <button
+                    className="f-btn danger sm"
+                    disabled={busy}
+                    onClick={() => setStopCoreModalOpen(true)}
+                  >
+                    ⏹ 停止机器人核心
+                  </button>
+                </>
+              )}
+              <label className="row" style={{ gap: 6, alignItems: 'center', marginLeft: 8, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={autoStartCore}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const v = e.target.checked;
+                    const nextRt = { ...coreRt, autoStart: v };
+                    saveCorePatch({ core: { ...(config?.core || {}), runtime: nextRt }, runtime: { ...(config?.runtime || {}), ...nextRt } }, v ? '开启随软件自启核心' : '关闭随软件自启核心');
+                  }}
+                />
+                <span style={{ fontSize: 13 }}>随软件启动自动拉起核心（不自动登录 QQ）</span>
+              </label>
+            </div>
+
+            <div className="grid-2" style={{ gap: 10 }}>
+              <div className="f-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                <strong style={{ fontSize: 13 }}>全局运行模式（runtime.mode）</strong>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    className={`f-btn sm ${rtMode === 'active' ? 'primary' : ''}`}
+                    disabled={busy}
+                    onClick={() => {
+                      const nextRt = { ...coreRt, mode: 'active' };
+                      saveCorePatch({ core: { ...(config?.core || {}), runtime: nextRt }, runtime: { ...(config?.runtime || {}), mode: 'active' } }, '切换为主动回复模式');
+                    }}
+                  >
+                    主动模式 (active)
+                  </button>
+                  <button
+                    className={`f-btn sm ${rtMode === 'observe' ? 'primary' : ''}`}
+                    disabled={busy}
+                    onClick={() => {
+                      const nextRt = { ...coreRt, mode: 'observe' };
+                      saveCorePatch({ core: { ...(config?.core || {}), runtime: nextRt }, runtime: { ...(config?.runtime || {}), mode: 'observe' } }, '切换为只看静默模式');
+                    }}
+                  >
+                    仅观察模式 (observe)
+                  </button>
+                </div>
+                <div className="caption">主动模式正常回复与互动；仅观察模式照常记录上下文与心情，但绝不对外发言。</div>
+              </div>
+
+              <div className="f-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                <strong style={{ fontSize: 13 }}>异常事件报告（incidentPilot · 已移回本体）</strong>
+                <label className="row" style={{ gap: 8, alignItems: 'center', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={incEnabled}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const nextInc = { ...incCfg, enabled: e.target.checked };
+                      saveCorePatch({ core: { ...(config?.core || {}), incidents: nextInc }, incidentPilot: nextInc }, e.target.checked ? '启用异常事件报告' : '关闭异常事件报告');
+                    }}
+                  />
+                  <span style={{ fontSize: 13 }}>记录全栈异常（核心 / LLM / 记忆 / 多平台）至监测中心</span>
+                </label>
+                <div className="caption">仅收敛在监测中心与本体看板中展示，绝不私聊刷屏打扰管理员。</div>
+              </div>
+            </div>
+          </section>
+
           <section className="f-card row-between" style={{ padding: '12px 16px' }}>
             <div>
               <strong>一键恢复推荐默认行为与防风控基线</strong>
@@ -1267,6 +1398,44 @@ export default function BotDetailPage({
             saving={busy}
             onSave={() => handleSaveConfig(config, '保存跨平台全局设置')}
           />
+        </div>
+        );
+      })()}
+
+      {/* 关闭机器人核心时的二选一联动弹窗（Q10 拍板） */}
+      {stopCoreModalOpen && (
+        <div className="f-backdrop" onClick={() => setStopCoreModalOpen(false)} role="dialog" aria-modal="true" aria-label="停止机器人核心">
+          <div className="f-dialog" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div className="f-card-header">
+              <h2 className="f-card-title">⏹ 停止机器人核心</h2>
+              <button className="f-btn sm" onClick={() => setStopCoreModalOpen(false)}>取消</button>
+            </div>
+            <div className="caption" style={{ marginBottom: 14, lineHeight: 1.6 }}>
+              停止核心后，已在线的社交平台将暂时失去 AI 回复能力。请选择操作方式：
+            </div>
+            <div className="col" style={{ gap: 8 }}>
+              <button
+                className="f-btn primary"
+                disabled={busy}
+                onClick={async () => {
+                  setStopCoreModalOpen(false);
+                  await runAction('仅停止机器人核心（平台保持挂机）', () => callPeerRpc(peerId, 'container.stopAgent', { botId: bot.id }));
+                }}
+              >
+                仅停核心（QQ / B 站等平台保持在线挂机）
+              </button>
+              <button
+                className="f-btn danger"
+                disabled={busy}
+                onClick={async () => {
+                  setStopCoreModalOpen(false);
+                  await handleStopAll();
+                }}
+              >
+                核心与已运行平台全部停止
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

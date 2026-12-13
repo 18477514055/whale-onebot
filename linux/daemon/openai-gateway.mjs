@@ -241,7 +241,7 @@ export class LocalOpenAiGateway {
           name: b.name || b.id,
           agentPort: Number(b.agentPort) || 0,
           createdAt: Number(b.createdAt) || Date.now(),
-          running: Boolean(p.connected && (b?.runtime?.agent?.running || b.agentRunning || b.qqOnline || b.enabled !== false))
+          running: Boolean(p.connected && (b?.runtime?.agent?.running || b.agentRunning))
         });
       }
     }
@@ -405,17 +405,38 @@ export class LocalOpenAiGateway {
     return null;
   }
 
-  async _proxyLocalHttp(req, res, { port, path: targetPath, rawBuf, displayName }) {
+  _readLocalAgentConsoleToken(botId) {
+    try {
+      const bot = this.supervisor?.getBot?.(botId);
+      if (!bot) return '';
+      const bp = this.supervisor?.botPaths?.(bot);
+      const cfgFile = bp?.dataDir ? path.join(bp.dataDir, 'config.json') : '';
+      if (cfgFile && fs.existsSync(cfgFile)) {
+        const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+        return String(cfg?.server?.token || '').trim();
+      }
+    } catch {}
+    return '';
+  }
+
+  async _proxyLocalHttp(req, res, { port, path: targetPath, rawBuf, displayName, consoleToken = '' }) {
+    const reqHeaders = {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(rawBuf)
+    };
+    if (consoleToken) {
+      reqHeaders['x-console-token'] = consoleToken;
+      reqHeaders.authorization = `Bearer ${consoleToken}`;
+    }
+    const gwMode = String(req.headers?.['x-whale-gateway-mode'] || '').trim();
+    if (gwMode) reqHeaders['x-whale-gateway-mode'] = gwMode;
     await new Promise((resolve) => {
       const upstream = http.request({
         hostname: '127.0.0.1',
         port: Number(port),
         path: targetPath,
         method: 'POST',
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
-          'content-length': Buffer.byteLength(rawBuf)
-        },
+        headers: reqHeaders,
         timeout: 0
       }, (upRes) => {
         const outHeaders = {
@@ -591,7 +612,8 @@ export class LocalOpenAiGateway {
         port: bot.agentPort,
         path: '/api/openai/v1/chat/completions',
         rawBuf,
-        displayName: bot.name || bot.botId
+        displayName: bot.name || bot.botId,
+        consoleToken: this._readLocalAgentConsoleToken(bot.botId)
       });
     }
 

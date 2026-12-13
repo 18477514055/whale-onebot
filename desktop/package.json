@@ -40,6 +40,10 @@
         "to": "app-runtime/linux/daemon"
       },
       {
+        "from": "../linux/split-gui",
+        "to": "app-runtime/linux/split-gui"
+      },
+      {
         "from": "../linux/p2p",
         "to": "app-runtime/linux/p2p"
       },

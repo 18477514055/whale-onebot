@@ -19,9 +19,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runLinuxDoctor, renderSystemdUnit, installUserSystemdService, uninstallUserSystemdService } from '../daemon/network-and-doctor.mjs';
+import { runLinuxDoctor, detectOfficialElectronEnv, renderSystemdUnit, installUserSystemdService, uninstallUserSystemdService } from '../daemon/network-and-doctor.mjs';
 import { installOfficialQq, unpackDebRootless, unpackWindowsExeRootless, findInstalledQqAppDir } from '../daemon/qq-client.mjs';
 import { CredentialVault } from '../daemon/vault.mjs';
+import { BotSupervisor } from '../daemon/bot-registry.mjs';
 import { resolveWhalePaths } from '../../runtime-core/paths.mjs';
 import { renderQrTerminal } from '../../runtime-core/qr-terminal.mjs';
 
@@ -222,6 +223,22 @@ async function main() {
       return;
     }
     console.log(renderSystemdUnit(opts));
+    return;
+  }
+
+  if (cmd === 'qq-mode') {
+    const sup = new BotSupervisor({ repoRoot: REPO_ROOT, whaleHome: paths.home });
+    const targetMode = (args[1] || '').trim().toLowerCase();
+    if (targetMode) {
+      const res = sup.setQqRunMode(targetMode);
+      console.log(`已切换全局 QQ 运行模式 → ${res.meta?.name || res.mode} (${res.mode})（重启运行中的 QQ 机器人后生效）`);
+    } else {
+      const cur = sup.getQqRunMode();
+      const env = detectOfficialElectronEnv({ whaleHome: paths.home });
+      console.log(`当前全局 QQ 运行模式：${cur === 'split-gui' ? '双号零篡改 GUI 模式 (split-gui)' : '轻量原生模式 (native-wrapper)'}`);
+      console.log(`双号零篡改 GUI 环境检测：${env.ready ? `✅ 已就绪 (${env.qqBinPath} · SUID沙箱=${env.sandboxReady} · 主机名=${env.hostname})` : `⚠ ${env.reason}`}`);
+      if (env.supported && !env.ready) console.log(`安装指引：${env.installHint}`);
+    }
     return;
   }
 

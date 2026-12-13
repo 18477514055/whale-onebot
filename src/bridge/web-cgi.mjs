@@ -3,10 +3,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BridgeError } from './error.mjs';
+import { createProxiedFetch, resolveConfiguredProxyUrl } from './proxy-fetch.mjs';
 
 const COOKIE_CACHE_TTL_MS = 15 * 60 * 1000;
 const PSKEY_CACHE_TTL_MS = 60 * 1000;
-const GROUP_LIST_CACHE_TTL_MS = 60 * 1000;
+const GROUP_LIST_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 群列表默认缓存 6h（显著减少高频拉群列表风控特征）
 const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024;
 // P0-3 防风控：Web CGI 必须与 NTQQ 桌面协议端平台、CPU 架构与真实 QQ 客户端版本一致
 export function buildDesktopCgiUa({ platform = process.platform, arch = process.arch, clientVer = '' } = {}) {
@@ -104,12 +105,15 @@ export class WebCgiClient {
   #lastCgiAt = 0;
   #cgiThrottleChain = Promise.resolve();
 
-  constructor({ getUin, getTipOff, getTicketService, getClientVer, clientVer, fetchImpl = globalThis.fetch, minIntervalMs = CGI_MIN_INTERVAL_MS, maxPerMinute = CGI_MAX_PER_MINUTE } = {}) {
+  constructor({ getUin, getTipOff, getTicketService, getClientVer, clientVer, proxyUrl = '', getProxyUrl = null, fetchImpl = null, minIntervalMs = CGI_MIN_INTERVAL_MS, maxPerMinute = CGI_MAX_PER_MINUTE } = {}) {
     this.#getUin = getUin;
     this.#getTipOff = getTipOff;
     this.#getTicketService = getTicketService;
     this.#getClientVer = typeof getClientVer === 'function' ? getClientVer : () => clientVer || '';
-    this.#fetchImpl = fetchImpl;
+    const effectiveGetProxy = typeof getProxyUrl === 'function'
+      ? getProxyUrl
+      : () => resolveConfiguredProxyUrl(proxyUrl);
+    this.#fetchImpl = fetchImpl || createProxiedFetch({ getProxyUrl: effectiveGetProxy });
     this.minIntervalMs = Number.isFinite(Number(minIntervalMs)) && Number(minIntervalMs) >= 0 ? Number(minIntervalMs) : CGI_MIN_INTERVAL_MS;
     this.maxPerMinute = Number.isFinite(Number(maxPerMinute)) && Number(maxPerMinute) >= 0 ? Number(maxPerMinute) : CGI_MAX_PER_MINUTE;
   }

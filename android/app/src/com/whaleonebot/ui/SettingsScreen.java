@@ -218,6 +218,16 @@ final class SettingsScreen extends Screen {
                 kaBadge,
                 kaScore < 70 || (remote && rm.activeSnapshot().netProxyHijack) ? Ui.TONE_WARN : Ui.TONE_OK,
                 v -> shell.pushLoginHealth()));
+        if (!remote) {
+            g3.addView(Ui.divider(activity, t));
+            g3.addView(groupRow(
+                    IconView.GLOBE,
+                    "网络出口监控与代理配置",
+                    "查看当前公网出口 IP、配置 HTTP/SOCKS5 应用层代理与 Android 分应用 VPN 透明代理指引",
+                    readLocalProxyBadge(),
+                    Ui.TONE_NEUTRAL,
+                    v -> showNetworkProxyDialog()));
+        }
         // 原「分组 4：高级与开发者维护」中的下载新核心/接入自定义核心已统一收敛至「机器人与核心」页（A24）
     }
 
@@ -369,6 +379,99 @@ final class SettingsScreen extends Screen {
         return enabled
                 ? "被系统杀掉后约 3 分钟内自动拉起"
                 : "关闭后被杀不会自动拉起";
+    }
+
+    private String readLocalProxyBadge() {
+        try {
+            java.io.File cfgFile = new java.io.File(activity.getFilesDir(), "rootfs/agent/data/config.json");
+            if (cfgFile.isFile()) {
+                String txt = new String(java.nio.file.Files.readAllBytes(cfgFile.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+                org.json.JSONObject obj = new org.json.JSONObject(txt);
+                org.json.JSONObject net = obj.optJSONObject("network");
+                if (net != null && net.optBoolean("proxyEnabled", false) && !net.optString("proxyUrl", "").isEmpty()) {
+                    return "代理已开";
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "直连";
+    }
+
+    private void showNetworkProxyDialog() {
+        final java.io.File cfgFile = new java.io.File(activity.getFilesDir(), "rootfs/agent/data/config.json");
+        final java.io.File egressFile = new java.io.File(activity.getFilesDir(), "rootfs/opt/whale/qq-state/egress.json");
+        boolean initEnabled = false;
+        String initUrl = "";
+        String egressInfo = "待首次在线观测";
+        try {
+            if (cfgFile.isFile()) {
+                org.json.JSONObject obj = new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(cfgFile.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+                org.json.JSONObject net = obj.optJSONObject("network");
+                if (net != null) {
+                    initEnabled = net.optBoolean("proxyEnabled", false);
+                    initUrl = net.optString("proxyUrl", "");
+                }
+            }
+            if (egressFile.isFile()) {
+                org.json.JSONObject eg = new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(egressFile.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+                String cur = eg.optString("currentIp", "");
+                String login = eg.optString("loginIp", "");
+                if (!cur.isEmpty()) {
+                    egressInfo = cur + (!login.isEmpty() && !login.equals(cur) ? "（登录时：" + login + "，已变动）" : "（稳定）");
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        LinearLayout box = Ui.column(activity);
+        int pad = dp(16);
+        box.setPadding(pad, dp(10), pad, dp(4));
+        box.addView(Ui.text(activity, "当前公网出口 IP：" + egressInfo, Theme.T_CAP, t.textPrimary));
+
+        final Switch sw = new Switch(activity);
+        sw.setText("启用应用层代理（覆盖 Web CGI 与出口观测）");
+        sw.setChecked(initEnabled);
+        box.addView(sw, topMargin(dp(10)));
+
+        final android.widget.EditText urlInput = new android.widget.EditText(activity);
+        urlInput.setHint("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080");
+        urlInput.setText(initUrl);
+        urlInput.setSingleLine(true);
+        box.addView(urlInput, topMargin(dp(8)));
+
+        box.addView(Ui.text(activity,
+                "【Android 全流量透明代理指引】\n"
+                + "• 腾讯官方 wrapper.node 长连接走底层 Socket，优先直接使用手机 Wi-Fi / 运营商直连（与手机 QQ 同城同出口最稳）；\n"
+                + "• 如需指定固定出口，请在 Clash / v2rayNG / sing-box 中开启「分应用代理（仅代理 Whale OneBot）」并锁定固定节点，切勿开启高频自动换节点。",
+                Theme.T_CAP, t.textSecondary), topMargin(dp(10)));
+
+        new android.app.AlertDialog.Builder(activity)
+                .setTitle("网络出口监控与代理配置")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    try {
+                        String u = urlInput.getText().toString().trim();
+                        boolean en = sw.isChecked() && !u.isEmpty();
+                        if (en && !u.startsWith("http://") && !u.startsWith("https://") && !u.startsWith("socks5://") && !u.startsWith("socks5h://")) {
+                            host().toast("代理地址需以 http://、https:// 或 socks5:// 开头");
+                            return;
+                        }
+                        org.json.JSONObject obj = cfgFile.isFile()
+                                ? new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(cfgFile.toPath()), java.nio.charset.StandardCharsets.UTF_8))
+                                : new org.json.JSONObject();
+                        org.json.JSONObject net = obj.optJSONObject("network");
+                        if (net == null) net = new org.json.JSONObject();
+                        net.put("proxyEnabled", en);
+                        net.put("proxyUrl", u);
+                        obj.put("network", net);
+                        if (cfgFile.getParentFile() != null) cfgFile.getParentFile().mkdirs();
+                        java.nio.file.Files.write(cfgFile.toPath(), (obj.toString(2) + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        host().toast(en ? "已保存应用层代理配置" : "已切换为直连出口");
+                        build();
+                    } catch (Throwable ex) {
+                        host().toast("保存失败：" + ex.getMessage());
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void showAutostartDialog() {

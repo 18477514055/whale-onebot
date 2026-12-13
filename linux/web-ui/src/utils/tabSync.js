@@ -104,6 +104,8 @@ export function describeRoute(route = { page: 'home' }) {
     }
     case 'models':
       return { title: '模型库', icon: '🧩' };
+    case 'split-gui-screen':
+      return { title: route.botName ? `${route.botName} · 模拟屏` : '模拟屏', icon: '🖥️' };
     case 'llm-gateway':
       return { title: '本地模型网关', icon: '🔌' };
     case 'updates':

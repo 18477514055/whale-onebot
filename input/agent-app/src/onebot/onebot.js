@@ -374,9 +374,10 @@ class LocalUpstreamOneBotClient {
   #scheduleReconnect() {
     clearTimeout(this.reconnectTimer);
     const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** Math.min(this.reconnectAttempt++, 4));
-    // 断线后"多久重连"也写进日志：Issue #22 里用户只能靠 catchup 计数反推断线循环，
-    // 有这两行（断开 + 重连）就能直接从日志看出来。
-    console.warn(`[onebot] ${Math.round(delay / 1000)} 秒后重连`);
+    // 仅曾成功连接过 QQ 后才打印断线重连日志；纯本体/QQ 未启动状态下静默低频退避，避免每 30 秒刷屏
+    if (this.everConnected) {
+      console.warn(`[onebot] ${Math.round(delay / 1000)} 秒后重连`);
+    }
     this.reconnectTimer = setTimeout(() => this.#connectLoop(), delay);
     this.reconnectTimer.unref?.();
   }

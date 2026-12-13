@@ -10,6 +10,7 @@ import ModelLibraryPage from './components/ModelLibraryPage.jsx';
 import LlmGatewayPage from './components/LlmGatewayPage.jsx';
 import VersionCenterPage from './components/VersionCenterPage.jsx';
 import DesktopSettingsPage from './components/DesktopSettingsPage.jsx';
+import SplitGuiScreenPage from './components/SplitGuiScreenPage.jsx';
 import DeployCenter from './components/DeployCenter.jsx';
 import NewBotWizard from './components/NewBotWizard.jsx';
 import CommandPalette from './components/CommandPalette.jsx';
@@ -47,6 +48,7 @@ function sidebarKeyOfRoute(route) {
   if (p === 'monitor') return 'monitor';
   if (p === 'bots' || p === 'new-bot') return 'bots';
   if (p === 'bot-detail' || p === 'platform-detail') return route?.origin === 'device' ? 'home' : 'bots';
+  if (p === 'split-gui-screen') return 'split-gui-screen';
   if (p === 'models') return 'models';
   if (p === 'llm-gateway') return 'llm-gateway';
   if (p === 'updates') return 'updates';
@@ -107,6 +109,8 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authTokenInput, setAuthTokenInput] = useState('');
   const [qqInstallAlert, setQqInstallAlert] = useState('');
+  const [hostQqMode, setHostQqMode] = useState('');
+  const [wsl2QqMode, setWsl2QqMode] = useState('');
   const notifiedSigsRef = useRef(new Map());
 
   // 监听全局 401 鉴权弹窗事件（Docker / 远程 Web 控制台首登 Token 输入）+ 检测 Docker 首启 QQ 安装异常
@@ -217,9 +221,55 @@ export default function App() {
     }).catch(() => {});
 
     loadPeersAndBots();
+    apiJson('/api/host/qq-mode').then((res) => {
+      if (res?.ok && res.mode) setHostQqMode(res.mode);
+    }).catch(() => {});
     const timer = setInterval(loadPeersAndBots, 6000);
     return () => clearInterval(timer);
   }, [loadPeersAndBots, themeId]);
+
+  // Windows 桌面端连上本机 WSL 2 时，同步探测 WSL 2 是否处于双号零篡改 GUI 模式
+  const wsl2Connected = useMemo(
+    () => (peers || []).some((p) => p.peerId === 'local-wsl2' && p.connected),
+    [peers]
+  );
+  useEffect(() => {
+    if (!wsl2Connected) {
+      setWsl2QqMode('');
+      return;
+    }
+    apiJson('/api/peers/local-wsl2/host/qq-mode').then((res) => {
+      if (res?.ok && res.mode) setWsl2QqMode(res.mode);
+    }).catch(() => {});
+  }, [wsl2Connected, desktopSettings.qqRunMode]);
+
+  const splitGuiModeEnabled = useMemo(() => {
+    const norm = (m) => (m === 'official-electron' ? 'split-gui' : m);
+    if (desktopSettings.qqRunMode) {
+      if (norm(desktopSettings.qqRunMode) === 'split-gui') return true;
+      // 显式切回轻量原生模式时，仅当仍有运行中的 split-gui 实例才保留入口
+      return (allBots || []).some((b) => (
+        b.runtime?.qq?.running && (b.runtime?.qq?.raw?.qqRunMode === 'split-gui' || Boolean(b.runtime?.qq?.raw?.splitGui))
+      ));
+    }
+    if (norm(hostQqMode) === 'split-gui' || norm(wsl2QqMode) === 'split-gui') return true;
+    return (allBots || []).some((b) => (
+      b.runtime?.qq?.raw?.qqRunMode === 'split-gui' || Boolean(b.runtime?.qq?.raw?.splitGui)
+    ));
+  }, [desktopSettings.qqRunMode, hostQqMode, wsl2QqMode, allBots]);
+
+  // 仅在双号零篡改 GUI 模式下展示左侧独立「模拟屏」整页入口，不影响默认轻量原生模式
+  const sidebarItems = useMemo(() => {
+    if (!splitGuiModeEnabled) return SIDEBAR_ITEMS;
+    const out = [];
+    for (const item of SIDEBAR_ITEMS) {
+      out.push(item);
+      if (item.id === 'bots') {
+        out.push({ id: 'split-gui-screen', label: '模拟屏', icon: '🖥️' });
+      }
+    }
+    return out;
+  }, [splitGuiModeEnabled]);
 
   // 监听 Electron 托盘菜单无刷新导航事件
   useEffect(() => {
@@ -428,9 +478,9 @@ export default function App() {
       } else if (mod && k === 'b') {
         e.preventDefault();
         setRailCollapsed((v) => !v);
-      } else if (mod && ['1', '2', '3', '4', '5', '6'].includes(e.key)) {
+      } else if (mod && ['1', '2', '3', '4', '5', '6', '7'].includes(e.key)) {
         e.preventDefault();
-        const item = SIDEBAR_ITEMS[Number(e.key) - 1];
+        const item = sidebarItems[Number(e.key) - 1];
         if (item) navigateActiveTab({ page: item.id });
       } else if (e.key === 'Escape' && showPairModal) {
         setShowPairModal(false);
@@ -438,7 +488,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [openNewTab, closeTab, activeTab, navigateActiveTab, showPairModal]);
+  }, [openNewTab, closeTab, activeTab, navigateActiveTab, showPairModal, sidebarItems]);
 
   const handleCreateTicket = async () => {
     setPairMsg('');
@@ -480,7 +530,7 @@ export default function App() {
     { id: 'newbot', icon: '✨', label: '打开：一键部署机器人', category: '部署', run: () => navigateActiveTab({ page: 'new-bot', defaultPeerId: 'local' }) },
     { id: 'pair', icon: '🔗', label: 'P2P 加密配对 / 显示本机配对码', category: '连接', run: openPairModal },
     { id: 'desktop-settings', icon: '⚙️', label: '打开：桌面设置', category: '设置', run: () => navigateActiveTab({ page: 'desktop-settings' }) },
-    ...SIDEBAR_ITEMS.map((item, i) => ({
+    ...sidebarItems.map((item, i) => ({
       id: `nav-${item.id}`,
       icon: item.icon,
       label: `切换到：${item.label}`,
@@ -502,7 +552,7 @@ export default function App() {
       category: '机器人',
       run: () => navigateActiveTab({ page: 'bot-detail', peerId: b.peerId, peerName: b.peerName, botId: b.id, botName: b.name || b.id, origin: 'bots' })
     }))
-  ], [peers, allBots, navigateActiveTab, openNewTab]);
+  ], [peers, allBots, navigateActiveTab, openNewTab, sidebarItems]);
 
   const activeNavKey = sidebarKeyOfRoute(activeTab?.route);
 
@@ -656,9 +706,25 @@ export default function App() {
                 navigateActiveTab({ page: 'bots' });
               }
             }}
+            onOpenSplitGuiScreen={({ peerId: pid, botId: bid, botName: bname, newTab }) => {
+              const targetRoute = { page: 'split-gui-screen', peerId: pid, botId: bid, botName: bname };
+              if (newTab) openNewTab(targetRoute);
+              else navigateActiveTab(targetRoute);
+            }}
           />
         );
       }
+      case 'split-gui-screen':
+        return (
+          <SplitGuiScreenPage
+            peers={peers}
+            allBots={allBots}
+            initialPeerId={r.peerId || ''}
+            initialBotId={r.botId || ''}
+            onRefreshBots={loadPeersAndBots}
+            onOpenPlatformDetail={(info) => navigateActiveTab({ page: 'platform-detail', ...info })}
+          />
+        );
       case 'models':
         return (
           <ModelLibraryPage
@@ -811,7 +877,7 @@ export default function App() {
         <aside className={`left-rail ${railCollapsed ? 'collapsed' : ''}`} aria-label="主导航">
           <div className="rail-group">
             <div className="rail-section-label">主控台</div>
-            {SIDEBAR_ITEMS.map((item, idx) => (
+            {sidebarItems.map((item, idx) => (
               <button
                 key={item.id}
                 className={`rail-item ${activeNavKey === item.id ? 'active' : ''}`}
@@ -822,6 +888,7 @@ export default function App() {
                 <span className="rail-text">{item.label}</span>
                 {item.id === 'home' && <span className="rail-badge">{peers.length}</span>}
                 {item.id === 'bots' && <span className="rail-badge">{allBots.length}</span>}
+                {item.id === 'split-gui-screen' && <span className="rail-badge">GUI</span>}
               </button>
             ))}
           </div>
@@ -855,8 +922,8 @@ export default function App() {
           </div>
         </aside>
 
-        <main className="workspace-scroll">
-          {qqInstallAlert && (
+        <main className={`workspace-scroll ${activeTab?.route?.page === 'split-gui-screen' ? 'fullbleed' : ''}`}>
+          {qqInstallAlert && activeTab?.route?.page !== 'split-gui-screen' && (
             <div className="workspace-inner" style={{ paddingBottom: 0 }}>
               <div className="f-card" style={{ borderColor: 'var(--statusWarnFg, #d97706)', padding: '10px 16px', marginBottom: 8 }}>
                 <div className="row-between">
@@ -867,7 +934,7 @@ export default function App() {
             </div>
           )}
 
-          {globalAlertBanner && (
+          {globalAlertBanner && activeTab?.route?.page !== 'split-gui-screen' && (
             <div className="workspace-inner" style={{ paddingBottom: 0 }}>
               <div className="f-card" style={{ borderColor: 'var(--statusErrFg)', padding: '10px 16px', marginBottom: 8 }}>
                 <div className="row-between">
@@ -882,15 +949,18 @@ export default function App() {
           )}
 
           {/* 挂载每个打开的标签页（切换标签页保留各自状态，真正单窗口多独立控制台） */}
-          {tabs.map((tab) => (
-            <div
-              key={tab.id}
-              className="workspace-inner"
-              style={{ display: tab.id === activeTab?.id ? 'flex' : 'none', flexDirection: 'column' }}
-            >
-              {renderTabContent(tab)}
-            </div>
-          ))}
+          {tabs.map((tab) => {
+            const isFullBleedTab = tab.route?.page === 'split-gui-screen';
+            return (
+              <div
+                key={tab.id}
+                className={`workspace-inner ${isFullBleedTab ? 'fullbleed' : ''}`}
+                style={{ display: tab.id === activeTab?.id ? 'flex' : 'none', flexDirection: 'column' }}
+              >
+                {renderTabContent(tab)}
+              </div>
+            );
+          })}
         </main>
       </div>
 

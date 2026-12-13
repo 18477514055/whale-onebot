@@ -674,7 +674,7 @@ export class NativeBridge extends EventEmitter {
 
   constructor({ session, identityProbe, timeoutMs = 10000, maxMessages = 10000,
     maxSendCorrelations = 100000, acceptProtectedChallenge, authorizationPolicy = 'online-proof', conversationPolicy = 'protected',
-    imagePlacement, noticeExtras = false } = {}) {
+    imagePlacement, noticeExtras = false, clientVer = '', stateDir = '', getProxyUrl = null, readCacheTtlMs } = {}) {
     super();
     if (!['online-proof', 'native-session'].includes(authorizationPolicy)) throw invalid('Invalid authorization policy');
     // 高频、低信息的扩展 notice（正在输入 / 对方在线状态）。默认关：
@@ -761,11 +761,21 @@ export class NativeBridge extends EventEmitter {
     this.groupRequests = new Map();
     this.retiredFriendRequestTime = 0;
     this.retiredFriendRequestUids = new Set();
+    this.clientVer = String(clientVer || '').trim();
+    this.readCacheDir = stateDir ? path.join(path.resolve(stateDir), 'read-cache') : '';
+    this.readCacheTtlMs = Number.isFinite(Number(readCacheTtlMs))
+      ? Math.max(0, Number(readCacheTtlMs))
+      : (this.readCacheDir ? 6 * 60 * 60 * 1000 : 0); // 传入 stateDir 时默认开启 6h 内存+磁盘持久化读缓存
+    this.memberCache = new Map();       // groupCode -> { at, members }
+    this.memberInflight = new Map();    // groupCode -> Promise<members[]>
+    this.friendCache = null;            // { at, friends, grouped }
+    this.friendInflight = new Map();    // 'plain'|'grouped' -> Promise
     this.webCgi = new WebCgiClient({
       getUin: () => this.identity?.user_id ?? BOT,
       getTipOff: () => this.tipOff,
       getTicketService: () => this.ticket,
       getClientVer: () => this.clientVer || process.env.WHALE_QQ_CLIENT_VER || '',
+      getProxyUrl
     });
     this.forwardPrefix = randomBytes(16).toString('hex');
     this.nextForward = 1;
@@ -3891,7 +3901,7 @@ export class NativeBridge extends EventEmitter {
     // ★ 非 Hook 优先查 Web CGI 群列表缓存（1 次 HTTP 即可拿到全量群名，避免逐群调原生 1502 超时）
     if (this.webCgi?.hasAuthProvider?.()) {
       try {
-        const list = await this.webCgi.getGroupList(options?.signal);
+        const list = await this.webCgi.getGroupList({ signal: options?.signal });
         if (Array.isArray(list) && list.length > 0) {
           const map = new Map();
           for (const g of list) {
@@ -4361,10 +4371,58 @@ export class NativeBridge extends EventEmitter {
     });
   }
 
+  _readDiskCache(relName) {
+    if (!this.readCacheDir || !this.readCacheTtlMs) return null;
+    try {
+      const file = path.join(this.readCacheDir, relName);
+      if (!fs.existsSync(file)) return null;
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (parsed && Number(parsed.at) > 0 && Date.now() - Number(parsed.at) < this.readCacheTtlMs) {
+        return parsed;
+      }
+    } catch {}
+    return null;
+  }
+
+  _writeDiskCache(relName, payload) {
+    if (!this.readCacheDir || !this.readCacheTtlMs) return;
+    try {
+      fs.mkdirSync(this.readCacheDir, { recursive: true, mode: 0o700 });
+      const file = path.join(this.readCacheDir, relName);
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ at: Date.now(), ...payload }), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch {}
+  }
+
+  invalidateGroupMemberCache(groupCode) {
+    const key = String(groupCode || '').trim();
+    if (!key) return;
+    this.memberCache.delete(key);
+    if (this.readCacheDir) {
+      try { fs.unlinkSync(path.join(this.readCacheDir, `members-${key}.json`)); } catch {}
+    }
+  }
+
   async getFriendList(params, options, grouped = false) {
     const generation = this.generation;
-    const refresh = bool(params.no_cache, grouped);
-    const raw = checkResult(await this.wait(null, () => this.buddy.getBuddyListV2('0', refresh, 0), options));
+    const refresh = bool(params.no_cache, false);
+    const cacheKey = grouped ? 'grouped' : 'plain';
+    if (this.readCacheTtlMs > 0 && !refresh) {
+      const now = Date.now();
+      if (this.friendCache && this.friendCache.key === cacheKey && now - this.friendCache.at < this.readCacheTtlMs) {
+        return this.friendCache.data;
+      }
+      const disk = this._readDiskCache(`friends-${cacheKey}.json`);
+      if (disk && Array.isArray(disk.data)) {
+        this.friendCache = { key: cacheKey, at: disk.at, data: disk.data };
+        return disk.data;
+      }
+      const inflight = this.friendInflight.get(cacheKey);
+      if (inflight) return inflight;
+    }
+    const work = (async () => {
+      const raw = checkResult(await this.wait(null, () => this.buddy.getBuddyListV2('0', refresh, 0), options));
     if (!Array.isArray(raw.data) || raw.data.length > 1024) throw invalid('Native friend list shape mismatch');
     const entries = [];
     const categories = [];
@@ -4439,13 +4497,25 @@ export class NativeBridge extends EventEmitter {
     await this.probe();
     if (!this.attached || this.generation !== generation || options.signal?.aborted)
       throw new BridgeError('STALE_SESSION', 'Friend query crossed a session change', { retcode: 1503 });
-    if (!grouped) return [...friends.values()];
-    return categories.map(({ entries, ...category }) => {
-      const buddyList = entries.map(entry => ({ ...friendsByEntry.get(entry), category_id: category.categoryId }));
-      if (new Set(buddyList.map(friend => friend.user_id)).size !== buddyList.length)
-        throw invalid('Duplicate friend in native category');
-      return { ...category, buddyList };
-    });
+    const resultList = !grouped
+      ? [...friends.values()]
+      : categories.map(({ entries, ...category }) => {
+        const buddyList = entries.map(entry => ({ ...friendsByEntry.get(entry), category_id: category.categoryId }));
+        if (new Set(buddyList.map(friend => friend.user_id)).size !== buddyList.length)
+          throw invalid('Duplicate friend in native category');
+        return { ...category, buddyList };
+      });
+    if (this.readCacheTtlMs > 0) {
+      this.friendCache = { key: cacheKey, at: Date.now(), data: resultList };
+      this._writeDiskCache(`friends-${cacheKey}.json`, { data: resultList });
+    }
+    return resultList;
+    })();
+    if (this.readCacheTtlMs > 0 && !refresh) {
+      this.friendInflight.set(cacheKey, work);
+      work.finally(() => { if (this.friendInflight.get(cacheKey) === work) this.friendInflight.delete(cacheKey); });
+    }
+    return work;
   }
 
   async readUserDetail(uin, options) {
@@ -4708,37 +4778,72 @@ export class NativeBridge extends EventEmitter {
   }
 
   async members(groupCode, options, fresh = false, target) {
-    const generation = this.generation;
-    const raw = checkResult(await this.wait(null, () => this.group.getAllMemberList(groupCode, fresh), options), false, 'errCode');
-    const infos = raw.result?.infos;
-    if (!(infos instanceof Map) || Object.getPrototypeOf(infos) !== Map.prototype || raw.result.finish !== true)
-      throw new BridgeError('INCOMPLETE_MEMBERS', 'Native member list is incomplete', { retcode: 1502 });
-    if (infos.size > 10000) throw forwardInvalid();
-    const seenUins = new Set(), seenUids = new Set(), members = [];
-    for (const member of Map.prototype.values.call(infos)) {
-      if (typeof member?.uid !== 'string' || !/^u_[A-Za-z0-9_-]{1,125}$/.test(member.uid) ||
-          !['string', 'number'].includes(typeof member.uin)) throw forwardInvalid();
-      const uin = id(member.uin, 'member.uin');
-      if (seenUins.has(uin) || seenUids.has(member.uid)) throw forwardInvalid();
-      seenUins.add(uin);
-      seenUids.add(member.uid);
-      if (target && (target.uin !== uin || target.uid !== member.uid)) continue;
-      const { memberRealLevel, shutUpTime, isRobot } = member;
-      members.push({ group_id: Number(groupCode), user_id: Number(uin),
-        nickname: text(member.nick ?? '', 'nickname'), card: text(member.cardName ?? '', 'card'),
-        sex: member.sex === 1 ? 'male' : member.sex === 2 ? 'female' : 'unknown',
-        age: integer(member.age, 0, 255, 0), area: '', join_time: integer(Number(member.joinTime ?? 0), 0, Number.MAX_SAFE_INTEGER),
-        last_sent_time: integer(Number(member.lastSpeakTime ?? 0), 0, Number.MAX_SAFE_INTEGER),
-        level: Number.isSafeInteger(memberRealLevel) && memberRealLevel >= 0 ? String(memberRealLevel) : '',
-        ...(Number.isSafeInteger(shutUpTime) && shutUpTime >= 0 && { shut_up_timestamp: shutUpTime }),
-        ...(typeof isRobot === 'boolean' && { is_robot: isRobot }),
-        role: member.role === 4 ? 'owner' : member.role === 3 ? 'admin' : 'member',
-        unfriendly: false, title: text(member.memberSpecialTitle ?? '', 'title'), title_expire_time: 0, card_changeable: true });
+    const gKey = String(groupCode);
+    const filterTarget = (list) => {
+      if (!target) return list;
+      const wantUin = Number(target.uin);
+      return list.filter((m) => m.user_id === wantUin);
+    };
+    if (this.readCacheTtlMs > 0 && !fresh) {
+      const now = Date.now();
+      const mem = this.memberCache.get(gKey);
+      if (mem && now - mem.at < this.readCacheTtlMs) {
+        return filterTarget(mem.members);
+      }
+      const disk = this._readDiskCache(`members-${gKey}.json`);
+      if (disk && Array.isArray(disk.members)) {
+        this.memberCache.set(gKey, { at: disk.at, members: disk.members });
+        return filterTarget(disk.members);
+      }
+      const inflight = this.memberInflight.get(gKey);
+      if (inflight) {
+        const all = await inflight;
+        return filterTarget(all);
+      }
     }
-    await this.probe();
-    if (!this.attached || this.generation !== generation || options.signal?.aborted)
-      throw new BridgeError('STALE_SESSION', 'Member query crossed a session change', { retcode: 1503 });
-    return members;
+    const generation = this.generation;
+    const loadFull = (async () => {
+      const raw = checkResult(await this.wait(null, () => this.group.getAllMemberList(groupCode, fresh), options), false, 'errCode');
+      const infos = raw.result?.infos;
+      if (!(infos instanceof Map) || Object.getPrototypeOf(infos) !== Map.prototype || raw.result.finish !== true)
+        throw new BridgeError('INCOMPLETE_MEMBERS', 'Native member list is incomplete', { retcode: 1502 });
+      if (infos.size > 10000) throw forwardInvalid();
+      const seenUins = new Set(), seenUids = new Set(), allMembers = [];
+      for (const member of Map.prototype.values.call(infos)) {
+        if (typeof member?.uid !== 'string' || !/^u_[A-Za-z0-9_-]{1,125}$/.test(member.uid) ||
+            !['string', 'number'].includes(typeof member.uin)) throw forwardInvalid();
+        const uin = id(member.uin, 'member.uin');
+        if (seenUins.has(uin) || seenUids.has(member.uid)) throw forwardInvalid();
+        seenUins.add(uin);
+        seenUids.add(member.uid);
+        if (!this.readCacheTtlMs && target && (target.uin !== uin || target.uid !== member.uid)) continue;
+        const { memberRealLevel, shutUpTime, isRobot } = member;
+        allMembers.push({ group_id: Number(groupCode), user_id: Number(uin),
+          nickname: text(member.nick ?? '', 'nickname'), card: text(member.cardName ?? '', 'card'),
+          sex: member.sex === 1 ? 'male' : member.sex === 2 ? 'female' : 'unknown',
+          age: integer(member.age, 0, 255, 0), area: '', join_time: integer(Number(member.joinTime ?? 0), 0, Number.MAX_SAFE_INTEGER),
+          last_sent_time: integer(Number(member.lastSpeakTime ?? 0), 0, Number.MAX_SAFE_INTEGER),
+          level: Number.isSafeInteger(memberRealLevel) && memberRealLevel >= 0 ? String(memberRealLevel) : '',
+          ...(Number.isSafeInteger(shutUpTime) && shutUpTime >= 0 && { shut_up_timestamp: shutUpTime }),
+          ...(typeof isRobot === 'boolean' && { is_robot: isRobot }),
+          role: member.role === 4 ? 'owner' : member.role === 3 ? 'admin' : 'member',
+          unfriendly: false, title: text(member.memberSpecialTitle ?? '', 'title'), title_expire_time: 0, card_changeable: true });
+      }
+      await this.probe();
+      if (!this.attached || this.generation !== generation || options.signal?.aborted)
+        throw new BridgeError('STALE_SESSION', 'Member query crossed a session change', { retcode: 1503 });
+      if (this.readCacheTtlMs > 0) {
+        this.memberCache.set(gKey, { at: Date.now(), members: allMembers });
+        this._writeDiskCache(`members-${gKey}.json`, { members: allMembers });
+      }
+      return allMembers;
+    })();
+    if (this.readCacheTtlMs > 0 && !fresh) {
+      this.memberInflight.set(gKey, loadFull);
+      loadFull.finally(() => { if (this.memberInflight.get(gKey) === loadFull) this.memberInflight.delete(gKey); });
+    }
+    const list = await loadFull;
+    return this.readCacheTtlMs > 0 ? filterTarget(list) : list;
   }
 
   async setInputStatus(params, options) {
@@ -5389,6 +5494,9 @@ export class NativeBridge extends EventEmitter {
   /** 统一出口：补齐 time/self_id，并计数。调用方只给 post_type 之后的字段。 */
   emitNotice(fields) {
     this.stats.noticeEmitted++;
+    if (fields?.group_id != null && ['group_increase', 'group_decrease', 'group_admin', 'group_card'].includes(fields.notice_type)) {
+      this.invalidateGroupMemberCache(fields.group_id);
+    }
     this.safeEmit('event', { time: Math.floor(Date.now() / 1000), self_id: Number(BOT), ...fields });
   }
 

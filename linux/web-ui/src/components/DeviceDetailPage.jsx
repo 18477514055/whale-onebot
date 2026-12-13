@@ -111,6 +111,24 @@ export default function DeviceDetailPage({
         <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
           <button className="f-btn" onClick={onBackHome}>← 返回首页</button>
           <button className="f-btn" onClick={refresh}>↻ 刷新</button>
+          {peerId === 'local-wsl2' && !peer?.connected && (
+            <button
+              className="f-btn primary"
+              disabled={busy}
+              onClick={() => runAction('打开本机 WSL 2', () => apiJson('/api/deploy/local-wsl2', { method: 'POST', body: JSON.stringify(peer?.distro ? { distro: peer.distro } : {}) }))}
+            >
+              ▶ 打开 WSL 2
+            </button>
+          )}
+          {peerId === 'local-wsl2' && peer?.connected && (
+            <button
+              className="f-btn danger"
+              disabled={busy}
+              onClick={() => runAction('关闭本机 WSL 2', () => apiJson('/api/deploy/local-wsl2/stop', { method: 'POST', body: JSON.stringify({ distro: peer?.distro || undefined, terminateDistro: false }) }))}
+            >
+              ⏹ 关闭 WSL 2
+            </button>
+          )}
           <button className="f-btn" onClick={() => onOpenDeploy(peerId)}>🚀 一键部署设备</button>
           <button className="f-btn primary" onClick={() => onOpenNewBot(peerId)}>✨ 在此机新建机器人</button>
         </div>
@@ -151,6 +169,14 @@ export default function DeviceDetailPage({
                     <span className="caption" style={{ color: 'var(--colorBrandForeground1)' }}>进入详情 →</span>
                   </div>
                   <div className="row" style={{ flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+                    {(() => {
+                      const coreUp = Boolean(b.agentRunning || b.runtime?.agent?.running);
+                      return (
+                        <span className={`f-pill ${coreUp ? 'ok' : ''}`}>
+                          🧠 核心：{coreUp ? (plats.length === 0 ? '运行中（纯本体）' : '运行中') : '未启动'}
+                        </span>
+                      );
+                    })()}
                     {plats.map((pl) => {
                       if (pl === 'qq') {
                         const tone = botQq.online ? 'ok' : (botQq.tone === 'err' ? 'err' : 'warn');

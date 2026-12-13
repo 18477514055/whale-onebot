@@ -40,6 +40,11 @@ public class ContainerService extends Service {
     public static final String ACTION_REFRESH_QR = "com.whaleonebot.REFRESH_QR";
     /** 起真正的机器人（driver + 原生桥 + OneBot + agent）。与「登录」分开，登录只为拿二维码。 */
     public static final String ACTION_BOT = "com.whaleonebot.BOT";
+    /** Q1 彻底拆树：独立托管内置机器人核心（agent-app）与手机端本地模型网关（41929）。 */
+    public static final String ACTION_START_AGENT = "com.whaleonebot.START_AGENT";
+    public static final String ACTION_STOP_AGENT = "com.whaleonebot.STOP_AGENT";
+    public static final String ACTION_START_GATEWAY = "com.whaleonebot.START_GATEWAY";
+    public static final String ACTION_STOP_GATEWAY = "com.whaleonebot.STOP_GATEWAY";
     private static final String CHANNEL = "whale-container";
     private static final String ALERT_CHANNEL = "whale-qq-alert";
     private static final int ALERT_NOTIFY_ID = 2027;
@@ -49,8 +54,18 @@ public class ContainerService extends Service {
     private static volatile long containerPid = -1;
     /** 容器里正在跑的登录进程（已合流至 container-bot.mjs，保留字段防旧调用崩）。 */
     private static volatile Process loginProc = null;
-    /** 容器里正在跑的机器人进程（同上，必须持有）。 */
+    /** 容器里正在跑的 QQ 协议端进程（独立于内置机器人核心）。 */
     private static volatile Process botProc = null;
+    /** Q1 独立托管的主机器人核心进程（input/agent-app/src/server.js --whale-standalone-agent），零受 QQ 启停/踢号影响。 */
+    private static volatile Process agentProc = null;
+    private static volatile boolean agentStopRequested = false;
+    private static final Object AGENT_START_LOCK = new Object();
+    /** Q11 手机端独立 OpenAI 兼容本地/局域网模型网关进程（默认 41929）。 */
+    private static volatile Process gatewayProc = null;
+    private static final Object GATEWAY_LOCK = new Object();
+    /** Q13 多开纯本体机器人（0 平台独立核心）进程表：botId -> Process。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, Process> extraAgentProcs =
+            new java.util.concurrent.ConcurrentHashMap<>();
     /**
      * 机器人启动锁（D290）：ACTION_BOT 分支以前完全无锁 —— 两个 intent 并发进来会各起一个
      * container-bot.mjs，后起的那个再被 purgeStale/看门狗 SIGKILL（rc=137）。这里串行化「检查 + spawn」。
@@ -150,6 +165,114 @@ public class ContainerService extends Service {
 
     public static boolean isRunning() { return running; }
     public static long containerPid() { return containerPid; }
+    public static boolean isAgentRunning() {
+        Process p = agentProc;
+        return p != null && p.isAlive();
+    }
+    public static boolean isMobileGatewayRunning() {
+        Process p = gatewayProc;
+        return p != null && p.isAlive();
+    }
+    public static boolean isExtraBotAgentRunning(String botId) {
+        if (botId == null || botId.isEmpty()) return false;
+        Process p = extraAgentProcs.get(botId);
+        return p != null && p.isAlive();
+    }
+
+    public static void startAgent(Context c) {
+        if (c == null) return;
+        agentStopRequested = false;
+        Intent i = new Intent(c, ContainerService.class).setAction(ACTION_START_AGENT);
+        if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
+    }
+
+    public static void stopAgent(Context c) {
+        agentStopRequested = true;
+        Process p = agentProc;
+        agentProc = null;
+        if (p != null) { try { p.destroy(); } catch (Throwable ignored) {} }
+        if (c != null) {
+            try {
+                c.startService(new Intent(c, ContainerService.class).setAction(ACTION_STOP_AGENT));
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void restartAgent(Context c) {
+        if (c == null) return;
+        new Thread(() -> {
+            Process p = agentProc;
+            agentProc = null;
+            if (p != null) { try { p.destroy(); } catch (Throwable ignored) {} }
+            try { Thread.sleep(500L); } catch (InterruptedException ignored) {}
+            startAgent(c);
+        }, "whale-restart-agent").start();
+    }
+
+    public static void startMobileGateway(Context c) {
+        if (c == null) return;
+        Intent i = new Intent(c, ContainerService.class).setAction(ACTION_START_GATEWAY);
+        if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
+    }
+
+    public static void stopMobileGateway(Context c) {
+        Process p = gatewayProc;
+        gatewayProc = null;
+        if (p != null) { try { p.destroy(); } catch (Throwable ignored) {} }
+        if (c != null) {
+            try {
+                c.startService(new Intent(c, ContainerService.class).setAction(ACTION_STOP_GATEWAY));
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Q13：为 0 平台纯本体多开机器人独立启动核心进程（无需 QQ/B 站 binding 绑定）。 */
+    public static void startExtraBotAgent(final Context c, final String botId, final String coreId, final int port) {
+        if (c == null || botId == null || botId.isEmpty() || port <= 0) return;
+        final File files = c.getApplicationContext().getFilesDir();
+        new Thread(() -> {
+            Process prev = extraAgentProcs.get(botId);
+            if (prev != null && prev.isAlive()) return;
+            try {
+                String safeCore = (coreId != null && !coreId.isEmpty()) ? coreId : botId;
+                File dataDir = new File(files, "rootfs/opt/whale/instance-data/" + safeCore);
+                mkdirs(dataDir);
+                File cfgFile = new File(dataDir, "config.json");
+                org.json.JSONObject cfg = cfgFile.isFile()
+                        ? new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(cfgFile.toPath()), java.nio.charset.StandardCharsets.UTF_8))
+                        : new org.json.JSONObject();
+                org.json.JSONObject srv = cfg.optJSONObject("server");
+                if (srv == null) srv = new org.json.JSONObject();
+                srv.put("host", "127.0.0.1");
+                srv.put("port", port);
+                cfg.put("server", srv);
+                org.json.JSONObject ob = cfg.optJSONObject("onebot");
+                if (ob == null) ob = new org.json.JSONObject();
+                if (!ob.has("enabled")) ob.put("enabled", false);
+                cfg.put("onebot", ob);
+                java.nio.file.Files.write(cfgFile.toPath(), (cfg.toString(2) + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+                File logOut = new File(dataDir, "agent.log");
+                String cmd = "cd /input/agent-app"
+                        + " && QQ_AGENT_DATA_DIR=/opt/whale/instance-data/" + safeCore
+                        + " WHALE_BOT_ID=" + botId
+                        + " WHALE_CORE_ID=" + safeCore
+                        + " exec node /input/agent-app/src/server.js --whale-standalone-agent --whale-bot-id=" + botId;
+                Process np = spawnInContainerTo(files, cmd, logOut);
+                extraAgentProcs.put(botId, np);
+                np.waitFor();
+                extraAgentProcs.remove(botId, np);
+            } catch (Throwable t) {
+                android.util.Log.w("WhaleLog", "EXTRA_AGENT(" + botId + ") FAIL: " + t);
+            }
+        }, "whale-extra-agent-" + botId).start();
+    }
+
+    public static void stopExtraBotAgent(String botId) {
+        if (botId == null || botId.isEmpty()) return;
+        Process p = extraAgentProcs.remove(botId);
+        if (p != null) { try { p.destroy(); } catch (Throwable ignored) {} }
+    }
 
     public static void start(Context c) { start(c, "user"); }
 
@@ -872,9 +995,11 @@ public class ContainerService extends Service {
 
     private static LiveRuntimeProbe computeLiveProbe(File files, long now) {
         if (files == null) return new LiveRuntimeProbe(false, false, 0, 0, "", "");
+        // Q15 修复：独立常驻主机器人核心（agentProc）活着即视为 agentAlive，彻底告别 QQ 未登录时误报运行端未启动
+        boolean standaloneAgentAlive = isAgentRunning();
         File botJson = new File(files, "rootfs/opt/whale/qq-state/bot.json");
         if (!botJson.isFile() || botJson.length() <= 0 || botJson.length() > 262144) {
-            return new LiveRuntimeProbe(false, false, 0, 0, "", "");
+            return new LiveRuntimeProbe(standaloneAgentAlive, false, 0, 0, standaloneAgentAlive ? "agent-running" : "", "");
         }
         try {
             byte[] raw = java.nio.file.Files.readAllBytes(botJson.toPath());
@@ -893,11 +1018,12 @@ public class ContainerService extends Service {
             boolean botProcessAlive = botProc != null && botProc.isAlive();
 
             boolean onebotAlive = (obPort > 0) && (portListening || (freshFile && ("onebot-ready".equals(phase) || "agent-running".equals(phase))));
-            // 若已知确切 agentPid 但 /proc/<pid> 已不存在，不再仅凭 90s 内旧快照误判为活着
-            boolean agentAlive = "agent-running".equals(phase) && (pidAlive || portListening || (!pidKnown && freshFile && (running || botProcessAlive)));
+            // 若独立常驻主核心存活，直接判定 agentAlive = true（完全独立于 QQ 登录态）
+            boolean agentAlive = standaloneAgentAlive
+                    || ("agent-running".equals(phase) && (pidAlive || portListening || (!pidKnown && freshFile && (running || botProcessAlive))));
             return new LiveRuntimeProbe(agentAlive, onebotAlive, obPort, agentPid, phase, uin);
         } catch (Throwable ignored) {
-            return new LiveRuntimeProbe(false, false, 0, 0, "", "");
+            return new LiveRuntimeProbe(standaloneAgentAlive, false, 0, 0, standaloneAgentAlive ? "agent-running" : "", "");
         }
     }
 
@@ -1103,6 +1229,39 @@ public class ContainerService extends Service {
             return START_NOT_STICKY;
         }
         acquireKeepAliveLocks();
+        if (ACTION_STOP_AGENT.equals(action)) {
+            agentStopRequested = true;
+            Process ap = agentProc;
+            agentProc = null;
+            if (ap != null) { try { ap.destroy(); } catch (Throwable ignored) {} }
+            logLine("AGENT: stopped by user (QQ/platforms untouched)");
+            return START_STICKY;
+        }
+        if (ACTION_START_AGENT.equals(action)) {
+            agentStopRequested = false;
+            if (!running && (worker == null || !worker.isAlive())) {
+                worker = new Thread(this::boot, "whale-boot");
+                worker.start();
+            } else {
+                startAgentInternal();
+            }
+            return START_STICKY;
+        }
+        if (ACTION_STOP_GATEWAY.equals(action)) {
+            Process gp = gatewayProc;
+            gatewayProc = null;
+            if (gp != null) { try { gp.destroy(); } catch (Throwable ignored) {} }
+            logLine("GATEWAY: stopped by user");
+            return START_STICKY;
+        }
+        if (ACTION_START_GATEWAY.equals(action)) {
+            if (!running && (worker == null || !worker.isAlive())) {
+                worker = new Thread(this::boot, "whale-boot");
+                worker.start();
+            }
+            startGatewayInternal();
+            return START_STICKY;
+        }
         if ("com.whaleonebot.BOUND".equals(action)) {
             String bot=intent.getStringExtra("bot");
             String ticket=intent.getStringExtra("ticket");new Thread(()->{if(InstalledRuntimeHost.core(getFilesDir(),bot)!=null)InstalledRuntimeHost.reconcile(this,bot,ticket,intent.getStringExtra("platform"),intent.getStringExtra("slot"));else if(intent.getStringExtra("platform")==null)BindingControl.launch(this,bot,ticket);},"bound-start").start();
@@ -1163,15 +1322,13 @@ public class ContainerService extends Service {
                         if (purged > 0) {
                             waitStaleClear(600L);
                         }
-                        // 排障开关：仅当显式设 WHALE_WITH_AGENT=0 时才不拉运行端；
-                        // 无论是否为内置受管环境，运行端（41907）都应由 container-bot.mjs 正常拉起。
-                        final boolean noAgent = "0".equals(System.getenv("WHALE_WITH_AGENT"));
+                        // Q1 彻底拆树：QQ 协议端进程固定 WHALE_WITH_AGENT=0，不再在进程树内生杀内置核心（由独立 agentProc 常驻托管）
                         np = spawnInContainerTo(files,
-                                "cd /opt/whale && WHALE_SPOOF_PROC=1 WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
+                                "cd /opt/whale && WHALE_WITH_AGENT=0 WHALE_SPOOF_PROC=1 WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
                                 + " WHALE_FAKE_MAC=" + fakeMac(files)
-                                + " LD_PRELOAD=/opt/whale/native/libwhale-device.so:/usr/lib/aarch64-linux-gnu/libgnutls.so.30 "
-                                + "exec node container-bot.mjs" + (manualQrStart ? " --manual-qr" : "")
-                                 + (noAgent ? "" : " --with-agent"),
+                                + " WHALE_GNUTLS_LIB=/usr/lib/aarch64-linux-gnu/libgnutls.so.30"
+                                + " LD_PRELOAD=/opt/whale/native/libwhale-device.so "
+                                + "exec node container-bot.mjs" + (manualQrStart ? " --manual-qr" : ""),
                                 new File(files, "rootfs/opt/whale/qq-state/bot.log"));
                         botProc = np;
                     } catch (Throwable t) { logLine("BOT FAIL: " + t); return; }
@@ -1900,10 +2057,12 @@ public class ContainerService extends Service {
                     && new File(whaleDir, "container-watchdog.mjs").isFile()
                     // D290：健康事件三件套也纳入完整性判据 —— 被清掉就必须重新释放，否则 writer 起不来只剩静默。
                     && new File(whaleDir, "container-health-writer.mjs").isFile()
+                    && new File(whaleDir, "openai-gateway-host.mjs").isFile()
                     && new File(healthDir, "events.mjs").isFile()
                     && new File(healthDir, "settlement.mjs").isFile()
                     && new File(healthDir, "manual-qr-request.mjs").isFile()
                     && new File(bridgeDir, "native-bridge.mjs").isFile()
+                    && new File(bridgeDir, "proxy-fetch.mjs").isFile()
                     && new File(rootfs, "qq-onebot/src/service.mjs").isFile();
             if (!assetsIntact) {
                 extractAssetAlways("container-login.mjs", new File(whaleDir, "container-login.mjs"), 0644);
@@ -1923,12 +2082,13 @@ public class ContainerService extends Service {
                 extractAssetAlways("container-health-writer.mjs", new File(whaleDir, "container-health-writer.mjs"), 0644);
                 extractAssetAlways("binding-host.mjs", new File(whaleDir,"binding-host.mjs"),0644);
                 extractAssetAlways("bili-protocol-host.mjs",new File(whaleDir,"bili-protocol-host.mjs"),0644);
+                try { extractAssetAlways("openai-gateway-host.mjs", new File(whaleDir, "openai-gateway-host.mjs"), 0644); } catch (Throwable ignored) {}
                 File whaleNativeDir = new File(whaleDir, "native");
                 mkdirs(whaleNativeDir);
                 try { extractAssetAlways("native/libwhale-device.so", new File(whaleNativeDir, "libwhale-device.so"), 0755); }
                 catch (Throwable t) { logLine("device shim: " + t); }
                 mkdirs(bridgeDir);
-                for(String n:new String[]{"error.mjs","native-bridge.mjs","qq-profile.mjs","rkey.mjs","web-cgi.mjs"}){
+                for(String n:new String[]{"error.mjs","native-bridge.mjs","proxy-fetch.mjs","qq-profile.mjs","rkey.mjs","web-cgi.mjs"}){
                     try { extractAssetAlways("bridge/"+n,new File(bridgeDir,n),0644); } catch (Throwable ignored) {}
                 }
                 extractAssetTree("qq-protocol", new File(rootfs, "qq-onebot/src"), 0644);
@@ -2105,7 +2265,14 @@ public class ContainerService extends Service {
             boolean savedBindingsChecked=false;
             while ((line = r.readLine()) != null) {
                 log("[container] " + line);
-                if(!savedBindingsChecked && line.contains("--- container ready ---")){savedBindingsChecked=true;InstalledRuntimeHost.containerReady(this);SavedBindingStartup.onReady(this);}
+                if(!savedBindingsChecked && line.contains("--- container ready ---")){
+                    savedBindingsChecked=true;
+                    InstalledRuntimeHost.containerReady(this);
+                    SavedBindingStartup.onReady(this);
+                    // Q1/Q2：容器就绪后自动拉起独立常驻主机器人核心（严守绝不自动拉起/登录 QQ），让用户进 App 即看心情与全看板
+                    if (!agentStopRequested) startAgentInternal();
+                    maybeAutoStartMobileGateway();
+                }
                 // 容器就绪后不再因保活模式、闹钟来源或陈旧快照自动拉起 QQ。
                 // 免扫码登录与二维码都只由用户显式操作触发。
                 final boolean userRequestedQq = pendingUserStartQq && !botStopRequested;
@@ -2130,11 +2297,110 @@ public class ContainerService extends Service {
         }
     }
 
+    /** Q1：在独立 proot 进程树中拉起主机器人核心（input/agent-app/src/server.js），与 QQ 协议端彻底隔离。 */
+    private void startAgentInternal() {
+        final File files = svcFilesDir();
+        new Thread(() -> {
+            Process np = null;
+            synchronized (AGENT_START_LOCK) {
+                if (agentStopRequested) return;
+                Process cur = agentProc;
+                if (cur != null && cur.isAlive()) return;
+                try {
+                    File dataDir = new File(files, "rootfs/agent/data");
+                    File homeDir = new File(files, "rootfs/agent/home");
+                    mkdirs(dataDir);
+                    mkdirs(homeDir);
+                    File cfgFile = new File(dataDir, "config.json");
+                    if (!cfgFile.isFile()) {
+                        java.nio.file.Files.write(cfgFile.toPath(),
+                                "{\"server\":{\"host\":\"127.0.0.1\",\"port\":41907},\"runtime\":{\"mode\":\"active\",\"paused\":false}}\n"
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    File outLog = new File(files, "rootfs/opt/whale/qq-state/agent-standalone.log");
+                    mkdirs(outLog.getParentFile());
+                    String cmd = "cd /input/agent-app"
+                            + " && HOME=/agent/home QQ_AGENT_DATA_DIR=/agent/data AGENT_DATA_DIR=/agent/data"
+                            + " WHALE_STATE_DIR=/opt/whale/qq-state"
+                            + " exec node /input/agent-app/src/server.js --whale-standalone-agent";
+                    np = spawnInContainerTo(files, cmd, outLog);
+                    agentProc = np;
+                    logLine("AGENT: standalone core started pid=" + pidOf(np));
+                } catch (Throwable t) {
+                    logLine("AGENT FAIL: " + t);
+                    return;
+                }
+            }
+            try {
+                int rc = np.waitFor();
+                logLine("AGENT: exited rc=" + rc);
+            } catch (InterruptedException ignored) {
+            } finally {
+                synchronized (AGENT_START_LOCK) {
+                    if (agentProc == np) agentProc = null;
+                }
+            }
+        }, "whale-standalone-agent").start();
+    }
+
+    /** Q11：检查手机端 /opt/whale/gateway-config.json，若用户开启了本地模型网关则自动拉起 41929。 */
+    private void maybeAutoStartMobileGateway() {
+        try {
+            File gwCfg = new File(svcFilesDir(), "rootfs/opt/whale/gateway-config.json");
+            if (!gwCfg.isFile()) return;
+            org.json.JSONObject obj = new org.json.JSONObject(new String(
+                    java.nio.file.Files.readAllBytes(gwCfg.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+            if (obj.optBoolean("enabled", false)) startGatewayInternal();
+        } catch (Throwable ignored) {}
+    }
+
+    private void startGatewayInternal() {
+        final File files = svcFilesDir();
+        new Thread(() -> {
+            Process np = null;
+            synchronized (GATEWAY_LOCK) {
+                Process cur = gatewayProc;
+                if (cur != null && cur.isAlive()) return;
+                try {
+                    File outLog = new File(files, "rootfs/opt/whale/qq-state/gateway.log");
+                    mkdirs(outLog.getParentFile());
+                    String cmd = "cd /opt/whale && WHALE_GATEWAY_CONFIG=/opt/whale/gateway-config.json"
+                            + " WHALE_AGENT_DATA_DIR=/agent/data exec node /opt/whale/openai-gateway-host.mjs";
+                    np = spawnInContainerTo(files, cmd, outLog);
+                    gatewayProc = np;
+                    logLine("GATEWAY: mobile openai-gateway started pid=" + pidOf(np));
+                } catch (Throwable t) {
+                    logLine("GATEWAY FAIL: " + t);
+                    return;
+                }
+            }
+            try {
+                int rc = np.waitFor();
+                logLine("GATEWAY: exited rc=" + rc);
+            } catch (InterruptedException ignored) {
+            } finally {
+                synchronized (GATEWAY_LOCK) {
+                    if (gatewayProc == np) gatewayProc = null;
+                }
+            }
+        }, "whale-mobile-gateway").start();
+    }
+
     private void stopContainer() {
         InstalledRuntimeHost.stopAll();
         BindingControl.stopAll();
         BiliProtocolControl.stopAll();
         running = false;
+        Process gp = gatewayProc;
+        gatewayProc = null;
+        if (gp != null) { try { gp.destroy(); } catch (Throwable ignored) {} }
+        Process ap = agentProc;
+        agentProc = null;
+        if (ap != null) { try { ap.destroy(); } catch (Throwable ignored) {} }
+        for (Process ep : extraAgentProcs.values()) {
+            if (ep != null) { try { ep.destroy(); } catch (Throwable ignored) {} }
+        }
+        extraAgentProcs.clear();
         Process p = proc;
         if (p != null) { try { p.destroy(); } catch (Throwable ignored) {} }
         Process lp = loginProc;
@@ -2604,10 +2870,11 @@ public class ContainerService extends Service {
                 int n = in.read(b);
                 if (n <= 0) continue;
                 String cmd = new String(b, 0, n, "UTF-8").replace('\0', ' ');
-                // ★ D290：健康事件落盘 worker（--whale-health-writer）同样是「合法常驻子进程」，不能当 stale 清掉。
-                //   它的命令行由父进程 container-bot.mjs 派生，若只排除 --whale-binding-worker，
-                //   每次 purge 都会把它连同父进程一起 kill（rc=137 事故链的一环）。
-                if (!cmd.contains("--whale-binding-worker") && !cmd.contains("--whale-health-writer")
+                // ★ Q1 保护清单：绝不把独立常驻核心（--whale-standalone-agent）、网关、绑定 worker、健康写入器误杀成旧 QQ 残留
+                if (!cmd.contains("--whale-binding-worker")
+                        && !cmd.contains("--whale-health-writer")
+                        && !cmd.contains("--whale-standalone-agent")
+                        && !cmd.contains("openai-gateway-host.mjs")
                         && (cmd.contains("container-bot.mjs") || cmd.contains("agent-app/src/server.js"))) {
                     return true;
                 }
@@ -2665,9 +2932,11 @@ public class ContainerService extends Service {
                     cmd = new String(b, 0, n, "UTF-8").replace('\0', ' ');
                 }
             } catch (Throwable t) { continue; }
-            // ★ D290：与 hasStaleBotOrAgent 保持同一份排除清单（--whale-binding-worker + --whale-health-writer）。
-            //   两份清单必须同步改，否则「判定没有 stale」与「实际 kill 名单」会分裂。
-            if (!cmd.contains("--whale-binding-worker") && !cmd.contains("--whale-health-writer")
+            // ★ Q1 保护清单：与 hasStaleBotOrAgent 严格一致，绝不误杀独立常驻主核心（--whale-standalone-agent）与网关
+            if (!cmd.contains("--whale-binding-worker")
+                    && !cmd.contains("--whale-health-writer")
+                    && !cmd.contains("--whale-standalone-agent")
+                    && !cmd.contains("openai-gateway-host.mjs")
                     && (cmd.contains("container-bot.mjs") || cmd.contains("agent-app/src/server.js"))) {
                 // ★ 2026-11-29 修复「点启动/获取二维码时 bot 被自己杀掉」：
                 //   purgeStale() 原来按 cmdline 全文认人，连**正在跑的那一代**也会被杀（现场 rc=137）。

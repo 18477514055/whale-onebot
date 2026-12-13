@@ -41,7 +41,7 @@ foreach ($f in @('proot','libtalloc.so.2','libandroid-shmem.so')) {
 
 # The container scripts ship as assets and are force-copied into the rootfs on every
 # start, so changing the login / bot logic only needs an APK reinstall, not a 1.2GB rootfs repack.
-foreach ($script in @('container-login.mjs', 'container-bot.mjs', 'container-watchdog.mjs', 'container-health-writer.mjs', 'binding-host.mjs', 'bili-protocol-host.mjs')) {
+foreach ($script in @('container-login.mjs', 'container-bot.mjs', 'container-watchdog.mjs', 'container-health-writer.mjs', 'binding-host.mjs', 'bili-protocol-host.mjs', 'openai-gateway-host.mjs')) {
   $src = Join-Path $PSScriptRoot $script
   if (-not (Test-Path $src)) { throw "missing: $src" }
   Copy-Item $src (Join-Path $assetsDir $script) -Force
@@ -67,7 +67,7 @@ Write-Host ("[0/6] bundled android/health/ ({0} files -> assets/health)" -f $hea
 $bridgeSrc = Join-Path $PSScriptRoot '../src/bridge'
 $bridgeDst = Join-Path $assetsDir 'bridge'
 New-Item -ItemType Directory -Path $bridgeDst -Force | Out-Null
-foreach ($n in @('error.mjs', 'native-bridge.mjs', 'qq-profile.mjs', 'rkey.mjs', 'web-cgi.mjs')) {
+foreach ($n in @('error.mjs', 'native-bridge.mjs', 'proxy-fetch.mjs', 'qq-profile.mjs', 'rkey.mjs', 'web-cgi.mjs')) {
   $src = Join-Path $bridgeSrc $n
   if (-not (Test-Path $src)) { throw "missing: $src" }
   Copy-Item $src (Join-Path $bridgeDst $n) -Force

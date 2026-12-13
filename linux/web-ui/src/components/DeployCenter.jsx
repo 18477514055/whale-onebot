@@ -56,6 +56,24 @@ export default function DeployCenter({ peers = [], focusPeerId = '', onDeployed,
     }
   };
 
+  const handleStopWsl2 = async (terminateDistro = false) => {
+    setBusy(true);
+    setStatusMsg(terminateDistro ? '正在停止 WSL 2 管家并彻底关闭 WSL 2 虚拟机…' : '正在优雅关闭本机 WSL 2 宿主管家与机器人…');
+    try {
+      await apiJson('/api/deploy/local-wsl2/stop', {
+        method: 'POST',
+        body: JSON.stringify({ distro: selectedDistro || undefined, terminateDistro })
+      });
+      setStatusMsg(terminateDistro ? '✅ 已彻底关闭本机 WSL 2 虚拟机并释放内存' : '✅ 已关闭本机 WSL 2 宿主管家');
+      await refreshCatalog();
+      if (onRefresh) await onRefresh();
+    } catch (e) {
+      setStatusMsg(`关闭 WSL 2 失败：${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDeployWsl2 = async () => {
     setBusy(true);
     setStatusMsg('正在免配对部署并启动本机 WSL 2 宿主管家（ext4 ~/.local/share/whale-onebot）…');
@@ -190,9 +208,17 @@ export default function DeployCenter({ peers = [], focusPeerId = '', onDeployed,
                     <option key={d.name} value={d.name}>{d.name} ({d.state} · WSL {d.version})</option>
                   ))}
                 </select>
-                <div className="row" style={{ marginTop: 4 }}>
+                <div className="row" style={{ marginTop: 4, flexWrap: 'wrap', gap: 8 }}>
                   <button className="f-btn primary" disabled={busy} onClick={handleDeployWsl2}>
-                    {wslTarget.online ? '重新校验并启用 WSL 2' : '一键部署并启动本机 WSL 2'}
+                    {wslTarget.online ? '↻ 重新校验 WSL 2' : '▶ 打开并启动本机 WSL 2'}
+                  </button>
+                  {wslTarget.online && (
+                    <button className="f-btn danger" disabled={busy} onClick={() => handleStopWsl2(false)}>
+                      ⏹ 关闭 WSL 2 管家
+                    </button>
+                  )}
+                  <button className="f-btn sm" disabled={busy} onClick={() => handleStopWsl2(true)} title="执行 wsl --terminate 彻底释放虚拟机内存">
+                    ⏻ 彻底关闭 WSL 2 虚拟机
                   </button>
                 </div>
               </div>

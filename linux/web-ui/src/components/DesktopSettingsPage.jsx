@@ -36,12 +36,28 @@ export default function DesktopSettingsPage({
   const [toast, setToast] = useState('');
   const [diagLog, setDiagLog] = useState('');
   const [gatewaySummary, setGatewaySummary] = useState(null);
+  const [qqModeInfo, setQqModeInfo] = useState(null);
+
+  const wslPeer = (peers || []).find((p) => p.peerId === 'local-wsl2');
+  const qqModeEndpoint = (desktopInfo?.platform === 'win32' && wslPeer?.connected)
+    ? '/api/peers/local-wsl2/host/qq-mode'
+    : '/api/host/qq-mode';
+
+  const refreshQqMode = () => {
+    apiJson(qqModeEndpoint).then((res) => {
+      if (res?.ok) setQqModeInfo(res);
+    }).catch(() => {});
+  };
 
   useEffect(() => {
     apiJson('/api/llm-gateway').then((res) => {
       if (res?.gateway) setGatewaySummary(res.gateway);
     }).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    refreshQqMode();
+  }, [qqModeEndpoint]);
 
   useEffect(() => {
     setLocalSettings(desktopSettings || {});
@@ -513,7 +529,140 @@ export default function DesktopSettingsPage({
         </div>
       </section>
 
-      {/* 3.5 本地模型网关已升级为左侧独立导航项，此处仅留一行快捷跳转 */}
+      {/* 3.5 QQ 运行模式（全局设置，本机所有机器人统一生效） */}
+      <section className="f-card col">
+        <div className="f-card-header">
+          <h2 className="f-card-title">🤖 3.5 QQ 运行模式（全局统一开关）</h2>
+          <div className="row" style={{ gap: 8 }}>
+            {wslPeer && !wslPeer.connected && (
+              <button
+                className="f-btn sm primary"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await apiJson('/api/deploy/local-wsl2', { method: 'POST', body: JSON.stringify(wslPeer.distro ? { distro: wslPeer.distro } : {}) });
+                    notify('✅ 已启动本机 WSL 2，正在同步官方拟人模式环境…');
+                    setTimeout(refreshQqMode, 600);
+                  } catch (err) {
+                    notify(`启动 WSL 2 失败：${err.message}`);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                ▶ 打开本机 WSL 2
+              </button>
+            )}
+            {wslPeer && wslPeer.connected && (
+              <button
+                className="f-btn sm danger"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await apiJson('/api/deploy/local-wsl2/stop', { method: 'POST', body: JSON.stringify({ distro: wslPeer.distro || undefined, terminateDistro: false }) });
+                    notify('✅ 已关闭本机 WSL 2');
+                  } catch (err) {
+                    notify(`关闭 WSL 2 失败：${err.message}`);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                ⏹ 关闭本机 WSL 2
+              </button>
+            )}
+            <span className="f-pill">
+              {(qqModeInfo?.mode || localSettings.qqRunMode || 'native-wrapper') === 'split-gui'
+                ? '当前：双号零篡改 GUI 模式'
+                : '当前：轻量原生模式'}
+            </span>
+          </div>
+        </div>
+        <div className="caption">
+          {qqModeEndpoint.includes('local-wsl2')
+            ? '当前全局开关正作用于「本机 WSL 2 Linux 节点」（所有 WSL 2 机器人统一生效，切换后重启机器人即可生效）。'
+            : '全局生效，无需为每个机器人单独配置；切换后重启正在运行的 QQ 机器人即可按新模式启动（始终保留「轻量原生模式」不受影响）。'}
+        </div>
+        <div className="grid-2" style={{ gap: 12 }}>
+          {(qqModeInfo?.modes || [
+            {
+              id: 'native-wrapper',
+              name: '轻量原生模式',
+              badge: '默认 · 低内存',
+              desc: '现有无头直连官方 wrapper.node 引擎，单实例约 150–300 MB 内存，全平台通用。'
+            },
+            {
+              id: 'split-gui',
+              name: '双号零篡改 GUI 模式',
+              badge: '协议只收 + 原版后台发',
+              desc: '双号物理隔离：账号 A（听筒号）强制只读绝不发言高效收消息；账号 B（发言号）在不可见 Xvfb 虚拟屏运行 100% 零篡改原版官方 QQ（不改 package.json、零注入、不抢 Windows 键鼠），纯外部 GUI 串行发送。'
+            }
+          ]).map((m) => {
+            const rawActive = qqModeInfo?.mode || localSettings.qqRunMode || 'native-wrapper';
+            const activeMode = rawActive === 'official-electron' ? 'split-gui' : rawActive;
+            const isSelected = activeMode === m.id;
+            const disabled = m.id === 'split-gui' && qqModeInfo?.env && !qqModeInfo.env.supported;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                disabled={busy || disabled}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await apiJson(qqModeEndpoint, {
+                      method: 'POST',
+                      body: JSON.stringify({ mode: m.id })
+                    });
+                    if (res?.ok) {
+                      setQqModeInfo((prev) => ({ ...(prev || {}), mode: res.mode, env: res.env || prev?.env }));
+                    }
+                    await patchSetting({ qqRunMode: m.id }, `QQ 运行模式：${m.name}（重启机器人后生效）`);
+                  } catch (err) {
+                    notify(`切换 QQ 运行模式失败：${err.message}`);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className={`f-card col ${isSelected ? 'accent-border' : ''}`}
+                style={{
+                  textAlign: 'left',
+                  cursor: disabled ? 'not-allowed' : 'pointer',
+                  opacity: disabled ? 0.55 : 1,
+                  padding: '12px 14px',
+                  gap: 6,
+                  background: isSelected ? 'var(--colorBrandBackground2, rgba(41,108,111,0.12))' : undefined
+                }}
+              >
+                <div className="row-between" style={{ width: '100%' }}>
+                  <strong>{m.id === 'split-gui' ? '🎭' : '⚡'} {m.name}</strong>
+                  <span className="f-pill">{isSelected ? '已启用' : m.badge}</span>
+                </div>
+                <div className="caption" style={{ lineHeight: 1.5 }}>{m.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+        {qqModeInfo?.env && (
+          <div className="f-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+            <div className="caption">
+              <strong>本机「双号零篡改 GUI 模式」环境检测：</strong>
+              {qqModeInfo.env.ready
+                ? `✅ 已就绪（${qqModeInfo.env.qqBinPath || '/opt/QQ/qq'} v${qqModeInfo.env.qqVersion || '?'} · SUID 沙箱=${qqModeInfo.env.sandboxReady ? '已启用' : '降级'} · 主机名=${qqModeInfo.env.hostname || '?'}）`
+                : `⚠ ${qqModeInfo.env.reason}`}
+            </div>
+            {qqModeInfo.env.supported && !qqModeInfo.env.ready && qqModeInfo.env.installHint && (
+              <pre className="f-log-box mono" style={{ margin: 0, padding: '8px 10px', fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                {qqModeInfo.env.installHint}
+              </pre>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 3.6 本地模型网关已升级为左侧独立导航项，此处仅留一行快捷跳转 */}
       <section className="f-card row-between" style={{ alignItems: 'center', gap: 12 }}>
         <div>
           <strong>🔌 本地模型网关（OpenAI 兼容 Provider）已升级为左侧独立栏目</strong>

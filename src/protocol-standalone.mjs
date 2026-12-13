@@ -22,6 +22,15 @@ import { createTransport } from './transport/index.mjs';
 import { prepareReverseWebSocket } from './transport/outbound.mjs';
 import { formatAgentPlusActions } from './transport/server.mjs';
 import { PROTECTED_ACCOUNT } from './actions.mjs';
+import { auditClientConsistency } from './protocol/consistency.mjs';
+import {
+  MonitorEventLog,
+  RiskProfileStore,
+  EgressIpMonitor,
+  CallbackObserver
+} from './protocol/monitor-telemetry.mjs';
+import { createProxiedFetch, resolveConfiguredProxyUrl } from './bridge/proxy-fetch.mjs';
+import { buildDesktopCgiUa } from './bridge/web-cgi.mjs';
 import { renderQrTerminal } from '../runtime-core/qr-terminal.mjs';
 import {
   findInstalledQqAppDir,
@@ -412,12 +421,17 @@ function ensureLinuxRuntimeReexec(nativeDir, runtimeLibDir, dataDir) {
   const devSo = path.join(nativeDir, 'libwhale-device.so');
   if (useSpoof && fs.existsSync(devSo)) preload.push(devSo);
   const gnutlsCands = [
+    runtimeLibDir ? path.join(runtimeLibDir, 'libgnutls.so.30') : '',
     '/usr/lib/x86_64-linux-gnu/libgnutls.so.30',
-    '/usr/lib/aarch64-linux-gnu/libgnutls.so.30',
-    runtimeLibDir ? path.join(runtimeLibDir, 'libgnutls.so.30') : ''
+    '/usr/lib/aarch64-linux-gnu/libgnutls.so.30'
   ].filter(Boolean);
+  let resolvedGnutls = '';
   for (const g of gnutlsCands) {
-    if (fs.existsSync(g)) { preload.push(g); break; }
+    if (fs.existsSync(g)) { resolvedGnutls = g; break; }
+  }
+  // 真实 Linux 物理机不挂 libwhale-device.so，改由 loader.node 内部 RTLD_GLOBAL 载入 libgnutls.so.30，彻底告别 LD_PRELOAD
+  if (resolvedGnutls && !process.env.WHALE_GNUTLS_LIB) {
+    process.env.WHALE_GNUTLS_LIB = resolvedGnutls;
   }
   const needLib = Boolean(runtimeLibDir && !(process.env.LD_LIBRARY_PATH || '').includes(runtimeLibDir));
   const needPreload = preload.some((p) => !(process.env.LD_PRELOAD || '').includes(p));
@@ -427,7 +441,9 @@ function ensureLinuxRuntimeReexec(nativeDir, runtimeLibDir, dataDir) {
   const env = {
     ...process.env,
     WHALE_PROTOCOL_REEXEC: '1',
+    ...(resolvedGnutls ? { WHALE_GNUTLS_LIB: resolvedGnutls } : {}),
     ...(useSpoof ? {
+      WHALE_SPOOF_PROC: '1',
       WHALE_FAKE_HOSTNAME: process.env.WHALE_FAKE_HOSTNAME || naturalHostname(seed),
       WHALE_FAKE_MAC: (!isLaaOrInvalidMac(process.env.WHALE_FAKE_MAC) ? process.env.WHALE_FAKE_MAC : readOrWashPersistedMac(dataDir || defaultDataDir(), seed))
     } : {})
@@ -543,19 +559,28 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
 
   const configuredAppId = process.env.WHALE_QQ_APPID || '';
   const configuredFakeHost = isWin ? '' : (process.env.WHALE_FAKE_HOSTNAME || '');
+  const configuredProxyUrl = resolveConfiguredProxyUrl(process.env.WHALE_EGRESS_PROXY || '');
   const coldStartHours = Math.max(0, Math.min(720, Number(process.env.WHALE_COLD_START_HOURS ?? 48) || 48));
   const linuxSpoofActive = !isWin && shouldSpoofLinuxIdentity();
   process.env.WHALE_QQ_APP_DIR = qqInfo.appDir;
   process.env.WHALE_WRAPPER_PATH = qqInfo.wrapperPath;
   process.env.WHALE_NATIVE_SHIM_DIR = path.join(opts.dataDir, 'native-shim');
 
+  const monitorLog = new MonitorEventLog(stateDir, { botId: 'standalone' });
+  const riskProfileStore = new RiskProfileStore(stateDir);
+  const callbackObserver = new CallbackObserver(monitorLog);
+  const egressMonitor = new EgressIpMonitor(stateDir, {
+    monitorLog,
+    fetchImpl: createProxiedFetch({ proxyUrl: configuredProxyUrl })
+  });
+
   const loader = { exports: {} };
   if (isWin) process.dlopen(loader, loaderPath);
   else process.dlopen(loader, loaderPath, os.constants.dlopen.RTLD_NOW | os.constants.dlopen.RTLD_LOCAL);
 
-  // loader.node 初始化完毕后、加载腾讯 wrapper.node 前，立刻擦除所有 WHALE_* 特征环境变量（减少进程环境暴露）
+  // loader.node 初始化完毕后、加载腾讯 wrapper.node 前，立刻擦除所有 WHALE_* 与 LD_PRELOAD 特征环境变量
   for (const k of Object.keys(process.env)) {
-    if (k.startsWith('WHALE_') && k !== 'WHALE_KEEP_ENV') {
+    if ((k.startsWith('WHALE_') && k !== 'WHALE_KEEP_ENV') || k === 'LD_PRELOAD') {
       delete process.env[k];
     }
   }
@@ -583,13 +608,43 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
     ? (rawOsHost || 'DESKTOP-PC')
     : (configuredFakeHost || (rawOsHost && rawOsHost !== 'localhost' && !/^deb-(arm64|x64)-/.test(rawOsHost) ? rawOsHost : naturalHostname(opts.dataDir || rawOsHost)));
   const machineId = readOrCreateMachineId(opts.dataDir);
+  const consistencyReport = auditClientConsistency({
+    platform: process.platform,
+    arch: process.arch,
+    unameRelease: os.release(),
+    platVer,
+    clientVer,
+    pkgVersion: qqInfo.version || '',
+    appid,
+    pkgAppid: pkgAppId || '',
+    initOsVersion: hostOsMeta.osVersion,
+    rdeliveryOsVersion: hostOsMeta.osVersion,
+    deviceOsVer: hostOsMeta.osVer,
+    vendorOsName: hostOsMeta.vendorOsName,
+    bundledId: isWin ? 'com.tencent.qq' : 'com.tencent.qq.linux',
+    hostName,
+    webCgiUa: buildDesktopCgiUa({ platform: process.platform, arch: process.arch, clientVer })
+  });
+  try { fs.writeFileSync(path.join(stateDir, 'consistency.json'), JSON.stringify(consistencyReport, null, 2), { mode: 0o600 }); } catch {}
+  if (!consistencyReport.ok) {
+    monitorLog.record({
+      code: 'CONSISTENCY_WARN',
+      message: `独立协议端发现 ${consistencyReport.mismatchCount} 项上报字段不一致：${consistencyReport.mismatches.map((m) => m.name).join('、')}`,
+      meta: { mismatches: consistencyReport.mismatches }
+    });
+  } else {
+    monitorLog.record({ code: 'CONSISTENCY_OK', message: `独立协议端 ${consistencyReport.totalChecks} 项字段自洽体检通过` });
+  }
+
   let srvCalTimeOffsetMs = 0;
 
-  w.NodeIO3MiscService.get().addO3MiscListener({ getOnAmgomDataPiece() {} });
+  w.NodeIO3MiscService.get().addO3MiscListener({
+    getOnAmgomDataPiece: callbackObserver.wrap('O3.getOnAmgomDataPiece')
+  });
   const engine = w.NodeIQQNTWrapperEngine.get();
   const cbs = {};
   for (const n of ['onLog', 'onShowErrUITips', 'onInstallFinished', 'onUpdateGeneralFlag', 'onGetOfflineMsg', 'fixPicImgType', 'getAppSetting']) {
-    cbs[n] = () => {};
+    cbs[n] = callbackObserver.wrap(`Engine.${n}`);
   }
   cbs.onGetSrvCalTime = () => Date.now() + srvCalTimeOffsetMs;
   cbs.onUpdateSrvCalTime = (srvMs) => {
@@ -688,17 +743,21 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
       bridge = createOriginalChatBridge({
         session,
         identity: { user_id: String(uin), uid: String(uid), sessionId },
-        isCurrent: () => session.getSessionId() === sessionId
+        clientVer,
+        stateDir,
+        getProxyUrl: () => configuredProxyUrl,
+        isCurrent: () => session.getSessionId() === sessionId && !terminalStopping
       });
-      if (bridge.webCgi && typeof bridge.webCgi === 'object') {
-        bridge.clientVer = clientVer;
-      }
+      riskProfileStore.noteLogin(String(uin));
+      egressMonitor.start({ proxyConfigured: Boolean(configuredProxyUrl) });
       bridge.on('event', (ev) => {
         if (ev?.post_type === 'message') {
           lastInboundAt = Date.now();
           ssoInvalidHits = 0;
           ssoInvalidFirstAt = 0;
         } else if (ev?.post_type === 'meta_event' && ev.meta_event_type === 'lifecycle' && ev.sub_type === 'disable' && ev.reason === 'kicked_offline') {
+          riskProfileStore.recordKick({ code: '1006501', msg: 'kicked_offline' });
+          monitorLog.record({ code: '1006501', message: '独立协议端收到服务器踢下线信号' });
           void triggerTerminalStop('kicked_offline');
         }
       });
@@ -737,9 +796,10 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
         conversationPolicy: 'original',
         minimumWriteIntervalMs: 850,
         writeJitterMaxMs: 950,
-        maxWritePaceWaitMs: 5000,
-        globalMaxPerMinute: 12,
-        globalMaxPerHour: 120,
+        maxWritePaceWaitMs: 30000,
+        globalMaxPerMinute: 10,
+        globalMaxPerHour: 150,
+        lightStateMaxPerGroup5Min: 12,
         highRiskWriteMinGapMs: 3000,
         highRiskDailyCap: 20,
         dedupWindowMs: 600000,

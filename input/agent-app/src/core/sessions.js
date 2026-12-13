@@ -473,7 +473,12 @@ export class SessionRegistry {
 
   create({ chatKey, platform = '', trigger, triggerSummary, status = 'running', waitUntil = null }) {
     const ck = String(chatKey || '');
-    const resolvedPlatform = platform || (ck.startsWith('bilibili:') ? 'bilibili' : (ck.startsWith('douyin:') ? 'douyin' : 'qq'));
+    const resolvedPlatform = platform || (
+      ck.startsWith('bilibili:') ? 'bilibili'
+        : ck.startsWith('douyin:') ? 'douyin'
+          : (ck.startsWith('app:') || ck.startsWith('local:')) ? 'app'
+            : 'qq'
+    );
     const session = {
       id: newSessionId(),
       chatKey,

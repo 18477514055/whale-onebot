@@ -482,7 +482,7 @@ export const DEFAULT_CONFIG = {
     maxPerMinute: 6,        // 单会话每分钟上限（默认对齐日常轻量群友，可调）
     maxPerHour: 80,         // 单会话每小时上限（可调）
     globalMaxPerMinute: 10, // 全账号跨群每分钟硬上限（可调）
-    globalMaxPerHour: 180,  // 全账号跨群每小时硬上限（默认 180，多千人大群进阶预设为 360，可调）
+    globalMaxPerHour: 150,  // 全账号跨群每小时硬上限（双端统一默认 150，多千人大群进阶预设可调高）
     minimumWriteIntervalMs: 850,   // 协议端最小写间隔（ms，可调）
     writeJitterMaxMs: 950,         // 协议端随机抖动上限（ms，可调）
     maxWritePaceWaitMs: 30000,     // 多气泡排队等待上限（ms，避免 2/3 条气泡撞 5s 被 1429 Busy 丢掉）
@@ -514,6 +514,11 @@ export const DEFAULT_CONFIG = {
     highRiskWriteMinGapMs: 3000,
     highRiskDailyCap: 20
   },
+  // 网络出口与可选应用层代理配置（Q5：覆盖 HTTP CGI 与出口 IP 观测；MSF 长连接全流量需系统级透明代理）
+  network: {
+    proxyEnabled: false,
+    proxyUrl: ''
+  },
   // 人类化（按手机实机行为基线默认开启；仅作新实例与「一键恢复默认」基线，绝不覆写老用户已有字段）
   humanize: {
     enabled: true,
@@ -529,7 +534,7 @@ export const DEFAULT_CONFIG = {
       enabled: true,
       minMs: 500,
       maxMs: 1800,
-      perCharMs: 12,
+      perCharMs: 90,
       capMs: 8000
     },
     // 反 AI 味：去掉/拦截"作为一个 AI""希望对你有帮助"这类客服腔。

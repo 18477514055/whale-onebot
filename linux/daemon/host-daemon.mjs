@@ -15,13 +15,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CredentialVault } from './vault.mjs';
-import { BotSupervisor } from './bot-registry.mjs';
+import { BotSupervisor, QQ_RUN_MODES } from './bot-registry.mjs';
 import { HealthArchiveEngine } from './health-archive.mjs';
+import { readMonitorEventsFile, translateMonitorEvent } from '../../src/protocol/monitor-telemetry.mjs';
+import { createProxiedFetch, maskProxyUrl, normalizeProxyUrl } from '../../src/bridge/proxy-fetch.mjs';
 import { ModelLibraryStore } from './model-library.mjs';
 import { LocalOpenAiGateway } from './openai-gateway.mjs';
 import { BUILTIN_BEHAVIOR_PRESETS, applyBehaviorPreset, exportSanitizedPreset, sanitizeImportedPreset } from '../../runtime-core/behavior-presets.mjs';
 import {
   detectLinuxNetwork,
+  detectOfficialElectronEnv,
   runLinuxDoctor,
   renderSystemdUnit,
   installUserSystemdService,
@@ -131,8 +134,12 @@ async function readJsonBody(req) {
 function proxyToLocalPort(req, res, port, targetPath, { bearerToken = '' } = {}) {
   return new Promise((resolve) => {
     const headers = { ...req.headers, host: `127.0.0.1:${port}` };
-    if (bearerToken) headers['authorization'] = `Bearer ${bearerToken}`;
-    else delete headers['authorization'];
+    if (bearerToken) {
+      headers['authorization'] = `Bearer ${bearerToken}`;
+      headers['x-console-token'] = bearerToken;
+    } else {
+      delete headers['authorization'];
+    }
     const upstream = http.request({
       hostname: '127.0.0.1',
       port,
@@ -422,7 +429,40 @@ export class WhaleLinuxDaemon {
         return sendJson(res, 200, { ok: true, schema, themes });
       }
 
-      // 2. 保活模式与 systemd
+      // 2. 保活模式、全局 QQ 运行模式与 systemd
+      if (p === '/api/host/qq-mode' && method === 'GET') {
+        const mode = this.supervisor.getQqRunMode();
+        const env = detectOfficialElectronEnv({ whaleHome: this.supervisor.paths.home });
+        return sendJson(res, 200, { ok: true, mode, modes: QQ_RUN_MODES, env });
+      }
+      if (p === '/api/host/qq-mode' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = this.supervisor.setQqRunMode(body.mode);
+        const cfgFile = path.join(this.supervisor.paths.stateDir, 'desktop-settings.json');
+        try {
+          let cur = {};
+          if (fs.existsSync(cfgFile)) cur = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) || {};
+          cur.qqRunMode = result.mode;
+          fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
+          fs.writeFileSync(cfgFile, JSON.stringify(cur, null, 2) + '\n', 'utf8');
+        } catch {}
+        const env = detectOfficialElectronEnv({ whaleHome: this.supervisor.paths.home });
+        return sendJson(res, 200, { ok: true, mode: result.mode, meta: result.meta, env });
+      }
+      if (p === '/api/host/shutdown' && method === 'POST') {
+        const remoteIp = String(req.socket?.remoteAddress || '');
+        const isLoopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+        if (!isLoopback) {
+          return sendJson(res, 403, { ok: false, error: 'Shutdown endpoint is loopback-only' });
+        }
+        sendJson(res, 200, { ok: true, shuttingDown: true });
+        setTimeout(async () => {
+          try { await this.supervisor.stopAll(); } catch {}
+          try { await this.stop?.(); } catch {}
+          process.exit(0);
+        }, 120).unref?.();
+        return;
+      }
       if (p === '/api/host/keepalive' && method === 'POST') {
         const body = await readJsonBody(req);
         const result = this.supervisor.setKeepAliveMode(body.mode);
@@ -536,9 +576,161 @@ export class WhaleLinuxDaemon {
           const sent = await this.supervisor.sendQqCommand(botId, { ...body, action });
           return sendJson(res, 200, { ok: true, sent, action, bot: this.supervisor.getBotStatus(botId) });
         }
+        if (sub === 'network-proxy' && method === 'GET') {
+          const bot = this.supervisor.getBot(botId);
+          if (!bot) return sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          const bp = this.supervisor.botPaths(bot);
+          let netCfg = { proxyEnabled: false, proxyUrl: '' };
+          try {
+            const cfgFile = path.join(bp.dataDir, 'config.json');
+            if (fs.existsSync(cfgFile)) {
+              const raw = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+              netCfg = {
+                proxyEnabled: Boolean(raw?.network?.proxyEnabled),
+                proxyUrl: String(raw?.network?.proxyUrl || '')
+              };
+            }
+          } catch {}
+          let egress = null;
+          try {
+            const ef = path.join(bp.stateDir, 'egress.json');
+            if (fs.existsSync(ef)) egress = JSON.parse(fs.readFileSync(ef, 'utf8'));
+          } catch {}
+          let parsedMeta = { protocol: 'http:', host: '', port: '', username: '', hasPassword: false };
+          if (netCfg.proxyUrl) {
+            try {
+              const u = new URL(netCfg.proxyUrl);
+              parsedMeta = {
+                protocol: u.protocol,
+                host: u.hostname,
+                port: u.port || '',
+                username: decodeURIComponent(u.username || ''),
+                hasPassword: Boolean(u.password)
+              };
+            } catch {}
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            botId,
+            network: {
+              proxyEnabled: netCfg.proxyEnabled,
+              proxyUrlMasked: maskProxyUrl(netCfg.proxyUrl),
+              ...parsedMeta
+            },
+            egress
+          });
+        }
+        if (sub === 'network-proxy' && method === 'POST') {
+          const bot = this.supervisor.getBot(botId);
+          if (!bot) return sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          const body = await readJsonBody(req);
+          const bp = this.supervisor.botPaths(bot);
+          const cfgFile = path.join(bp.dataDir, 'config.json');
+          fs.mkdirSync(bp.dataDir, { recursive: true });
+          let cfg = {};
+          try { if (fs.existsSync(cfgFile)) cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) || {}; } catch {}
+          const prevUrl = String(cfg?.network?.proxyUrl || '');
+          let nextUrl = '';
+          if (typeof body.proxyUrl === 'string' && body.proxyUrl.trim()) {
+            nextUrl = normalizeProxyUrl(body.proxyUrl.trim());
+            if (!nextUrl) return sendJson(res, 400, { ok: false, error: '代理地址格式无效，支持 http://、https://、socks5://、socks5h://' });
+          } else if (body.host && String(body.host).trim()) {
+            const proto = ['http:', 'https:', 'socks5:', 'socks5h:'].includes(String(body.protocol || 'http:'))
+              ? String(body.protocol || 'http:')
+              : 'http:';
+            const host = String(body.host).trim();
+            const port = String(body.port || '').replace(/[^\d]/g, '');
+            const user = String(body.username || '').trim();
+            let pass = typeof body.password === 'string' ? body.password : '';
+            if (!pass && body.keepExistingPassword && prevUrl) {
+              try { pass = decodeURIComponent(new URL(prevUrl).password || ''); } catch {}
+            }
+            const auth = user ? `${encodeURIComponent(user)}${pass ? `:${encodeURIComponent(pass)}` : ''}@` : '';
+            nextUrl = normalizeProxyUrl(`${proto}//${auth}${host}${port ? `:${port}` : ''}`);
+            if (!nextUrl) return sendJson(res, 400, { ok: false, error: '代理主机或端口无效' });
+          }
+          const proxyEnabled = Boolean(body.proxyEnabled && nextUrl);
+          cfg.network = { ...(cfg.network || {}), proxyEnabled, proxyUrl: nextUrl };
+          const tmp = `${cfgFile}.${process.pid}.tmp`;
+          fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
+          fs.renameSync(tmp, cfgFile);
+          return sendJson(res, 200, {
+            ok: true,
+            botId,
+            network: { proxyEnabled, proxyUrlMasked: maskProxyUrl(nextUrl) }
+          });
+        }
+        if (sub === 'network-proxy/test' && method === 'POST') {
+          const bot = this.supervisor.getBot(botId);
+          if (!bot) return sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          const body = await readJsonBody(req);
+          const bp = this.supervisor.botPaths(bot);
+          let testUrl = '';
+          if (typeof body.proxyUrl === 'string' && body.proxyUrl.trim()) {
+            testUrl = normalizeProxyUrl(body.proxyUrl.trim());
+          } else if (body.host && String(body.host).trim()) {
+            const proto = ['http:', 'https:', 'socks5:', 'socks5h:'].includes(String(body.protocol || 'http:'))
+              ? String(body.protocol || 'http:')
+              : 'http:';
+            const host = String(body.host).trim();
+            const port = String(body.port || '').replace(/[^\d]/g, '');
+            const user = String(body.username || '').trim();
+            let pass = typeof body.password === 'string' ? body.password : '';
+            if (!pass && body.keepExistingPassword) {
+              try {
+                const cfg = JSON.parse(fs.readFileSync(path.join(bp.dataDir, 'config.json'), 'utf8'));
+                pass = decodeURIComponent(new URL(cfg?.network?.proxyUrl || '').password || '');
+              } catch {}
+            }
+            const auth = user ? `${encodeURIComponent(user)}${pass ? `:${encodeURIComponent(pass)}` : ''}@` : '';
+            testUrl = normalizeProxyUrl(`${proto}//${auth}${host}${port ? `:${port}` : ''}`);
+          } else {
+            try {
+              const cfg = JSON.parse(fs.readFileSync(path.join(bp.dataDir, 'config.json'), 'utf8'));
+              if (cfg?.network?.proxyEnabled) testUrl = normalizeProxyUrl(cfg.network.proxyUrl || '');
+            } catch {}
+          }
+          const t0 = Date.now();
+          const fn = createProxiedFetch({ proxyUrl: testUrl });
+          const ac = new AbortController();
+          const timer = setTimeout(() => ac.abort(), 8000);
+          try {
+            const r = await fn('https://api.ipify.org?format=json', { method: 'GET', signal: ac.signal });
+            if (!r?.ok) throw new Error(`HTTP ${r?.status || 0}`);
+            const j = await r.json();
+            return sendJson(res, 200, {
+              ok: true,
+              ip: String(j?.ip || ''),
+              rttMs: Date.now() - t0,
+              viaProxy: Boolean(testUrl),
+              proxyMasked: maskProxyUrl(testUrl)
+            });
+          } catch (err) {
+            return sendJson(res, 200, {
+              ok: false,
+              error: err?.message || String(err),
+              rttMs: Date.now() - t0,
+              viaProxy: Boolean(testUrl)
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        if (sub.startsWith('split-gui/')) {
+          const bot = this.supervisor.getBot(botId);
+          if (!bot) return sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          const helperPort = Number(bot.botPort || 3001) + 200;
+          const subPath = '/' + sub.slice('split-gui/'.length);
+          return await proxyToLocalPort(req, res, helperPort, subPath + (urlObj.search || ''));
+        }
       }
 
-      // 5. 健康档案与诊断导出
+      // 5. 健康档案、全链路人话监测遥测与诊断导出
+      if (p === '/api/host/monitor/telemetry' && method === 'GET') {
+        const botId = urlObj.searchParams.get('botId') || undefined;
+        const limit = Math.max(10, Math.min(300, Number(urlObj.searchParams.get('limit')) || 120));
+        return sendJson(res, 200, { ok: true, ...this.collectMonitorTelemetry({ botId, limit }) });
+      }
       if (p === '/api/host/health-archive' && method === 'GET') {
         const botId = urlObj.searchParams.get('botId') || undefined;
         return sendJson(res, 200, { ok: true, ...this.archive.summary({ botId }) });
@@ -655,6 +847,12 @@ export class WhaleLinuxDaemon {
         const out = await this.deployManager.deployLocalWsl2(body);
         return sendJson(res, 200, out);
       }
+      if (p === '/api/deploy/local-wsl2/stop' && method === 'POST') {
+        if (!this.deployManager) return sendJson(res, 501, { ok: false, error: 'Deploy manager not attached' });
+        const body = await readJsonBody(req);
+        const out = await this.deployManager.stopLocalWsl2(body);
+        return sendJson(res, 200, out);
+      }
       if (p === '/api/deploy/one-line-script' && method === 'POST') {
         if (!this.deployManager) return sendJson(res, 501, { ok: false, error: 'Deploy manager not attached' });
         const body = await readJsonBody(req);
@@ -742,7 +940,7 @@ export class WhaleLinuxDaemon {
         if (targetPeerId !== 'local') {
           if (!this.controllerPool) return sendJson(res, 501, { ok: false, error: 'P2P controller pool not attached' });
           const botName = String(effectiveBody.name || '我的新机器人').trim();
-          const platforms = Array.isArray(effectiveBody.platforms) && effectiveBody.platforms.length ? effectiveBody.platforms : ['qq'];
+          const platforms = Array.isArray(effectiveBody.platforms) ? effectiveBody.platforms : ['qq'];
           const createRes = await this.controllerPool.callRpc(targetPeerId, 'bots.create', {
             name: botName,
             persona: String(effectiveBody.roleText || ''),
@@ -811,7 +1009,7 @@ export class WhaleLinuxDaemon {
           });
         }
         const botName = String(effectiveBody.name || '我的新机器人').trim();
-        const platforms = Array.isArray(effectiveBody.platforms) && effectiveBody.platforms.length ? effectiveBody.platforms : ['qq'];
+        const platforms = Array.isArray(effectiveBody.platforms) ? effectiveBody.platforms : ['qq'];
         const presetId = String(effectiveBody.behaviorPreset || 'daily-balanced').trim() || 'daily-balanced';
         const txId = `tx_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
         const allowGroups = Array.isArray(effectiveBody.allowGroups)
@@ -1497,6 +1695,9 @@ export class WhaleLinuxDaemon {
         let cur = {};
         try { if (fs.existsSync(cfgFile)) cur = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) || {}; } catch {}
         const next = { ...cur, ...(patch && typeof patch === 'object' ? patch : {}) };
+        if (typeof next.qqRunMode === 'string' && ['native-wrapper', 'split-gui', 'official-electron'].includes(next.qqRunMode)) {
+          try { this.supervisor.setQqRunMode(next.qqRunMode); } catch {}
+        }
         fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
         fs.writeFileSync(cfgFile, JSON.stringify(next, null, 2) + '\n', 'utf8');
         return sendJson(res, 200, { ok: true, settings: next });
@@ -1789,6 +1990,90 @@ export class WhaleLinuxDaemon {
     }
   }
 
+  collectMonitorTelemetry({ botId, limit = 120 } = {}) {
+    const allBots = this.supervisor.listBots();
+    const targetBots = botId ? allBots.filter((b) => b.id === botId) : allBots;
+    const events = [];
+    const botsSummary = [];
+
+    for (const b of targetBots) {
+      const bp = this.supervisor.botPaths(b);
+      const readJson = (file) => {
+        try { return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null; } catch { return null; }
+      };
+      const riskProfile = readJson(path.join(bp.stateDir, 'risk-profile.json'));
+      const consistency = readJson(path.join(bp.stateDir, 'consistency.json'));
+      const egress = readJson(path.join(bp.stateDir, 'egress.json'));
+      const botJson = readJson(path.join(bp.stateDir, 'bot.json'));
+      const botEvs = readMonitorEventsFile(path.join(bp.stateDir, 'monitor-events.jsonl'), limit);
+      for (const ev of botEvs) {
+        events.push({ ...ev, botId: b.id, botName: b.name || b.id });
+      }
+      const now = Date.now();
+      const kicks = Array.isArray(riskProfile?.kicks) ? riskProfile.kicks : [];
+      botsSummary.push({
+        botId: b.id,
+        botName: b.name || b.id,
+        phase: botJson?.phase || '',
+        riskDefense: botJson?.riskDefense || null,
+        coldStartWarmup: botJson?.coldStartWarmup || null,
+        callbackStats: botJson?.callbackStats || null,
+        consistency: consistency ? {
+          ok: Boolean(consistency.ok),
+          checkedAt: consistency.checkedAt || 0,
+          totalChecks: consistency.totalChecks || 0,
+          mismatchCount: consistency.mismatchCount || 0,
+          mismatches: consistency.mismatches || [],
+          checks: consistency.checks || []
+        } : null,
+        egress: egress ? {
+          loginIp: egress.loginIp || '',
+          currentIp: egress.currentIp || '',
+          proxyConfigured: Boolean(egress.proxyConfigured),
+          lastCheckedAt: egress.lastCheckedAt || 0,
+          lastError: egress.lastError || '',
+          changedSinceLogin: Boolean(egress.loginIp && egress.currentIp && egress.loginIp !== egress.currentIp),
+          changesCount: Array.isArray(egress.changes) ? egress.changes.length : 0,
+          recentChanges: Array.isArray(egress.changes) ? egress.changes.slice(-5) : []
+        } : null,
+        riskProfile: riskProfile ? {
+          uinMask: riskProfile.uinMask || '',
+          totalOnlineHours: Math.round(((Number(riskProfile.totalOnlineMs) || 0) / 3_600_000) * 10) / 10,
+          lastKickAt: riskProfile.lastKickAt || 0,
+          recentKicks72h: kicks.filter((k) => now - Number(k.at || 0) <= 72 * 3_600_000).length,
+          recentKicks30d: kicks.filter((k) => now - Number(k.at || 0) <= 30 * 24 * 3_600_000).length,
+          totalKicks: kicks.length
+        } : null
+      });
+    }
+
+    const arch = this.archive.summary({ botId });
+    for (const aev of (arch.events || [])) {
+      const tr = translateMonitorEvent(aev.code, aev.detail || aev.title);
+      events.push({
+        id: aev.id,
+        at: aev.at,
+        botId: aev.botId || 'local',
+        botName: targetBots.find((b) => b.id === aev.botId)?.name || aev.botId || '本机',
+        platform: aev.platform || 'qq',
+        code: aev.code || tr.code,
+        category: tr.category,
+        severity: aev.severity || tr.severity,
+        title: aev.title || tr.title,
+        explain: tr.explain,
+        advice: aev.advice || tr.advice,
+        detail: aev.detail || ''
+      });
+    }
+
+    const sorted = events.sort((a, b) => Number(b.at || 0) - Number(a.at || 0)).slice(0, limit);
+    const counts = { all: sorted.length, offline: 0, error: 0, risk: 0, network: 0, diagnostic: 0 };
+    for (const ev of sorted) {
+      if (counts[ev.category] !== undefined) counts[ev.category] += 1;
+    }
+    return { bots: botsSummary, events: sorted, counts, updatedAt: Date.now() };
+  }
+
   _serveStatic(req, res, urlObj) {
     if (!fs.existsSync(this.webDistDir)) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1805,7 +2090,10 @@ export class WhaleLinuxDaemon {
       filePath = path.join(this.webDistDir, 'index.html');
     }
     const ext = path.extname(filePath).toLowerCase();
-    res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      'Cache-Control': ext === '.html' ? 'no-store, must-revalidate' : 'public, max-age=31536000, immutable'
+    });
     fs.createReadStream(filePath).pipe(res);
   }
 

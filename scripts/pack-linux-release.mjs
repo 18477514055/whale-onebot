@@ -153,6 +153,7 @@ try {
     }
   }
   copyIfExists('linux/daemon');
+copyIfExists('linux/split-gui');
   copyIfExists('linux/p2p');
   copyIfExists('linux/cli');
   copyIfExists('linux/web-ui/dist');

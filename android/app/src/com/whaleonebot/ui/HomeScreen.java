@@ -407,7 +407,10 @@ final class HomeScreen extends Screen {
                 styleBadge(ref.dyBadge, "抖音 · 测试", 3);
             }
 
-            boolean anyOnline = qqOnline || biliOk > 0;
+            boolean coreUp = isPrimaryLocal
+                    ? com.whaleonebot.ContainerService.isAgentRunning()
+                    : com.whaleonebot.ContainerService.isExtraBotAgentRunning(b.id);
+            boolean anyOnline = coreUp || qqOnline || biliOk > 0;
             ref.dot.setBackground(Drawables.circle(
                     qqWarn ? warnRed : (anyOnline ? okGreen : t.textTertiary), 0, 0));
 
@@ -415,7 +418,8 @@ final class HomeScreen extends Screen {
                     ? DashKit.cut(b.persona.trim().split("\n")[0], 22)
                     : "全局设置 · 三平台配置 · 运行看板";
             String statusSub = qqOnline ? ("运行中 · " + personaLine)
-                    : (isPrimaryLocal && contRun ? ("容器已启动 · " + personaLine) : ("已停止 · " + personaLine));
+                    : (coreUp ? ("核心运行中 · " + personaLine)
+                    : (isPrimaryLocal && contRun ? ("容器已启动 · " + personaLine) : ("已停止 · " + personaLine)));
             if (!statusSub.contentEquals(ref.sub.getText())) ref.sub.setText(statusSub);
         }
     }

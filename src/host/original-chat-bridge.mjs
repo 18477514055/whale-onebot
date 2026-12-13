@@ -120,7 +120,7 @@ function fingerprint(action, params, error) {
   return out;
 }
 
-export function createOriginalChatBridge({ session, identity, isCurrent, onUpdate, onDiagnostics, onUnknown, imagePlacement, onInbound, onHealthEvent } = {}) {
+export function createOriginalChatBridge({ session, identity, isCurrent, onUpdate, onDiagnostics, onUnknown, imagePlacement, onInbound, onHealthEvent, clientVer = '', stateDir = '', getProxyUrl = null, readCacheTtlMs } = {}) {
   const bot = currentBotUin();
   if (String(identity?.user_id) !== bot || !uidPattern.test(identity?.uid ?? '') ||
       typeof identity?.sessionId !== 'string' || !identity.sessionId || identity.sessionId.length > 256 ||
@@ -307,7 +307,8 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
     return typeof value === 'function' ? value.bind(target) : value;
   } });
   raw = new NativeBridge({ session: nativeSession, identityProbe: proof,
-    authorizationPolicy: 'native-session', conversationPolicy: 'original', imagePlacement });
+    authorizationPolicy: 'native-session', conversationPolicy: 'original', imagePlacement,
+    clientVer, stateDir, getProxyUrl, readCacheTtlMs });
   raw.on('event', value => {
     if (closed) return;
     try { proof(); } catch { return; }

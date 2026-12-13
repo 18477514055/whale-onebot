@@ -413,8 +413,8 @@ export function registerStatusRoutes(router, deps = {}) {
     try {
       const u = new URL(req.url, 'http://x');
       const chatKey = String(u.searchParams.get('chatKey') || '').trim();
-      if (!/^(group|private):\d+$/.test(chatKey)) {
-        return json(res, 400, { ok: false, error: 'chatKey 必须是 group:数字 或 private:数字' });
+      if (!/^(?:(?:group|private):\d+|(?:app|local):[A-Za-z0-9_-]{1,64})$/.test(chatKey)) {
+        return json(res, 400, { ok: false, error: 'chatKey 必须是 group:数字、private:数字 或 app:标识' });
       }
       return json(res, 200, { ok: true, ...__localMoodSnapshot(DATA_DIR, chatKey) });
     } catch (error) {
@@ -456,7 +456,7 @@ export function registerStatusRoutes(router, deps = {}) {
     try {
       const body = await readBody(req);
       const chatKey = String(body?.chatKey || '').trim();
-      if (chatKey && !/^(group|private):\d+$/.test(chatKey)) {
+      if (chatKey && !/^(?:(?:group|private):\d+|(?:app|local):[A-Za-z0-9_-]{1,64})$/.test(chatKey)) {
         return json(res, 400, { ok: false, error: 'chatKey 形态不合法（留空=全局）' });
       }
       const dMood = Number(body?.dMood) || 0;
@@ -487,7 +487,7 @@ export function registerStatusRoutes(router, deps = {}) {
     try {
       const body = await readBody(req);
       const chatKey = String(body?.chatKey || '').trim();
-      if (chatKey && !/^(group|private):\d+$/.test(chatKey)) {
+      if (chatKey && !/^(?:(?:group|private):\d+|(?:app|local):[A-Za-z0-9_-]{1,64})$/.test(chatKey)) {
         return json(res, 400, { ok: false, error: 'chatKey 形态不合法（留空=全局）' });
       }
       const hasMood = body?.mood !== undefined && body?.mood !== null && body?.mood !== '';

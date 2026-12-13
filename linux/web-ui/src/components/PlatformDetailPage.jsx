@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiJson, callPeerConsole, callPeerRpc } from '../api.js';
 import ConfigEditor from './ConfigEditor.jsx';
 import QrCodeBlock from './QrCodeBlock.jsx';
+import SplitGuiPanel from './SplitGuiPanel.jsx';
+import NetworkProxyCard from './NetworkProxyCard.jsx';
 import BotDashboardPanel from './BotDashboardPanel.jsx';
 import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
@@ -102,7 +104,8 @@ export default function PlatformDetailPage({
   schema,
   tabId,
   onBackToBot,
-  onBackToOrigin
+  onBackToOrigin,
+  onOpenSplitGuiScreen
 }) {
   const peerId = peer?.peerId || 'local';
   const isLocal = peerId === 'local' || peerId === 'local-wsl2';
@@ -517,7 +520,11 @@ export default function PlatformDetailPage({
           <section className="f-card">
             <div className="f-card-header">
               <div className="row">
-                <h2 className="f-card-title">QQ 扫码登录（纯粹扫码 + 免扫码快登）</h2>
+                <h2 className="f-card-title">
+                  {qqHealth.raw?.qqRunMode === 'split-gui'
+                    ? '账号 A · 听筒号登录（物理只读，仅收消息绝不发言）'
+                    : 'QQ 扫码登录（纯粹扫码 + 免扫码快登）'}
+                </h2>
                 {qqHealth.online && (
                   <button className="f-btn sm" onClick={() => setExpandLogin((v) => !v)}>{showLoginForm ? '收起' : '展开换号'}</button>
                 )}
@@ -533,11 +540,12 @@ export default function PlatformDetailPage({
                 <div className="col">
                   <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
                     <button className="f-btn primary" disabled={busy} onClick={() => runAction('请求 QQ 二维码', () => callPeerRpc(peerId, 'login.requestQr', { botId }))}>获取 / 刷新二维码</button>
+                    <button className="f-btn" disabled={busy} onClick={() => runAction('发起免扫码快登', () => callPeerRpc(peerId, 'login.quickLogin', { botId }))}>⚡ 免扫码快登</button>
                     {qrImgB64 && <button className="f-btn" onClick={handleDownloadQr}>保存二维码图片</button>}
                     {qrUrl && <button className="f-btn" onClick={() => { navigator.clipboard?.writeText(qrUrl); notify('已复制授权链接'); }}>复制授权链接</button>}
                     <button className="f-btn" disabled={busy} onClick={() => runAction('清旧连接重出码', () => callPeerRpc(peerId, 'login.forceRelogin', { botId, mode: 'qr' }))}>清旧连接重出码</button>
                   </div>
-                  <div className="caption">已关闭后台循环刷码，需要上线时按需点击请求；扫码成功后重启自动复用快登态。</div>
+                  <div className="caption">已关闭后台循环刷码，需要上线时按需点击「获取二维码」或「⚡ 免扫码快登」（首次或换设备名请先扫码一次）。</div>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'center' }}>
                   {qrImgB64 ? (
@@ -551,6 +559,14 @@ export default function PlatformDetailPage({
               </div>
             )}
           </section>
+
+          <SplitGuiPanel
+            peerId={peerId}
+            botId={botId}
+            qqRaw={qqHealth.raw}
+            onNotify={notify}
+            onOpenFullScreen={onOpenSplitGuiScreen ? (newTab) => onOpenSplitGuiScreen({ peerId, botId, botName, newTab }) : undefined}
+          />
         </>
       )}
 
@@ -824,6 +840,8 @@ export default function PlatformDetailPage({
                 </div>
               </section>
             </div>
+
+            <NetworkProxyCard peerId={peerId} botId={botId} onNotify={notify} />
 
             <ConfigEditor
               schema={schema}
@@ -1159,6 +1177,14 @@ export default function PlatformDetailPage({
             </div>
             <div className="f-log-box">{logs.length ? logs.join('\n') : '暂无日志输出'}</div>
           </section>
+
+          <SplitGuiPanel
+            peerId={peerId}
+            botId={botId}
+            qqRaw={qqHealth.raw}
+            onNotify={notify}
+            onOpenFullScreen={onOpenSplitGuiScreen ? (newTab) => onOpenSplitGuiScreen({ peerId, botId, botName, newTab }) : undefined}
+          />
         </>
       )}
 

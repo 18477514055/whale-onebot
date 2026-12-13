@@ -128,8 +128,9 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
   const activeChoice = llmChoices.find((x) => x.key === selectedModelKey) || null;
   const loopbackWarn = activeChoice?.isLoopback && targetPeerId !== 'local';
 
+  // Q4 拍板：允许 0 平台纯本体机器人（专供本地模型网关 / 未来 App 内直聊）
   const togglePlatform = (p) => {
-    setPlatforms((cur) => (cur.includes(p) ? (cur.length > 1 ? cur.filter((x) => x !== p) : cur) : [...cur, p]));
+    setPlatforms((cur) => (cur.includes(p) ? cur.filter((x) => x !== p) : [...cur, p]));
   };
 
   const runEnvPrep = async (label, fn) => {

@@ -64,6 +64,10 @@ final class HealthArchiveScreen extends Screen {
     private boolean loading = false;
     private String loadError = "";
     private HealthArchiveEngine.Report report;
+    private JSONObject localRiskProfile;
+    private JSONObject localConsistency;
+    private JSONObject localEgress;
+    private List<JSONObject> localMonitorEvents = new ArrayList<>();
 
     HealthArchiveScreen(AppShell shell) {
         super(shell);
@@ -114,6 +118,7 @@ final class HealthArchiveScreen extends Screen {
                 } else {
                     File healthDir = HealthEventWriter.healthDir(activity.getFilesDir());
                     loaded = HealthArchiveEngine.loadFromDir(healthDir, days, System.currentTimeMillis());
+                    loadLocalMode1Telemetry();
                 }
             } catch (Throwable ex) {
                 err = "读取故障档案失败：" + ex.getMessage();
@@ -211,6 +216,11 @@ final class HealthArchiveScreen extends Screen {
     private void renderOverviewTab() {
         HealthArchiveEngine.Summary s = report.summary;
 
+        // 0. 第一模式人话监测观测台（跨会话风险档案 · 上报字段自洽 · 公网出口 IP · 最近人话事件）
+        if (!RemoteBridge.isRemote()) {
+            renderMode1TelemetryCard();
+        }
+
         LinearLayout c1 = Ui.addCard(content, activity, t, Theme.S3);
         c1.addView(Ui.strong(activity, "1. 下线与报错总览", Theme.T_BODY, t.textPrimary));
         kv(c1, "今日统计", "下线 " + s.todayOffline + " · 报错 " + s.todayErrors + "（致命 " + s.todayFatal + " · 测试观测 " + s.todayObserved + "）");
@@ -275,6 +285,121 @@ final class HealthArchiveScreen extends Screen {
                 "确认清理", false,
                 this::clearTrafficNow));
         c4.addView(clearTrafficBtn, mt(dp(Theme.S1)));
+    }
+
+    private void loadLocalMode1Telemetry() {
+        File qqStateDir = new File(activity.getFilesDir(), "rootfs/opt/whale/qq-state");
+        localRiskProfile = readJsonFileSafe(new File(qqStateDir, "risk-profile.json"));
+        localConsistency = readJsonFileSafe(new File(qqStateDir, "consistency.json"));
+        localEgress = readJsonFileSafe(new File(qqStateDir, "egress.json"));
+        List<JSONObject> evs = new ArrayList<>();
+        File evFile = new File(qqStateDir, "monitor-events.jsonl");
+        if (evFile.isFile()) {
+            try (java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new java.io.FileInputStream(evFile), StandardCharsets.UTF_8))) {
+                String line;
+                List<JSONObject> all = new ArrayList<>();
+                while ((line = br.readLine()) != null) {
+                    line = line.trim();
+                    if (line.isEmpty()) continue;
+                    try { all.add(new JSONObject(line)); } catch (Throwable ignored) {}
+                }
+                int from = Math.max(0, all.size() - 12);
+                for (int i = all.size() - 1; i >= from; i--) {
+                    evs.add(all.get(i));
+                }
+            } catch (Throwable ignored) {}
+        }
+        localMonitorEvents = evs;
+    }
+
+    private static JSONObject readJsonFileSafe(File f) {
+        if (f == null || !f.isFile()) return null;
+        try {
+            byte[] buf = new byte[(int) Math.min(f.length(), 256 * 1024L)];
+            try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                int n = in.read(buf);
+                if (n <= 0) return null;
+                return new JSONObject(new String(buf, 0, n, StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void renderMode1TelemetryCard() {
+        LinearLayout c0 = Ui.addCard(content, activity, t, Theme.S3);
+        c0.addView(Ui.strong(activity, "0. 第一模式体检与人话事件流（不干扰正常使用）", Theme.T_BODY, t.textPrimary));
+
+        // 账号风险档案
+        if (localRiskProfile != null) {
+            org.json.JSONArray kicks = localRiskProfile.optJSONArray("kicks");
+            long now = System.currentTimeMillis();
+            int k72 = 0, k30 = 0;
+            int totalK = kicks == null ? 0 : kicks.length();
+            for (int i = 0; i < totalK; i++) {
+                JSONObject k = kicks.optJSONObject(i);
+                long at = k == null ? 0L : k.optLong("at", 0L);
+                if (now - at <= 72L * 3600_000L) k72++;
+                if (now - at <= 30L * 24L * 3600_000L) k30++;
+            }
+            double hrs = Math.round((localRiskProfile.optLong("totalOnlineMs", 0L) / 3600_000.0) * 10.0) / 10.0;
+            kv(c0, "跨会话风险档案", "72h 被踢 " + k72 + " 次 · 30天 " + k30 + " 次 · 累计在线 " + hrs + "h");
+        } else {
+            kv(c0, "跨会话风险档案", "暂无踢号记录（平稳运行中）");
+        }
+
+        // 上报字段自洽体检
+        if (localConsistency != null) {
+            boolean ok = localConsistency.optBoolean("ok", true);
+            int total = localConsistency.optInt("totalChecks", 0);
+            int bad = localConsistency.optInt("mismatchCount", 0);
+            if (ok) {
+                kv(c0, "上报字段自洽", "通过（" + total + "/" + total + " 项一致）");
+            } else {
+                StringBuilder sb = new StringBuilder("发现 " + bad + " 项不一致：");
+                org.json.JSONArray mm = localConsistency.optJSONArray("mismatches");
+                if (mm != null) {
+                    for (int i = 0; i < mm.length(); i++) {
+                        JSONObject m = mm.optJSONObject(i);
+                        if (m != null) {
+                            if (i > 0) sb.append("；");
+                            sb.append(m.optString("name", "")).append("(").append(m.optString("actual", "")).append(")");
+                        }
+                    }
+                }
+                kv(c0, "上报字段自洽", sb.toString());
+            }
+        } else {
+            kv(c0, "上报字段自洽", "待下次启动 QQ 协议端后生成");
+        }
+
+        // 出口 IP 监控
+        if (localEgress != null && !localEgress.optString("currentIp", "").isEmpty()) {
+            String curIp = localEgress.optString("currentIp", "");
+            String loginIp = localEgress.optString("loginIp", "");
+            boolean changed = !loginIp.isEmpty() && !loginIp.equals(curIp);
+            boolean viaProxy = localEgress.optBoolean("proxyConfigured", false);
+            kv(c0, "公网出口 IP", curIp + (changed ? "（登录时：" + loginIp + "，已变化）" : "（与登录一致）") + (viaProxy ? " · 已挂代理" : " · 直连"));
+        } else {
+            kv(c0, "公网出口 IP", "待首次在线观测");
+        }
+
+        // 最近人话事件流
+        if (localMonitorEvents != null && !localMonitorEvents.isEmpty()) {
+            c0.addView(Ui.strong(activity, "最近人话记录（下线 / 报错 / 风控 / 网络）", Theme.T_CAP, t.textPrimary), mt(dp(8)));
+            SimpleDateFormat fmt = new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA);
+            for (JSONObject ev : localMonitorEvents) {
+                String ts = fmt.format(new Date(ev.optLong("at", System.currentTimeMillis())));
+                String title = ev.optString("title", ev.optString("code", "事件"));
+                String explain = ev.optString("explain", "");
+                String advice = ev.optString("advice", "");
+                StringBuilder body = new StringBuilder("[").append(ts).append("] ").append(title);
+                if (!explain.isEmpty()) body.append("\n原因：").append(explain);
+                if (!advice.isEmpty()) body.append("\n建议：").append(advice);
+                c0.addView(Ui.text(activity, body.toString(), Theme.T_CAP, t.textSecondary), mt(dp(6)));
+            }
+        }
     }
 
     // ================================================================ Tab 1：事故档案（Q4/Q5/Q16）

@@ -1321,14 +1321,18 @@ export default function BotDashboardPanel({ peerId = 'local', botId = '', botNam
             <button className="f-btn primary sm" disabled={busy} onClick={runHealthCheck}>🧪 立即执行深度体检</button>
           </div>
           <div className="grid-2" style={{ gap: 12 }}>
-            <ScalarGrid title="📡 运行状态" badge={controlData.status?.onebot?.connected
-              ? ((controlData.status?.onebot?.self?.userId || controlData.status?.onebot?.self?.user_id) ? '在线' : '已连未验身')
-              : '离线'} data={{
-              connected: controlData.status?.onebot?.connected,
-              selfId: controlData.status?.onebot?.self?.userId || controlData.status?.onebot?.self?.user_id || '未验身 (null)',
-              onebotError: controlData.status?.onebot?.error || '无',
-              lastHeartbeatAt: controlData.status?.onebot?.lastHeartbeatAt,
-              lastEventAt: controlData.status?.onebot?.lastEventAt,
+            <ScalarGrid title="📡 运行状态" badge={isQqScope
+              ? (controlData.status?.onebot?.connected
+                ? ((controlData.status?.onebot?.self?.userId || controlData.status?.onebot?.self?.user_id) ? 'QQ 在线' : '已连未验身')
+                : '核心在线 · QQ 未登录')
+              : (controlData.status?.paused ? '已暂停' : '核心运行中')} data={{
+              ...(isQqScope ? {
+                qqConnected: controlData.status?.onebot?.connected,
+                selfId: controlData.status?.onebot?.self?.userId || controlData.status?.onebot?.self?.user_id || '未登录 QQ',
+                onebotError: controlData.status?.onebot?.error || '无',
+                lastHeartbeatAt: controlData.status?.onebot?.lastHeartbeatAt,
+                lastEventAt: controlData.status?.onebot?.lastEventAt,
+              } : {}),
               paused: controlData.status?.paused,
               mode: controlData.status?.orchestrator?.mode,
               model: controlData.status?.orchestrator?.model,

@@ -9,7 +9,34 @@ import { apiJson, osBadge } from '../api.js';
  */
 export default function HomeDevicesPage({ peers = [], allBots = [], onOpenDevice, onOpenDeploy, onOpenPairModal, onRefresh }) {
   const [reconnecting, setReconnecting] = React.useState('');
+  const [wslBusy, setWslBusy] = React.useState('');
   const [msg, setMsg] = React.useState('');
+
+  const handleWslPower = async (e, peer, action) => {
+    e.stopPropagation();
+    setWslBusy(action);
+    setMsg(action === 'start' ? '正在启动本机 WSL 2 宿主管家…' : '正在优雅关闭本机 WSL 2 宿主管家与机器人…');
+    try {
+      if (action === 'start') {
+        const res = await apiJson('/api/deploy/local-wsl2', {
+          method: 'POST',
+          body: JSON.stringify(peer?.distro ? { distro: peer.distro } : {})
+        });
+        setMsg(`✅ 本机 WSL 2 (${res?.peer?.distro || peer?.distro || 'Linux'}) 已启动并免配对上线`);
+      } else {
+        await apiJson('/api/deploy/local-wsl2/stop', {
+          method: 'POST',
+          body: JSON.stringify({ distro: peer?.distro || undefined, terminateDistro: false })
+        });
+        setMsg('✅ 已关闭本机 WSL 2 宿主管家（随时可点「打开 WSL 2」一键恢复）');
+      }
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      setMsg(`${action === 'start' ? '启动' : '关闭'}本机 WSL 2 失败：${err.message}`);
+    } finally {
+      setWslBusy('');
+    }
+  };
 
   const handleReconnect = async (e, peer) => {
     e.stopPropagation();
@@ -122,6 +149,24 @@ export default function HomeDevicesPage({ peers = [], allBots = [], onOpenDevice
                   {peer.connected && <span className="caption">活跃运行：<strong>{onlineBotCount}</strong></span>}
                 </div>
                 <div className="row" style={{ gap: 6 }}>
+                  {peer.peerId === 'local-wsl2' && !peer.connected && (
+                    <button
+                      className="f-btn sm primary"
+                      disabled={Boolean(wslBusy)}
+                      onClick={(e) => handleWslPower(e, peer, 'start')}
+                    >
+                      {wslBusy === 'start' ? '启动中…' : '▶ 打开 WSL 2'}
+                    </button>
+                  )}
+                  {peer.peerId === 'local-wsl2' && peer.connected && (
+                    <button
+                      className="f-btn sm danger"
+                      disabled={Boolean(wslBusy)}
+                      onClick={(e) => handleWslPower(e, peer, 'stop')}
+                    >
+                      {wslBusy === 'stop' ? '关闭中…' : '⏹ 关闭 WSL 2'}
+                    </button>
+                  )}
                   {!peer.connected && !peer.isLocal && (
                     <button
                       className="f-btn sm primary"

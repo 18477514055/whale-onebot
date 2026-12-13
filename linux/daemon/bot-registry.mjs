@@ -25,6 +25,21 @@ import {
 } from '../../android/health/manual-qr-request.mjs';
 
 const DEFAULT_KEEPALIVE = 'limited'; // 'off' | 'limited' | 'full'
+export const DEFAULT_QQ_RUN_MODE = 'native-wrapper'; // 'native-wrapper' | 'split-gui'
+export const QQ_RUN_MODES = [
+  {
+    id: 'native-wrapper',
+    name: '轻量原生模式',
+    badge: '默认 · 低内存',
+    desc: '保留现有无头直连官方 wrapper.node 引擎，单实例仅占约 150–300 MB 内存，全平台（Linux / Windows / Android / Docker）通用。'
+  },
+  {
+    id: 'split-gui',
+    name: '双号零篡改 GUI 模式',
+    badge: '协议只收 + 原版后台发',
+    desc: '双号物理隔离：账号 A（听筒号）强制只读绝不发言、高效收消息；账号 B（发言号）在不可见 Xvfb 虚拟屏运行 100% 零篡改原版官方 QQ（不改 package.json、零注入、零 WHALE_* 环境、不抢 Windows 键鼠），纯外部 GUI 串行拟人发送。Linux / WSL2 / Docker 可用。'
+  }
+];
 
 const NATURAL_HOST_POOL = [
   'thinkpad-x1', 'ubuntu-workstation', 'dell-optiplex', 'debian-desktop',
@@ -173,6 +188,7 @@ export class BotSupervisor {
       const initial = {
         schemaVersion: 1,
         keepAliveMode: DEFAULT_KEEPALIVE,
+        qqRunMode: DEFAULT_QQ_RUN_MODE,
         activeBotId: botId,
         bots: [
           {
@@ -297,7 +313,7 @@ export class BotSupervisor {
       name: String(name || `机器人 ${idx}`).trim(),
       coreId: resolvedCoreId,
       coreMode: coreMode === 'external' ? 'external' : 'builtin',
-      platforms: Array.isArray(platforms) && platforms.length ? [...new Set(platforms)] : ['qq'],
+      platforms: Array.isArray(platforms) ? [...new Set(platforms)] : ['qq'],
       botPort: ports.botPort,
       botWsPort: ports.botWsPort,
       agentPort: ports.agentPort,
@@ -407,6 +423,24 @@ export class BotSupervisor {
     fs.writeFileSync(tmp, payload, { mode: 0o600 });
     fs.renameSync(tmp, cmdFile);
     return true;
+  }
+
+  getQqRunMode() {
+    const reg = this.loadRegistry();
+    const raw = String(reg.qqRunMode || '').trim().toLowerCase();
+    return (raw === 'split-gui' || raw === 'official-electron') ? 'split-gui' : 'native-wrapper';
+  }
+
+  setQqRunMode(mode) {
+    const raw = String(mode || '').trim().toLowerCase();
+    const normalized = raw === 'official-electron' ? 'split-gui' : raw;
+    if (!['native-wrapper', 'split-gui'].includes(normalized)) {
+      throw new Error(`Invalid qqRunMode: ${mode} (expected native-wrapper or split-gui)`);
+    }
+    const reg = this.loadRegistry();
+    reg.qqRunMode = normalized;
+    this.saveRegistry(reg);
+    return { mode: normalized, meta: QQ_RUN_MODES.find((m) => m.id === normalized) };
   }
 
   setKeepAliveMode(mode) {
@@ -566,6 +600,7 @@ export class BotSupervisor {
       }
       if (!cfg.server || typeof cfg.server !== 'object') cfg.server = {};
       if (!cfg.onebot || typeof cfg.onebot !== 'object') cfg.onebot = {};
+      const hasQqPlatform = Array.isArray(bot.platforms) && bot.platforms.includes('qq');
       const wantHttp = `http://127.0.0.1:${bot.botPort}`;
       const wantWs = `ws://127.0.0.1:${botWsPort}`;
       let changed = false;
@@ -574,8 +609,12 @@ export class BotSupervisor {
         cfg.server.host = '127.0.0.1';
         changed = true;
       }
-      if (cfg.onebot.httpUrl !== wantHttp || cfg.onebot.wsUrl !== wantWs
-        || (sharedToken && (cfg.onebot.accessToken !== sharedToken || cfg.onebot.httpAccessToken !== sharedToken))) {
+      if (cfg.onebot.enabled !== hasQqPlatform) {
+        cfg.onebot.enabled = hasQqPlatform;
+        changed = true;
+      }
+      if (hasQqPlatform && (cfg.onebot.httpUrl !== wantHttp || cfg.onebot.wsUrl !== wantWs
+        || (sharedToken && (cfg.onebot.accessToken !== sharedToken || cfg.onebot.httpAccessToken !== sharedToken)))) {
         cfg.onebot.httpUrl = wantHttp;
         cfg.onebot.wsUrl = wantWs;
         if (sharedToken) {
@@ -587,9 +626,12 @@ export class BotSupervisor {
       if (changed) fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2), 'utf8');
     } catch {}
     const runtimeKind = process.platform === 'win32' ? 'windows' : 'linux';
+    const qqRunMode = this.getQqRunMode();
+    const useSplitGui = qqRunMode === 'split-gui' && process.platform === 'linux';
     const env = {
       ...process.env,
       WHALE_RUNTIME: runtimeKind,
+      WHALE_QQ_RUN_MODE: useSplitGui ? 'split-gui' : 'native-wrapper',
       WHALE_HOME: this.paths.home,
       WHALE_BOT_ID: bot.id,
       WHALE_CORE_ID: bot.coreId,
@@ -652,9 +694,12 @@ export class BotSupervisor {
     const botWsPort = Number(bot.botWsPort) || (Number(bot.botPort) + 1);
     const useLinuxSpoof = shouldSpoofLinuxHostIdentity(bot);
     const washedMac = !isLaaOrInvalidMac(bot.fakeMac) ? bot.fakeMac : stableDeviceMac(`${os.hostname()}:${bot.id}`);
+    const qqRunMode = this.getQqRunMode();
+    const useSplitGui = qqRunMode === 'split-gui' && process.platform === 'linux';
     const env = {
       ...process.env,
       WHALE_RUNTIME: runtimeKind,
+      WHALE_QQ_RUN_MODE: useSplitGui ? 'split-gui' : 'native-wrapper',
       WHALE_HOME: this.paths.home,
       WHALE_PROJECT_DIR: this.repoRoot,
       WHALE_STATE_DIR: bp.stateDir,
@@ -673,8 +718,9 @@ export class BotSupervisor {
       WHALE_AGENT_APP_DIR: this.agentAppDir,
       WHALE_AGENT_DATA_DIR: bp.dataDir,
       WHALE_INSTANCE_LOCK_ONLY: '1',
-      // Windows 绝不注入假主机名/假 MAC；真实 Linux 物理桌面默认沿用真实宿主身份（仅容器/PRoot/WSL 或手动开启时注入）
+      // Windows 绝不注入假主机名/假 MAC；真实 Linux 物理桌面默认零 LD_PRELOAD 干净直跑（仅容器/PRoot/WSL 或手动开启时注入）
       ...(useLinuxSpoof ? {
+        WHALE_SPOOF_PROC: '1',
         WHALE_FAKE_HOSTNAME: (bot.fakeHostname && !/^deb-(arm64|x64)-/.test(bot.fakeHostname))
           ? bot.fakeHostname
           : stableDeviceHostname(`${os.hostname()}:${bot.id}`),
@@ -687,22 +733,29 @@ export class BotSupervisor {
       preloadList.push(deviceSo);
     }
     const bundledLibDir = process.env.WHALE_RUNTIME_LIB_DIR || path.join(this.repoRoot, 'runtime', 'lib');
+    let resolvedGnutls = '';
     if (process.platform === 'linux' && fs.existsSync(bundledLibDir)) {
       env.WHALE_RUNTIME_LIB_DIR = bundledLibDir;
       env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH ? `${bundledLibDir}:${env.LD_LIBRARY_PATH}` : bundledLibDir;
-      // 腾讯 Linux QQ libbugly.so 引用 gnutls_free 却未在自身 DT_NEEDED 声明 libgnutls.so.30，
-      // 独立 Node 进程以 RTLD_LOCAL 加载 wrapper.node 时需预载 libgnutls.so.30 进入全局符号表。
       const bundledGnutls = path.join(bundledLibDir, 'libgnutls.so.30');
-      if (fs.existsSync(bundledGnutls)) preloadList.push(bundledGnutls);
-    } else if (process.platform === 'linux') {
+      if (fs.existsSync(bundledGnutls)) resolvedGnutls = bundledGnutls;
+    }
+    if (!resolvedGnutls && process.platform === 'linux') {
       for (const sysGnutls of ['/usr/lib/x86_64-linux-gnu/libgnutls.so.30', '/usr/lib/aarch64-linux-gnu/libgnutls.so.30']) {
-        if (fs.existsSync(sysGnutls)) { preloadList.push(sysGnutls); break; }
+        if (fs.existsSync(sysGnutls)) { resolvedGnutls = sysGnutls; break; }
       }
     }
-    if (preloadList.length) {
+    // 真实 Linux 物理机通过 loader.node 内部 RTLD_GLOBAL 载入 libgnutls.so.30，彻底消除 LD_PRELOAD 环境变量
+    if (resolvedGnutls) {
+      env.WHALE_GNUTLS_LIB = resolvedGnutls;
+    }
+    if (preloadList.length && !useSplitGui) {
       env.LD_PRELOAD = [ ...preloadList, env.LD_PRELOAD ].filter(Boolean).join(':');
     }
-    const script = path.join(this.repoRoot, 'android', 'container-bot.mjs');
+    const splitGuiHostScript = path.join(this.repoRoot, 'linux', 'split-gui', 'split-gui-host.mjs');
+    const script = (useSplitGui && fs.existsSync(splitGuiHostScript))
+      ? splitGuiHostScript
+      : path.join(this.repoRoot, 'android', 'container-bot.mjs');
     const spawnArgs = manualQr ? [script, '--manual-qr'] : [script];
     if (effectiveStaggerMs > 0) {
       const clampedDelay = Math.min(120_000, Math.max(0, Math.round(Number(effectiveStaggerMs) || 0)));
@@ -731,7 +784,7 @@ export class BotSupervisor {
     return this._spawnManaged(bot.id, 'bili', this.nodeBin, [script], env, bp.biliLog);
   }
 
-  async stopRole(botId, role, timeoutMs = 4000) {
+  async stopRole(botId, role, timeoutMs = 7000) {
     const bot = this.getBot(botId);
     if (!bot) return false;
     const key = this._procKey(bot.id, role);

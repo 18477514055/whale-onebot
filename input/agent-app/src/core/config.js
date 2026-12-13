@@ -18,13 +18,22 @@ import {
   suspendLegacyExperimentalGates
 } from './stable-feature-policy.js';
 import { validateBlacklistKeywordRules } from './keyword-rules.js';
+import {
+  migrateConfigToCoreNamespace,
+  syncCorePatchMirror,
+  rollbackConfigMigration,
+  CORE_CONFIG_SCHEMA_VERSION
+} from './config-migration.js';
 
 export * from './config-legacy.js';
+export { migrateConfigToCoreNamespace, syncCorePatchMirror, rollbackConfigMigration, CORE_CONFIG_SCHEMA_VERSION };
 
 function stabilize(config, { persist = false } = {}) {
   const before = stableFeatureFingerprint(config);
+  const cfgPath = typeof legacy.configPath === 'function' ? legacy.configPath() : '';
+  const mig = migrateConfigToCoreNamespace(config, { configPath: cfgPath, createBackup: persist || Boolean(cfgPath) });
   applyStableFeaturePolicy(config);
-  if (persist && before !== stableFeatureFingerprint(config)) {
+  if (persist && (mig.migrated || before !== stableFeatureFingerprint(config))) {
     legacy.scheduleConfigSave();
   }
   return config;
@@ -324,9 +333,9 @@ export function imageGenMaxPerHour(cfg = getConfig()) {
 
 export function updateConfig(patch, options = {}) {
   const current = stabilize(legacy.getConfig());
-  const rawPatch = structuredClone(
+  const rawPatch = syncCorePatchMirror(structuredClone(
     patch && typeof patch === 'object' ? patch : {}
-  );
+  ));
   // 控制台的整段替换用 { __replace__: {...} } 表达：校验要看替换后的内容，
   // 否则脚本/第三方客户端可以绕过 400（随后被加载期 sanitize 静默丢弃）。
   const storePatch = rawPatch?.store && typeof rawPatch.store === 'object'

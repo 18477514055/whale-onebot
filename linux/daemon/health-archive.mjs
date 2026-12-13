@@ -19,6 +19,69 @@ export const FAULT_DICTIONARY = Object.freeze({
     severity: 'critical',
     advice: '请勿高频重试，检查是否在其他设备登录或触发代理 IP 异地风控，等待后重新扫码。'
   },
+  '1006501': {
+    code: '1006501',
+    title: 'QQ 安全中心提示登录态失效（1006501）',
+    en: 'Security center invalidated login session (1006501)',
+    severity: 'critical',
+    advice: '已自动停止后台重连防止加重风控；建议静置冷却后再单次扫码登录，期间不要频繁更换设备指纹。'
+  },
+  SEND_RATE_BLOCKED: {
+    code: 'SEND_RATE_BLOCKED',
+    title: '发消息触发防风控限流保护（1429）',
+    en: 'Outbound send rate limited (1429)',
+    severity: 'warn',
+    advice: '属于保护性拦截；若群聊活跃度较高，可在 QQ 配置里适当调高发信频控上限。'
+  },
+  GROUP_MUTED_120: {
+    code: 'GROUP_MUTED_120',
+    title: '目标群聊禁言拦截（120）',
+    en: 'Group mute rejected message (120)',
+    severity: 'warn',
+    advice: '机器人在该群已被禁言或全员禁言，已自动记入懒禁言缓存。'
+  },
+  ONEBOT_AUTH_FAILED: {
+    code: 'ONEBOT_AUTH_FAILED',
+    title: '内部通信鉴权失败（1401 / 1403）',
+    en: 'OneBot internal token mismatch (1401/1403)',
+    severity: 'error',
+    advice: '请重启一次机器人对齐共享 Token，或核对自定义外接核心的 accessToken。'
+  },
+  CONSISTENCY_WARN: {
+    code: 'CONSISTENCY_WARN',
+    title: '客户端上报字段发现不一致',
+    en: 'Client reported fields inconsistency detected',
+    severity: 'warn',
+    advice: '不会影响当前使用，可在监测中心展开查看具体哪项平台/架构/版本字段不一致。'
+  },
+  EGRESS_IP_CHANGED: {
+    code: 'EGRESS_IP_CHANGED',
+    title: '网络出口公网 IP 发生变化',
+    en: 'Public egress IP changed since login',
+    severity: 'warn',
+    advice: '跨城或频繁切换出口易触发异地安全复核，建议保持固定家宽或固定节点。'
+  },
+  EGRESS_IP_FLAP: {
+    code: 'EGRESS_IP_FLAP',
+    title: '30 分钟内公网出口 IP 多次跳变',
+    en: 'Frequent egress IP flapping within 30m',
+    severity: 'error',
+    advice: '请检查代理是否开启了自动轮换节点，建议锁定单一出口节点。'
+  },
+  RISK_YELLOW: {
+    code: 'RISK_YELLOW',
+    title: '防风控进入黄色降速观察期',
+    en: 'Anti-risk entered yellow slow-down mode',
+    severity: 'warn',
+    advice: '正常使用即可，持续平稳运行后会自动恢复绿灯。'
+  },
+  RISK_RED: {
+    code: 'RISK_RED',
+    title: '检测到高危安全/下线信号',
+    en: 'High-risk security or offline event detected',
+    severity: 'critical',
+    advice: '建议让账号休息一段时间，不要短时间内反复扫码或换设备指纹。'
+  },
   '-10003': {
     code: '-10003',
     title: 'SSO 票据连续失效（假在线盲区）',
@@ -82,8 +145,15 @@ export function translateFault(codeOrMessage) {
   if (!s) return null;
   if (FAULT_DICTIONARY[s]) return FAULT_DICTIONARY[s];
   const low = s.toLowerCase();
+  if (low.includes('1006501')) return FAULT_DICTIONARY['1006501'];
   if (low.includes('-10004')) return FAULT_DICTIONARY['-10004'];
   if (low.includes('-10003') || low.includes('sso')) return FAULT_DICTIONARY['-10003'];
+  if (low.includes('1429') || low.includes('rate_limit')) return FAULT_DICTIONARY.SEND_RATE_BLOCKED;
+  if (low.includes('result=120') || low.includes('muted')) return FAULT_DICTIONARY.GROUP_MUTED_120;
+  if (low.includes('1401') || low.includes('1403')) return FAULT_DICTIONARY.ONEBOT_AUTH_FAILED;
+  if (low.includes('consistency')) return FAULT_DICTIONARY.CONSISTENCY_WARN;
+  if (low.includes('egress_ip_flap')) return FAULT_DICTIONARY.EGRESS_IP_FLAP;
+  if (low.includes('egress_ip_changed')) return FAULT_DICTIONARY.EGRESS_IP_CHANGED;
   if (low.includes('manual_logout')) return FAULT_DICTIONARY.MANUAL_LOGOUT;
   if (low.includes('bot-start-failed') || low.includes('early crash')) return FAULT_DICTIONARY.BOT_START_FAILED;
   if (low.includes('401') || low.includes('unauthorized')) return FAULT_DICTIONARY.LLM_401;

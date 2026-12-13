@@ -1742,20 +1742,28 @@ function buildApp({
   // ── 启动/重连补齐 ──
   // 服务重启或协议端断线时事件会丢：消息根本没进库，也就永远没人回。
   // 连上以后从协议端拉一次最近历史，把库里没有的消息补进来；去重靠 mid，重复不会脏数据。
-  function isColdStartCatchupRecordOnly(cfgNow) {
+  function readColdStartAgeHours(cfgNow) {
     try {
       const stateDir = process.env.WHALE_STATE_DIR || path.join(DATA_DIR, '..', 'qq-state');
       const birthFile = path.join(stateDir, 'device-birth.json');
-      if (!fs.existsSync(birthFile)) return false;
+      if (!fs.existsSync(birthFile)) return { active: false, firstDay: false, ageHours: Infinity };
       const parsed = JSON.parse(fs.readFileSync(birthFile, 'utf8'));
       const birthAt = Number(parsed?.birthAt || 0);
       const totalHours = Math.max(0, Number(cfgNow?.antiRisk?.coldStartHours ?? 48) || 0);
       if (birthAt > 0 && totalHours > 0) {
         const ageHours = (Date.now() - birthAt) / 3_600_000;
-        if (ageHours < totalHours) return true;
+        return {
+          active: ageHours < totalHours,
+          firstDay: ageHours < Math.min(24, totalHours),
+          ageHours
+        };
       }
     } catch {}
-    return false;
+    return { active: false, firstDay: false, ageHours: Infinity };
+  }
+
+  function isColdStartCatchupRecordOnly(cfgNow) {
+    return readColdStartAgeHours(cfgNow).active;
   }
 
   let lastCatchUpAt = 0;
@@ -1775,8 +1783,14 @@ function buildApp({
   async function catchUpMissedMessages() {
     if (ingestStopping) return;
     const cfgNow = getConfig();
+    const coldState = readColdStartAgeHours(cfgNow);
+    // Q4 防风控：新设备/新号冷启动首 24 小时完全跳过全量群历史补课，避免刚上线连扫几十个群历史
+    if (coldState.firstDay) {
+      log(`[catchup] 冷启动首 24 小时（当前 ${coldState.ageHours.toFixed(1)}h）已跳过全量历史补课，仅接收实时消息`);
+      return;
+    }
     const windowMs = catchupReplyWindowMs(cfgNow);
-    const coldStartRecordOnly = isColdStartCatchupRecordOnly(cfgNow);
+    const coldStartRecordOnly = coldState.active;
     const targetMap = new Map();
     for (const g of idList(cfgNow.allow?.groups)) targetMap.set(`group:${g}`, { kind: 'group', id: g });
     for (const p of idList(cfgNow.allow?.private)) targetMap.set(`private:${p}`, { kind: 'private', id: p });
@@ -2139,6 +2153,16 @@ function buildApp({
       if (result && !result.ignored) emit('identity-pilot-update', identityPilot.status());
       return;
     }
+    if (event.post_type === 'notice' && event.notice_type === 'group_ban' && event.group_id != null) {
+      const targetUid = String(event.user_id ?? '');
+      const selfUid = String(onebot.selfId ?? '');
+      // 命中全员禁言（user_id === 0）或机器人本人被禁言/解禁时，实时更新懒禁言缓存
+      if (targetUid === '0' || (selfUid && targetUid === selfUid)) {
+        const lift = event.sub_type === 'lift_ban' || Number(event.duration) === 0;
+        sender.noteGroupBan(String(event.group_id), Number(event.duration) || 0, { lift });
+      }
+      return;
+    }
     if (event.post_type === 'notice' && event.notice_type === 'friend_add' && event.user_id != null) {
       const changed = await identityPilot?.markFriendAdded(String(event.user_id)) || 0;
       if (changed) emit('identity-pilot-update', identityPilot.status());
@@ -2281,7 +2305,10 @@ function buildApp({
     const cookieName = `${bindingCookieName()}=`;
     const cookie = String(req.headers.cookie || '').split(';').map((v) => v.trim())
       .find((v) => v.startsWith(cookieName));
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerTok = /^Bearer\s+(.+)$/i.exec(authHeader)?.[1]?.trim() || '';
     return sameSecret(req.headers['x-console-token'], token)
+      || (bearerTok && sameSecret(bearerTok, token))
       || (QUERY_TOKEN_PATHS.has(url.pathname) && sameSecret(url.searchParams.get('token'), token))
       || sameSecret(cookie?.slice(cookieName.length), encodeURIComponent(token));
   }
@@ -2748,6 +2775,7 @@ function buildApp({
       return json(res, 429, { busy: true, error: '体检正在进行中，请稍候' });
     }
     const cfgNow = getConfig();
+    const onebotEnabled = cfgNow.onebot?.enabled !== false && Boolean(String(cfgNow.onebot?.wsUrl || cfgNow.onebot?.httpUrl || '').trim());
     const onebotPort = Number(cfgNow.onebot?.httpPort) || 3000;
     const onebotHttpUrl = String(cfgNow.onebot?.httpUrl || '').trim()
       || `http://127.0.0.1:${onebotPort}`;
@@ -2768,7 +2796,14 @@ function buildApp({
     healthCheckInFlight = task;
     try {
       const result = await task;
-      return json(res, 200, { healthy: result.healthy, checks: result.checks });
+      const checks = Array.isArray(result.checks) ? result.checks.map((c) => {
+        if (!onebotEnabled && /onebot|protocol/i.test(String(c?.name || c?.id || ''))) {
+          return { ...c, ok: true, skipped: true, detail: '未启用 QQ 协议通道（纯本体模式跳过）' };
+        }
+        return c;
+      }) : [];
+      const healthy = checks.length ? checks.every((c) => c.ok || c.skipped) : result.healthy;
+      return json(res, 200, { healthy, checks });
     } catch (error) {
       log('[console] health check failed:', error?.message ?? error);
       return json(res, 200, {
@@ -3141,8 +3176,127 @@ function buildApp({
   // 数据备份/恢复（队列与维护状态都在模块内）
   registerBackupRoutes(router, { json, readBody, auditWrite });
 
-  // 桌面本地模型提供商 OpenAI 兼容路由（Q14 / Q15 / Q16）
-  registerOpenAiCompatRoutes(router, { json, readBody, getConfig, dataDir: DATA_DIR, livingMemory, memory, log });
+  // 桌面/手机本地模型提供商 OpenAI 兼容路由（Q11：接入 SessionRegistry + 心情引擎工作/伴侣双模式）
+  registerOpenAiCompatRoutes(router, {
+    json,
+    readBody,
+    getConfig,
+    dataDir: DATA_DIR,
+    livingMemory,
+    memory,
+    sessions,
+    moodEngine: {
+      getMood: () => {
+        try {
+          const ov = orchestrator?.getMoodOverview?.();
+          if (ov) return ov;
+        } catch {}
+        return null;
+      }
+    },
+    log
+  });
+
+  // 机器人本体独立热重连 OneBot 接口（Q1：手机端 QQ 独立登录后写入新端口/Token 并热通知核心重连，零重启核心）
+  router.add('POST', '/api/core/onebot/reconnect', async (req, res) => {
+    try {
+      const body = await readBody(req).catch(() => ({}));
+      const patch = {};
+      if (body && typeof body === 'object') {
+        const obPatch = {};
+        if (typeof body.enabled === 'boolean') obPatch.enabled = body.enabled;
+        if (typeof body.wsUrl === 'string' && body.wsUrl.trim()) obPatch.wsUrl = body.wsUrl.trim();
+        if (typeof body.httpUrl === 'string' && body.httpUrl.trim()) obPatch.httpUrl = body.httpUrl.trim();
+        if (typeof body.accessToken === 'string') {
+          obPatch.accessToken = body.accessToken;
+          obPatch.httpAccessToken = body.accessToken;
+        }
+        if (Object.keys(obPatch).length > 0) patch.onebot = obPatch;
+      }
+      if (Object.keys(patch).length > 0) {
+        updateConfig(patch);
+      } else {
+        reloadConfig();
+      }
+      const cfgNow = getConfig();
+      try { onebot.close(); } catch {}
+      if (cfgNow.onebot?.enabled !== false && String(cfgNow.onebot?.wsUrl || '').trim()) {
+        await onebot.connect();
+      }
+      return json(res, 200, { ok: true, enabled: cfgNow.onebot?.enabled !== false, connected: Boolean(onebot.connected) });
+    } catch (err) {
+      return json(res, 500, { ok: false, error: String(err?.message ?? err) });
+    }
+  });
+
+  // 机器人本体 6 卡运行看板统一聚合接口（完全不依赖 QQ 登录，零登录/首次建机 100% 可读）
+  router.add('GET', '/api/core/overview', async (_req, res) => {
+    try {
+      const cfgNow = getConfig() || {};
+      const host = hostStats({ dir: DATA_DIR });
+      const todayU = sessions.todayUsage(todayKey()) || {};
+      const recentSessions = (sessions.index || []).slice(0, 20);
+      const gwSessions = (sessions.index || []).filter((s) => s.platform === 'gateway');
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+      const gwToday = gwSessions.filter((s) => Number(s.startedAt || 0) >= todayStart.getTime()).length;
+      let mood = null;
+      try {
+        const { getMoodOverview } = await import('../features/mood-engine.js');
+        mood = getMoodOverview(DATA_DIR);
+      } catch {}
+      let openIncidents = 0;
+      try {
+        const grouped = incidentPilot?.listGrouped?.({ state: 'open', limit: 30 }) || [];
+        openIncidents = Array.isArray(grouped) ? grouped.length : 0;
+      } catch {}
+      let memoryStats = { people: 0, memories: 0, kbDocs: 0 };
+      try {
+        const ppl = memory?.listPeople?.() || [];
+        memoryStats.people = Array.isArray(ppl) ? ppl.length : 0;
+      } catch {}
+      try {
+        const lm = livingMemory?.stats?.();
+        if (lm) memoryStats.memories = Number(lm.totalMemories ?? lm.total ?? 0) || 0;
+      } catch {}
+      try {
+        const { listLibraries } = await import('../features/knowledge-lib.js');
+        const libs = listLibraries(DATA_DIR) || [];
+        memoryStats.kbDocs = libs.reduce((acc, l) => acc + (Number(l.docCount ?? l.chunks ?? 0) || 0), 0);
+      } catch {}
+      return json(res, 200, {
+        ok: true,
+        pid: process.pid,
+        uptimeSec: Math.round(process.uptime()),
+        port: boundServerHost ? (Number(cfgNow.server?.port) || 41907) : 41907,
+        runtimeMode: String(cfgNow.core?.runtime?.mode || cfgNow.runtime?.mode || 'active'),
+        paused: Boolean(cfgNow.core?.runtime?.paused ?? cfgNow.runtime?.paused),
+        autoStart: cfgNow.core?.runtime?.autoStart !== false,
+        onebotEnabled: cfgNow.onebot?.enabled !== false,
+        onebotConnected: Boolean(onebot.connected),
+        gatewayMode: String(cfgNow.core?.gateway?.mode || 'work'),
+        mood,
+        usage: {
+          todayTokens: Number(todayU.totalTokens || 0),
+          todayYuan: Number(todayU.estimatedYuan || 0),
+          todayCalls: Number(todayU.calls || 0)
+        },
+        gateway: {
+          todayCalls: gwToday,
+          totalCalls: gwSessions.length,
+          recent: gwSessions.slice(0, 5)
+        },
+        assets: memoryStats,
+        openIncidents,
+        recentSessions: recentSessions.slice(0, 10),
+        host,
+        disabledToolsCount: Array.isArray(cfgNow.tools?.disabled) ? cfgNow.tools.disabled.length : 0,
+        mcpCount: Object.keys(cfgNow.mcp?.servers || {}).length
+      });
+    } catch (err) {
+      return json(res, 500, { ok: false, error: String(err?.message ?? err) });
+    }
+  });
 
   // 群友人物档案聚合与人工纠偏路由（不依赖 identityPilot，全量常开）
   registerPersonDossierRoutes(router, {
@@ -3660,7 +3814,13 @@ function buildApp({
       log('[start] 启动清扫失败（不影响启动，恢复循环会继续重试）：', error?.message ?? error);
     }
 
-    await onebot.connect();
+    // Q5 静默护航：仅在显式启用 QQ 协议通道且配置了 wsUrl 时才连接 OneBot（0 平台纯本体零连接零日志）
+    const startCfg = getConfig();
+    if (startCfg.onebot?.enabled !== false && String(startCfg.onebot?.wsUrl || '').trim()) {
+      await onebot.connect();
+    } else {
+      log('[onebot] 当前未启用 QQ 协议通道（纯本体运行模式），已跳过 OneBot 连接');
+    }
     if (
       incidentPilotEnabled()
       || fs.existsSync(incidentDatabasePath(DATA_DIR))

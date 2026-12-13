@@ -33,12 +33,17 @@ export function extractLatestUserQuery(messages = []) {
 
 /**
  * 组装注入给外部 Agent 的机器人身份 + 记忆 + 知识库上下文（不含 QQ 群聊工具约束）。
+ * 支持双模式（Q11）：
+ * - 'work'（默认）：个人工作助手模式，冷静客观、遵循外部工具协议；
+ * - 'companion'：伴侣模式，额外注入机器人当前实时心情、精力与作息相位。
  */
 export async function buildAssistantSystemPrompt({
   config = {},
   dataDir = '',
   livingMemory = null,
   memory = null,
+  moodEngine = null,
+  gatewayMode = '',
   userQuery = ''
 } = {}) {
   const persona = config?.persona || {};
@@ -46,11 +51,33 @@ export async function buildAssistantSystemPrompt({
   const roleText = String(persona.roleText || '').trim();
   const customRules = String(persona.customRules || '').trim();
   const wpEnabled = config?.workPartition?.enabled === true;
+  const resolvedMode = (gatewayMode === 'companion' || gatewayMode === 'work')
+    ? gatewayMode
+    : (config?.core?.gateway?.mode === 'companion' ? 'companion' : 'work');
 
-  const sections = [
-    `【当前身份：个人工作助手 · ${botName}】`,
-    '你正在通过本地 OpenAI 兼容接口协助管理员处理工作任务。请保持你一贯的人格与口吻，但严格遵守调用方 Agent 的输出格式、代码规范与外部工具（tool_calls）调用协议；不要调用或提及 QQ 群聊专属的 send_message/贴表情机制。'
-  ];
+  const sections = resolvedMode === 'companion'
+    ? [
+      `【当前身份：本体伴侣直连 · ${botName}】`,
+      '你正在通过本地 OpenAI 兼容接口直接与管理员自然聊天。请完全保持你本人的人格、当下心情、精力与说话口吻；若调用方提供了工具协议仍正常遵循，但不要提及 QQ 群聊专属的 send_message/贴表情机制。'
+    ]
+    : [
+      `【当前身份：个人工作助手 · ${botName}】`,
+      '你正在通过本地 OpenAI 兼容接口协助管理员处理工作任务。请保持你一贯的人格与口吻，但严格遵守调用方 Agent 的输出格式、代码规范与外部工具（tool_calls）调用协议；不要调用或提及 QQ 群聊专属的 send_message/贴表情机制。'
+    ];
+
+  if (resolvedMode === 'companion' && moodEngine) {
+    try {
+      const m = typeof moodEngine.getMood === 'function'
+        ? moodEngine.getMood()
+        : (typeof moodEngine.overview === 'function' ? moodEngine.overview() : null);
+      if (m && typeof m === 'object') {
+        const label = m.label || m.moodLabel || m.stateLabel || '平静';
+        const energy = m.energy != null ? `${Math.round(Number(m.energy) * (Number(m.energy) <= 1 ? 100 : 1))}%` : '';
+        const sleepTxt = m.sleeping ? '处于休眠/半梦半醒时段' : '清醒活跃时段';
+        sections.push(`【当前实时心情与作息】\n情绪状态：${label}${energy ? ` · 精力：${energy}` : ''} · 作息：${sleepTxt}。请自然地将此刻状态融入语气中，无需生硬播报数值。`);
+      }
+    } catch { /* ignore */ }
+  }
 
   const adminSummary = formatAdminIdentitySummary(config, config?.memberNotes || {});
   if (adminSummary) {

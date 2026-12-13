@@ -20,6 +20,15 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { CLEAN_REINIT_EXIT, MANUAL_QR_HANDOFF_EXIT, openManualQrRequests } from './health/manual-qr-request.mjs';
+import { auditClientConsistency } from '../src/protocol/consistency.mjs';
+import {
+  MonitorEventLog,
+  RiskProfileStore,
+  EgressIpMonitor,
+  CallbackObserver
+} from '../src/protocol/monitor-telemetry.mjs';
+import { createProxiedFetch, normalizeProxyUrl, resolveConfiguredProxyUrl } from '../src/bridge/proxy-fetch.mjs';
+import { buildDesktopCgiUa } from '../src/bridge/web-cgi.mjs';
 import {
   createNativeWatchdogState,
   createAgentConsoleWatchdogState,
@@ -94,6 +103,13 @@ const CHILD_PATH_ENV = (() => {
   return parts.join(':');
 })();
 const INSTANCE_LOCK_ONLY = process.env.WHALE_INSTANCE_LOCK_ONLY === '1' || IS_LINUX_NATIVE;
+const BOT_ID_ENV = String(process.env.WHALE_BOT_ID || SLOT_ARG || path.basename(STATE) || 'local').trim();
+const REQUESTED_HTTP_PORT = Number(process.env.WHALE_ONEBOT_PORT || process.env.WHALE_BOT_PORT || 0);
+const REQUESTED_WS_PORT = Number(process.env.WHALE_ONEBOT_WS_PORT || (REQUESTED_HTTP_PORT > 0 ? REQUESTED_HTTP_PORT + 1 : 0));
+const ENV_ONEBOT_TOKEN = String(process.env.WHALE_ONEBOT_TOKEN || '').trim();
+const LISTENER_READ_ONLY = process.env.WHALE_LISTENER_READ_ONLY === '1';
+const AGENT_PORT_ENV = Number(process.env.WHALE_AGENT_PORT) || 41907;
+const EGRESS_PROXY_ENV = resolveConfiguredProxyUrl(process.env.WHALE_EGRESS_PROXY || '');
 
 const IS_WIN = process.platform === 'win32';
 function detectClientMeta() {
@@ -179,6 +195,21 @@ const APPID_VERSION_MISMATCH = (() => {
 // 同步客户端版本号给 WebCgiClient 生成真实版本/架构 UA
 process.env.WHALE_QQ_CLIENT_VER = CLIENT_VER;
 
+// 统一读取当前生效的出口代理地址（优先 Agent config.json network.proxyUrl，回退启动环境变量）
+function resolveActiveEgressProxyUrl() {
+  try {
+    const cfgFile = path.join(AGENT_DATA_DIR, 'config.json');
+    if (fs.existsSync(cfgFile)) {
+      const raw = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+      const net = raw?.network || {};
+      if (net.proxyEnabled === false) return '';
+      const fromCfg = normalizeProxyUrl(net.proxyUrl || '');
+      if (fromCfg) return fromCfg;
+    }
+  } catch {}
+  return EGRESS_PROXY_ENV;
+}
+
 // 读取 Agent config.json 中的防风控与全局发信配额参数，透传给 OneBotCore（消除 UI 与运行态脱节）
 function loadAntiRiskRuntimeConfig() {
   const defaults = {
@@ -186,7 +217,7 @@ function loadAntiRiskRuntimeConfig() {
     highRiskWriteMinGapMs: 3000,
     highRiskDailyCap: 20,
     globalMaxPerMinute: 10,
-    globalMaxPerHour: 180,
+    globalMaxPerHour: 150,
     minimumWriteIntervalMs: 850,
     writeJitterMaxMs: 950,
     maxWritePaceWaitMs: 30_000,
@@ -411,7 +442,23 @@ const state = {
   srvClockOffsetMs: 0,
   coldStartWarmup: computeColdStartWarmup(),
   riskDefense: { level: 'green', reason: 'normal', updatedAt: Date.now(), escalations: 0 },
+  riskProfile: null,
+  consistency: null,
+  egress: null,
+  callbackStats: null,
 };
+
+// 第一模式统一监测中心事件流、跨会话风险档案、回调只读观测与出口 IP 观测（不干扰用户正常使用）
+const monitorLog = new MonitorEventLog(STATE, { botId: BOT_ID_ENV });
+const riskProfileStore = new RiskProfileStore(STATE);
+const callbackObserver = new CallbackObserver(monitorLog);
+const egressMonitor = new EgressIpMonitor(STATE, {
+  monitorLog,
+  fetchImpl: createProxiedFetch({ getProxyUrl: resolveActiveEgressProxyUrl }),
+  onUpdate: (snap) => { state.egress = snap; }
+});
+state.riskProfile = riskProfileStore.summary();
+state.egress = egressMonitor.snapshot();
 
 // P3 防风控：三级自动风险降级状态机（Green / Yellow / Red）
 const riskDefenseState = {
@@ -436,14 +483,19 @@ function applyRiskDefenseLevel(level, reason = '') {
   if (changed) {
     log(`RISK_DEFENSE level=${next} reason=${riskDefenseState.reason} escalations=${riskDefenseState.escalations}`);
     recordBlackbox('RISK_DEFENSE', `level=${next} reason=${riskDefenseState.reason}`);
-    if (next === 'red') dumpBlackbox(`risk-red-${riskDefenseState.reason}`);
+    if (next === 'yellow') {
+      monitorLog.record({ code: 'RISK_YELLOW', message: `风控档位切换为黄色降速观察（原因：${riskDefenseState.reason}）` });
+    } else if (next === 'red') {
+      monitorLog.record({ code: 'RISK_RED', message: `风控档位触发红色告警（原因：${riskDefenseState.reason}）` });
+      dumpBlackbox(`risk-red-${riskDefenseState.reason}`);
+    }
   }
 }
 function evaluateRiskDefenseRecovery(now = Date.now()) {
   state.coldStartWarmup = computeColdStartWarmup(now);
   if (riskDefenseState.level === 'yellow' && riskDefenseState.lastIncidentAt > 0 && now - riskDefenseState.lastIncidentAt >= 30 * 60_000) {
-    // 30 分钟内无新增风控信号且已过冷启动最敏感期（12h），平滑恢复 green
-    if (!state.coldStartWarmup.active || state.coldStartWarmup.ageHours >= 12) {
+    // 30 分钟内无新增风控信号且已过冷启动首日保护期（统一 24h 口径），平滑恢复 green
+    if (!state.coldStartWarmup.active || !state.coldStartWarmup.firstDayGuard) {
       applyRiskDefenseLevel('green', 'cooldown_recovered');
     }
   }
@@ -1174,8 +1226,8 @@ function pickOneBotPorts() {
     }
   }
   const skipped = [];
-  const requestedHttp = Number(process.env.WHALE_ONEBOT_PORT || process.env.WHALE_BOT_PORT || 0);
-  const requestedWs = Number(process.env.WHALE_ONEBOT_WS_PORT || (requestedHttp > 0 ? requestedHttp + 1 : 0));
+  const requestedHttp = REQUESTED_HTTP_PORT;
+  const requestedWs = REQUESTED_WS_PORT;
   if (Number.isInteger(requestedHttp) && requestedHttp > 0 && requestedHttp < 65535 &&
       Number.isInteger(requestedWs) && requestedWs > 0 && requestedWs <= 65535 &&
       !inUse.has(requestedHttp) && !inUse.has(requestedWs) &&
@@ -1382,23 +1434,78 @@ else process.dlopen(loader, LOADER, os.constants.dlopen.RTLD_NOW | os.constants.
 log('loader ok ' + JSON.stringify(loader.exports));
 
 const mod = { exports: {} };
+// 启动前静默执行客户端上报字段自洽体检（不阻断启动，全部记录进监测中心）
+const consistencyReport = auditClientConsistency({
+  platform: process.platform,
+  arch: process.arch,
+  unameRelease: os.release(),
+  platVer: CLIENT_PLAT_VER,
+  clientVer: CLIENT_VER,
+  pkgVersion: CLIENT_META.fromPackage ? CLIENT_META.version : '',
+  appid: CLIENT_APPID,
+  pkgAppid: CLIENT_META.appid || '',
+  initOsVersion: HOST_OS_META.osVersion,
+  rdeliveryOsVersion: HOST_OS_META.osVersion,
+  deviceOsVer: HOST_OS_META.osVer,
+  vendorOsName: HOST_OS_META.vendorOsName,
+  bundledId: IS_WIN ? 'com.tencent.qq.win32' : 'com.tencent.qq.linux',
+  hostName: CLIENT_HOST_NAME,
+  webCgiUa: buildDesktopCgiUa({ platform: process.platform, arch: process.arch, clientVer: CLIENT_VER })
+});
+state.consistency = {
+  ok: consistencyReport.ok,
+  checkedAt: consistencyReport.checkedAt,
+  totalChecks: consistencyReport.totalChecks,
+  mismatchCount: consistencyReport.mismatchCount,
+  mismatches: consistencyReport.mismatches
+};
+try { fs.writeFileSync(path.join(STATE, 'consistency.json'), JSON.stringify(consistencyReport, null, 2), { mode: 0o600 }); } catch {}
+if (!consistencyReport.ok) {
+  const names = consistencyReport.mismatches.map((m) => `${m.name}(${m.actual})`).join('；');
+  log('CONSISTENCY_WARN ' + names);
+  monitorLog.record({
+    code: 'CONSISTENCY_WARN',
+    message: `发现 ${consistencyReport.mismatchCount} 项上报字段不一致：${names}`,
+    meta: { mismatches: consistencyReport.mismatches }
+  });
+} else {
+  monitorLog.record({
+    code: 'CONSISTENCY_OK',
+    message: `全部 ${consistencyReport.totalChecks} 项客户端上报字段自洽体检通过（ver=${CLIENT_VER}, host=${CLIENT_HOST_NAME}）`
+  });
+}
+
+// loader.node 加载完毕、dlopen(wrapper.node) 前彻底清除全部 WHALE_* 与 LD_PRELOAD 环境变量（防止 getenv 暴露）
+for (const envKey of Object.keys(process.env)) {
+  if ((envKey.startsWith('WHALE_') && envKey !== 'WHALE_KEEP_ENV') || envKey === 'LD_PRELOAD') {
+    delete process.env[envKey];
+  }
+}
+
 if (IS_WIN) process.dlopen(mod, WRAPPER);
 else process.dlopen(mod, WRAPPER, os.constants.dlopen.RTLD_LAZY | os.constants.dlopen.RTLD_LOCAL);
 const w = mod.exports;
 log('wrapper ok exports=' + Object.getOwnPropertyNames(w).length);
 
-w.NodeIO3MiscService.get().addO3MiscListener({ getOnAmgomDataPiece() {} });
+w.NodeIO3MiscService.get().addO3MiscListener({
+  getOnAmgomDataPiece: callbackObserver.wrap('O3.getOnAmgomDataPiece')
+});
 const engine = w.NodeIQQNTWrapperEngine.get();
 const callbacks = {};
 for (const n of ['onLog', 'onShowErrUITips', 'onInstallFinished',
-  'onUpdateGeneralFlag', 'onGetOfflineMsg', 'fixPicImgType', 'getAppSetting']) callbacks[n] = () => {};
-// P2-1 防风控：真实接住服务端校准时钟回调，记录时钟偏差供诊断与日志（不再空置）
-callbacks.onGetSrvCalTime = (srvTime) => {
+  'onUpdateGeneralFlag', 'onGetOfflineMsg', 'fixPicImgType', 'getAppSetting']) {
+  callbacks[n] = callbackObserver.wrap(`Engine.${n}`);
+}
+// 统一补齐服务端校准时钟双回调（getter 返回当前校准时间戳 + setter 记录偏移），修掉旧 getter/setter 错位 Bug
+let srvCalTimeOffsetMs = 0;
+callbacks.onGetSrvCalTime = () => Date.now() + srvCalTimeOffsetMs;
+callbacks.onUpdateSrvCalTime = (srvTime) => {
   try {
     const raw = Number(srvTime?.srvTime ?? srvTime?.time ?? srvTime ?? 0);
     if (Number.isFinite(raw) && raw > 1_000_000_000) {
       const srvMs = raw > 1e12 ? raw : raw * 1000;
-      state.srvClockOffsetMs = Math.round(srvMs - Date.now());
+      srvCalTimeOffsetMs = Math.round(srvMs - Date.now());
+      state.srvClockOffsetMs = srvCalTimeOffsetMs;
     }
   } catch {}
 };
@@ -1414,7 +1521,7 @@ if (APPID_VERSION_MISMATCH) {
 }
 engine.initWithDeskTopConfig({
   base_path_prefix: '', platform_type: CLIENT_PLATFORM_TYPE, app_type: 4,
-  app_version: CLIENT_VER, os_version: os.version(), use_xlog: true,
+  app_version: CLIENT_VER, os_version: HOST_OS_META.osVersion, use_xlog: true,
   qua: CLIENT_QUA,
   global_path_config: { desktopGlobalPath: GLOBAL },
   thumb_config: { maxSide: 324, minSide: 48, longLimit: 6, density: 2 },
@@ -1736,13 +1843,25 @@ function onAuthenticatedCommon(value, source) {
   try { ssoStorm.noteHealthy(Date.now()); } catch {}
   try { healthAnomaly.noteForceRelogin(); } catch {}
   try { originalChat?.setProbeDegraded?.(false); } catch {}
-  // 全新登录成功时重置上一会话遗留的红/黄风控状态（新设备前 12h 仍保持黄灯冷启动预热）
+  // 全新登录成功时重置上一会话遗留的红/黄风控状态（新设备首 24h 统一保持黄灯冷启动预热）
   const warmupOnLogin = computeColdStartWarmup();
   state.coldStartWarmup = warmupOnLogin;
   applyRiskDefenseLevel(
-    warmupOnLogin.active && warmupOnLogin.ageHours < 12 ? 'yellow' : 'green',
-    warmupOnLogin.active && warmupOnLogin.ageHours < 12 ? `cold_start_warmup_${warmupOnLogin.ageHours}h` : 'fresh_login_ok'
+    warmupOnLogin.active && warmupOnLogin.firstDayGuard ? 'yellow' : 'green',
+    warmupOnLogin.active && warmupOnLogin.firstDayGuard ? `cold_start_warmup_${warmupOnLogin.ageHours}h` : 'fresh_login_ok'
   );
+  // 跨会话账号风险档案记账与温和提示（绝不强锁干扰用户使用）
+  const rpSummary = riskProfileStore.noteLogin(state.uin);
+  state.riskProfile = rpSummary;
+  state.callbackStats = callbackObserver.snapshot();
+  if (rpSummary.advisoryLevel !== 'normal') {
+    monitorLog.record({
+      code: 'RISK_HISTORY_ADVISORY',
+      message: `该账号近 72h 被踢 ${rpSummary.recentKicks72h} 次、近 30 天累计被踢 ${rpSummary.recentKicks30d} 次（已保留原设备指纹未更换，建议保持低频使用）`,
+      meta: { recentKicks72h: rpSummary.recentKicks72h, recentKicks30d: rpSummary.recentKicks30d }
+    });
+  }
+  egressMonitor.start({ proxyConfigured: Boolean(resolveActiveEgressProxyUrl()) });
   clearQrArtifacts();
   try {
     fs.writeFileSync(path.join(STATE, 'identity.json'),
@@ -2643,6 +2762,9 @@ async function startBot() {
   originalChat = createOriginalChatBridge({
     session,
     identity: { user_id: BOT_UIN, uid: state.uid, sessionId: expectedSession },
+    clientVer: CLIENT_VER,
+    stateDir: STATE,
+    getProxyUrl: resolveActiveEgressProxyUrl,
     isCurrent: () => !finished && authenticated && state.sessionId === expectedSession &&
       session.getSessionId() === expectedSession,
     onUpdate: v => { if (v?.stage !== 'opened') log('bridge ' + v.stage + (v.code ? ' code=' + v.code : '')); },
@@ -2662,9 +2784,15 @@ async function startBot() {
           ? ` title=${JSON.stringify(ki.tipsTitle || '')} desc=${JSON.stringify(ki.tipsDesc || '')} sameDevice=${String(ki.sameDevice)} appId=${ki.appId || ''} kickType=${ki.kickType || ''}`
           : '';
         log('NATIVE_KICKED_OFFLINE event received' + kiSummary);
+        const detailDesc = [ki?.tipsTitle, ki?.tipsDesc].filter(Boolean).join('：');
+        state.riskProfile = riskProfileStore.recordKick({ code: '1006501', msg: detailDesc || 'kicked_offline' });
+        monitorLog.record({
+          code: '1006501',
+          message: detailDesc || '账号已被腾讯安全中心或其他终端踢下线',
+          meta: { sameDevice: ki?.sameDevice, kickType: ki?.kickType }
+        });
         applyRiskDefenseLevel('red', 'native_kicked_offline');
         authenticated = false;
-        const detailDesc = [ki?.tipsTitle, ki?.tipsDesc].filter(Boolean).join('：');
         const kicked = classifyLoginError('1006501', detailDesc || '账号已被腾讯安全中心或其他终端踢下线');
         if (initStarted) {
           void cleanExitToManualLogin({
@@ -2681,7 +2809,7 @@ async function startBot() {
   }
   await originalChat.attach();
 
-  const envOneBotToken = String(process.env.WHALE_ONEBOT_TOKEN || '').trim();
+  const envOneBotToken = ENV_ONEBOT_TOKEN;
   onebotToken = (envOneBotToken.length >= 16 && !/[\r\n]/.test(envOneBotToken))
     ? envOneBotToken
     : randomBytes(24).toString('hex');
@@ -2707,6 +2835,7 @@ async function startBot() {
     projectRoot: PROJECT, token: onebotToken,
     port: obPort, wsPort: obWsPort,
     authorizationPolicy: 'native-session', conversationPolicy: 'original',
+    ...(LISTENER_READ_ONLY ? { readOnly: true } : {}),
     minimumWriteIntervalMs: runtimeAntiRisk.minimumWriteIntervalMs,
     writeJitterMaxMs: runtimeAntiRisk.writeJitterMaxMs,
     maxWritePaceWaitMs: runtimeAntiRisk.maxWritePaceWaitMs,
@@ -2742,6 +2871,43 @@ async function startBot() {
 
   if (WITH_AGENT) {
     try { await startAgent(child); } catch (e) { log('agent start failed: ' + (e?.stack || e)); save('agent-failed', { agent: String(e?.message ?? e) }); }
+  } else {
+    // Q1 彻底拆树模式：内置机器人核心作为独立进程常驻运行，QQ 登录就绪后仅写入最新 OneBot 地址/令牌并热通知重连（零重启核心）
+    try {
+      const cfgFile = path.join(AGENT_DATA_DIR, 'config.json');
+      let cfg = {};
+      if (fs.existsSync(cfgFile)) {
+        try { cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) || {}; } catch {}
+      }
+      cfg.onebot = {
+        ...(cfg.onebot || {}),
+        enabled: true,
+        wsUrl: `ws://127.0.0.1:${child.wsPort}`,
+        httpUrl: `http://127.0.0.1:${child.port}`,
+        accessToken: onebotToken,
+        httpAccessToken: onebotToken
+      };
+      fs.mkdirSync(AGENT_DATA_DIR, { recursive: true });
+      const tmp = `${cfgFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, cfgFile);
+      const agentPort = Number(cfg?.server?.port) || AGENT_PORT_ENV || 41907;
+      const agentToken = String(cfg?.server?.token || '').trim();
+      const hdrs = { 'Content-Type': 'application/json', ...(agentToken ? { 'x-console-token': agentToken, Authorization: `Bearer ${agentToken}` } : {}) };
+      fetch(`http://127.0.0.1:${agentPort}/api/core/onebot/reconnect`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          enabled: true,
+          wsUrl: `ws://127.0.0.1:${child.wsPort}`,
+          httpUrl: `http://127.0.0.1:${child.port}`,
+          accessToken: onebotToken
+        }),
+        signal: AbortSignal.timeout(4000)
+      }).then(() => log('STANDALONE_AGENT_ONEBOT_RECONNECTED port=' + agentPort)).catch(() => {});
+    } catch (e) {
+      log('notify standalone agent failed: ' + (e?.message ?? e));
+    }
   }
   startBiliWorker();
 
@@ -3417,7 +3583,7 @@ async function startAgent(child) {
   fs.mkdirSync(AGENT_DATA_DIR, { recursive: true, mode: 0o700 });
   const cfgFile = path.join(AGENT_DATA_DIR, 'config.json');
   if (!fs.existsSync(cfgFile)) {
-    const defPort = Number(process.env.WHALE_AGENT_PORT) || 41907;
+    const defPort = AGENT_PORT_ENV;
     fs.writeFileSync(cfgFile, JSON.stringify({ server: { host: '127.0.0.1', port: defPort }, runtime: { mode: 'active', paused: false } }, null, 2) + '\n', { mode: 0o600 });
   }
   const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));

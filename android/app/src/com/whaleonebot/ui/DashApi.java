@@ -49,8 +49,30 @@ final class DashApi {
     private DashApi() {
     }
 
-    /** 容器内运行端配置（App 私有目录里的那份）。 */
+    private static volatile String activeBotId = "";
+
+    static void setActiveBotId(String botId) {
+        activeBotId = botId == null ? "" : botId.trim();
+    }
+
+    static String activeBotId() {
+        return activeBotId;
+    }
+
+    /** 容器内运行端配置（Q13：按当前选中的 botId 动态路由，非主机器人优先读独立 instance-data/<coreId>/config.json）。 */
     static File configFile(Context c) {
+        String bid = activeBotId;
+        if (bid != null && !bid.isEmpty()) {
+            try {
+                BotRegistry.Bot rec = BotRegistry.get(bid);
+                BotRegistry.Bot primary = BotRegistry.primary();
+                boolean isPrimary = rec == null || primary == null || bid.equals(primary.id) || "whale-1".equals(bid);
+                if (!isPrimary && rec.coreInstanceId != null && !rec.coreInstanceId.isEmpty()) {
+                    File instCfg = new File(c.getFilesDir(), "rootfs/opt/whale/instance-data/" + rec.coreInstanceId + "/config.json");
+                    if (instCfg.isFile()) return instCfg;
+                }
+            } catch (Throwable ignored) {}
+        }
         return new File(c.getFilesDir(), "rootfs/agent/data/config.json");
     }
 

@@ -16,6 +16,10 @@ import BotDashboardPanel from './BotDashboardPanel.jsx';
 export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDevice }) {
   const [filterPeerId, setFilterPeerId] = useState('all');
   const [filterPlatform, setFilterPlatform] = useState('all');
+  const [eventCat, setEventCat] = useState('all'); // 'all' | 'offline' | 'error' | 'risk' | 'network' | 'diagnostic'
+  const [eventSearch, setEventSearch] = useState('');
+  const [expandedEvId, setExpandedEvId] = useState('');
+  const [expandedConsistencyKey, setExpandedConsistencyKey] = useState('');
   const [rows, setRows] = useState([]); // per peer telemetry
   const [loading, setLoading] = useState(false);
 
@@ -59,9 +63,10 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             : (() => { try { return JSON.parse(snap?.botsJson || '{}')?.bots || []; } catch { return []; } })();
           const activeBot = bots.find((b) => b.id === snap?.activeBotId) || bots[0];
 
-          const [docRes, archRes, biliRes, dyRes] = await Promise.allSettled([
+          const [docRes, archRes, telRes, biliRes, dyRes] = await Promise.allSettled([
             isLocal ? apiJson(`${prefix}/doctor`) : ((peer.os || '').toLowerCase() === 'linux' ? callPeerRpc(peer.peerId, 'host.doctor', {}) : Promise.resolve(snap?.doctor || null)),
             isLocal ? apiJson(`${prefix}/health-archive`) : callPeerRpc(peer.peerId, 'health.archive', { rangeDays: 7 }),
+            isLocal ? apiJson(`${prefix}/monitor/telemetry?limit=120`) : callPeerRpc(peer.peerId, 'monitor.telemetry', { limit: 100 }).catch(() => null),
             activeBot ? callPeerRpc(peer.peerId, 'bili.status', { botId: activeBot.id, bindingId: 'initial-bilibili' }) : Promise.resolve(null),
             activeBot ? callPeerRpc(peer.peerId, 'douyin.summary', { botId: activeBot.id }) : Promise.resolve(null)
           ]);
@@ -70,6 +75,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
           if (archRaw?.archiveJson) {
             try { archive = JSON.parse(archRaw.archiveJson); } catch { archive = null; }
           }
+          const telemetry = telRes.status === 'fulfilled' && telRes.value?.ok ? telRes.value : null;
 
           return {
             peer,
@@ -80,6 +86,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             qqHealth: parseQqHealth(snap),
             doctor: docRes.status === 'fulfilled' ? docRes.value : null,
             archive,
+            telemetry,
             bili: biliRes.status === 'fulfilled' ? biliRes.value : null,
             douyin: dyRes.status === 'fulfilled' ? dyRes.value : null
           };
@@ -220,19 +227,74 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
     };
   }, [filtered]);
 
+  const telemetryBots = useMemo(() => {
+    const out = [];
+    for (const r of filtered) {
+      if (!r.connected || !Array.isArray(r.telemetry?.bots)) continue;
+      for (const b of r.telemetry.bots) {
+        out.push({ ...b, peerName: r.peer.name, peerId: r.peer.peerId });
+      }
+    }
+    return out;
+  }, [filtered]);
+
   const timelineEvents = useMemo(() => {
     const all = [];
+    const seenIds = new Set();
     for (const r of filtered) {
-      const evs = r.archive?.events || r.archive?.incidents || [];
-      for (const ev of evs) {
+      // 优先合入新版人话监测遥测事件（含下线、踢号、报错、限流、字段自洽、出口 IP、回调观测）
+      const tEvs = Array.isArray(r.telemetry?.events) ? r.telemetry.events : [];
+      for (const ev of tEvs) {
         const evPlat = String(ev.platform || 'qq').toLowerCase();
         const normPlat = evPlat === 'bili' ? 'bilibili' : evPlat;
         if (filterPlatform !== 'all' && normPlat !== filterPlatform && normPlat !== 'agent') continue;
-        all.push({ ...ev, peerName: r.peer.name, peerId: r.peer.peerId });
+        const uid = `${r.peer.peerId}:${ev.id || `${ev.at}:${ev.code}`}`;
+        if (seenIds.has(uid)) continue;
+        seenIds.add(uid);
+        all.push({ ...ev, _uid: uid, peerName: r.peer.name, peerId: r.peer.peerId });
+      }
+      // 兜底合入旧版 archive 事件（如远端手机尚未升级 monitor.telemetry RPC）
+      if (tEvs.length === 0) {
+        const evs = r.archive?.events || r.archive?.incidents || [];
+        for (const ev of evs) {
+          const evPlat = String(ev.platform || 'qq').toLowerCase();
+          const normPlat = evPlat === 'bili' ? 'bilibili' : evPlat;
+          if (filterPlatform !== 'all' && normPlat !== filterPlatform && normPlat !== 'agent') continue;
+          const uid = `${r.peer.peerId}:arch:${ev.id || `${ev.at || ev.tsWall}:${ev.code}`}`;
+          if (seenIds.has(uid)) continue;
+          seenIds.add(uid);
+          all.push({
+            ...ev,
+            _uid: uid,
+            category: ev.category || (String(ev.code || '').match(/1006501|-10004|-10003|KICK|LOGOUT|OFFLINE/i) ? 'offline' : 'error'),
+            explain: ev.explain || ev.detail || '',
+            peerName: r.peer.name,
+            peerId: r.peer.peerId
+          });
+        }
       }
     }
-    return all.sort((a, b) => Number(b.at || b.tsWall || 0) - Number(a.at || a.tsWall || 0)).slice(0, 20);
+    return all.sort((a, b) => Number(b.at || b.tsWall || 0) - Number(a.at || a.tsWall || 0)).slice(0, 120);
   }, [filtered, filterPlatform]);
+
+  const eventCategoryCounts = useMemo(() => {
+    const c = { all: timelineEvents.length, offline: 0, error: 0, risk: 0, network: 0, diagnostic: 0 };
+    for (const ev of timelineEvents) {
+      if (c[ev.category] !== undefined) c[ev.category] += 1;
+    }
+    return c;
+  }, [timelineEvents]);
+
+  const visibleTimelineEvents = useMemo(() => {
+    const q = eventSearch.trim().toLowerCase();
+    return timelineEvents.filter((ev) => {
+      if (eventCat !== 'all' && ev.category !== eventCat) return false;
+      if (!q) return true;
+      return [ev.title, ev.explain, ev.advice, ev.detail, ev.code, ev.botName, ev.peerName]
+        .filter(Boolean)
+        .some((s) => String(s).toLowerCase().includes(q));
+    }).slice(0, 60);
+  }, [timelineEvents, eventCat, eventSearch]);
 
   const currentDashRow = onlineRows.find((r) => r.peer.peerId === dashPeerId);
   const currentDashBots = currentDashRow?.bots || [];
@@ -314,11 +376,11 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             <div className="f-card" style={{ padding: 10 }}>
               <div className="caption">{(filterPlatform === 'all' || filterPlatform === 'qq') ? '核心版本 / OneBot' : '核心版本 / 运行态'}</div>
               <div style={{ fontWeight: 700, marginTop: 4 }}>
-                v{dashStatus.version || '—'} · {(filterPlatform === 'all' || filterPlatform === 'qq')
+                v{dashStatus.version || '—'} · {(filterPlatform === 'qq')
                   ? (dashStatus.onebot?.connected
-                    ? ((dashStatus.onebot?.self?.userId || dashStatus.onebot?.self?.user_id) ? '🟢 OneBot 在线' : '🟡 已连未验身（鉴权/账号异常）')
-                    : '🔴 OneBot 离线')
-                  : (dashStatus.paused ? '🟡 已暂停' : '🟢 运行中')}
+                    ? ((dashStatus.onebot?.self?.userId || dashStatus.onebot?.self?.user_id) ? '🟢 QQ 在线' : '🟡 已连未验身')
+                    : '⚪ 核心运行中 · QQ 未登录')
+                  : (dashStatus.paused ? '🟡 核心已暂停' : '🟢 核心运行中')}
               </div>
             </div>
             <div className="f-card" style={{ padding: 10 }}>
@@ -537,25 +599,149 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
         );
       })}
 
-      {/* 跨设备故障与静默事件时间线 */}
-      <section className="f-card">
-        <div className="f-card-header">
-          <h2 className="f-card-title">📜 跨设备故障与静默事件时间线（4 类归因）</h2>
-          <span className="caption">最近 {timelineEvents.length} 条</span>
-        </div>
-        {!timelineEvents.length ? (
-          <div className="muted">全网近期运行平稳，暂无故障事件记录。</div>
-        ) : (
+      {/* 跨设备人话监测台：下线 · 踢号 · 报错 · 风控档案 · 出口 IP · 自洽体检（不干扰使用，全部透明呈现） */}
+      <section className="f-card col" style={{ gap: 12 }}>
+        <div className="f-card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
           <div>
-            {timelineEvents.map((ev, idx) => (
-              <div key={ev.id || idx} className="f-list-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-                <div className="row-between">
-                  <strong>[{ev.peerName}] [{ev.code}] {ev.title || ev.detail}</strong>
-                  <span className="caption">{new Date(ev.at || ev.tsWall || Date.now()).toLocaleString()}</span>
+            <h2 className="f-card-title">📜 协议与账号全链路事件观测台（用户易懂版）</h2>
+            <div className="caption">
+              集中记录下线原因、安全踢号、报错限流、上报字段自洽体检、公网出口 IP 变动与风控档案（仅记录与解释，绝不强锁干扰正常使用）。
+            </div>
+          </div>
+          <input
+            className="f-input"
+            style={{ width: 220, padding: '4px 10px', fontSize: 12 }}
+            placeholder="搜索报错码 / 关键词 / 机器人…"
+            value={eventSearch}
+            onChange={(e) => setEventSearch(e.target.value)}
+          />
+        </div>
+
+        {/* 各机器人 4 联静默体检摘要条（风险档案 / 自洽体检 / 出口 IP / 原生回调观测） */}
+        {telemetryBots.length > 0 && (
+          <div className="col" style={{ gap: 8 }}>
+            {telemetryBots.map((tb) => {
+              const cKey = `${tb.peerId}:${tb.botId}`;
+              const cbCount = tb.callbackStats?.counts
+                ? Object.entries(tb.callbackStats.counts).filter(([k]) => k !== 'Engine.onLog').reduce((s, [, v]) => s + Number(v || 0), 0)
+                : 0;
+              return (
+                <div key={cKey} className="f-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                  <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                    <strong>🤖 {tb.botName}（{tb.peerName}）</strong>
+                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      {tb.riskProfile && (
+                        <span className={`f-pill ${tb.riskProfile.recentKicks72h > 0 ? 'err' : (tb.riskProfile.recentKicks30d >= 3 ? 'warn' : 'ok')}`}>
+                          风险档案：72h 被踢 {tb.riskProfile.recentKicks72h} 次 · 30天 {tb.riskProfile.recentKicks30d} 次 · 累计在线 {tb.riskProfile.totalOnlineHours}h
+                        </span>
+                      )}
+                      {tb.consistency && (
+                        <button
+                          type="button"
+                          className={`f-pill ${tb.consistency.ok ? 'ok' : 'warn'}`}
+                          style={{ cursor: 'pointer', border: 'none' }}
+                          onClick={() => setExpandedConsistencyKey((cur) => (cur === cKey ? '' : cKey))}
+                          title="点击展开查看 8 项上报字段自洽明细"
+                        >
+                          字段自洽：{tb.consistency.ok ? `${tb.consistency.totalChecks}/${tb.consistency.totalChecks} 通过` : `${tb.consistency.mismatchCount} 项不一致（点此展开）`}
+                        </button>
+                      )}
+                      {tb.egress?.currentIp && (
+                        <span className={`f-pill ${tb.egress.changedSinceLogin ? 'warn' : 'ok'}`}>
+                          出口 IP：{tb.egress.currentIp}{tb.egress.changedSinceLogin ? `（登录时为 ${tb.egress.loginIp}）` : ''}{tb.egress.proxyConfigured ? ' · 代理' : ''}
+                        </span>
+                      )}
+                      {cbCount > 0 && (
+                        <span className="f-pill">原生回调观测：{cbCount} 次</span>
+                      )}
+                    </div>
+                  </div>
+                  {expandedConsistencyKey === cKey && tb.consistency?.checks?.length > 0 && (
+                    <div className="f-log-box" style={{ fontSize: 12, padding: '8px 10px' }}>
+                      {tb.consistency.checks.map((ck) => (
+                        <div key={ck.id} style={{ color: ck.ok ? undefined : '#fbbf24' }}>
+                          {ck.ok ? '✅' : '⚠️'} {ck.name}：当前「{ck.actual}」{!ck.ok ? `（预期：${ck.expected}；建议：${ck.advice}）` : ''}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <div className="caption">{ev.advice || ev.detail}</div>
-              </div>
-            ))}
+              );
+            })}
+          </div>
+        )}
+
+        {/* 6 档通俗分类筛选 */}
+        <div className="segmented" role="tablist" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
+          {[
+            { id: 'all', label: `全部 (${eventCategoryCounts.all})` },
+            { id: 'offline', label: `🔴 下线与踢号 (${eventCategoryCounts.offline})` },
+            { id: 'error', label: `⚠️ 报错与拦截 (${eventCategoryCounts.error})` },
+            { id: 'risk', label: `🛡️ 风控与档案 (${eventCategoryCounts.risk})` },
+            { id: 'network', label: `🌐 网络出口 (${eventCategoryCounts.network})` },
+            { id: 'diagnostic', label: `🩺 自洽与诊断 (${eventCategoryCounts.diagnostic})` }
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              role="tab"
+              aria-selected={eventCat === tab.id}
+              className={`segmented-btn ${eventCat === tab.id ? 'active' : ''}`}
+              onClick={() => setEventCat(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {!visibleTimelineEvents.length ? (
+          <div className="muted">当前筛选条件下暂无记录（设备运行平稳，如发生下线、报错、限流、IP 变动或字段异常会自动按人话归档于此）。</div>
+        ) : (
+          <div className="col" style={{ gap: 8 }}>
+            {visibleTimelineEvents.map((ev) => {
+              const sevClass = ev.severity === 'critical' || ev.severity === 'error'
+                ? 'err'
+                : (ev.severity === 'warn' ? 'warn' : 'ok');
+              const isOpen = expandedEvId === ev._uid;
+              return (
+                <div key={ev._uid} className="f-list-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 5 }}>
+                  <div className="row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
+                    <div className="row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      <span className={`f-pill ${sevClass}`}>{ev.code || 'INFO'}</span>
+                      <strong>{ev.title || ev.detail}</strong>
+                      <span className="caption">[{ev.peerName}{ev.botName ? ` · ${ev.botName}` : ''}]</span>
+                    </div>
+                    <span className="caption">{new Date(ev.at || ev.tsWall || Date.now()).toLocaleString()}</span>
+                  </div>
+                  {ev.explain && (
+                    <div style={{ fontSize: 13 }}>
+                      <strong>原因说明：</strong>{ev.explain}
+                    </div>
+                  )}
+                  {ev.advice && (
+                    <div className="caption" style={{ color: 'var(--colorBrandForeground1)' }}>
+                      💡 建议处理：{ev.advice}
+                    </div>
+                  )}
+                  {ev.detail && (
+                    <div>
+                      <button
+                        type="button"
+                        className="crumb-link"
+                        style={{ fontSize: 12 }}
+                        onClick={() => setExpandedEvId((cur) => (cur === ev._uid ? '' : ev._uid))}
+                      >
+                        {isOpen ? '收起原始技术详情 ▲' : '查看原始技术详情 ▼'}
+                      </button>
+                      {isOpen && (
+                        <div className="f-log-box mono" style={{ fontSize: 11, marginTop: 4, padding: '6px 8px', maxHeight: 120 }}>
+                          {ev.detail}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>

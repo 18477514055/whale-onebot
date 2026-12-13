@@ -1,11 +1,13 @@
 import { getConfig } from './config.js';
 import { isTimeActive } from './time-gate.js';
 import { idList } from './list.js';
+import { isAppChatKey } from './channel-transport.js';
 
 // 名单字段读成字符串数组的守卫集中到 list.js；这里保留导出，兼容既有调用方。
 export { idList };
 
 export function chatAllowed(chatKey, cfg = getConfig()) {
+  if (isAppChatKey(chatKey)) return true;
   const [kind, id] = String(chatKey).split(':');
   if (!['group', 'private'].includes(kind) || !/^\d+$/.test(id || '')) return false;
   const field = kind === 'group' ? 'groups' : 'private';

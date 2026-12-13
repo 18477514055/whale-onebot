@@ -118,6 +118,34 @@ function httpGetJson(url, timeoutMs = 2000) {
   });
 }
 
+function httpPostJson(url, payload = {}, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(payload);
+    const req = http.request(url, {
+      method: 'POST',
+      timeout: timeoutMs,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body)
+      }
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        try {
+          resolve({ status: res.statusCode, data: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+        } catch {
+          resolve({ status: res.statusCode, data: null });
+        }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.write(body);
+    req.end();
+  });
+}
+
 export class Wsl2Bridge {
   constructor({ repoRoot, port = DEFAULT_WSL_DAEMON_PORT, p2pPort = DEFAULT_WSL_P2P_PORT } = {}) {
     this.repoRoot = path.resolve(repoRoot);
@@ -174,24 +202,29 @@ export class Wsl2Bridge {
 
     const wslRepo = winToWslPath(this.repoRoot);
     const bundledNodeWin = path.join(this.repoRoot, '.tools', 'node-v24.20.0-linux-x64', 'bin', 'node');
-    const bundledNodeWsl = fs.existsSync(bundledNodeWin)
-      ? `${wslRepo}/.tools/node-v24.20.0-linux-x64/bin/node`
-      : 'node';
     const daemonScriptWsl = `${wslRepo}/linux/daemon/host-daemon.mjs`;
+    // 智能选择 Linux Node：优先开发仓 .tools → 已安装用户运行核 → /opt/whale-onebot → 系统 PATH
+    const pickNodeCmd = fs.existsSync(bundledNodeWin)
+      ? `"${wslRepo}/.tools/node-v24.20.0-linux-x64/bin/node"`
+      : 'NODE_BIN=""; for c in "$HOME/.local/share/whale-onebot/runtime/bin/node" "$HOME/.local/share/whale-onebot/app/runtime/bin/node" "/opt/whale-onebot/runtime/bin/node" "$(command -v node || true)"; do if [ -n "$c" ] && [ -x "$c" ]; then NODE_BIN="$c"; break; fi; done; if [ -z "$NODE_BIN" ]; then echo "NO_LINUX_NODE_FOUND" >&2; exit 127; fi; exec "$NODE_BIN"';
 
-    // 直接通过 /usr/bin/env 启动 Node，零 shell 引号转义风险；
-    // WHALE_RUNTIME=linux 下 runtime-core/paths.mjs 自动落盘至 Linux 原生 ext4 (~/.local/share/whale-onebot)
-    const wslArgs = [
-      '-d', targetDistro, '--',
-      '/usr/bin/env',
-      'WHALE_RUNTIME=linux',
-      ...(whaleHome && !whaleHome.includes('$') ? [`WHALE_HOME=${whaleHome}`] : []),
-      bundledNodeWsl,
-      daemonScriptWsl,
-      '--host', '127.0.0.1',
-      '--port', String(this.port),
-      '--p2p-port', String(this.p2pPort)
-    ];
+    const wslArgs = fs.existsSync(bundledNodeWin)
+      ? [
+        '-d', targetDistro, '--',
+        '/usr/bin/env',
+        'WHALE_RUNTIME=linux',
+        ...(whaleHome && !whaleHome.includes('$') ? [`WHALE_HOME=${whaleHome}`] : []),
+        `${wslRepo}/.tools/node-v24.20.0-linux-x64/bin/node`,
+        daemonScriptWsl,
+        '--host', '127.0.0.1',
+        '--port', String(this.port),
+        '--p2p-port', String(this.p2pPort)
+      ]
+      : [
+        '-d', targetDistro, '--',
+        '/bin/bash', '-lc',
+        `export WHALE_RUNTIME=linux; ${whaleHome && !whaleHome.includes('$') ? `export WHALE_HOME=${JSON.stringify(whaleHome)};` : ''} ${pickNodeCmd} ${JSON.stringify(daemonScriptWsl)} --host 127.0.0.1 --port ${this.port} --p2p-port ${this.p2pPort}`
+      ];
 
     this.lastError = '';
     this.activeDistro = targetDistro;
@@ -225,7 +258,24 @@ export class Wsl2Bridge {
     throw new Error(`WSL 2 (${targetDistro}) 守护进程启动超时：${this.lastError || this.logs.slice(-4).join(' | ')}`);
   }
 
-  async stop() {
+  async stop({ distro, terminateDistro = false } = {}) {
+    const env = detectWslEnvironment();
+    const targetDistro = distro || this.activeDistro || env.recommendedDistro || '';
+
+    // 1) 优先通过回环接口通知 WSL2 宿主管家优雅停掉全部机器人（含官方拟人模式 Xvfb/QQ）后自退出
+    try {
+      const h = await this.probeHealth();
+      if (h.online) {
+        await httpPostJson(`${this.baseUrl()}/api/host/shutdown`, { reason: 'console-wsl2-stop' }, 5000).catch(() => {});
+        for (let i = 0; i < 16; i += 1) {
+          await new Promise((r) => setTimeout(r, 250));
+          const again = await this.probeHealth();
+          if (!again.online) break;
+        }
+      }
+    } catch {}
+
+    // 2) 若仍由当前进程持有子句柄则补发信号清理
     if (this.child && this.child.exitCode === null) {
       try { this.child.kill('SIGTERM'); } catch {}
       await new Promise((r) => setTimeout(r, 300));
@@ -234,6 +284,37 @@ export class Wsl2Bridge {
       }
       this.child = null;
     }
+
+    // 3) 若系外部/systemd 拉起的同端口守护进程仍在监听，补发 TERM 精准停止该端口守护进程
+    if (process.platform === 'win32' && targetDistro) {
+      try {
+        const still = await this.probeHealth();
+        if (still.online) {
+          execFileSync('wsl.exe', [
+            '-d', targetDistro, '--',
+            '/bin/bash', '-lc',
+            `systemctl --user stop whale-onebot.service 2>/dev/null || true; pkill -TERM -f "host-daemon\\.mjs.*--port ${this.port}" 2>/dev/null || true`
+          ], { stdio: 'ignore', timeout: 8000, windowsHide: true });
+          await new Promise((r) => setTimeout(r, 800));
+        }
+      } catch {}
+
+      // 4) 若用户显式选择「彻底关闭 WSL 2 虚拟机」，执行 wsl --terminate 释放内存
+      if (terminateDistro) {
+        try {
+          execFileSync('wsl.exe', ['--terminate', targetDistro], { stdio: 'ignore', timeout: 10000, windowsHide: true });
+        } catch {}
+      }
+    }
+
+    const after = await this.probeHealth();
+    return {
+      ok: true,
+      stopped: !after.online,
+      online: after.online,
+      distro: targetDistro,
+      terminated: Boolean(terminateDistro)
+    };
   }
 
   status() {

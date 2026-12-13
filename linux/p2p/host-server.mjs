@@ -27,12 +27,13 @@ import { findInstalledQqAppDir, installOfficialQq, unpackDebRootless } from '../
 
 export const ALL_SUPPORTED_RPCS = Object.freeze([
   'system.snapshot',
-  'container.start', 'container.stop', 'container.restartQq', 'container.stopQq',
+  'container.start', 'container.stop', 'container.stopAgent', 'container.restartQq', 'container.stopQq',
   'container.startQq', 'container.hotReconnectQq', 'container.restartAgent', 'container.restartFull',
   'login.requestQr', 'login.quickLogin', 'login.password', 'login.savedPassword', 'login.forgetSavedPassword',
   'login.submitCaptcha', 'login.safeLogout', 'login.switchAccount', 'login.forceRelogin', 'login.wakeSession',
   'watchdog.set',
   'health.getConfig', 'health.setConfig', 'health.archive', 'health.annotate', 'health.exportBundle', 'health.clearTraffic',
+  'monitor.telemetry',
   'bots.syncWrite', 'bots.setBindingToken', 'bots.create', 'bots.update', 'bots.delete', 'bots.setActive',
   'bots.start', 'bots.startBot', 'bots.stop',
   'bots.startPlatform', 'bots.stopPlatform', 'bots.stopBinding', 'bots.bindingStatus',
@@ -315,6 +316,9 @@ export class P2pHostServer {
       case 'bots.stop':
         if (activeBot) await sup.stopBot(activeBot.id);
         return { ok: true };
+      case 'container.stopAgent':
+        if (activeBot) await sup.stopRole(activeBot.id, 'agent');
+        return { ok: true };
       case 'container.startQq':
         if (activeBot) sup.startQq(activeBot.id);
         return { ok: true };
@@ -408,6 +412,8 @@ export class P2pHostServer {
       }
       case 'health.archive':
         return { ok: true, archive: this.daemon.archive.summary({ botId: p.botId }) };
+      case 'monitor.telemetry':
+        return { ok: true, ...this.daemon.collectMonitorTelemetry({ botId: p.botId, limit: Number(p.limit) || 120 }) };
       case 'health.annotate':
         return { ok: true, event: this.daemon.archive.annotateEvent(p.eventId || p.incidentKey, p.labelId || p.label || 'other', p.note || '') };
       case 'health.exportBundle': {
@@ -833,16 +839,22 @@ export class P2pHostServer {
       const bot = this.daemon.supervisor.getBot(meta.botId || undefined);
       if (!bot || !bot.agentPort) throw new Error(`Bot not found or agentPort missing: ${meta.botId || ''}`);
       const rawBody = Buffer.from(String(meta.body || '{}'), 'utf8');
+      const tok = this.daemon?._readBotAgentToken?.(bot) || '';
+      const streamHeaders = {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': rawBody.length
+      };
+      if (tok) {
+        streamHeaders['x-console-token'] = tok;
+        streamHeaders.authorization = `Bearer ${tok}`;
+      }
       await new Promise((resolve, reject) => {
         const req = http.request({
           hostname: '127.0.0.1',
           port: Number(bot.agentPort),
           path: '/api/openai/v1/chat/completions',
           method: 'POST',
-          headers: {
-            'content-type': 'application/json; charset=utf-8',
-            'content-length': rawBody.length
-          },
+          headers: streamHeaders,
           timeout: 0
         }, (upRes) => {
           const ct = String(upRes.headers['content-type'] || 'application/json; charset=utf-8');
