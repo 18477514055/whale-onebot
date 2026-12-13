@@ -786,6 +786,7 @@ public class AppShell {
     public String currentBotId() {
         for (int i=stack.size()-1;i>=0;i--) {
             Entry entry=stack.get(i);
+            if (entry.kind == P_DEPLOY_WIZARD) break;
             if (entry.arg!=null && (entry.kind==P_BOT || entry.kind==P_PLATFORMBOT || entry.kind==P_BILI_ACCOUNT || entry.kind==P_DOUYIN_ACCOUNT || entry.kind==P_QQ || entry.kind==P_BOTCONFIG)) return entry.arg;
         }
         if (botId != null && botId.length() > 0) return botId;
@@ -796,6 +797,7 @@ public class AppShell {
     /** 显式切换当前配置目标机器人（如向导/新建机器人刚落盘后，避免写入旧机器人 config.json）。 */
     void setCurrentBotId(String id) {
         this.botId = id == null ? "" : id.trim();
+        DashApi.setActiveBotId(currentBotId());
     }
 
     /** 把可能为空 / 失效的机器人 id 收敛成一个能用的 id。 */
@@ -1010,6 +1012,8 @@ public class AppShell {
                     break;
             }
             s.build();
+            // Keep this stack entry's draft while a platform login page is on top.
+            if (kind == P_DEPLOY_WIZARD) screenCache.put(e, s);
             Ui.applyFontTree(s.root);
             // 不缓存写配置页与动态状态页，防止子页保存后返回父页用内存旧副本覆写丢失 API Key 或陷入 P_NEWBOT 空态死锁
             if (e != null && kind != P_BOTLIST && kind != P_NEWBOT && kind != P_ENV && kind != P_PLATFORMBOTS && kind != P_PLATFORMBOT && kind != P_BOT && kind != P_QQ && kind != P_BILI_ACCOUNT && kind != P_DOUYIN_ACCOUNT && kind != P_DEPLOY_WIZARD && kind != P_CORE_MANAGER && kind != P_EXTERNAL_ACCOUNT && kind != P_VERSION && kind != P_MODELS && kind != P_MODELPICK && kind != P_PROVIDER && kind != P_PERGROUP && kind != P_PRIVATE_CHAT && kind != P_PERSONATPL && kind != P_KB && kind != P_NATIVE_MANAGE && kind != P_ADMIN_CANNED && kind != P_MODEL_LIBRARY && kind != P_WEB_SEARCH && kind != P_PERSONA_EDIT && kind != P_LOGIN_HEALTH && kind != P_HEALTH_ARCHIVE && kind != P_PLATFORM_MONITOR && kind != P_PERSON_DOSSIER && kind != P_TOOLS_MANAGE && kind != P_CALLLOG) screenCache.put(e, s);

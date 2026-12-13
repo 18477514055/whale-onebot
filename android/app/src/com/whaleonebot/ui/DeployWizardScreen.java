@@ -69,6 +69,30 @@ final class DeployWizardScreen extends Screen {
     private String draftModel = LLM_PRESETS[0][2];
     private String draftApiKey = "";
     private boolean modelSaved = false;
+    private final String peerId = currentPeer();
+    private TextView progressLabel;
+    private String draftGroups = "";
+    private int replyPercent = 0;
+    private EditText etGroups;
+    private boolean profileSaved;
+    private ScrollView scroll;
+    private int renderedStep;
+    private boolean prepareAll;
+    private String preparationError = "";
+
+    private static String currentPeer() {
+        if (!RemoteBridge.isRemote()) return "";
+        return RemoteBridge.mgr().activePeerId();
+    }
+
+    private boolean sameDevice() {
+        return peerId != null && peerId.equals(currentPeer());
+    }
+
+    private void showProgress(String message) {
+        busyMessage = message;
+        if (step == 2 && progressLabel != null) progressLabel.setText("正在执行：" + message);
+    }
 
     private LinearLayout stepHost;
     private TextView stepBadge;
@@ -90,7 +114,7 @@ final class DeployWizardScreen extends Screen {
         FrameLayout page = new FrameLayout(activity);
         root.addView(page, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
 
-        ScrollView scroll = new ScrollView(activity);
+        scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
         scroll.setClipChildren(false);
         page.addView(scroll, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
@@ -157,9 +181,9 @@ final class DeployWizardScreen extends Screen {
 
     @Override
     boolean handleBack() {
-        if (step > 1) {
-            step--;
-            renderStep();
+        if (busyAction) { host().toast("正在处理，请稍候"); return true; }
+        if (step > 1 && (step > 3 || createdBotId.isEmpty())) {
+            onPrev();
             return true;
         }
         return false;
@@ -167,6 +191,10 @@ final class DeployWizardScreen extends Screen {
 
     private void renderStep() {
         stepHost.removeAllViews();
+        if (renderedStep != step) scroll.scrollTo(0, 0);
+        renderedStep = step;
+        prevBtn.setEnabled(!busyAction);
+        skipBtn.setEnabled(!busyAction);
         stepBadge.setText("第 " + step + " / " + TOTAL_STEPS + " 步");
         stepBar.setProgress(step);
 
@@ -183,17 +211,16 @@ final class DeployWizardScreen extends Screen {
                 stepTitleView.setText("底层环境与核心就绪");
                 renderStep2();
                 prevBtn.setVisibility(View.VISIBLE);
-                skipBtn.setVisibility(View.VISIBLE);
-                skipBtn.setText("稍后处理");
-                nextBtn.setText("下一步：机器人建档");
+                skipBtn.setVisibility(View.GONE);
+                if (busyAction) nextBtn.setText("正在准备…");
                 nextBtn.setEnabled(!busyAction);
                 break;
             case 3:
                 stepTitleView.setText(addToExisting ? "挂载平台到已有机器人" : "填写机器人档案");
                 renderStep3();
-                prevBtn.setVisibility(View.VISIBLE);
+                prevBtn.setVisibility(createdBotId.isEmpty() ? View.VISIBLE : View.GONE);
                 skipBtn.setVisibility(View.GONE);
-                nextBtn.setText(createdBotId.isEmpty() ? "确认并进入下一步" : "下一步：大模型配置");
+                nextBtn.setText(createdBotId.isEmpty() ? "确认建档" : "继续配置");
                 nextBtn.setEnabled(true);
                 break;
             case 4:
@@ -201,8 +228,8 @@ final class DeployWizardScreen extends Screen {
                 renderStep4();
                 prevBtn.setVisibility(View.VISIBLE);
                 skipBtn.setVisibility(View.VISIBLE);
-                skipBtn.setText("已有配置，跳过");
-                nextBtn.setText("保存并进入登录启动");
+                skipBtn.setText("跳过");
+                nextBtn.setText("保存并继续");
                 nextBtn.setEnabled(true);
                 break;
             case 5:
@@ -211,7 +238,7 @@ final class DeployWizardScreen extends Screen {
                 renderStep5();
                 prevBtn.setVisibility(View.VISIBLE);
                 skipBtn.setVisibility(View.GONE);
-                nextBtn.setText("完成部署，返回设置");
+                nextBtn.setText("退出向导");
                 nextBtn.setEnabled(true);
                 break;
         }
@@ -310,16 +337,19 @@ final class DeployWizardScreen extends Screen {
         boolean envReady = checkEnvReady();
         boolean qqReady = !needQq || checkQqReady();
         int freeCores = countFreeCores();
-        boolean coreReady = addToExisting || freeCores > 0;
+        boolean coreReady = addToExisting || remoteDesktop() || freeCores > 0;
 
         LinearLayout card = Ui.addCard(stepHost, activity, t, 0);
         boolean allOk = envReady && qqReady && coreReady;
+        nextBtn.setText(allOk || RemoteBridge.isRemote() ? "下一步：机器人建档" : "一键补齐并继续");
         card.addView(Ui.strong(activity,
-                allOk ? "全部底层项已就绪，直接点「下一步」即可" : "请先点下方按钮补齐标黄的缺失项",
+                allOk ? "全部底层项已就绪，直接点「下一步」即可" : RemoteBridge.isRemote() ? "请先检查远端设备的缺失项" : "可分项准备，也可点底部按钮按顺序补齐缺失项。",
                 Theme.T_BODY, allOk ? t.toneStrong : t.textPrimary));
+        if (!busyAction && !preparationError.isEmpty()) card.addView(Ui.text(activity, preparationError, Theme.T_BODY, t.textPrimary));
 
         if (busyAction && !busyMessage.isEmpty()) {
-            card.addView(Ui.text(activity, "正在执行：" + busyMessage, Theme.T_CAP, t.accent), topMargin(dp(Theme.S2)));
+            progressLabel = Ui.text(activity, "正在执行：" + busyMessage, Theme.T_CAP, t.accent);
+            card.addView(progressLabel, topMargin(dp(Theme.S2)));
         }
 
         // 检查项 1：底层运行环境
@@ -337,12 +367,12 @@ final class DeployWizardScreen extends Screen {
         }
 
         // 检查项 3：空闲核心（新建机器人时才需要）
-        if (!addToExisting) {
+        if (!addToExisting && !remoteDesktop()) {
             card.addView(Ui.divider(activity, t));
             addCheckRow(card, (needQq ? "3" : "2") + ". 空闲机器人核心",
                     coreReady ? ("已有 " + freeCores + " 份空闲核心可直接绑定")
-                            : "当前没有空闲核心，将通过国内镜像自动下载最新推荐核心",
-                    coreReady, "一键下载推荐核心", () -> runDownloadCore());
+                            : "需要一份支持所选平台的空闲内置核心，优先使用安装包缓存",
+                    coreReady, "准备内置核心", () -> runDownloadCore());
         }
 
         // 检查项 4：Android 电池优化白名单（防止锁屏后系统杀后台导致频繁掉线）
@@ -386,10 +416,37 @@ final class DeployWizardScreen extends Screen {
         if (!ready) {
             TextView btn = Ui.button(activity, t, busyAction ? "处理中…" : actionLabel, true);
             btn.setEnabled(!busyAction);
-            btn.setOnClickListener(v -> action.run());
+            btn.setOnClickListener(v -> {
+                if (!sameDevice()) { host().toast("设备已切换，请重新打开向导"); return; }
+                if (!busyAction) action.run();
+            });
             box.addView(btn, topMargin(dp(Theme.S2)));
         }
         parent.addView(box, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+    }
+
+    private void finishPreparation(boolean ok, String message) {
+        busyAction = false;
+        busyMessage = "";
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        preparationError = ok ? "" : message;
+        if (prepareAll && ok && sameDevice() && step == 2) {
+            continuePreparation();
+            return;
+        }
+        prepareAll = false;
+        host().toast(message);
+        renderStep();
+    }
+
+    // Only advance after verifying the previous postcondition. No automatic retries or login.
+    private void continuePreparation() {
+        if (!checkEnvReady()) { runDeployEnv(); return; }
+        if (!addToExisting && firstFreeCore() == null) { runDownloadCore(); return; }
+        if (selectedPlatforms.contains(BotRegistry.P_QQ) && !checkQqReady()) { runFetchQq(); return; }
+        prepareAll = false;
+        step = 3;
+        renderStep();
     }
 
     private void runDeployEnv() {
@@ -398,25 +455,25 @@ final class DeployWizardScreen extends Screen {
         busyMessage = "铺开内置运行环境（约 30–60 秒）…";
         renderStep();
         new Thread(() -> {
-            boolean ok;
-            if (RemoteBridge.isRemote()) {
-                org.json.JSONObject r = RemoteBridge.rpcSync("env.ensureBundled", null, 120000);
-                ok = r != null && r.optBoolean("ok", false);
-                if (RemoteBridge.mgr() != null) RemoteBridge.mgr().triggerSnapshotRefresh();
-            } else {
-                ok = BundledEnvironment.ensure(activity);
-            }
-            activity.runOnUiThread(() -> {
-                busyAction = false;
-                busyMessage = "";
-                host().toast(ok ? "运行环境已就绪" : "铺开未完成，可重试或前往「环境配置」查看详情");
-                renderStep();
-            });
+            boolean ready = false;
+            try {
+                if (!sameDevice()) throw new IllegalStateException();
+                if (!peerId.isEmpty()) {
+                    org.json.JSONObject r = RemoteBridge.rpcSync("env.ensureBundled", null, 120000);
+                    ready = r != null && r.optBoolean("ok", false);
+                    if (RemoteBridge.mgr() != null) RemoteBridge.mgr().triggerSnapshotRefresh();
+                } else {
+                    ready = BundledEnvironment.ensure(activity) && checkEnvReady();
+                }
+            } catch (Exception ex) { ready = false; }
+            final boolean ok = ready;
+            activity.runOnUiThread(() -> finishPreparation(ok, ok ? "运行环境已就绪" : "铺开未完成，可重试或前往「环境配置」查看详情"));
         }, "wizard-env").start();
     }
 
     private void runFetchQq() {
         if (busyAction) return;
+        if (!checkEnvReady()) { host().toast("请先铺开运行环境"); return; }
         if (RemoteBridge.isRemote()) {
             busyAction = true;
             busyMessage = "正在通知远端设备从官方源拉取并安装 QQ 客户端…";
@@ -447,59 +504,50 @@ final class DeployWizardScreen extends Screen {
         busyMessage = "经国内镜像探测并拉取 Linux QQ 安装包…";
         renderStep();
         new Thread(() -> {
-            File dlDir = new File(activity.getCacheDir(), "qq-wizard-dl");
-            dlDir.mkdirs();
-            QqDebFetch.Result r = QqDebFetch.download(dlDir, (stage, done, total) -> {
-                final String msg = total > 0 ? (stage + " " + Ui.formatProgress(done, total)) : stage;
-                activity.runOnUiThread(() -> {
-                    busyMessage = msg;
-                    if (step == 2) renderStep();
-                });
-            });
             boolean installed = false;
-            String err = r.error;
-            if (r.file != null && r.file.isFile()) {
-                try {
+            String err;
+            try {
+                File dlDir = new File(activity.getCacheDir(), "qq-wizard-dl");
+                dlDir.mkdirs();
+                QqDebFetch.Result r = QqDebFetch.download(dlDir, (stage, done, total) -> {
+                    final String msg = total > 0 ? (stage + " " + Ui.formatProgress(done, total)) : stage;
+                    activity.runOnUiThread(() -> showProgress(msg));
+                });
+                err = r.error;
+                if (r.file != null && r.file.isFile()) {
                     // ★ 干净机必做：先释放 busybox，避免 install() 报「缺少 busybox」
                     QqClientInstaller.ensureBusybox(activity);
                     QqClientInstaller.Result ir = QqClientInstaller.install(
-                            activity.getFilesDir(), r.file, stage -> activity.runOnUiThread(() -> {
-                                busyMessage = stage;
-                                if (step == 2) renderStep();
-                            }));
-                    installed = ir != null && ir.ok;
+                            activity.getFilesDir(), r.file, stage -> activity.runOnUiThread(() -> showProgress(stage)));
+                    installed = ir != null && ir.ok && QqClientInstaller.clientVersion(activity.getFilesDir()) != null;
                     if (!installed && ir != null && ir.detail != null && !ir.detail.isEmpty()) err = ir.detail;
-                } catch (Throwable ex) {
-                    err = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
                 }
+            } catch (Exception ex) {
+                err = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
             }
             final boolean ok = installed;
             final String finalErr = err;
-            activity.runOnUiThread(() -> {
-                busyAction = false;
-                busyMessage = "";
-                host().toast(ok ? "QQ 客户端已安装就绪" : ("拉取/安装未完成：" + (finalErr == null ? "请重试" : finalErr)));
-                renderStep();
-            });
+            activity.runOnUiThread(() -> finishPreparation(ok, ok ? "QQ 客户端已安装就绪" : ("拉取/安装未完成：" + (finalErr == null ? "请重试" : finalErr))));
         }, "wizard-qq").start();
     }
 
     private void runDownloadCore() {
         if (busyAction) return;
+        if (!checkEnvReady()) { host().toast("请先铺开运行环境"); return; }
         busyAction = true;
         busyMessage = RemoteBridge.isRemote() ? "正在通知远端准备内置核心…" : "正在从安装包离线准备内置核心（免联网）…";
         renderStep();
         new Thread(() -> {
             String err = null;
             try {
-                if (RemoteBridge.isRemote()) {
+                if (!sameDevice()) throw new IllegalStateException("设备已切换");
+                if (!peerId.isEmpty()) {
                     org.json.JSONObject r = RemoteBridge.mgr().callActiveRpc(
                             "cores.download", new org.json.JSONObject().put("version", "").put("count", 1), 15000);
-                    if (r == null || !r.optBoolean("ok", true)) err = "远端核心下载启动失败";
+                    if (r == null || !r.optBoolean("ok", false)) err = "远端核心下载启动失败";
                     RemoteBridge.mgr().triggerSnapshotRefresh();
                 } else {
-                    BundledEnvironment.seedBundledCache(activity);
-                    CoreInstaller ci = CoreInstaller.open(activity);
+                    CoreInstaller ci = CoreInstaller.openBundled(activity);
                     String ver = ci.current();
                     if (ver == null || ver.isEmpty()) {
                         List<String> vs = ci.versions(true);
@@ -518,10 +566,7 @@ final class DeployWizardScreen extends Screen {
                                 : d.label;
                         if (!label.equals(lastShown)) {
                             lastShown = label;
-                            activity.runOnUiThread(() -> {
-                                busyMessage = label;
-                                if (step == 2) renderStep();
-                            });
+                            activity.runOnUiThread(() -> showProgress(label));
                         }
                         Thread.sleep(600L);
                     }
@@ -537,10 +582,8 @@ final class DeployWizardScreen extends Screen {
             }
             final String finalErr = err;
             activity.runOnUiThread(() -> {
-                busyAction = false;
-                busyMessage = "";
-                host().toast(finalErr == null ? "核心已准备就绪" : ("核心准备未完成：" + finalErr));
-                renderStep();
+                boolean ready = finalErr == null && firstFreeCore() != null;
+                finishPreparation(ready, ready ? "核心已准备就绪" : finalErr == null ? "尚未检测到可用核心，请稍后重新检查" : "核心准备未完成：" + finalErr);
             });
         }, "wizard-core").start();
     }
@@ -562,7 +605,6 @@ final class DeployWizardScreen extends Screen {
             card.addView(Ui.text(activity, "当前已绑定平台：" + target.platformSummary()
                     + "\n将自动挂载所选的新平台：" + joinLabels(selectedPlatforms),
                     Theme.T_BODY, t.textSecondary), topMargin(dp(Theme.S2)));
-            createdBotId = target.id;
             return;
         }
 
@@ -594,6 +636,7 @@ final class DeployWizardScreen extends Screen {
                 BehaviorPresets.Preset bp = BehaviorPresets.BUILTIN[idx];
                 TextView chip = modeChip(bp.name, behaviorPresetIdx == idx);
                 chip.setOnClickListener(v -> {
+                    rememberDraft();
                     behaviorPresetIdx = idx;
                     renderStep();
                 });
@@ -632,6 +675,7 @@ final class DeployWizardScreen extends Screen {
         new android.app.AlertDialog.Builder(activity)
                 .setTitle("选择内置高质量人设模板")
                 .setItems(labels, (d, idx) -> {
+                    rememberDraft();
                     String roleId = PersonaEditScreen.BUILTIN_ROLES[idx][0];
                     String roleName = PersonaEditScreen.BUILTIN_ROLES[idx][1];
                     String md = PersonaEditScreen.readBuiltinRoleMarkdown(activity, roleId);
@@ -668,11 +712,12 @@ final class DeployWizardScreen extends Screen {
                 final int idx = row + col;
                 TextView chip = modeChip(LLM_PRESETS[idx][0], presetIdx == idx);
                 chip.setOnClickListener(v -> {
+                    if (presetIdx == idx) return;
                     presetIdx = idx;
-                    if (!LLM_PRESETS[idx][1].isEmpty()) draftBaseUrl = LLM_PRESETS[idx][1];
-                    if (!LLM_PRESETS[idx][2].isEmpty()) draftModel = LLM_PRESETS[idx][2];
-                    if (etBaseUrl != null) etBaseUrl.setText(draftBaseUrl);
-                    if (etModel != null) etModel.setText(draftModel);
+                    draftBaseUrl = LLM_PRESETS[idx][1];
+                    draftModel = LLM_PRESETS[idx][2];
+                    draftApiKey = "";
+                    modelSaved = false;
                     renderStep();
                 });
                 LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
@@ -716,13 +761,19 @@ final class DeployWizardScreen extends Screen {
 
     private void renderStep5() {
         BotRegistry.Bot b = BotRegistry.get(createdBotId);
-        if (b == null) b = BotRegistry.primary();
+        if (b == null || !sameDevice()) {
+            TextView retry = Ui.button(activity, t, "未找到目标机器人，点此重新检查", false);
+            retry.setOnClickListener(v -> renderStep());
+            stepHost.addView(retry);
+            return;
+        }
         final BotRegistry.Bot bot = b;
 
         LinearLayout card = Ui.addCard(stepHost, activity, t, 0);
-        card.addView(Ui.strong(activity, "最后一步：完成登录并选首批允许说话的群", Theme.T_CARD, t.textPrimary));
+        card.addView(Ui.strong(activity, "登录与验证 · " + bot.name, Theme.T_CARD, t.textPrimary));
         card.addView(Ui.text(activity,
-                "1) 点下方对应平台完成登录；2) 在下方勾选或填入首批允许回复的 QQ 群并点「保存并开启回复」即可立即对话。",
+                (modelSaved ? "模型配置已保存，尚未验证模型回复。" : "已跳过模型配置，请确认已有可用模型。")
+                        + "完成平台登录后返回本页。" + (selectedPlatforms.contains(BotRegistry.P_QQ) ? "保存允许回复的群，再在群里 @ 机器人验证。" : ""),
                 Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
 
         for (final String pid : selectedPlatforms) {
@@ -745,7 +796,7 @@ final class DeployWizardScreen extends Screen {
             row.addView(Ui.text(activity, desc, Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
             TextView go = Ui.button(activity, t, btnText, false);
             go.setOnClickListener(v -> {
-                if (bot == null) {
+                if (busyAction || !sameDevice() || BotRegistry.get(bot.id) == null) {
                     host().toast("请先完成上一步机器人建档");
                     return;
                 }
@@ -763,10 +814,11 @@ final class DeployWizardScreen extends Screen {
             LinearLayout wlCard = Ui.addCard(stepHost, activity, t, Theme.S3);
             wlCard.addView(Ui.strong(activity, "让机器人开口说话（首批群白名单与安全护栏）", Theme.T_CARD, t.textPrimary));
             wlCard.addView(Ui.text(activity,
-                    "机器人默认出于安全不回复陌生群。填入至少 1 个测试 QQ 群号（逗号/换行分隔）或直接从会话勾选，保存时自动切到「启用回复」并开启保守限频保护。",
+                    "输入或勾选测试群（逗号或换行分隔）。保存会启用回复、解除暂停，并更新全局群聊积极度。已有白名单会保留。",
                     Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
 
-            final EditText etGroups = new EditText(activity);
+            etGroups = new EditText(activity);
+            etGroups.setText(draftGroups);
             etGroups.setSingleLine(false);
             etGroups.setMinLines(2);
             etGroups.setHint("输入允许回复的 QQ 群号，例如 123456789（多个用换行或逗号隔开）");
@@ -780,6 +832,7 @@ final class DeployWizardScreen extends Screen {
                     @Override
                     public void onPicked(java.util.List<String> ids, java.util.List<String> removed) {
                         java.util.List<String> merged = WhitelistModel.merge(cur, ids);
+                        if (removed != null) merged.removeAll(removed);
                         StringBuilder sb = new StringBuilder();
                         for (int i = 0; i < merged.size(); i++) {
                             if (i > 0) sb.append('\n');
@@ -792,14 +845,13 @@ final class DeployWizardScreen extends Screen {
             wlCard.addView(pickBtn, topMargin(dp(Theme.S1)));
 
             wlCard.addView(Ui.strong(activity, "群聊回复积极度（可随时改）", Theme.T_BODY, t.textPrimary), topMargin(dp(Theme.S2)));
-            final int[] chosenSlider = new int[] { 0 };
             final TextView[] tierChips = new TextView[3];
             final String[] tierLabels = new String[] { "仅被 @（推荐省钱）", "适度插话 20%", "积极参与 50%" };
             final int[] tierVals = new int[] { 0, 20, 50 };
             LinearLayout tierRow = Ui.row(activity);
             Runnable refreshTiers = () -> {
                 for (int i = 0; i < 3; i++) {
-                    boolean sel = chosenSlider[0] == tierVals[i];
+                    boolean sel = replyPercent == tierVals[i];
                     tierChips[i].setTextColor(sel ? t.onAccent : t.textPrimary);
                     tierChips[i].setBackground(Drawables.round(
                             sel ? t.accent : t.ghostFill,
@@ -808,9 +860,9 @@ final class DeployWizardScreen extends Screen {
             };
             for (int i = 0; i < 3; i++) {
                 final int idx = i;
-                TextView ch = modeChip(tierLabels[i], i == 0);
+                TextView ch = modeChip(tierLabels[i], replyPercent == tierVals[i]);
                 ch.setOnClickListener(v -> {
-                    chosenSlider[0] = tierVals[idx];
+                    replyPercent = tierVals[idx];
                     refreshTiers.run();
                 });
                 tierChips[i] = ch;
@@ -820,47 +872,16 @@ final class DeployWizardScreen extends Screen {
             }
             wlCard.addView(tierRow, topMargin(dp(Theme.S1)));
 
-            TextView saveWlBtn = Ui.button(activity, t, "保存首批群聊并启用回复（含预算安全护栏）", true);
+            TextView saveWlBtn = Ui.button(activity, t, "保存群聊并启用回复", true);
             saveWlBtn.setOnClickListener(v -> {
                 java.util.List<String> groups = parseGroupIds(etGroups.getText().toString());
                 if (groups.isEmpty()) {
                     host().toast("请先输入或勾选至少 1 个 QQ 群号");
                     return;
                 }
-                try {
-                    if (bot != null) shell.setCurrentBotId(bot.id);
-                    BotConfigHost cfgHost = (activity instanceof BotConfigHost) ? (BotConfigHost) activity : null;
-                    if (cfgHost == null) return;
-                    String raw = cfgHost.loadConfigJson();
-                    Object doc = (raw != null && !raw.trim().isEmpty())
-                            ? BotConfigJson.parse(raw)
-                            : new java.util.LinkedHashMap<String, Object>();
-                    BehaviorPresets.Preset chosenPreset = BehaviorPresets.BUILTIN[
-                            Math.max(0, Math.min(behaviorPresetIdx, BehaviorPresets.BUILTIN.length - 1))];
-                    doc = BehaviorPresets.applyPatch(doc, chosenPreset.id, chosenPreset.patchJson);
-                    java.util.List<Object> existing = BotConfigJson.asArray(BotConfigJson.get(doc, "allow.groups"));
-                    java.util.List<Object> merged = new java.util.ArrayList<Object>();
-                    if (existing != null) merged.addAll(existing);
-                    for (String g : groups) {
-                        if (!merged.contains(g)) merged.add(g);
-                    }
-                    BotConfigJson.set(doc, "allow.groups", merged);
-                    BotConfigJson.set(doc, "store.contextSliderPos", new BotConfigJson.Num(String.valueOf(chosenSlider[0])));
-                    BotConfigJson.set(doc, "store.randomPercent", new BotConfigJson.Num(String.valueOf(chosenSlider[0])));
-                    BotConfigJson.set(doc, "groupDefaults.randomPercent", new BotConfigJson.Num(String.valueOf(chosenSlider[0])));
-                    BotConfigJson.set(doc, "runtime.mode", "active");
-                    if (BotConfigJson.get(doc, "api.budget.enabled") == BotConfigJson.MISSING) {
-                        BotConfigJson.set(doc, "api.budget.enabled", Boolean.TRUE);
-                        BotConfigJson.set(doc, "api.budget.dailyYuan", new BotConfigJson.Num("10"));
-                    }
-                    if (cfgHost.saveConfigJson(BotConfigJson.write(doc))) {
-                        host().toast("已加入 " + groups.size() + " 个群并启用回复！现在可在群里 @ 机器人试试");
-                    } else {
-                        host().toast("写入配置失败，请确认容器已启动过一次");
-                    }
-                } catch (Throwable ex) {
-                    host().toast("保存失败：" + ex.getMessage());
-                }
+                final int percent = replyPercent;
+                saveTarget(doc -> WizardConfig.enableGroups(doc, groups, percent), () ->
+                        host().toast("群配置已保存，请在群里 @ 机器人验证回复"));
             });
             wlCard.addView(saveWlBtn, topMargin(dp(Theme.S2)));
 
@@ -872,18 +893,10 @@ final class DeployWizardScreen extends Screen {
                     return;
                 }
                 final String targetGroup = groups.get(0);
-                host().toast("正在向群 " + targetGroup + " 发送测试问候…");
-                new Thread(() -> {
-                    String payload = "{\"chatKey\":\"group:" + targetGroup + "\",\"wakeNote\":\"向导测试：请简短自然地跟大家打个招呼确认已上线\"}";
-                    DashApi.Resp r = DashApi.post(DashApi.port(activity), "/api/chats/wake", payload, 15000);
-                    activity.runOnUiThread(() -> {
-                        if (r != null && r.ok()) {
-                            host().toast("测试唤醒已触发！请切到 QQ 群 " + targetGroup + " 查看回复");
-                        } else {
-                            host().toast("尚未连上已登录的核心（请先点上方「去 QQ 启动与上线」完成扫码）");
-                        }
-                    });
-                }, "whale-wizard-test-msg").start();
+                if (busyAction) return;
+                new android.app.AlertDialog.Builder(activity).setTitle("确认发送到群 " + targetGroup)
+                        .setMessage("将发送「大家好，这是一条机器人上线测试消息。」仅验证发送通道，不调用模型。")
+                        .setNegativeButton("取消", null).setPositiveButton("发送一次", (d, w) -> testGroup(targetGroup)).show();
             });
             wlCard.addView(testSendBtn, topMargin(dp(Theme.S1)));
         }
@@ -902,7 +915,20 @@ final class DeployWizardScreen extends Screen {
 
     // ------------------------------------------------------------------ 导航按钮逻辑
 
+    private void rememberDraft() {
+        if (step == 3 && !addToExisting && createdBotId.isEmpty() && etName != null) {
+            draftName = etName.getText().toString();
+            draftPersona = etPersona.getText().toString();
+        } else if (step == 4) {
+            draftBaseUrl = etBaseUrl.getText().toString().trim();
+            draftModel = etModel.getText().toString().trim();
+            draftApiKey = etApiKey.getText().toString().trim();
+        } else if (step == 5 && etGroups != null) draftGroups = etGroups.getText().toString();
+    }
+
     private void onPrev() {
+        if (busyAction) return;
+        rememberDraft();
         if (step > 1) {
             step--;
             renderStep();
@@ -910,13 +936,16 @@ final class DeployWizardScreen extends Screen {
     }
 
     private void onSkip() {
-        if (step < TOTAL_STEPS) {
+        if (!busyAction && step == 4) {
+            rememberDraft();
             step++;
             renderStep();
         }
     }
 
     private void onNext() {
+        if (busyAction) return;
+        if (!sameDevice() && step < 5) { host().toast("设备已切换，请重新打开向导"); return; }
         if (step == 1) {
             if (selectedPlatforms.isEmpty()) {
                 host().toast("请至少勾选一个平台");
@@ -927,25 +956,41 @@ final class DeployWizardScreen extends Screen {
             return;
         }
         if (step == 2) {
+            if (peerId.isEmpty()) {
+                if (selectedPlatforms.contains(BotRegistry.P_QQ) && !checkQqReady()) {
+                    new android.app.AlertDialog.Builder(activity).setTitle("准备运行环境并下载 QQ？")
+                            .setMessage("将补齐缺少的环境、核心和 Linux QQ 客户端。安装包较大，建议使用 Wi-Fi。不会自动登录。")
+                            .setNegativeButton("取消", null).setPositiveButton("开始准备", (d, w) -> {
+                                if (sameDevice() && step == 2 && !busyAction) { prepareAll = true; continuePreparation(); }
+                            }).show();
+                } else { prepareAll = true; continuePreparation(); }
+                return;
+            }
+            if (!remoteDesktop() && (!checkEnvReady() || (selectedPlatforms.contains(BotRegistry.P_QQ) && !checkQqReady())
+                    || (!addToExisting && firstFreeCore() == null))) {
+                renderStep();
+                host().toast("请先完成环境、所选客户端和核心准备");
+                return;
+            }
             step = 3;
             renderStep();
             return;
         }
         if (step == 3) {
+            if (remoteDesktop() && !addToExisting && createdBotId.isEmpty()) { createRemote(); return; }
             if (!commitStep3()) return;
-            step = 4;
-            renderStep();
+            shell.setCurrentBotId(createdBotId);
+            if (!addToExisting && !profileSaved) syncPersonaToConfig(draftName, draftPersona);
+            else { step = 4; renderStep(); }
             return;
         }
         if (step == 4) {
             commitStep4();
-            step = 5;
-            renderStep();
             return;
         }
         // Step 5 完成：按用户要求自动退回设置主页
-        host().toast("部署流程已完成");
-        shell.popTo(AppShell.P_SETTINGS);
+        step = 1;
+        shell.handleBack();
     }
 
     private boolean commitStep3() {
@@ -956,15 +1001,21 @@ final class DeployWizardScreen extends Screen {
                 return false;
             }
             CoreInventory.Instance core = BotRegistry.coreForBot(target.id);
+            if (core == null || !core.platforms.containsAll(selectedPlatforms)) {
+                host().toast("该核心不支持所选平台，请返回调整"); return false;
+            }
             for (String p : selectedPlatforms) {
-                if (!target.platforms.contains(p) && core != null) {
-                    BotRegistry.addPlatform(target.id, core.id, p);
+                if (!target.platforms.contains(p) && !BotRegistry.addPlatform(target.id, core.id, p)) {
+                    host().toast("未能绑定 " + BotRegistry.PLATFORM_LABEL(p) + "，请检查后重试"); return false;
                 }
             }
             createdBotId = target.id;
             return true;
         }
-        if (!createdBotId.isEmpty() && BotRegistry.get(createdBotId) != null) return true;
+        if (!createdBotId.isEmpty()) {
+            if (BotRegistry.get(createdBotId) != null) return true;
+            host().toast("机器人列表尚未同步，请稍后继续"); return false;
+        }
         draftName = etName == null ? "" : etName.getText().toString().trim();
         draftPersona = etPersona == null ? "" : etPersona.getText().toString().trim();
         String problem = BotRegistry.nameProblem(draftName, null);
@@ -972,34 +1023,9 @@ final class DeployWizardScreen extends Screen {
             host().toast(problem);
             return false;
         }
-        if (RemoteBridge.isRemote()) {
-            com.whaleonebot.remote.RemoteControlManager rm = RemoteBridge.mgr();
-            String hOs = rm == null ? "" : rm.activeSnapshot().remoteHostOs;
-            if ("linux".equalsIgnoreCase(hOs) || "windows".equalsIgnoreCase(hOs)) {
-                try {
-                    org.json.JSONArray arr = new org.json.JSONArray();
-                    for (String p : selectedPlatforms) arr.put(BotRegistry.P_BILIBILI.equals(p) ? "bili" : p);
-                    org.json.JSONObject r = RemoteBridge.rpcSync("bots.create",
-                            new org.json.JSONObject().put("name", draftName).put("persona", draftPersona).put("platforms", arr), 15000);
-                    if (r != null && r.optBoolean("ok", false)) {
-                        String newId = r.optString("activeBotId", "");
-                        if (newId.isEmpty() && r.optJSONObject("bot") != null) newId = r.optJSONObject("bot").optString("id", "");
-                        if (!newId.isEmpty()) createdBotId = newId;
-                        if (rm != null) rm.triggerSnapshotRefresh();
-                        host().toast("已在远端节点创建机器人「" + draftName + "」");
-                        return true;
-                    }
-                    host().toast("远端建机失败：" + (r == null ? "无响应" : r.optString("error", "未知错误")));
-                    return false;
-                } catch (Throwable ex) {
-                    host().toast("远端建机异常：" + ex.getMessage());
-                    return false;
-                }
-            }
-        }
         CoreInventory.Instance free = firstFreeCore();
         if (free == null) {
-            host().toast("当前没有空闲核心，请先返回第 2 步下载核心");
+            host().toast("当前没有空闲核心，请先返回第 2 步准备核心");
             return false;
         }
         BotRegistry.Bot bot = BotRegistry.createOnCore(free.id, draftName, draftPersona, new ArrayList<>(selectedPlatforms));
@@ -1008,50 +1034,72 @@ final class DeployWizardScreen extends Screen {
             return false;
         }
         createdBotId = bot.id;
-        shell.setCurrentBotId(createdBotId);
-        syncPersonaToConfig(draftName, draftPersona);
-        host().toast("已创建机器人「" + bot.name + "」");
         return true;
+    }
+
+    private boolean remoteDesktop() {
+        if (!RemoteBridge.isRemote()) return false;
+        String os = RemoteBridge.mgr().activeSnapshot().remoteHostOs;
+        return "linux".equalsIgnoreCase(os) || "windows".equalsIgnoreCase(os);
+    }
+
+    private void createRemote() {
+        rememberDraft();
+        draftName = draftName.trim();
+        String problem = BotRegistry.nameProblem(draftName, null);
+        if (problem != null) { host().toast(problem); return; }
+        runTask("远端建档", () -> {
+            com.whaleonebot.remote.RemoteControlManager rm = RemoteBridge.mgr();
+                try {
+                    org.json.JSONArray arr = new org.json.JSONArray();
+                    for (String p : selectedPlatforms) arr.put(BotRegistry.P_BILIBILI.equals(p) ? "bili" : p);
+                    com.whaleonebot.remote.RemoteTransport.Session session = rm.activeSession();
+                    if (session == null || !peerId.equals(session.peerDeviceId)) throw new IllegalStateException();
+                    org.json.JSONObject r = new org.json.JSONObject(session.callRpc("bots.create",
+                            new org.json.JSONObject().put("name", draftName).put("persona", draftPersona).put("platforms", arr).toString(), 15000));
+                    if (r != null && r.optBoolean("ok", false)) {
+                        String newId = r.optString("activeBotId", "");
+                        if (newId.isEmpty() && r.optJSONObject("bot") != null) newId = r.optJSONObject("bot").optString("id", "");
+                        if (newId.isEmpty()) throw new IllegalStateException();
+                        final String id = newId;
+                        return () -> {
+                            createdBotId = id;
+                            shell.setCurrentBotId(id);
+                            rm.triggerSnapshotRefresh();
+                            syncPersonaToConfig(draftName, draftPersona);
+                        };
+                    }
+                    throw new IllegalStateException();
+                } catch (Exception ex) { throw new IllegalStateException(ex); }
+        });
     }
 
     /** 将向导填写的机器人名称与人设真实同步写入目标机器人的 config.json。 */
     private void syncPersonaToConfig(String botName, String roleText) {
-        try {
-            BotConfigHost cfgHost = (activity instanceof BotConfigHost) ? (BotConfigHost) activity : null;
-            if (cfgHost == null) return;
-            String raw = cfgHost.loadConfigJson();
-            Object doc = (raw != null && !raw.trim().isEmpty())
-                    ? BotConfigJson.parse(raw)
-                    : new java.util.LinkedHashMap<String, Object>();
+        saveTarget(root -> {
+            BehaviorPresets.Preset preset = BehaviorPresets.BUILTIN[behaviorPresetIdx];
+            Object doc = BehaviorPresets.applyPatch(root, preset.id, preset.patchJson);
+            WizardConfig.mirrorPreset(doc);
             if (botName != null && !botName.trim().isEmpty()) {
                 BotConfigJson.set(doc, "persona.botName", botName.trim());
             }
             if (roleText != null && !roleText.trim().isEmpty()) {
                 BotConfigJson.set(doc, "persona.roleText", roleText.trim());
             }
-            cfgHost.saveConfigJson(BotConfigJson.write(doc));
-        } catch (Throwable ignored) {}
+            return doc;
+        }, () -> { profileSaved = true; step = 4; renderStep(); });
     }
 
     private void commitStep4() {
-        if (etBaseUrl != null) draftBaseUrl = etBaseUrl.getText().toString().trim();
-        if (etModel != null) draftModel = etModel.getText().toString().trim();
-        if (etApiKey != null) draftApiKey = etApiKey.getText().toString().trim();
-        if (draftBaseUrl.isEmpty() && draftModel.isEmpty() && draftApiKey.isEmpty()) {
-            return;
-        }
+        rememberDraft();
         if (draftApiKey.isEmpty()) {
-            host().toast("未填写 API Key（已跳过写入，稍后可在「模型与 Key」中填写）");
+            host().toast("请填写 API Key，或点「跳过」保留原配置");
             return;
         }
-        try {
-            if (!createdBotId.isEmpty()) shell.setCurrentBotId(createdBotId);
-            BotConfigHost cfgHost = (activity instanceof BotConfigHost) ? (BotConfigHost) activity : null;
-            if (cfgHost == null) return;
-            String raw = cfgHost.loadConfigJson();
-            Object doc = (raw != null && !raw.trim().isEmpty())
-                    ? BotConfigJson.parse(raw)
-                    : new java.util.LinkedHashMap<String, Object>();
+        if (!WizardConfig.validEndpoint(draftBaseUrl) || draftModel.isEmpty()) {
+            host().toast("请填写有效的 HTTP(S) 接口地址和模型名"); return;
+        }
+        saveTarget(doc -> {
             String providerId = inferWizardProviderId(draftBaseUrl, presetIdx);
             String providerName = (presetIdx >= 0 && presetIdx < LLM_PRESETS.length) ? LLM_PRESETS[presetIdx][0] : "自定义渠道";
             if (!draftBaseUrl.isEmpty()) BotConfigJson.set(doc, "api.baseUrl", draftBaseUrl);
@@ -1060,15 +1108,81 @@ final class DeployWizardScreen extends Screen {
             BotConfigJson.set(doc, "api.apiKey", draftApiKey);
             // 同步写入与 ModelsScreen 统一的多渠道结构（providers[] + providerKeys[id]），确保打开「模型与 Key」可见
             upsertWizardProvider(doc, providerId, providerName, draftBaseUrl, draftModel, draftApiKey);
-            if (cfgHost.saveConfigJson(BotConfigJson.write(doc))) {
-                modelSaved = true;
-                host().toast("大模型渠道与 Key 已保存");
-            } else {
-                host().toast("大模型配置未保存，稍后可在机器人配置中修改");
-            }
-        } catch (Throwable ex) {
-            host().toast("保存大模型配置失败，可稍后在机器人配置中填写");
+            return doc;
+        }, () -> {
+            modelSaved = true;
+            draftApiKey = "";
+            etApiKey.setText("");
+            step = 5;
+            renderStep();
+        });
+    }
+
+    private void setBusy(View view, boolean enabled) {
+        view.setEnabled(enabled);
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) setBusy(group.getChildAt(i), enabled);
         }
+    }
+
+    private void runTask(String label, java.util.concurrent.Callable<Runnable> task) {
+        if (busyAction) return;
+        if (!sameDevice()) { host().toast("设备已切换，请重新打开向导"); return; }
+        busyAction = true;
+        String old = nextBtn.getText().toString();
+        nextBtn.setText(label + "中…");
+        setBusy(root, false);
+        new Thread(() -> {
+            Runnable done;
+            try { done = task.call(); }
+            catch (Exception ex) { done = () -> host().toast(label + "未确认，请核对目标和连接后再试"); }
+            final Runnable callback = done;
+            activity.runOnUiThread(() -> {
+                busyAction = false;
+                if (activity.isDestroyed() || activity.isFinishing()) return;
+                setBusy(root, true);
+                nextBtn.setText(old);
+                if (sameDevice()) callback.run();
+                else host().toast("设备已切换，请重新打开向导核对结果");
+            });
+        }, "wizard-io").start();
+    }
+
+    private void saveTarget(java.util.function.UnaryOperator<Object> update, Runnable success) {
+        final String id = createdBotId;
+        runTask("保存配置", () -> {
+            com.whaleonebot.MainActivity main = (com.whaleonebot.MainActivity) activity;
+            Object doc = WizardConfig.read(main.loadWizardConfig(id, peerId));
+            String json = BotConfigJson.write(update.apply(doc));
+            if (!main.saveWizardConfig(id, peerId, json)) throw new IllegalStateException();
+            return success;
+        });
+    }
+
+    private void testGroup(String group) {
+        final String id = createdBotId;
+        runTask("验证发送", () -> {
+            if (!peerId.isEmpty()) return () -> host().toast("请在目标设备上验证发送，或在群内 @ 机器人");
+            Object doc = WizardConfig.read(((com.whaleonebot.MainActivity) activity).loadWizardConfig(id, peerId));
+            if (!WizardConfig.allowed(doc, group)) return () -> host().toast("请先保存该群到白名单");
+            BotRegistry.Bot primary = BotRegistry.primary();
+            if (primary == null || BotRegistry.get(id) == null) throw new IllegalStateException();
+            int port = ModelsScreen.U.consolePortOf(BotConfigJson.write(doc));
+            if (!id.equals(primary.id)) {
+                if (!com.whaleonebot.ContainerService.isExtraBotAgentRunning(id)) return () -> host().toast("请先启动目标机器人的本体");
+                port = 41930 + Math.abs(id.hashCode() % 400);
+            }
+            if (id.equals(primary.id) && !com.whaleonebot.ContainerService.isAgentRunning()) return () -> host().toast("请先启动目标机器人的本体");
+            Object token = BotConfigJson.get(doc, "server.token");
+            DashApi.Resp r = DashApi.postLocal(port > 0 ? port : 41907, WizardConfig.testPath(group),
+                    "{\"text\":\"大家好，这是一条机器人上线测试消息。\"}", 15000, token instanceof String ? ((String) token).trim() : "");
+            if (r == null || r.code <= 0) return () -> host().toast("发送结果未知，请先查看群消息，避免重复发送");
+            if (!r.ok()) return () -> host().toast("测试未通过：" + r.reason());
+            org.json.JSONObject result = new org.json.JSONObject(r.body);
+            boolean confirmed = result.optBoolean("ok") && !result.isNull("messageId");
+            return () -> host().toast(confirmed ? "已收到发送回执，请到群中核对" : "未收到发送回执，请在群中核对，勿重复发送");
+        });
     }
 
     private static String inferWizardProviderId(String baseUrl, int idx) {
@@ -1140,16 +1254,23 @@ final class DeployWizardScreen extends Screen {
     private int countFreeCores() {
         int n = 0;
         for (CoreInventory.Instance c : BotRegistry.cores()) {
-            if (c.ownerId == null || c.ownerId.isEmpty()) n++;
+            if (eligible(c)) n++;
         }
         return n;
     }
 
     private CoreInventory.Instance firstFreeCore() {
         for (CoreInventory.Instance c : BotRegistry.cores()) {
-            if (c.ownerId == null || c.ownerId.isEmpty()) return c;
+            if (eligible(c)) return c;
         }
         return null;
+    }
+
+    private boolean eligible(CoreInventory.Instance c) {
+        return !c.legacy && BotRegistry.KIND_BUILTIN.equals(c.kind) && c.ownerId.isEmpty()
+                && c.platforms.containsAll(selectedPlatforms) && (RemoteBridge.isRemote() ||
+                (!new File(activity.getFilesDir(), "rootfs/opt/whale/instance-data/.maintenance-" + c.id).exists()
+                && CoreInventory.hasReceipt(activity.getFilesDir(), c.id, c.version)));
     }
 
     private TextView modeChip(String label, boolean active) {

@@ -4,6 +4,7 @@
   #   结果 OutDir 变成 "/out"，APK 落到**盘符根目录**（D:\out），看着像构建没产出。改到 body 里算。
   [string]$OutDir = '',
   [switch]$Release,
+  [switch]$PreviewRuntime,
   # ★ 并排安装（不同包名 + 不同签名）用的可选参数；都不给 = 原来的行为一个字都不变。
   #   -ApplicationId：换 applicationId（清单 package 属性）。改了它，组件名必须全限定，
   #     否则 aapt 会把 ".MainActivity" 解析到新包名下的类，而 Java 类仍在 com.whaleonebot。
@@ -107,16 +108,16 @@ Copy-Item (Join-Path $PSScriptRoot '../src/platforms/bilibili/passport.mjs') (Jo
 $bundledCore = Join-Path $assetsDir 'bundled/core.zip'
 $coreCandidates = @()
 $distDir = Join-Path $PSScriptRoot '../dist'
+$viewIdx = Join-Path $distDir 'views/android/release-index.json'
+$indexSource = if (Test-Path $viewIdx) { $viewIdx } else { Join-Path $assetsDir 'bundled/release-index.json' }
+$pin = Get-Content (Join-Path $assetsDir 'core-release-pin.json') -Raw | ConvertFrom-Json
+if ((Get-FileHash $indexSource).Hash -ne $pin.sha256) { throw 'Android index does not match bootstrap pin' }
+$index = Get-Content $indexSource -Raw | ConvertFrom-Json
+$expected = @($index.components.core | Where-Object { $_.version -eq $index.current })[0]
+if (!$expected) { throw 'Missing offline core in Android index' }
 if (Test-Path $distDir) {
-  $coreCandidates = Get-ChildItem -Path $distDir -Recurse -File -Filter 'bot-core-*.zip' -ErrorAction SilentlyContinue |
-    Sort-Object -Descending -Property @(
-      {
-        if ($_.Name -match 'bot-core-(\d+)\.(\d+)\.(\d+)') {
-          [int]$matches[1] * 1000000 + [int]$matches[2] * 1000 + [int]$matches[3]
-        } else { 0 }
-      },
-      { $_.LastWriteTime }
-    )
+  $coreCandidates = @(Get-ChildItem -Path $distDir -Recurse -File -Filter 'bot-core-*.zip' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Length -eq $expected.bytes -and (Get-FileHash $_.FullName).Hash -eq $expected.sha256 } | Select-Object -First 1)
 }
 if ($coreCandidates.Count -gt 0) {
   $newest = $coreCandidates[0]
@@ -224,13 +225,36 @@ if ($manifestChanged) {
   Set-Content -Path $manifestToUse -Value $manifestText -Encoding UTF8 -NoNewline
 }
 
+if ((Get-FileHash $bundledCore).Hash -ne $expected.sha256 -or
+    (Get-FileHash (Join-Path $assetsDir 'bundled/environment.bin')).Hash -ne $index.components.environment[0].sha256) {
+  throw 'Offline assets do not match the pinned Android index'
+}
+# 本地联调的独立运行端随 APK 签名，绝不冒充已发布的索引缓存。
+$runtimeZip = $bundledCore
+if ($PreviewRuntime) {
+  if ($Release -and $ApplicationId -ne 'com.whaleonebot.beta') { throw 'Preview runtime is for beta/debug only' }
+  $runtimeDir = Join-Path $work 'preview'
+  & node (Join-Path $PSScriptRoot '../scripts/pack-core.mjs') --ver "$($index.current)-local" --out $runtimeDir
+  $runtimeZip = Join-Path $work 'assets/bundled/standalone.zip'
+  New-Item -ItemType Directory -Force (Split-Path $runtimeZip) | Out-Null
+  Copy-Item (Join-Path $runtimeDir "bot-core-$($index.current)-local.zip") $runtimeZip -Force
+}
+$archive = [IO.Compression.ZipFile]::OpenRead($runtimeZip)
+try {
+  $reader = [IO.StreamReader]::new($archive.GetEntry('payload/src/console/app.js').Open())
+  try { if (!$reader.ReadToEnd().Contains('/api/core/onebot/reconnect')) { throw 'Incompatible core: missing standalone reconnect route. For beta/debug use -PreviewRuntime.' } }
+  finally { $reader.Dispose() }
+} finally { $archive.Dispose() }
 Write-Host '[3/6] aapt package'
 $unsigned = Join-Path $work 'unsigned.apk'
 & (Join-Path $buildTools 'aapt.exe') package -M $manifestToUse -I $platform -S $resDir -A $assetsDir -F $unsigned
 
 Write-Host '[4/6] add classes.dex'
 Push-Location $work
-try { & (Join-Path $buildTools 'aapt.exe') add $unsigned 'classes.dex' } finally { Pop-Location }
+try {
+  & (Join-Path $buildTools 'aapt.exe') add $unsigned 'classes.dex'
+  if ($PreviewRuntime) { & (Join-Path $buildTools 'aapt.exe') add $unsigned 'assets/bundled/standalone.zip' }
+} finally { Pop-Location }
 
 Write-Host '[5/6] zipalign'
 $aligned = Join-Path $work 'aligned.apk'

@@ -437,6 +437,10 @@ final class DashApi {
     }
 
     static Resp postLocal(int port, String path, String jsonBody, int timeoutMs) {
+        return postLocal(port, path, jsonBody, timeoutMs, "");
+    }
+
+    static Resp postLocal(int port, String path, String jsonBody, int timeoutMs, String consoleToken) {
         if (port <= 0) return new Resp(-1, "");
         HttpURLConnection c = null;
         try {
@@ -444,6 +448,8 @@ final class DashApi {
                     + (path.startsWith("/") ? path : "/" + path));
             c = (HttpURLConnection) url.openConnection();
             c.setRequestMethod("POST");
+            c.setInstanceFollowRedirects(false);
+            if (!consoleToken.isEmpty()) c.setRequestProperty("x-console-token", consoleToken);
             c.setConnectTimeout(timeoutMs);
             c.setReadTimeout(timeoutMs);
             c.setUseCaches(false);

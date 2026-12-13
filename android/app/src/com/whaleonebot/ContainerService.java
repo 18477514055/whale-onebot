@@ -161,6 +161,8 @@ public class ContainerService extends Service {
     private PowerManager.WakeLock wakeLock = null;
     private WifiManager.WifiLock wifiLock = null;
     private Thread worker;
+    private volatile Thread cancelledBoot;
+    private volatile boolean agentContainerReady;
     private HttpStatusServer http;
 
     public static boolean isRunning() { return running; }
@@ -1242,7 +1244,7 @@ public class ContainerService extends Service {
             if (!running && (worker == null || !worker.isAlive())) {
                 worker = new Thread(this::boot, "whale-boot");
                 worker.start();
-            } else {
+            } else if (agentContainerReady) {
                 startAgentInternal();
             }
             return START_STICKY;
@@ -2003,7 +2005,21 @@ public class ContainerService extends Service {
 
     // ------------------------------------------------------------------ boot
 
+    // 只为首次启动铺环境。已有目录（包括损坏或未识别的镜像）留给显式修复流程。
+    private boolean prepareBootRootfs(File rootfs) {
+        synchronized (com.whaleonebot.ui.BundledEnvironment.class) {
+            if (cancelledBoot == Thread.currentThread()) return false;
+            if (java.nio.file.Files.notExists(rootfs.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    && !com.whaleonebot.ui.BundledEnvironment.ensure(this)) {
+                writeRootfsState(false, "内置环境部署失败，请在设置 → 环境配置中重试");
+                return false;
+            }
+        }
+        return cancelledBoot != Thread.currentThread();
+    }
+
     private void boot() {
+        Process bootProcess = null;
         try {
             File files = svcFilesDir();
             File bin = new File(files, "bin");
@@ -2031,6 +2047,7 @@ public class ContainerService extends Service {
             extractAsset("libexec/proot/loader", new File(ld, "loader"), 0755);
             extractAsset("libexec/proot/loader32", new File(ld, "loader32"), 0755);
 
+            if (!prepareBootRootfs(rootfs)) return;
             File envReceipt=new File(rootfs,".whale-public-environment");
             final boolean managedImage=envReceipt.isFile();
             if(managedImage && (!new File(rootfs,"bin/bash").isFile()||!new File(rootfs,"usr/bin/node").isFile())){writeRootfsState(false,"公共运行环境不完整；请修复后再启动");return;}
@@ -2256,21 +2273,29 @@ public class ContainerService extends Service {
             // 于是同一个 App 进程里第二次起容器时机器人不会自己回来（2026-11-23 05:07 真机复现）。
             autoBotStarted = false;
             log("exec proot -> /bin/bash -lc <版本检查>");
-            proc = pb.start();
+            if (cancelledBoot == Thread.currentThread()) return;
+            bootProcess = pb.start();
+            if (cancelledBoot == Thread.currentThread()) { bootProcess.destroy(); return; }
+            proc = bootProcess;
             running = true;
-            containerPid = pidOf(proc);
+            if (cancelledBoot == Thread.currentThread()) { bootProcess.destroy(); return; }
+            containerPid = pidOf(bootProcess);
             log("容器 pid=" + containerPid);
-            BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"));
+            BufferedReader r = new BufferedReader(new InputStreamReader(bootProcess.getInputStream(), "UTF-8"));
             String line;
             boolean savedBindingsChecked=false;
             while ((line = r.readLine()) != null) {
                 log("[container] " + line);
                 if(!savedBindingsChecked && line.contains("--- container ready ---")){
                     savedBindingsChecked=true;
-                    InstalledRuntimeHost.containerReady(this);
-                    SavedBindingStartup.onReady(this);
+                    if (cancelledBoot == Thread.currentThread()) break;
+                    agentContainerReady = true;
                     // Q1/Q2：容器就绪后自动拉起独立常驻主机器人核心（严守绝不自动拉起/登录 QQ），让用户进 App 即看心情与全看板
                     if (!agentStopRequested) startAgentInternal();
+                    try { InstalledRuntimeHost.containerReady(this); }
+                    catch (Throwable t) { log("installed runtime startup failed: " + t); }
+                    try { SavedBindingStartup.onReady(this); }
+                    catch (Throwable t) { log("saved binding startup failed: " + t); }
                     maybeAutoStartMobileGateway();
                 }
                 // 容器就绪后不再因保活模式、闹钟来源或陈旧快照自动拉起 QQ。
@@ -2286,13 +2311,16 @@ public class ContainerService extends Service {
                     log("容器就绪 → 不自动拉起 QQ（登录仅由用户显式触发）");
                 }
             }
-            int rc = proc.waitFor();
+            int rc = bootProcess.waitFor();
             log("容器退出 rc=" + rc);
         } catch (Throwable t) {
             log("!! boot 异常: " + t);
         } finally {
-            running = false;
-            proc = null;
+            agentContainerReady = false;
+            if (bootProcess != null && proc == bootProcess) {
+                running = false;
+                proc = null;
+            }
             if (logw != null) logw.close();
         }
     }
@@ -2303,7 +2331,7 @@ public class ContainerService extends Service {
         new Thread(() -> {
             Process np = null;
             synchronized (AGENT_START_LOCK) {
-                if (agentStopRequested) return;
+                if (agentStopRequested || !agentContainerReady || !running) return;
                 Process cur = agentProc;
                 if (cur != null && cur.isAlive()) return;
                 try {
@@ -2325,6 +2353,11 @@ public class ContainerService extends Service {
                             + " exec node /input/agent-app/src/server.js --whale-standalone-agent";
                     np = spawnInContainerTo(files, cmd, outLog);
                     agentProc = np;
+                    if (agentStopRequested || !agentContainerReady || !running) {
+                        agentProc = null;
+                        np.destroy();
+                        return;
+                    }
                     logLine("AGENT: standalone core started pid=" + pidOf(np));
                 } catch (Throwable t) {
                     logLine("AGENT FAIL: " + t);
@@ -2387,6 +2420,8 @@ public class ContainerService extends Service {
     }
 
     private void stopContainer() {
+        cancelledBoot = worker;
+        agentContainerReady = false;
         InstalledRuntimeHost.stopAll();
         BindingControl.stopAll();
         BiliProtocolControl.stopAll();

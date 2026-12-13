@@ -74,7 +74,16 @@ test('DeployTargetManager 4-target catalog, /api/wizard/test-llm & /api/wizard/c
   await p2pHost.start();
   const pool = new ControllerPool({ stateDir: d.supervisor.paths.stateDir, identity: p2pHost.identity, deviceName: p2pHost.deviceName });
   d.attachP2P({ p2pHost, controllerPool: pool });
-  const dm = new DeployTargetManager({ stateDir: d.supervisor.paths.stateDir, repoRoot: REPO_ROOT, wslPort: 41929 });
+  // Do not start/stop a developer's WSL daemon or reuse the model gateway's port.
+  const ports = [http.createServer(), http.createServer()];
+  await Promise.all(ports.map(s => new Promise((resolve, reject) => s.once('error', reject).listen(0, '127.0.0.1', resolve))));
+  const [wslPort, p2pPort] = ports.map(s => s.address().port);
+  await Promise.all(ports.map(s => new Promise(resolve => s.close(resolve))));
+  const dm = new DeployTargetManager({ stateDir: d.supervisor.paths.stateDir, repoRoot: REPO_ROOT, wslPort });
+  dm.wslBridge.p2pPort = p2pPort;
+  const startIsolated = dm.wslBridge.startAndEnsure.bind(dm.wslBridge);
+  const whaleHome = `/tmp/whale-m4-${process.pid}-${Date.now()}`;
+  dm.wslBridge.startAndEnsure = opts => startIsolated({ ...opts, whaleHome });
   d.attachDeployManager(dm);
 
   try {
@@ -125,7 +134,7 @@ test('DeployTargetManager 4-target catalog, /api/wizard/test-llm & /api/wizard/c
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({})
       })).json();
-      assert.equal(dep.ok, true);
+      assert.equal(dep.ok, true, dep.error);
       assert.equal(dep.peer.peerId, 'local-wsl2');
       assert.equal(dep.peer.controlMode, 'local');
 

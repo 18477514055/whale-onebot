@@ -495,6 +495,7 @@ public final class QqAuthState {
         }
         if (msfZeroHeldMs >= 60_000L || offlineReason.startsWith("msf_zero_")) return "长连挂起 · MSF=0";
         if ("degraded".equals(phase)) return "连接波动 · 重连中";
+        if (phase.isEmpty() || "stopped".equals(phase)) return "QQ 待启动";
         return "启动中…";
     }
 
@@ -527,6 +528,9 @@ public final class QqAuthState {
         }
         if ("degraded".equals(phase)) return "QQ 原生通道探活波动，已保留当前会话并进行温和重连（绝不盲杀重启）。";
         if ("waiting-manual-login".equals(phase)) return "当前未登录 QQ，按需选择下方任意上线方式（已关闭后台自动刷码）。";
+        if (phase.isEmpty() || "stopped".equals(phase)) return "容器已就绪，尚未收到 QQ 启动状态。请点「打开 QQ」，再按需选择登录方式。";
+        if ("qr-ready".equals(phase)) return "二维码已生成，请扫码并在手机上确认登录。";
+        if ("scanned".equals(phase)) return "已扫码，请在手机上确认登录。";
         return "正在初始化 QQ 原生环境…";
     }
 

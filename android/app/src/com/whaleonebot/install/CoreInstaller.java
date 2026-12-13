@@ -40,6 +40,15 @@ public final class CoreInstaller {
   }
 
   public static CoreInstaller open(Context ctx, boolean forceRefresh) throws Exception {
+    return open(ctx, forceRefresh, false);
+  }
+
+  /** 首装向导直接使用随 APK 固定的版本；更新页才探测线上渠道。 */
+  public static CoreInstaller openBundled(Context ctx) throws Exception {
+    return open(ctx, false, true);
+  }
+
+  private static CoreInstaller open(Context ctx, boolean forceRefresh, boolean bundledOnly) throws Exception {
     // ★ 100% 离线首装保障：进入安装器前，先将 APK 内置的 release-index.json / core.zip / environment.bin
     //   按内容 SHA-256 预埋进 core-release-cache（带版本号标记，已预埋时 <1ms 跳过）。
     com.whaleonebot.ui.BundledEnvironment.seedBundledCache(ctx);
@@ -72,7 +81,7 @@ public final class CoreInstaller {
         ManagedEnvironment.prepare(f, a, s);
       }
     };
-    Map<String, Object> pin = SignedChannel.resolve(appFiles, bootstrap, transport, forceRefresh);
+    Map<String, Object> pin = bundledOnly ? bootstrap : SignedChannel.resolve(appFiles, bootstrap, transport, forceRefresh);
     try {
       return new CoreInstaller(
           appFiles,

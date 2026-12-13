@@ -656,14 +656,7 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
         return new File(getFilesDir(), "rootfs/agent/data/config.json");
     }
 
-    /**
-     * 某个机器人自己的运行端配置：{@code rootfs/agent/data/bots/<botId>/config.json}。
-     *
-     * <p>用户 2026-11-19 要求的「所有机器人共用一份 runtime config 修一下」：容器里同时只跑
-     * 一个运行端，所以**活配置**必须还是一份；分家的做法是「每个机器人各存一份，运行时的那份
-     * 就是它自己的」。当前运行的机器人（{@link BotRegistry#primary()}）直接读写活配置，
-     * 零迁移风险；其它机器人读写自己的文件，第一次打开时从活配置**播种**一份副本。
-     */
+    /** 受管核心使用独立实例目录，其余用旧版分机器人目录；新副本不从主配置复制。 */
     private File botConfigFile(String botId) {
         String core=InstalledRuntimeHost.core(getFilesDir(),botId);if(core!=null)return new File(InstalledRuntimeHost.data(getFilesDir(),core),"config.json");
         return new File(new File(getFilesDir(), "rootfs/agent/data/bots/" + safeBotId(botId)),
@@ -734,7 +727,7 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
                                     liveMap.put(k, entry.getValue());
                                 }
                                 String merged = com.whaleonebot.ui.BotConfigJson.write(liveMap);
-                                writeUtf8Quietly(live, merged);
+                                if (!writeUtf8Quietly(live, merged)) return null;
                                 requestAgentConfigReload(merged);
                                 return merged;
                             }
@@ -749,14 +742,14 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
     private static boolean hasConfiguredModelOrKey(Object doc) {
         if (doc == null) return false;
         Object model = com.whaleonebot.ui.BotConfigJson.get(doc, "api.model");
-        if (model != null && !String.valueOf(model).trim().isEmpty()) return true;
+        if (model instanceof String && !((String) model).trim().isEmpty()) return true;
         Object apiKey = com.whaleonebot.ui.BotConfigJson.get(doc, "api.apiKey");
-        if (apiKey != null && !String.valueOf(apiKey).trim().isEmpty() && !"******".equals(String.valueOf(apiKey).trim())) return true;
+        if (apiKey instanceof String && !((String) apiKey).trim().isEmpty() && !"******".equals(((String) apiKey).trim())) return true;
         java.util.Map<String, Object> pkeys = com.whaleonebot.ui.BotConfigJson.asObject(
                 com.whaleonebot.ui.BotConfigJson.get(doc, "providerKeys"));
         if (pkeys != null) {
             for (Object v : pkeys.values()) {
-                if (v != null && !String.valueOf(v).trim().isEmpty() && !"******".equals(String.valueOf(v).trim())) return true;
+                if (v instanceof String && !((String) v).trim().isEmpty() && !"******".equals(((String) v).trim())) return true;
             }
         }
         return false;
@@ -766,6 +759,52 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
             new java.util.concurrent.ConcurrentHashMap<String, String>();
     private final java.util.concurrent.ConcurrentHashMap<String, Long> remoteConfigAt =
             new java.util.concurrent.ConcurrentHashMap<String, Long>();
+
+    // 向导在后台调用，绑定创建时的目标，不随页面栈或远程设备切换而改投。
+    private boolean wizardTarget(String botId, String peerId) {
+        if (peerId == null || !InstalledRuntimeHost.valid(botId) || BotRegistry.get(botId) == null) return false;
+        com.whaleonebot.remote.RemoteControlManager r = remoteOrNull();
+        return peerId.isEmpty() ? r == null : r != null && peerId.equals(r.activePeerId());
+    }
+
+    private org.json.JSONObject wizardRpc(String botId, String peerId, String json) throws Exception {
+        com.whaleonebot.remote.RemoteControlManager r = remoteOrNull();
+        com.whaleonebot.remote.RemoteTransport.Session session = r == null ? null : r.activeSession();
+        if (session == null || !peerId.equals(session.peerDeviceId)) return null;
+        org.json.JSONObject params = new org.json.JSONObject().put("botId", botId);
+        if (json != null) params.put("json", json);
+        String raw = session.callRpc(json == null ? "config.load" : "config.save",
+                params.toString(), json == null ? 8000 : 15000);
+        if (!wizardTarget(botId, peerId)) return null;
+        org.json.JSONObject res = new org.json.JSONObject(raw);
+        if (!res.optBoolean("ok", json == null)) return null;
+        Object text = json == null ? res.opt("json") : json;
+        if (!(text instanceof String) || !(com.whaleonebot.ui.BotConfigJson.parse((String) text) instanceof java.util.Map)) return null;
+        String key = peerId + "|" + botId;
+        remoteConfigCache.put(key, (String) text);
+        remoteConfigAt.put(key, System.currentTimeMillis());
+        return res;
+    }
+
+    public String loadWizardConfig(String botId, String peerId) {
+        try {
+            if (!wizardTarget(botId, peerId)) return null;
+            if (peerId.isEmpty()) {
+                String text = loadLocalConfig(botId);
+                return text != null && com.whaleonebot.ui.BotConfigJson.parse(text) instanceof java.util.Map ? text : null;
+            }
+            org.json.JSONObject res = wizardRpc(botId, peerId, null);
+            return res == null ? null : res.getString("json");
+        } catch (Exception e) { return null; }
+    }
+
+    public boolean saveWizardConfig(String botId, String peerId, String json) {
+        try {
+            if (!wizardTarget(botId, peerId) || json == null
+                    || !(com.whaleonebot.ui.BotConfigJson.parse(json) instanceof java.util.Map)) return false;
+            return peerId.isEmpty() ? saveLocalConfig(botId, json) : wizardRpc(botId, peerId, json) != null;
+        } catch (Exception e) { return false; }
+    }
 
     @Override public String loadConfigJson() {
         final com.whaleonebot.remote.RemoteControlManager r = remoteOrNull();
@@ -813,7 +852,14 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
             }
             return holder[0];
         }
-        if (isLiveBot(bot)) return loadLiveWithLegacyRescue(bot);
+        return loadLocalConfig(bot);
+    }
+
+    private String loadLocalConfig(String bot) {
+        if (isLiveBot(bot)) {
+            String text = loadLiveWithLegacyRescue(bot);
+            return text == null && !liveConfigFile().exists() ? "{}" : text;
+        }
         File f = botConfigFile(bot);
         if (!f.isFile()) {
             // Never clone legacy provider secrets or OneBot tokens into another runtime.
@@ -853,39 +899,32 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
             }
             return ok[0];
         }
+        return saveLocalConfig(bot, json);
+    }
+
+    private boolean saveLocalConfig(String bot, String json) {
         if (!isLiveBot(bot)) {
-            // 不是当前运行的机器人：只写它自己那份，不重载（活配置里没有它）
             File own = botConfigFile(bot);
             if (!writeUtf8Quietly(own, json)) return false;
+            if (ContainerService.isExtraBotAgentRunning(bot)) {
+                // 与 BotDetailScreen.startExtraBotAgent 的启动端口一致，不回退到主核心。
+                requestConfigReload(41930 + Math.abs(bot.hashCode() % 400), json);
+                return true;
+            }
             BotRegistry.Bot b = BotRegistry.get(bot);
             String name = b == null ? bot : b.name;
-            toast("已存入「" + name + "」；它不是当前运行的机器人，启动它才生效");
+            runOnUiThread(() -> toast("已存入「" + name + "」；启动它才生效"));
             return true;
         }
 
+        // 首次向导可早于容器初始化，写入时一并创建 data 目录。
         File f = liveConfigFile();
-        File tmp = new File(f.getParentFile(), "config.json.next");
-        try {
-            // 先写临时文件再原子替换：中途失败不会把运行端配置写坏。
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(json.getBytes("UTF-8"));
-                out.getFD().sync();
-            }
-            if (!tmp.renameTo(f)) {
-                // rename 失败（极少见）就退回直接覆盖
-                try (FileOutputStream out = new FileOutputStream(f)) {
-                    out.write(json.getBytes("UTF-8"));
-                }
-                tmp.delete();
-            }
-            // 活配置的那份也同步存进「这个机器人自己的目录」，将来它不再是主机器人时不会丢
-            writeUtf8Quietly(botConfigFile(bot), json);
-            requestAgentConfigReload(json);
-            return true;
-        } catch (Throwable t) {
-            tmp.delete();
-            return false;
-        }
+        String previous = readUtf8(f);
+        if (!writeUtf8Quietly(f, json)) return false;
+        writeUtf8Quietly(botConfigFile(bot), json);
+        // 改端口时，进程仍监听保存前的端口。
+        requestAgentConfigReload(previous == null ? json : previous);
+        return true;
     }
 
     /** 读一个 UTF-8 文本文件；不存在 / 读失败返回 null。 */
@@ -936,9 +975,12 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
      * 无令牌时它的 authorize() 只放行「远端是回环 + Host 头是 127.0.0.1/localhost」，所以这里手写 Host 头。
      * 重载失败不改返回值（保存本身是成功的），只用 toast 如实说明「已保存但没热生效」。
      */
-    private void requestAgentConfigReload(final String savedJson) {
+    private void requestAgentConfigReload(final String configJson) {
         if (!ContainerService.botRunning(this)) return; // 没在跑就没有内存态可重载，下次启动自然读到新配置
-        final int port = agentConsolePort(savedJson);
+        requestConfigReload(agentConsolePort(configJson), configJson);
+    }
+
+    private void requestConfigReload(final int port, final String configJson) {
         new Thread(new Runnable() {
             @Override public void run() {
                 String detail = "";
@@ -948,6 +990,9 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
                     URL url = new URL("http://127.0.0.1:" + port + "/api/config/reload");
                     c = (HttpURLConnection) url.openConnection();
                     c.setRequestMethod("POST");
+                    c.setInstanceFollowRedirects(false);
+                    Object token = com.whaleonebot.ui.BotConfigJson.get(com.whaleonebot.ui.BotConfigJson.parse(configJson), "server.token");
+                    if (token instanceof String && !((String) token).trim().isEmpty()) c.setRequestProperty("x-console-token", ((String) token).trim());
                     c.setConnectTimeout(4000);
                     c.setReadTimeout(20000);
                     c.setDoOutput(true);
@@ -988,27 +1033,13 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
         }, "cfg-reload").start();
     }
 
-    /**
-     * 控制台端口：从刚写下的这份 JSON 里取 {@code server.port}，取不到就退回手机端的既定端口。
-     *
-     * <p>这里故意只用正则而<b>不用 {@code BotConfigJson}</b>：那是 {@code com.whaleonebot.ui} 包里的
-     * 包私有类，跨包引用编不过；为了读一个端口号去把它改成 public 会把「解析器」的口子开给所有包，不值得。
-     */
+    /** 仅取顶层 server.port，避免误用其他服务的 port。 */
     private int agentConsolePort(String json) {
         try {
-            if (json != null) {
-                int at = json.indexOf("\"server\"");
-                if (at >= 0) {
-                    java.util.regex.Matcher m = java.util.regex.Pattern
-                            .compile("\"port\"\\s*:\\s*(\\d{1,5})")
-                            .matcher(json);
-                    m.region(at, json.length());
-                    if (m.find()) {
-                        int port = Integer.parseInt(m.group(1));
-                        if (port > 0 && port < 65536) return port;
-                    }
-                }
-            }
+            Object doc = com.whaleonebot.ui.BotConfigJson.parse(json);
+            Object value = com.whaleonebot.ui.BotConfigJson.get(doc, "server.port");
+            int port = Integer.parseInt(String.valueOf(value));
+            if (port > 0 && port < 65536) return port;
         } catch (Throwable ignored) {
             // 落到默认端口
         }

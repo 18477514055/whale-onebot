@@ -27,9 +27,11 @@ function extractEnsureAgentNodeModules() {
   return { ...mod.exports, logs };
 }
 
-test('Issue002-1: ContainerService 不再因 isManagedEnv 省略 --with-agent，且以相对路径补 /input/agent-app/node_modules', () => {
+test('Issue002-1: 容器就绪启动独立本体，不依赖 QQ 子进程，且以相对路径补依赖', () => {
   assert.doesNotMatch(SVC_SRC, /isManagedEnv\s*\?\s*""\s*:\s*" --with-agent"/);
-  assert.match(SVC_SRC, /noAgent\s*\?\s*""\s*:\s*" --with-agent"/);
+  assert.match(SVC_SRC, /if \(!agentStopRequested\) startAgentInternal\(\)/);
+  assert.match(SVC_SRC, /exec node \/input\/agent-app\/src\/server\.js --whale-standalone-agent/);
+  assert.match(SVC_SRC, /WHALE_WITH_AGENT=0/);
   assert.match(SVC_SRC, /Os\.symlink\("\.\.\/\.\.\/opt\/whale\/node_modules"/);
   assert.match(BUNDLED_SRC, /Os\.symlink\("\.\.\/\.\.\/opt\/whale\/node_modules"/);
 });
