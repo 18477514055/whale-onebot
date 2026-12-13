@@ -264,9 +264,15 @@ if (asJson) {
     for (const h of hygieneIssues) console.log(`   · ${h}`);
   }
   if (need.length) {
-    console.log(`\n★ 有「需发」未处理 ⇒ 按 P14 §三.4，本次推送视为未完成。`);
-    console.log(`   需发单元：${need.map((r) => r.name).join('、')}`);
+    // ★ 2026-12-13 按 P16 改口径：源码同步与发 Release 已彻底分开，
+    //   「有需发」不再阻断推公开仓。这份输出现在的角色是**积压清单** ——
+    //   平时看攒了多少，发版时当核对表用（发之前应当清零或逐条说明不发的原因）。
+    console.log(`\n★ 积压 ${need.length} 个单元自上次发布后有改动（P16：源码已同步，Release 等指令）。`);
+    console.log(`   待发单元：${need.map((r) => r.name).join('、')}`);
+    console.log(`   发版前应清零；若某项本次刻意不发，需在 Release notes 里写明原因。`);
   }
 }
 
-process.exit(rows.some((r) => r.needsRelease) || hygieneIssues.length > 0 ? 1 : 0);
+// ★ 只有「版本一致性 / 工程卫生」问题才让退出码非零（那是真缺陷）。
+//   「有单元需发」是正常状态（P16：可以攒几个版本才发一次），不再算失败。
+process.exit(hygieneIssues.length > 0 ? 1 : 0);

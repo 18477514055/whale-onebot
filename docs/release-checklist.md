@@ -2,7 +2,32 @@
 
 > **本文件是发版的唯一权威清单。** 每次发版前逐项勾选，缺项不发（P8）。
 > **建立** 2026-12-02 ｜ **修订** 2026-12-05（版本表对齐 **10 单元**；平台插件已内化进核心；缺口表按实测重写）
-> **依据**：`PRINCIPLES.md` P7–P14（P14 已于 2026-12-05 由 11 单元修订为 **10 单元**，批准号 `P-mx96xaa7-599e`）
+> **2026-12-13 修订**：按新原则 **P16** 加入「发布节奏」一节 —— **源码随时同步，Release 只按用户指令发**。
+> **依据**：`PRINCIPLES.md` P7–P16（P14 已于 2026-12-05 由 11 单元修订为 **10 单元**，批准号 `P-mx96xaa7-599e`）
+
+---
+
+## ★ 发布节奏（2026-12-13 新增 · 最重要的一节）
+
+**源码同步 ≠ 发布。** 两件事彻底分开：
+
+| | 触发条件 | 动作 |
+|---|---|---|
+| **源码同步** | 每轮有改动就做 | 推私有仓 + 导出推公开仓（脱敏扫描 0 命中为准）。**不需要发 Release。** |
+| **发 Release** | **只有用户说「发」才做** | 走完整清单：十单元遍历 → 打包 → 签名 → 渠道/pin/索引 → Release → 双侧实装 |
+
+**版本号怎么走**：
+- 版本号**照常逐版递增**，基准是**手机 debug 包**与**电脑端（桌面控制台）**的实际版本号；不因为「这版不发」就停号或跳号。
+- **Release 是快照**：发的时候取当时手机 debug 与电脑端所处的版本，**允许中间跨过若干个未发布版本**。
+- **部件各自独立**（核心 / 后端 / 协议端 / 桌面协议端），可以各自攒几次再一起发。
+- **永远只增**：不许为对齐 Release 回退版本号。
+
+**发版时必须做的额外两件事**：
+1. **notes 覆盖跨版本区间** —— 若这版跨了 `1.3.4 → 1.3.7`，把这区间所有改动合并写清，不能只写最后一版。
+2. **审计清零或逐条说明** —— `node scripts/audit-release-units.mjs` 输出的「待发单元」应归零；某项刻意不发要在 notes 里写明原因。
+
+> 审计脚本自 2026-12-13 起**不再以非零退出码阻断源码推送**，它现在是「积压清单 + 发版核对表」；
+> 只有「版本一致性 / 工程卫生」问题才返回非零（那是真缺陷）。
 
 ---
 
@@ -40,17 +65,17 @@
 
 | 产物 | 当前版本 | tag 形式 | 版本号写在哪 |
 |---|---|---|---|
-| **桌面控制台** | `1.4.1` | `shell-desktop-v1.4.1` | `desktop/package.json` |
-| **Android 壳** | `1.3.1`（13001） | `v1.3.1` | `android/app/AndroidManifest.xml` |
+| **桌面控制台** | `1.4.4` | `shell-desktop-v1.4.4` | `desktop/package.json` |
+| **Android 壳** | `1.3.4`（13004） | `v1.3.4` | `android/app/AndroidManifest.xml` |
 | **内置核心（含三平台桥接）** | `1.3.1` | **`core-v1.3.1`**（独立 tag，R3） | 打包时 `--ver`（已内化 `src/platform-bridges/{qq,bilibili,douyin}`） |
 | ~~平台插件 ×3~~（已内化进核心，**不再是独立单元**） | 索引冻结 `1.1.8` / `1.2.7` | 冻结只读兼容 `<= v1.2.36` 旧 APK | 随 `bot-core-*.zip` 分发 |
 | **平台后端 ×3** | 全部 `1.3.1` | **`backend-v1.3.1`** | `src/platforms/<p>/`、`src/bridge/`；打包用 `scripts/pack-platform-backend.mjs --platform <p>` |
-| **桌面协议端** | `1.1.1` | **`desktop-protocol-v1.1.1`**（独立 tag，R3） | 打包用 `scripts/pack-desktop-protocol.mjs` |
+| **桌面协议端** | `1.1.4` | **`desktop-protocol-v1.1.4`**（独立 tag，R3） | 打包用 `scripts/pack-desktop-protocol.mjs` |
 | **协议端 SEA ×3** | `1.1.1` | `protocol-v1.1.1` | `protocol/package.json`；打包用 `scripts/build-protocol-sea.mjs --target all --version <v>` |
-| **Linux 裸包** | `1.4.1` | `shell-linux-v1.4.1` | 根 `package.json`；打包用 `--version`（**不是 `--ver`**） |
-| **Windows 裸包** | `1.4.1` | `shell-windows-v1.4.1` | 根 `package.json`；打包用 `--version` |
+| **Linux 裸包** | `1.4.4` | `shell-linux-v1.4.4` | 根 `package.json`；打包用 `--version`（**不是 `--ver`**） |
+| **Windows 裸包** | `1.4.4` | `shell-windows-v1.4.4` | 根 `package.json`；打包用 `--version` |
 | **手机环境包** | `1.1.8` | 随 `v1.1.8` | 环境构建输入 |
-| **Docker 镜像** | `1.4.1` | `ghcr.io/18477514055/whale-onebot:1.4.1`（派生于 Linux 壳） | 同上；须**带 `version` 输入**手动触发 `docker-ghcr.yml` |
+| **Docker 镜像** | `1.4.4` | `ghcr.io/18477514055/whale-onebot:1.4.4`（派生于 Linux 壳） | 同上；须**带 `version` 输入**手动触发 `docker-ghcr.yml` |
 | **下载中心（入口 Release）** | —（无资产） | **`downloads`**（永久 tag，占据 Latest） | `docs/download-center.md`，随发版更新正文 |
 
 **规则**：某个产物改了才升它的版本号；**不要求各单元同版本号**；`versionCode` 只对 Android 有意义，必须单调递增（P7）。
