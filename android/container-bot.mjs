@@ -18,17 +18,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CLEAN_REINIT_EXIT, MANUAL_QR_HANDOFF_EXIT, openManualQrRequests } from './health/manual-qr-request.mjs';
-import { auditClientConsistency } from '../src/protocol/consistency.mjs';
-import {
-  MonitorEventLog,
-  RiskProfileStore,
-  EgressIpMonitor,
-  CallbackObserver
-} from '../src/protocol/monitor-telemetry.mjs';
-import { createProxiedFetch, normalizeProxyUrl, resolveConfiguredProxyUrl } from '../src/bridge/proxy-fetch.mjs';
-import { buildDesktopCgiUa } from '../src/bridge/web-cgi.mjs';
 import {
   createNativeWatchdogState,
   createAgentConsoleWatchdogState,
@@ -72,6 +63,31 @@ const manualQrBoot = process.argv.includes('--manual-qr');
 const CTL_FILE = path.join(STATE, '.ctl.json');
 const BLACKBOX_FILE = path.join(STATE, 'blackbox.log');
 const PROJECT = process.env.WHALE_PROJECT_DIR ? path.resolve(process.env.WHALE_PROJECT_DIR) : '/qq-onebot';
+// [layer: shell-android] 容器内本脚本位于 /opt/whale/container-bot.mjs，协议源码位于 PROJECT (/qq-onebot/src/...)；
+// 禁止在顶层写死相对路径 '../src/...'，否则在安卓 proot 内会解析到不存在的 /opt/src/... 导致点击启动 QQ 秒退。
+const SCRIPT_PARENT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+function resolveProjectModuleUrl(relPath) {
+  const candidates = [
+    path.join(PROJECT, relPath),
+    path.join(SCRIPT_PARENT_DIR, relPath),
+    path.join('/qq-onebot', relPath)
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return pathToFileURL(p).href;
+  }
+  return pathToFileURL(candidates[0]).href;
+}
+const [
+  { auditClientConsistency },
+  { MonitorEventLog, RiskProfileStore, EgressIpMonitor, CallbackObserver },
+  { createProxiedFetch, normalizeProxyUrl, resolveConfiguredProxyUrl },
+  { buildDesktopCgiUa }
+] = await Promise.all([
+  import(resolveProjectModuleUrl('src/protocol/consistency.mjs')),
+  import(resolveProjectModuleUrl('src/protocol/monitor-telemetry.mjs')),
+  import(resolveProjectModuleUrl('src/bridge/proxy-fetch.mjs')),
+  import(resolveProjectModuleUrl('src/bridge/web-cgi.mjs'))
+]);
 const RUNTIME = process.env.WHALE_RUNTIME_DIR
   ? path.resolve(process.env.WHALE_RUNTIME_DIR)
   : ((SLOT_ARG || IS_LINUX_NATIVE) ? path.join(STATE, 'runtime') : path.join(PROJECT, 'runtime'));

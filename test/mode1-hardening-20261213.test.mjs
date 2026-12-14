@@ -221,3 +221,16 @@ test('M1-6: NativeBridge 持久化读缓存（members 命中缓存与入退群�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('M1-7: android/container-bot.mjs 严禁硬编码 ../src/ 静态导入，按 PROJECT 动态解析防止安卓 proot 秒退', () => {
+  const botSrc = fs.readFileSync(new URL('../android/container-bot.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(
+    botSrc,
+    /^\s*import\s+[\s\S]*?from\s+['"]\.\.\/src\//m,
+    'android/container-bot.mjs 在安卓容器内位于 /opt/whale/，静态 ../src/ 导入会触发 ERR_MODULE_NOT_FOUND 秒退'
+  );
+  assert.match(botSrc, /resolveProjectModuleUrl\('src\/protocol\/consistency\.mjs'\)/);
+  assert.match(botSrc, /resolveProjectModuleUrl\('src\/protocol\/monitor-telemetry\.mjs'\)/);
+  assert.match(botSrc, /resolveProjectModuleUrl\('src\/bridge\/proxy-fetch\.mjs'\)/);
+  assert.match(botSrc, /resolveProjectModuleUrl\('src\/bridge\/web-cgi\.mjs'\)/);
+});
