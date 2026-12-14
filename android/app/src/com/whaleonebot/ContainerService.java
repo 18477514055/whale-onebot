@@ -1324,6 +1324,10 @@ public class ContainerService extends Service {
                         if (purged > 0) {
                             waitStaleClear(600L);
                         }
+                        // Q1 兜底：启动 QQ 时若独立机器人核心未停机但意外未运行，顺手拉起确保 OneBot 就绪后可立刻热重连收发消息
+                        if (!agentStopRequested && agentContainerReady && !isAgentRunning()) {
+                            startAgentInternal();
+                        }
                         // Q1 彻底拆树：QQ 协议端进程固定 WHALE_WITH_AGENT=0，不再在进程树内生杀内置核心（由独立 agentProc 常驻托管）
                         np = spawnInContainerTo(files,
                                 "cd /opt/whale && WHALE_WITH_AGENT=0 WHALE_SPOOF_PROC=1 WHALE_FAKE_HOSTNAME=" + fakeHostname(files)

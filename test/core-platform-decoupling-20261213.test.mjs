@@ -108,3 +108,20 @@ test('D-4: BotSupervisor 支持创建 0 平台纯本体机器人（不再强塞 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('D-5: QQ 启动单实例清扫绝不误杀 --whale-standalone-agent，且 /api/core/onebot/reconnect 同步刷新活跃 OneBotClient 令牌', () => {
+  const botSrc = fs.readFileSync(new URL('../android/container-bot.mjs', import.meta.url), 'utf8');
+  const standaloneSkips = botSrc.match(/--whale-standalone-agent/g) || [];
+  assert.ok(standaloneSkips.length >= 3, 'ensureSingleInstance / sweep / startAgent 三处均须豁免 --whale-standalone-agent');
+  assert.match(botSrc, /!WITH_AGENT \|\| !cmd\.includes\('agent-app\/src\/server\.js'\)/);
+
+  const appSrc = fs.readFileSync(new URL('../input/agent-app/src/console/app.js', import.meta.url), 'utf8');
+  const idx = appSrc.indexOf("'/api/core/onebot/reconnect'");
+  assert.ok(idx > 0);
+  const block = appSrc.slice(idx, idx + 2400);
+  assert.match(block, /onebot\.wsUrl\s*=/);
+  assert.match(block, /onebot\.httpUrl\s*=/);
+  assert.match(block, /onebot\.accessToken\s*=/);
+  assert.match(block, /onebot\.httpToken\s*=/);
+  assert.match(block, /onebot\.reconnect\(\)/);
+});

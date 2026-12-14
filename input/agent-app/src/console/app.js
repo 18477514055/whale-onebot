@@ -3219,9 +3219,26 @@ function buildApp({
         reloadConfig();
       }
       const cfgNow = getConfig();
-      try { onebot.close(); } catch {}
+      // [layer: core] 同步把最新 wsUrl/httpUrl/accessToken/httpToken 写入活跃 OneBotClient 实例，
+      // 触发 local-account-guard 的 setter 撤销旧连接世代并用新令牌重连（否则仍沿用启动时的旧随机令牌导致 401 不回话）。
+      if (cfgNow.onebot) {
+        if (typeof cfgNow.onebot.wsUrl === 'string' && cfgNow.onebot.wsUrl.trim()) {
+          onebot.wsUrl = cfgNow.onebot.wsUrl.trim();
+        }
+        if (typeof cfgNow.onebot.httpUrl === 'string' && cfgNow.onebot.httpUrl.trim()) {
+          onebot.httpUrl = cfgNow.onebot.httpUrl.trim().replace(/\/+$/, '');
+        }
+        if (typeof cfgNow.onebot.accessToken === 'string') {
+          onebot.accessToken = cfgNow.onebot.accessToken;
+          onebot.httpToken = String(cfgNow.onebot.httpAccessToken || cfgNow.onebot.accessToken || '');
+        } else if (typeof cfgNow.onebot.httpAccessToken === 'string') {
+          onebot.httpToken = cfgNow.onebot.httpAccessToken;
+        }
+      }
       if (cfgNow.onebot?.enabled !== false && String(cfgNow.onebot?.wsUrl || '').trim()) {
-        await onebot.connect();
+        await onebot.reconnect();
+      } else {
+        try { onebot.close(); } catch {}
       }
       return json(res, 200, { ok: true, enabled: cfgNow.onebot?.enabled !== false, connected: Boolean(onebot.connected) });
     } catch (err) {

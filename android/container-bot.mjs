@@ -1324,7 +1324,9 @@ function ensureSingleInstance() {
     let cmd = '';
     try { cmd = fs.readFileSync('/proc/' + d + '/cmdline', 'utf8'); } catch { continue; }
     if (cmd.includes('--whale-binding-worker')
-      || (!cmd.includes('container-bot.mjs') && !cmd.includes('container-login.mjs') && !cmd.includes('agent-app/src/server.js'))) continue;
+      || cmd.includes('--whale-standalone-agent')
+      || cmd.includes('openai-gateway-host.mjs')
+      || (!cmd.includes('container-bot.mjs') && !cmd.includes('container-login.mjs') && (!WITH_AGENT || !cmd.includes('agent-app/src/server.js')))) continue;
     try { process.kill(pid, 'SIGKILL'); victims.push(pid); } catch {}
   }
   if (victims.length) {
@@ -1362,7 +1364,9 @@ ensureSingleInstance();
       let cmd = '';
       try { cmd = fs.readFileSync('/proc/' + d + '/cmdline', 'utf8'); } catch { continue; }
       if (cmd.includes('--whale-binding-worker')
-        || (!cmd.includes('container-bot.mjs') && !cmd.includes('container-login.mjs') && !cmd.includes('agent-app/src/server.js'))) continue;
+        || cmd.includes('--whale-standalone-agent')
+        || cmd.includes('openai-gateway-host.mjs')
+        || (!cmd.includes('container-bot.mjs') && !cmd.includes('container-login.mjs') && (!WITH_AGENT || !cmd.includes('agent-app/src/server.js')))) continue;
       if (starttime(pid) < selfStart) {
         try { process.kill(pid, 'SIGKILL'); log('运行期清扫：killed ' + pid); } catch {}
       }
@@ -2910,17 +2914,32 @@ async function startBot() {
       const agentPort = Number(cfg?.server?.port) || AGENT_PORT_ENV || 41907;
       const agentToken = String(cfg?.server?.token || '').trim();
       const hdrs = { 'Content-Type': 'application/json', ...(agentToken ? { 'x-console-token': agentToken, Authorization: `Bearer ${agentToken}` } : {}) };
-      fetch(`http://127.0.0.1:${agentPort}/api/core/onebot/reconnect`, {
-        method: 'POST',
-        headers: hdrs,
-        body: JSON.stringify({
-          enabled: true,
-          wsUrl: `ws://127.0.0.1:${child.wsPort}`,
-          httpUrl: `http://127.0.0.1:${child.port}`,
-          accessToken: onebotToken
-        }),
-        signal: AbortSignal.timeout(4000)
-      }).then(() => log('STANDALONE_AGENT_ONEBOT_RECONNECTED port=' + agentPort)).catch(() => {});
+      const payload = JSON.stringify({
+        enabled: true,
+        wsUrl: `ws://127.0.0.1:${child.wsPort}`,
+        httpUrl: `http://127.0.0.1:${child.port}`,
+        accessToken: onebotToken
+      });
+      (async () => {
+        for (let attempt = 1; attempt <= 4; attempt += 1) {
+          try {
+            const resp = await fetch(`http://127.0.0.1:${agentPort}/api/core/onebot/reconnect`, {
+              method: 'POST',
+              headers: hdrs,
+              body: payload,
+              signal: AbortSignal.timeout(4000)
+            });
+            if (resp.ok) {
+              log(`STANDALONE_AGENT_ONEBOT_RECONNECTED port=${agentPort} attempt=${attempt}`);
+              return;
+            }
+            log(`STANDALONE_AGENT_ONEBOT_RECONNECT_HTTP status=${resp.status} attempt=${attempt}`);
+          } catch (err) {
+            log(`STANDALONE_AGENT_ONEBOT_RECONNECT_ERR attempt=${attempt} err=${err?.message || err}`);
+          }
+          if (attempt < 4) await new Promise((r) => setTimeout(r, 1500));
+        }
+      })();
     } catch (e) {
       log('notify standalone agent failed: ' + (e?.message ?? e));
     }
@@ -3636,7 +3655,7 @@ async function startAgent(child) {
         if (pid === process.pid || pid === process.ppid) continue;
         let cmd = '';
         try { cmd = fs.readFileSync('/proc/' + d + '/cmdline', 'utf8'); } catch { continue; }
-        if (!cmd.includes('--whale-binding-worker') && cmd.includes('agent-app/src/server.js')) { try { process.kill(pid, 'SIGKILL'); victims.push(pid); } catch {} }
+        if (!cmd.includes('--whale-binding-worker') && !cmd.includes('--whale-standalone-agent') && cmd.includes('agent-app/src/server.js')) { try { process.kill(pid, 'SIGKILL'); victims.push(pid); } catch {} }
       }
       if (victims.length) log('killed residual agents: ' + victims.join(','));
       await new Promise(r => setTimeout(r, 1200));
