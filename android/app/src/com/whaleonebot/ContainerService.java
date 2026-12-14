@@ -2104,6 +2104,11 @@ public class ContainerService extends Service {
                 mkdirs(whaleNativeDir);
                 try { extractAssetAlways("native/libwhale-device.so", new File(whaleNativeDir, "libwhale-device.so"), 0755); }
                 catch (Throwable t) { logLine("device shim: " + t); }
+                // [layer: shell-android] legacy 与内置环境均须同步最新 loader.node（负责 RTLD_GLOBAL 载入 libgnutls.so.30，
+                // 否则去掉 LD_PRELOAD 里的 libgnutls 后，legacy 旧 loader.node 会触发 libbugly.so undefined symbol: gnutls_free）；
+                // 仍不覆盖 legacy 原有的 libonebot-node-host.so 与图形库。
+                try { extractAssetAlways("native/loader.node", new File(whaleNativeDir, "loader.node"), 0755); }
+                catch (Throwable t) { logLine("loader.node sync: " + t); }
                 mkdirs(bridgeDir);
                 for(String n:new String[]{"error.mjs","native-bridge.mjs","proxy-fetch.mjs","qq-profile.mjs","rkey.mjs","web-cgi.mjs"}){
                     try { extractAssetAlways("bridge/"+n,new File(bridgeDir,n),0644); } catch (Throwable ignored) {}

@@ -234,3 +234,15 @@ test('M1-7: android/container-bot.mjs 严禁硬编码 ../src/ 静态导入，按
   assert.match(botSrc, /resolveProjectModuleUrl\('src\/bridge\/proxy-fetch\.mjs'\)/);
   assert.match(botSrc, /resolveProjectModuleUrl\('src\/bridge\/web-cgi\.mjs'\)/);
 });
+
+test('M1-8: ContainerService 对 legacy 与内置环境均无条件同步最新 loader.node（避免缺 RTLD_GLOBAL libgnutls 致 libbugly 报错）', () => {
+  const csSrc = fs.readFileSync(
+    new URL('../android/app/src/com/whaleonebot/ContainerService.java', import.meta.url),
+    'utf8'
+  );
+  assert.match(
+    csSrc,
+    /extractAssetAlways\("native\/libwhale-device\.so"[\s\S]{0,450}extractAssetAlways\("native\/loader\.node"/,
+    'legacy rootfs 也必须与 libwhale-device.so 一同更新 loader.node，避免 undefined symbol: gnutls_free'
+  );
+});
