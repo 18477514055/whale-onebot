@@ -2862,6 +2862,43 @@ export function setRuntimeConfig(cfg) {
   notifyTimeControlChange();
 }
 
+/** Android has already atomically persisted this transport. Adopt only that exact delta,
+ * without writing a stale snapshot or discarding unsaved in-memory settings. */
+export function acceptOneBotHandoff(transport, required = false) {
+  __localAssertConfigUnlocked();
+  const cfg = getConfig();
+  const keys = ['enabled', 'wsUrl', 'httpUrl', 'accessToken', 'httpAccessToken'];
+  const conflict = () => { throw configConflict('OneBot 交接与当前磁盘配置不一致，请核对设备及配置', getConfigConflict()); };
+  if (!transport || !keys.every(k => Object.hasOwn(transport, k)) || Object.keys(transport).length !== keys.length) {
+    if (required) conflict();
+    return false;
+  }
+  if (!fs.existsSync(CONFIG_FILE)) {
+    if (required) conflict();
+    return false;
+  }
+  const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
+  if (!required && raw === lastDiskText) return false;
+  const parse = text => {
+    try { return JSON.parse(text.replace(/^\uFEFF/, '')); }
+    catch { conflict(); }
+  };
+  const disk = parse(raw);
+  if (!keys.every(k => disk?.onebot?.[k] === transport[k])) {
+    if (required) conflict();
+    return false;
+  }
+  const before = lastDiskText ? parse(lastDiskText) : {};
+  if (!isPlainObject(before) || !isPlainObject(disk) || !isPlainObject(disk.onebot)) conflict();
+  before.onebot = { ...before.onebot, ...transport };
+  if (JSON.stringify(before) !== JSON.stringify(disk)) conflict();
+  cfg.onebot = { ...cfg.onebot, ...transport };
+  lastDiskText = raw;
+  lastConfigConflict = null;
+  pendingExternalDiskText = null;
+  return true;
+}
+
 /** 放弃内存快照，重新读盘（冲突弹窗的“重新加载磁盘配置”）。 */
 export function reloadConfig() {
   currentConfig = loadConfig();

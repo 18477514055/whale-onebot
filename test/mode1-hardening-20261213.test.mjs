@@ -242,7 +242,22 @@ test('M1-8: ContainerService 对 legacy 与内置环境均无条件同步最新 
   );
   assert.match(
     csSrc,
-    /extractAssetAlways\("native\/libwhale-device\.so"[\s\S]{0,450}extractAssetAlways\("native\/loader\.node"/,
+    /extractAssetAlways\("native\/libwhale-device\.so"[\s\S]{0,650}extractAssetAlways\("native\/loader\.node"/,
     'legacy rootfs 也必须与 libwhale-device.so 一同更新 loader.node，避免 undefined symbol: gnutls_free'
   );
+});
+
+test('M1-9: 补齐 NodeContextifyContextMetrics1 导出、legacy 同步 libonebot-node-host.so 且 QqDebFetch 优先使用小写 /qqfile/qqntv2/', () => {
+  const hostSrc = fs.readFileSync(new URL('../src/native/node-host.cc', import.meta.url), 'utf8');
+  assert.match(hostSrc, /int NodeContextifyContextMetrics1\(char\*\* out_list, int max_count, int max_len\)/);
+  assert.match(hostSrc, /application\.asar\/app_launcher\/index\.js/);
+
+  const buildSrc = fs.readFileSync(new URL('../scripts/build-linux-native.mjs', import.meta.url), 'utf8');
+  assert.match(buildSrc, /NodeContextifyContextMetrics1;/);
+
+  const csSrc = fs.readFileSync(new URL('../android/app/src/com/whaleonebot/ContainerService.java', import.meta.url), 'utf8');
+  assert.match(csSrc, /extractAssetAlways\("native\/loader\.node"[\s\S]{0,300}extractAssetAlways\("native\/libonebot-node-host\.so"/);
+
+  const fetchSrc = fs.readFileSync(new URL('../android/app/src/com/whaleonebot/ui/QqDebFetch.java', import.meta.url), 'utf8');
+  assert.match(fetchSrc, /replace\("\/qqfile\/QQNTV2\/",\s*"\/qqfile\/qqntv2\/"\)/);
 });

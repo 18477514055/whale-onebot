@@ -264,6 +264,12 @@ public final class QqAuthState {
         return new QqAuthState("", "", false, false, "", "", "", 0L, 0L, "", 0L, "", "", "", "");
     }
 
+    /** 仅用于展示：进程退出后不沿用旧在线态或二维码，但保留已确认的退出原因。 */
+    public QqAuthState forDisplay(boolean qqRunning) {
+        if (qqRunning || hasConfirmedSessionEnd() || isFatalError()) return this;
+        return empty();
+    }
+
     /** 解析 bot.json 原文（使用仓内纯 Java BotConfigJson，不依赖 org.json / Android）。 */
     public static QqAuthState parseBotJson(String jsonText) {
         return parseBotJson(jsonText, -1L);
@@ -484,6 +490,7 @@ public final class QqAuthState {
         if (isFatalError()) return "启动异常 · " + phase;
         if ("qr-ready".equals(phase)) return "待扫码确认";
         if ("scanned".equals(phase)) return "已扫码 · 待确认";
+        if ("verify-required".equals(phase)) return "待完成 QQ 安全验证";
         if ("quick-login".equals(phase)) return "免扫码快登中…";
         if (isSessionInitializing()) return "初始化 QQ 会话中…";
         if ("waiting-manual-login".equals(phase)) return "已掉线 · 待重新上线";
@@ -531,6 +538,7 @@ public final class QqAuthState {
         if (phase.isEmpty() || "stopped".equals(phase)) return "容器已就绪，尚未收到 QQ 启动状态。请点「打开 QQ」，再按需选择登录方式。";
         if ("qr-ready".equals(phase)) return "二维码已生成，请扫码并在手机上确认登录。";
         if ("scanned".equals(phase)) return "已扫码，请在手机上确认登录。";
+        if ("verify-required".equals(phase)) return "请按 QQ 提示完成安全验证。";
         return "正在初始化 QQ 原生环境…";
     }
 

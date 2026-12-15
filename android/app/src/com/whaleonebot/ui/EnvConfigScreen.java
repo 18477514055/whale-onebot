@@ -32,10 +32,10 @@ final class EnvConfigScreen extends Screen {
 
     static final int REQ_PICK_REMOTE_QQ_DEB = 0x5713;
 
-    private static final String KNOWN_VERSION = "3.2.35";
+    private static final String KNOWN_VERSION = "3.2.36";
     private static final String QQ_PAGE = "https://im.qq.com/linuxqq/index.shtml";
     private static final String QQ_DEB_URL =
-            "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.37/release/816b3c79/QQ_3.2.35_261103_arm64_01.deb";
+            "https://qqdl.gtimg.cn/qqfile/qqntv2/9.9.38/release/94678ac2/QQ_3.2.36_261202_arm64_01.deb";
 
     private TextView envState;
     private TextView envActionBtn;
@@ -188,7 +188,7 @@ final class EnvConfigScreen extends Screen {
         qqDetail = Ui.text(activity,
                 found != null
                         ? (Ui.formatBytes(found.length()) + " · 结构完整，点击下方按钮即可装入容器。")
-                        : "按官方最新 → 3.2.35 → 社区 3.2.32 依次探测下载；不限定客户端版本，任何完整 arm64 linuxqq deb 均可使用。",
+                        : "按官方最新 → 3.2.36 → 3.2.35 → 社区 3.2.32 依次探测下载；不限定客户端版本，任何完整 arm64 linuxqq deb 均可使用。",
                 Theme.T_CAP, t.textSecondary);
         qqCard.addView(qqState, topMargin(dp(Theme.S2)));
         qqCard.addView(qqDetail, topMargin(dp(Theme.S1)));

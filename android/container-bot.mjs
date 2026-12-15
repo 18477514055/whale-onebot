@@ -2897,7 +2897,8 @@ async function startBot() {
       const cfgFile = path.join(AGENT_DATA_DIR, 'config.json');
       let cfg = {};
       if (fs.existsSync(cfgFile)) {
-        try { cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) || {}; } catch {}
+        cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, ''));
+        if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw Error('invalid agent configuration');
       }
       cfg.onebot = {
         ...(cfg.onebot || {}),
@@ -2915,6 +2916,7 @@ async function startBot() {
       const agentToken = String(cfg?.server?.token || '').trim();
       const hdrs = { 'Content-Type': 'application/json', ...(agentToken ? { 'x-console-token': agentToken, Authorization: `Bearer ${agentToken}` } : {}) };
       const payload = JSON.stringify({
+        persisted: true,
         enabled: true,
         wsUrl: `ws://127.0.0.1:${child.wsPort}`,
         httpUrl: `http://127.0.0.1:${child.port}`,
@@ -2922,18 +2924,22 @@ async function startBot() {
       });
       (async () => {
         for (let attempt = 1; attempt <= 4; attempt += 1) {
+          if (finished) return;
           try {
             const resp = await fetch(`http://127.0.0.1:${agentPort}/api/core/onebot/reconnect`, {
               method: 'POST',
+              redirect: 'error',
               headers: hdrs,
               body: payload,
               signal: AbortSignal.timeout(4000)
             });
-            if (resp.ok) {
-              log(`STANDALONE_AGENT_ONEBOT_RECONNECTED port=${agentPort} attempt=${attempt}`);
+            const result = await resp.json().catch(() => null);
+            if (resp.ok && result?.ok === true && result.enabled === true) {
+              log(`STANDALONE_AGENT_ONEBOT_${result.verified ? 'RECONNECTED' : 'RECONNECT_ACCEPTED'} port=${agentPort} attempt=${attempt}`);
               return;
             }
             log(`STANDALONE_AGENT_ONEBOT_RECONNECT_HTTP status=${resp.status} attempt=${attempt}`);
+            if (resp.status >= 400 && resp.status < 500) return;
           } catch (err) {
             log(`STANDALONE_AGENT_ONEBOT_RECONNECT_ERR attempt=${attempt} err=${err?.message || err}`);
           }
@@ -2941,7 +2947,7 @@ async function startBot() {
         }
       })();
     } catch (e) {
-      log('notify standalone agent failed: ' + (e?.message ?? e));
+      log('notify standalone agent failed: ' + (e?.code || e?.name || 'unknown'));
     }
   }
   startBiliWorker();

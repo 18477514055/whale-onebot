@@ -155,21 +155,19 @@ class LocalUpstreamOneBotClient {
   }
 
   async connect() {
+    // 重入与显式重连共用清理路径，旧 RPC 不得阻塞新连接的串行验身队列。
+    if (this.socket) return this.#replaceSocket();
     this.#closedByUs = false;
-    // 重入不许留下孤儿连接：第二次 connect（或 close 后重连定时器尚在时手动 connect）
-    // 会把 this.socket 换成新 socket，旧 socket 的迟到事件全被 isCurrent 拦掉 ——
-    // 它没有心跳、不会重连、也永远不会被 terminate，一直连着协议端静默丢事件。
-    const old = this.socket;
-    if (old) {
-      this.socket = null;
-      try { old.terminate(); } catch { /* ignore */ }
-    }
     clearTimeout(this.reconnectTimer);
     this.#connectLoop();
   }
 
   /** 连接配置可能变了（比如从 SnowLuma 配置同步到了新令牌），重连一次。 */
   async reconnect() {
+    this.#replaceSocket();
+  }
+
+  #replaceSocket() {
     // 关键：先作废旧 socket，再启新连接。否则旧 socket 的 close 事件稍后到达时
     // 会误以为需要再次重连，造成两个 WebSocket 同时连着 SnowLuma，所有事件收到两份。
     const old = this.socket;
@@ -181,12 +179,9 @@ class LocalUpstreamOneBotClient {
     // callViaWs 会把大请求交给一个非 OPEN 的 socket —— ws 对 CONNECTING 是同步 throw，
     // 抛出去的是无 outcome 的裸 Error，会被记账成 unknown/critical 人工核对，
     // 而这一帧其实确定没发出去。顺手清掉上一轮的 ping 归因残留，避免误标"对端不吃 ping"。
-    this.#setStatus(false);
-    this.lastPingAt = 0;
-    this.pongsSeen = 0;
-    this.selfPingKill = false;
     try { old?.terminate(); } catch { /* ignore */ }
     this.#failAllWsPending('OneBot WebSocket 正在重连');
+    this.#setStatus(false);
     this.#connectLoop();
   }
 
@@ -197,7 +192,10 @@ class LocalUpstreamOneBotClient {
   }
 
   #connectLoop() {
-    if (this.#closedByUs) return;
+    if (this.#closedByUs || this.socket) return;
+    this.lastPingAt = 0;
+    this.pongsSeen = 0;
+    this.selfPingKill = false;
     let url = this.wsUrl;
     if (this.accessToken) url += (url.includes('?') ? '&' : '?') + `access_token=${encodeURIComponent(this.accessToken)}`;
     let socket;
@@ -233,15 +231,14 @@ class LocalUpstreamOneBotClient {
       const fetchLoginInfo = async (attempt) => {
         if (!isCurrent(socket) || this.selfId) return;
         try {
-          this.selfInfo = await this.call('get_login_info');
-          if (this.lastConnectError) {
-            this.lastConnectError = '';
-            this.#setStatus(true);
-          } else {
-            // 身份验身落稳后额外广播一次状态，让控制台与 IncidentPilot 自动收敛历史守卫/鉴权事故
-            this.#setStatus(true);
-          }
+          const info = await this.call('get_login_info');
+          if (!isCurrent(socket)) return;
+          this.selfInfo = info;
+          this.lastConnectError = '';
+          // 当前连接验身落稳后额外广播一次状态。
+          this.#setStatus(true);
         } catch (error) {
+          if (!isCurrent(socket)) return;
           const reason = this.#redactToken(error?.message ?? error);
           if (reason && this.lastConnectError !== reason) {
             this.lastConnectError = reason;
@@ -257,6 +254,7 @@ class LocalUpstreamOneBotClient {
         }
       };
       await fetchLoginInfo(1);
+      if (!isCurrent(socket)) return;
       // 表情目录补缺（fetch_sys_faces）：离线导出表是某次快照，新表情只有线上有。
       // 每进程只试一次、失败静默，不阻塞建联（face-catalog.js 内部处理）。
       if (this.selfInfo?.platform === 'bilibili' || this.skipQqCatalog === true) return;
@@ -288,6 +286,7 @@ class LocalUpstreamOneBotClient {
     });
     socket.on('close', (code, reasonBuffer) => {
       if (!isCurrent(socket)) return; // 旧连接的迟到 close：新连接已在处理
+      this.socket = null; // 退避窗口内旧登录回调及迟到帧也必须失效
       clearInterval(this.heartbeatTimer);
       // 在途 WS 调用立即按 unknown 结清：连接都没了，等超时是白等（挂起方可能正拿着
       // 租约等这个结果）。
@@ -340,7 +339,11 @@ class LocalUpstreamOneBotClient {
     }
     let alive = true;
     this.pongsSeen = 0;
-    socket.on('pong', () => { alive = true; this.pongsSeen += 1; });
+    socket.on('pong', () => {
+      if (!isCurrent(socket)) return;
+      alive = true;
+      this.pongsSeen += 1;
+    });
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = setInterval(() => {
       if (!isCurrent(socket)) return;
@@ -372,6 +375,7 @@ class LocalUpstreamOneBotClient {
   }
 
   #scheduleReconnect() {
+    if (this.#closedByUs || this.socket) return;
     clearTimeout(this.reconnectTimer);
     const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** Math.min(this.reconnectAttempt++, 4));
     // 仅曾成功连接过 QQ 后才打印断线重连日志；纯本体/QQ 未启动状态下静默低频退避，避免每 30 秒刷屏

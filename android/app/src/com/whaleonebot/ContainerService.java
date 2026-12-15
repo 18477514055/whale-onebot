@@ -808,7 +808,7 @@ public class ContainerService extends Service {
     public static void refreshQr(Context c) { startLogin(c); }
 
     /** 起机器人（幂等：已在跑就什么也不做）。 */
-    public static void startBot(Context c) { startBot(c, false); }
+    public static void startBot(Context c) { startQqOnly(c); }
 
     private static void startBot(Context c, boolean manualQr) {
         Intent i = new Intent(c, ContainerService.class).setAction(ACTION_BOT).putExtra(EXTRA_MANUAL_QR, manualQr);
@@ -945,7 +945,10 @@ public class ContainerService extends Service {
         return core == null ? null : new File(InstalledRuntimeHost.data(files, core), "config.json");
     }
 
-    public static boolean botRunning() { return botProc != null && botProc.isAlive(); }
+    public static boolean botRunning() {
+        Process current = botProc;
+        return current != null && current.isAlive();
+    }
 
     /**
      * 用户是否主动点过「关闭 QQ」而尚未重新「打开 QQ」。
@@ -1017,13 +1020,15 @@ public class ContainerService extends Service {
             boolean pidKnown = agentPid > 1;
             boolean pidAlive = pidKnown && new File("/proc/" + agentPid).isDirectory();
             boolean portListening = obPort > 0 && isTcpPortListening(obPort);
-            boolean botProcessAlive = botProc != null && botProc.isAlive();
+            boolean botProcessAlive = botRunning();
 
-            boolean onebotAlive = (obPort > 0) && (portListening || (freshFile && ("onebot-ready".equals(phase) || "agent-running".equals(phase))));
-            // 若独立常驻主核心存活，直接判定 agentAlive = true（完全独立于 QQ 登录态）
+            boolean onebotAlive = !botStopRequested && obPort > 0 && (portListening || (botProcessAlive && freshFile
+                    && ("onebot-ready".equals(phase) || "agent-running".equals(phase))));
+            // OneBot 端口只证明协议端存在；旧版内嵌核心另查 PID。
             boolean agentAlive = standaloneAgentAlive
-                    || ("agent-running".equals(phase) && (pidAlive || portListening || (!pidKnown && freshFile && (running || botProcessAlive))));
-            return new LiveRuntimeProbe(agentAlive, onebotAlive, obPort, agentPid, phase, uin);
+                    || (!agentStopRequested && "agent-running".equals(phase) && pidAlive);
+            return new LiveRuntimeProbe(agentAlive, onebotAlive, onebotAlive ? obPort : 0,
+                    agentAlive && pidAlive ? agentPid : 0, phase, onebotAlive ? uin : "");
         } catch (Throwable ignored) {
             return new LiveRuntimeProbe(standaloneAgentAlive, false, 0, 0, standaloneAgentAlive ? "agent-running" : "", "");
         }
@@ -1059,9 +1064,11 @@ public class ContainerService extends Service {
     /** 内部受控停机：仅当用户主动关闭 QQ 时置 botStopRequested=true；自愈/重启路径绝不置 true 避免自我锁死。 */
     private static void stopBot(boolean markUserStopped, Context c) {
         if (markUserStopped) setBotStopRequested(c, true);
-        Process p = botProc;
-        botProc = null;
-        if (p != null) { try { p.destroy(); } catch (Throwable ignored) {} }
+        synchronized (BOT_START_LOCK) {
+            Process p = botProc;
+            botProc = null;
+            if (p != null) { try { p.destroy(); } catch (Throwable ignored) {} }
+        }
     }
 
     /** 级别 1 · 进程内热重连 QQ 会话（不断 Node/proot、零影响 B 站与 Agent）；若未跑则自动冷拉起。 */
@@ -1069,7 +1076,8 @@ public class ContainerService extends Service {
         if (c == null) return;
         final Context app = c.getApplicationContext();
         new Thread(() -> {
-            if (running && botRunning(app)) {
+            // botRunning(Context) 还包括独立本体，不能据此向已停止的 QQ 投递命令。
+            if (running && botRunning()) {
                 try {
                     boolean sent = sendBotCommand(app, new org.json.JSONObject()
                             .put("action", "hot_reconnect")
@@ -1078,8 +1086,7 @@ public class ContainerService extends Service {
                     if (sent) return;
                 } catch (Throwable ignored) {}
             }
-            if (!running) start(app);
-            else startBot(app);
+            startQqOnly(app);
         }, "whale-hot-reconn").start();
     }
 
@@ -1128,7 +1135,7 @@ public class ContainerService extends Service {
             pendingUserStartQq = false;
             if (botRunning()) { android.util.Log.i("WhaleLog", "QQ_START_BY_USER: 已经在跑，忽略"); return; }
             android.util.Log.i("WhaleLog", "QQ_START_BY_USER: 启动 QQ 子进程（不自动登录；免扫码与二维码均由用户点击触发）");
-            startBot(app);
+            startBot(app, false);
         }, "whale-start-qq").start();
     }
 
@@ -1146,7 +1153,7 @@ public class ContainerService extends Service {
                     pendingUserStartQq = true;
                     start(app);
                 } else {
-                    startBot(app);
+                    startBot(app, false);
                 }
             }
         }, "whale-restart-qq").start();
@@ -1313,8 +1320,7 @@ public class ContainerService extends Service {
                 //   后起的那个再被 purgeStale / 看门狗 SIGKILL（rc=137 事故链的另一环）。
                 Process np = null;
                 synchronized (BOT_START_LOCK) {
-                    // 保持改造前的赋值顺序（先清 stop 标志、再判是否在跑），只把整段搬进锁内。
-                    botStopRequested = false;
+                    if (botStopRequested) { logLine("BOT: cancelled by user stop"); return; }
                     Process p = botProc;
                     if (p != null && p.isAlive()) { logLine("BOT: already running"); return; }
                     try {
@@ -1324,10 +1330,8 @@ public class ContainerService extends Service {
                         if (purged > 0) {
                             waitStaleClear(600L);
                         }
-                        // Q1 兜底：启动 QQ 时若独立机器人核心未停机但意外未运行，顺手拉起确保 OneBot 就绪后可立刻热重连收发消息
-                        if (!agentStopRequested && agentContainerReady && !isAgentRunning()) {
-                            startAgentInternal();
-                        }
+                        // 仅恢复意外退出的本体；保留用户明确停机意图。
+                        if (!agentStopRequested && agentContainerReady && !isAgentRunning()) startAgentInternal();
                         // Q1 彻底拆树：QQ 协议端进程固定 WHALE_WITH_AGENT=0，不再在进程树内生杀内置核心（由独立 agentProc 常驻托管）
                         np = spawnInContainerTo(files,
                                 "cd /opt/whale && WHALE_WITH_AGENT=0 WHALE_SPOOF_PROC=1 WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
@@ -1348,9 +1352,13 @@ public class ContainerService extends Service {
                     // ★ D290：只有句柄仍属于本代时才清空。以前是无条件 botProc = null ——
                     //   旧线程退出时会把**新实例**的句柄抹掉，startBot 随后看不到有进程在跑，
                     //   于是再起一个，第三个再把第二个 SIGKILL（rc=137）。
-                    final boolean ownsGeneration = botProc == np;
-                    if (ownsGeneration) botProc = null;
+                    final boolean ownsGeneration;
+                    synchronized (BOT_START_LOCK) {
+                        ownsGeneration = botProc == np;
+                        if (ownsGeneration) botProc = null;
+                    }
                     logLine("BOT: exit rc=" + rc + " lifetimeMs=" + lifetimeMs);
+                    if (!ownsGeneration) return;
                     if (rc == MANUAL_QR_HANDOFF_EXIT) {
                         if (ownsGeneration && !botStopRequested && canHandOffManualQr(files)) {
                             logLine("BOT: resuming the pending user QR intent in a fresh generation");
@@ -1427,7 +1435,7 @@ public class ContainerService extends Service {
                             botRestarts++;
                             logLine("BOT: 容器受控干净重建（" + countedReason + "），2s 后直接拉起新子进程（避免双重扣减配额）");
                             try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
-                            if (!botStopRequested && running) startBot(this);
+                            if (!botStopRequested && running) startBot(this, false);
                         } else {
                             // QQ 子进程异常退出：不再自动重拉，更不会因此产生一次新的登录。
                             com.whaleonebot.ui.KeepAliveProfile prof = readKeepAliveProfile(files);
@@ -2108,11 +2116,14 @@ public class ContainerService extends Service {
                 mkdirs(whaleNativeDir);
                 try { extractAssetAlways("native/libwhale-device.so", new File(whaleNativeDir, "libwhale-device.so"), 0755); }
                 catch (Throwable t) { logLine("device shim: " + t); }
-                // [layer: shell-android] legacy 与内置环境均须同步最新 loader.node（负责 RTLD_GLOBAL 载入 libgnutls.so.30，
-                // 否则去掉 LD_PRELOAD 里的 libgnutls 后，legacy 旧 loader.node 会触发 libbugly.so undefined symbol: gnutls_free）；
-                // 仍不覆盖 legacy 原有的 libonebot-node-host.so 与图形库。
+                // [layer: shell-android] legacy 与内置环境均须同步最新 loader.node 与 libonebot-node-host.so
+                // （loader.node 负责 RTLD_GLOBAL 载入 libgnutls.so.30；libonebot-node-host.so 补齐 NodeContextifyContextMetrics1
+                // 消除 wrapper.node 报 dlsym failed NodeContextifyContextMetrics1 / getNodeGetJsListApi failed）；
+                // 仍不覆盖 legacy 原有的图形库。
                 try { extractAssetAlways("native/loader.node", new File(whaleNativeDir, "loader.node"), 0755); }
                 catch (Throwable t) { logLine("loader.node sync: " + t); }
+                try { extractAssetAlways("native/libonebot-node-host.so", new File(whaleNativeDir, "libonebot-node-host.so"), 0755); }
+                catch (Throwable t) { logLine("node-host sync: " + t); }
                 mkdirs(bridgeDir);
                 for(String n:new String[]{"error.mjs","native-bridge.mjs","proxy-fetch.mjs","qq-profile.mjs","rkey.mjs","web-cgi.mjs"}){
                     try { extractAssetAlways("bridge/"+n,new File(bridgeDir,n),0644); } catch (Throwable ignored) {}
@@ -2314,7 +2325,7 @@ public class ContainerService extends Service {
                     autoBotStarted = true;
                     pendingUserStartQq = false;
                     log("容器就绪 → 执行用户点击的「打开 QQ」请求");
-                    startBot(this);
+                    startBot(this, false);
                 } else if (!autoBotStarted && line.contains("--- container ready ---") && !userRequestedQq) {
                     autoBotStarted = true;
                     log("容器就绪 → 不自动拉起 QQ（登录仅由用户显式触发）");

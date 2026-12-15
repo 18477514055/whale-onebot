@@ -171,13 +171,11 @@ export class IdentityPilotManager {
       const allowSource = (chatKey, userId) => sourceAllowed(chatKey, userId, cfg);
       let friends = [];
       this.friendSyncError = '';
-      try {
-        const result = await this.onebot.call('get_friend_list');
-        friends = Array.isArray(result)
-          ? result
-          : Array.isArray(result?.data)
-            ? result.data
-            : [];
+      if (!this.canSyncFriends()) {
+        this.friendSnapshotAt = 0;
+        friends = db.listKnownFriends();
+      } else try {
+        friends = await this.readFriends();
         this.friendSnapshotAt = Date.now();
       } catch (error) {
         this.friendSyncError = String(error?.message ?? error);
@@ -231,19 +229,34 @@ export class IdentityPilotManager {
     }
   }
 
+  canSyncFriends() {
+    // An independent core can run for hours before the user opens QQ.
+    return this.onebot.connected !== false && this.onebot.dualVerified !== false;
+  }
+
+  async readFriends() {
+    const result = await this.onebot.call('get_friend_list');
+    const rows = Array.isArray(result) ? result : result?.data;
+    if (!Array.isArray(rows)) throw new Error('OneBot 好友列表响应格式无效');
+    return rows;
+  }
+
+  async syncFriendsWhenReady() {
+    if (!this.canSyncFriends() || this.friendSnapshotAt || !this.identityStore) return false;
+    return this.#ensureFriendSnapshotFresh();
+  }
+
   async reindex() {
     if (!this.identityStore || !identityPilotEnabled(this.config())) return this.status();
     const cfg = this.config();
     const allowSource = (chatKey, userId) => sourceAllowed(chatKey, userId, cfg);
     let friends = [];
     this.friendSyncError = '';
-    try {
-      const result = await this.onebot.call('get_friend_list');
-      friends = Array.isArray(result)
-        ? result
-        : Array.isArray(result?.data)
-          ? result.data
-          : [];
+    this.friendSnapshotAt = 0;
+    if (!this.canSyncFriends()) {
+      friends = this.identityStore.listKnownFriends();
+    } else try {
+      friends = await this.readFriends();
       this.friendSnapshotAt = Date.now();
     } catch (error) {
       this.friendSyncError = String(error?.message ?? error);

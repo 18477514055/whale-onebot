@@ -15,6 +15,7 @@ import { redactText } from '../core/redact.js';
 import { warmMarketIndex } from '../skills/market.js';
 import { catchupReplyWindowMs, catchupLogLine, isFreshForReply } from '../core/catchup-policy.js';
 import { sanitizeConfigSecrets } from '../core/secret-keys.js';
+import { acceptOneBotHandoff } from '../core/config.js';
 import { appendAudit, queryAudit } from '../core/audit-log.js';
 import { createLogger } from '../core/logger.js';
 import { createTimeBudget } from '../core/time-budget.js';
@@ -1275,7 +1276,8 @@ function buildApp({
   // OneBot 连接状态推送
   onebot.onStatus((status) => {
     emit('onebot-status', status);
-    if (status.connected) {
+    if (status.connected && onebot.selfId && onebot.dualVerified !== false) {
+      identityPilot?.syncFriendsWhenReady?.().catch(() => {});
       incidentPilot?.resumeNotifications();
       autoUpdate?.resumeNotifications();
       scheduleCatchUp();
@@ -3200,7 +3202,8 @@ function buildApp({
   // 机器人本体独立热重连 OneBot 接口（Q1：手机端 QQ 独立登录后写入新端口/Token 并热通知核心重连，零重启核心）
   router.add('POST', '/api/core/onebot/reconnect', async (req, res) => {
     try {
-      const body = await readBody(req).catch(() => ({}));
+      const body = await readBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { ok: false, code: 'INVALID_ONEBOT_PATCH' });
       const patch = {};
       if (body && typeof body === 'object') {
         const obPatch = {};
@@ -3213,10 +3216,11 @@ function buildApp({
         }
         if (Object.keys(obPatch).length > 0) patch.onebot = obPatch;
       }
-      if (Object.keys(patch).length > 0) {
-        updateConfig(patch);
-      } else {
-        reloadConfig();
+      const handoff = body?.persisted === true;
+      if (!acceptOneBotHandoff(patch.onebot, handoff)) {
+        if (patch.onebot) updateConfig(patch);
+        else if (Object.keys(body).length) return json(res, 400, { ok: false, code: 'INVALID_ONEBOT_PATCH' });
+        else if (getConfigConflict()) return json(res, 409, { ok: false, code: 'CONFIG_CONFLICT' });
       }
       const cfgNow = getConfig();
       // [layer: core] 同步把最新 wsUrl/httpUrl/accessToken/httpToken 写入活跃 OneBotClient 实例，
@@ -3240,9 +3244,11 @@ function buildApp({
       } else {
         try { onebot.close(); } catch {}
       }
-      return json(res, 200, { ok: true, enabled: cfgNow.onebot?.enabled !== false, connected: Boolean(onebot.connected) });
+      return json(res, 200, { ok: true, enabled: cfgNow.onebot?.enabled !== false,
+        connected: Boolean(onebot.connected), verified: Boolean(onebot.connected && onebot.selfId) });
     } catch (err) {
-      return json(res, 500, { ok: false, error: String(err?.message ?? err) });
+      const status = err?.httpStatus === 409 ? 409 : err?.httpStatus === 400 || err instanceof SyntaxError ? 400 : 500;
+      return json(res, status, { ok: false, code: status === 409 ? 'CONFIG_CONFLICT' : 'ONEBOT_RECONNECT_FAILED' });
     }
   });
 

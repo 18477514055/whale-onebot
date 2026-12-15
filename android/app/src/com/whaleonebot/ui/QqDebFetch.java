@@ -32,8 +32,12 @@ final class QqDebFetch {
     interface Progress { void onProgress(String stage, long done, long total); }
 
     private static final String META = "https://cdn-go.cn/qq-web/im.qq.com_new/latest/rainbow/linuxConfig.js";
+    // [layer: shell-android] 腾讯官方 qqdl.gtimg.cn CDN 对大写路径 /qqfile/QQNTV2/ 返回 403，
+    // 同主机同文件小写路径 /qqfile/qqntv2/ 实测直接 206 可下。所有官方直链均优先尝试小写变体。
+    private static final String KNOWN_3_2_36 =
+            "https://qqdl.gtimg.cn/qqfile/qqntv2/9.9.38/release/94678ac2/QQ_3.2.36_261202_arm64_01.deb";
     private static final String KNOWN_3_2_35 =
-            "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.37/release/816b3c79/QQ_3.2.35_261103_arm64_01.deb";
+            "https://qqdl.gtimg.cn/qqfile/qqntv2/9.9.37/release/816b3c79/QQ_3.2.35_261103_arm64_01.deb";
     private static final String COMMUNITY_3_2_32 =
             "https://github.com/Rodert/qq-versions/releases/download/qq-packages-20260813-1d08f1d4/QQ_3.2.32_260812_arm64_01.deb";
 
@@ -47,17 +51,28 @@ final class QqDebFetch {
 
     private QqDebFetch() { }
 
-    /** 候选列表：官方最新 → 已知 3.2.35 → 社区 3.2.32（统一走 MirrorFetch 国内镜像池）。官方元数据取不到就只用后两个。 */
+    /** 腾讯 CDN 大小写规范化：/qqfile/QQNTV2/ → /qqfile/qqntv2/ 优先，原链兜底，去重。 */
+    static void addCdnVariants(List<String> out, String url) {
+        if (url == null || url.isEmpty()) return;
+        if (url.contains("/qqfile/QQNTV2/")) {
+            String lower = url.replace("/qqfile/QQNTV2/", "/qqfile/qqntv2/");
+            if (!out.contains(lower)) out.add(lower);
+        }
+        if (!out.contains(url)) out.add(url);
+    }
+
+    /** 候选列表：官方最新（小写 /qqfile/qqntv2/ 优先）→ 已知 3.2.36 / 3.2.35 → 社区 3.2.32。 */
     static List<String> candidates(Progress p) {
         List<String> out = new ArrayList<>();
         try {
             String js = getText(META, 16000);
             Matcher m = Pattern.compile("\"armDownloadUrl\"\\s*:\\s*\\{[^}]*\"deb\"\\s*:\\s*\"(https://[^\"]+\\.deb)\"").matcher(js);
-            if (m.find()) out.add(m.group(1));
+            if (m.find()) addCdnVariants(out, m.group(1));
         } catch (Throwable e) {
             if (p != null) p.onProgress("读官方元数据失败：" + shortReason(e), -1, -1);
         }
-        out.add(KNOWN_3_2_35);
+        addCdnVariants(out, KNOWN_3_2_36);
+        addCdnVariants(out, KNOWN_3_2_35);
         // 社区包先走统一国内镜像池（手机侧 github.com 常常根本解析不了），最后才试直连。
         for (String m : com.whaleonebot.net.MirrorFetch.mirrorPrefixes()) out.add(m + COMMUNITY_3_2_32);
         out.add(COMMUNITY_3_2_32);

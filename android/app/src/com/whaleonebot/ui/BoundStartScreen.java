@@ -168,7 +168,7 @@ final class BoundStartScreen extends Screen {
         loginFoldBtn = Ui.button(activity, t, "当前已在线 · 展开重新登录选项", false);
         loginFoldBtn.setOnClickListener(v -> {
             manualExpandWhenOnline = !manualExpandWhenOnline;
-            syncOnlineCollapse(host().qqAuthState());
+            syncOnlineCollapse(host().qqAuthState().forDisplay(qqRunning(host().containerRunning())));
         });
         loginFoldBtn.setVisibility(View.GONE);
         loginCard.addView(loginFoldBtn, Ui.llp(MATCH_PARENT, dp(Theme.TOUCH)));
@@ -423,19 +423,24 @@ final class BoundStartScreen extends Screen {
         col.addView(btn, lp);
     }
 
+    private boolean qqRunning(boolean running) {
+        return running && (RemoteBridge.isRemote() || (!com.whaleonebot.ContainerService.isQqStoppedByUser()
+                && com.whaleonebot.ContainerService.botRunning()));
+    }
+
     @Override
     void refresh() {
         if (bot == null || status == null) return;
 
         boolean running = host().containerRunning();
-        QqAuthState auth = host().qqAuthState();
-        String uin = host().loginUin();
-        boolean logged = auth.isOnline();
+        boolean qqLive = qqRunning(running);
+        QqAuthState auth = host().qqAuthState().forDisplay(qqLive);
         int level = auth.healthLevel(running);
 
         // 1. 刷新顶部健康卡
         String silBadge = auth.silenceAlertBadge();
-        String sig = running + "|" + auth.phase + "|" + auth.uin + "|" + auth.offlineReason + "|" + auth.offlineMessage + "|" + auth.verifyUrl
+        String sig = running + "|" + qqLive + "|" + auth.canQuickLogin + "|" + auth.error + "|" + level
+                + "|" + auth.phase + "|" + auth.uin + "|" + auth.offlineReason + "|" + auth.offlineMessage + "|" + auth.verifyUrl
                 + "|msf:" + auth.msfStatus + "|" + auth.lastMsfError + "|" + auth.ssoTicketErrorCount
                 + "|anom:" + auth.isAnomalyDegraded() + ":" + silBadge
                 + "|risk:" + auth.riskDefenseLevel + ":" + auth.riskDefenseReason + ":" + auth.coldStartActive + ":" + Math.round(auth.coldStartAgeHours * 10.0)
@@ -488,19 +493,20 @@ final class BoundStartScreen extends Screen {
                 }
                 String netDiag = host().networkDiagnosticSummary();
                 if (netDiag != null && !netDiag.isEmpty()) meta.append(meta.length() > 0 ? "\n网络出口：" : "网络出口：").append(netDiag);
-                healthMeta.setText(meta.toString());
+                healthMeta.setText(qqLive && !auth.phase.isEmpty() ? meta.toString() : "");
             }
             } // ← 上面 else 分支结束（快照未过期才渲染"在线/参数"）
-            syncOnlineCollapse(auth);
         }
+        // 8 秒折叠计时独立于快照内容变化。
+        syncOnlineCollapse(auth);
 
         // 2. 按钮与纯扫码倒计时状态（修复 wakeBtn 在掉线态反被置灰的 Bug）
         Ui.enabled(startBtn, !running);
         Ui.enabled(stopBtn, running);
         if (wakeBtn != null) Ui.enabled(wakeBtn, running);
 
-        boolean qrLive = host().qrLive();
-        String qrUrl = host().qrUrl();
+        boolean qrLive = qqLive && !auth.snapshotStale && host().qrLive();
+        String qrUrl = qrLive ? host().qrUrl() : "";
         boolean hasQrUrl = QqAuthState.isSafeHttpsTencentUrl(qrUrl);
         if (openQqAppBtn != null) Ui.enabled(openQqAppBtn, hasQrUrl);
         if (copyQrUrlBtn != null) Ui.enabled(copyQrUrlBtn, hasQrUrl);
@@ -525,8 +531,8 @@ final class BoundStartScreen extends Screen {
         int agPid = result == null ? 0 : result.optInt("agentPid", 0);
         String runtimeDetail = summary(state);
         if ("running".equals(state) && (obPort > 0 || agPid > 0)) {
-            runtimeDetail = "运行中（OneBot " + (obPort > 0 ? obPort : 13800)
-                    + (agPid > 0 ? " · PID " + agPid : "") + "）";
+            runtimeDetail = "运行中（" + (obPort > 0 ? "OneBot " + obPort : "")
+                    + (agPid > 0 ? (obPort > 0 ? " · " : "") + "PID " + agPid : "") + "）";
         }
         StringBuilder sb = dashboard ? new StringBuilder()
                 : new StringBuilder("容器：").append(running ? "运行中" : "已停止")
@@ -543,10 +549,12 @@ final class BoundStartScreen extends Screen {
                 }
             }
             if (sb.length() > 0) sb.append("\n");
-            String bindState = verified ? "已验证连接"
-                    : (v.localQQ() && auth.isOnline() ? ("本机在线 " + auth.uin)
-                    : ((auth.isOfflineAlert() || auth.isSsoTicketInvalid() || auth.isMsfDisconnected() || "degraded".equals(auth.phase))
-                        ? auth.shortBadge(running) : (v.accountId.isEmpty() ? "待登录" : "未验证连接")));
+            String bindState = verified ? "已验证连接" : (v.accountId.isEmpty() ? "待登录" : "未验证连接");
+            if (v.localQQ()) {
+                if (!auth.isOnline()) bindState = auth.shortBadge(running);
+                else if (!v.accountId.isEmpty() && !v.accountId.equals(auth.uin)) bindState = "账号不匹配";
+                else if (!verified) bindState = "本机在线 " + auth.uin;
+            }
             sb.append(v.label()).append("：").append(bindState);
         }
         if (dashboard && sb.length() == 0) sb.append("尚未添加 QQ 账号");
