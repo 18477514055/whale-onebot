@@ -16,12 +16,12 @@
 
 | 下载 | 版本 | 本版改了什么 |
 |---|---|---|
-| **[whale-onebot-1.3.4.apk](https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk)** | `v1.3.4` (13004) | [查看 v1.3.4 改动](https://github.com/18477514055/whale-onebot/releases/tag/v1.3.4) |
+| **[whale-onebot-1.3.14.apk](https://github.com/18477514055/whale-onebot/releases/download/v1.3.14/whale-onebot-1.3.14.apk)** | `v1.3.14` (13014) | [查看 v1.3.14 改动](https://github.com/18477514055/whale-onebot/releases/tag/v1.3.14) |
 
 **手机上只需要装这一个。** 装好后 App 内「一键部署」会把内置环境包与机器人核心一起装好。
 
 - release 签名（`CN=Whale OneBot, O=Whale OneBot, C=CN`），已剥离 `android:debuggable`
-- 内置核心已随包更新到 `1.3.4`，pin 指向 `core-index-android-v1.3.4`（`minSequence = 28`）
+- 内置核心已随包更新到 `1.3.14`，pin 指向 `core-index-android-v1.3.14`（`minSequence = 29`）
 
 ## 🖥️ 电脑端（Windows / Linux）
 
@@ -67,10 +67,10 @@ docker exec -it whale whale auth-url
 
 | 部件 | 下载 | 版本 | 本版改了什么 |
 |---|---|---|---|
-| 机器人核心（含三平台桥接） | [bot-core-1.3.4.zip](https://github.com/18477514055/whale-onebot/releases/download/core-v1.3.4/bot-core-1.3.4.zip) | `v1.3.4` | [查看 v1.3.4 改动](https://github.com/18477514055/whale-onebot/releases/tag/core-v1.3.4) |
-| 平台后端 · QQ | [platform-qq-1.3.4.zip](https://github.com/18477514055/whale-onebot/releases/download/backend-v1.3.4/platform-qq-1.3.4.zip) | `v1.3.4` | [查看 v1.3.4 改动](https://github.com/18477514055/whale-onebot/releases/tag/backend-v1.3.4) |
-| 平台后端 · B站 | [platform-bilibili-1.3.4.zip](https://github.com/18477514055/whale-onebot/releases/download/backend-v1.3.4/platform-bilibili-1.3.4.zip) | `v1.3.4` | 同上 |
-| 平台后端 · 抖音 | [platform-douyin-1.3.4.zip](https://github.com/18477514055/whale-onebot/releases/download/backend-v1.3.4/platform-douyin-1.3.4.zip) | `v1.3.4` | 同上 |
+| 机器人核心（含三平台桥接） | [bot-core-1.3.14.zip](https://github.com/18477514055/whale-onebot/releases/download/core-v1.3.14/bot-core-1.3.14.zip) | `v1.3.14` | [查看 v1.3.14 改动](https://github.com/18477514055/whale-onebot/releases/tag/core-v1.3.14) |
+| 平台后端 · QQ | [platform-qq-1.3.14.zip](https://github.com/18477514055/whale-onebot/releases/download/backend-v1.3.14/platform-qq-1.3.14.zip) | `v1.3.14` | [查看 v1.3.14 改动](https://github.com/18477514055/whale-onebot/releases/tag/backend-v1.3.14) |
+| 平台后端 · B站 | [platform-bilibili-1.3.14.zip](https://github.com/18477514055/whale-onebot/releases/download/backend-v1.3.14/platform-bilibili-1.3.14.zip) | `v1.3.14` | 同上 |
+| 平台后端 · 抖音 | [platform-douyin-1.3.14.zip](https://github.com/18477514055/whale-onebot/releases/download/backend-v1.3.14/platform-douyin-1.3.14.zip) | `v1.3.14` | 同上 |
 | 桌面协议端 | [whale-desktop-protocol-1.1.4.zip](https://github.com/18477514055/whale-onebot/releases/download/desktop-protocol-v1.1.4/whale-desktop-protocol-1.1.4.zip) | `v1.1.4` | [查看 v1.1.4 改动](https://github.com/18477514055/whale-onebot/releases/tag/desktop-protocol-v1.1.4) |
 | 协议端 · Windows x64 | [whale-onebot-protocol-1.1.4-win-x64.exe](https://github.com/18477514055/whale-onebot/releases/download/protocol-v1.1.4/whale-onebot-protocol-1.1.4-win-x64.exe) | `v1.1.4` | [查看 v1.1.4 改动](https://github.com/18477514055/whale-onebot/releases/tag/protocol-v1.1.4) |
 | 协议端 · Linux x64 | [whale-onebot-protocol-1.1.4-linux-x64](https://github.com/18477514055/whale-onebot/releases/download/protocol-v1.1.4/whale-onebot-protocol-1.1.4-linux-x64) | `v1.1.4` | 同上 |
@@ -108,12 +108,12 @@ cosign verify-blob \
 
 | 产物 | 当前版本 |
 |---|---|
-| Android 壳 | `v1.3.0` |
-| 桌面控制台 / Linux 壳 / Windows 壳 | `v1.4.0` |
-| 机器人核心 | `v1.3.0` |
-| 平台后端 | `v1.3.0` |
-| 协议端（SEA） | `v1.1.0` |
-| 桌面协议端 | `v1.1.0` |
+| Android 壳 | `v1.3.14` |
+| 桌面控制台 / Linux 壳 / Windows 壳 | `v1.4.4` |
+| 机器人核心 | `v1.3.14` |
+| 平台后端 | `v1.3.14` |
+| 协议端（SEA） | `v1.1.4` |
+| 桌面协议端 | `v1.1.4` |
 | 手机内置环境包 | `v1.1.8` |
 
 判据一句话：**这次只改了核心，就不会出现新的 App 版本号；反过来，你不换 App 也必须能拿到新核心。**
