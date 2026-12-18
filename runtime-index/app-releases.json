@@ -1,5 +1,59 @@
 [
   {
+    "tag_name": "v1.3.14",
+    "name": "Whale OneBot Android v1.3.14",
+    "prerelease": false,
+    "published_at": "2026-12-18T05:17:56Z",
+    "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.3.14",
+    "assets": [
+      {
+        "name": "bot-core-1.3.14.zip",
+        "size": 2036860,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.14/bot-core-1.3.14.zip"
+      },
+      {
+        "name": "bot-core-1.3.14.zip.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.14/bot-core-1.3.14.zip.cosign.bundle"
+      },
+      {
+        "name": "bot-core-1.3.14.zip.sha256",
+        "size": 86,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.14/bot-core-1.3.14.zip.sha256"
+      },
+      {
+        "name": "bot-core-1.3.14.zip.sha256.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.14/bot-core-1.3.14.zip.sha256.cosign.bundle"
+      },
+      {
+        "name": "receipt.md",
+        "size": 849,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.14/receipt.md"
+      },
+      {
+        "name": "whale-onebot-1.3.14.apk",
+        "size": 112026708,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.14/whale-onebot-1.3.14.apk"
+      },
+      {
+        "name": "whale-onebot-1.3.14.apk.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.14/whale-onebot-1.3.14.apk.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.3.14.apk.sha256",
+        "size": 90,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.14/whale-onebot-1.3.14.apk.sha256"
+      },
+      {
+        "name": "whale-onebot-1.3.14.apk.sha256.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.14/whale-onebot-1.3.14.apk.sha256.cosign.bundle"
+      }
+    ]
+  },
+  {
     "tag_name": "v1.3.4",
     "name": "Whale OneBot Android v1.3.4",
     "prerelease": false,
@@ -7,34 +61,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.3.4",
     "assets": [
       {
-        "name": "bot-core-1.3.4.zip.sha256",
-        "size": 85,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/bot-core-1.3.4.zip.sha256"
-      },
-      {
         "name": "bot-core-1.3.4.zip",
         "size": 2026902,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/bot-core-1.3.4.zip"
-      },
-      {
-        "name": "whale-onebot-1.3.4.apk.sha256",
-        "size": 89,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk.sha256"
-      },
-      {
-        "name": "whale-onebot-1.3.4.apk",
-        "size": 111964846,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk"
-      },
-      {
-        "name": "whale-onebot-1.3.4.apk.sha256.cosign.bundle",
-        "size": 8881,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk.sha256.cosign.bundle"
-      },
-      {
-        "name": "bot-core-1.3.4.zip.sha256.cosign.bundle",
-        "size": 8881,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/bot-core-1.3.4.zip.sha256.cosign.bundle"
       },
       {
         "name": "bot-core-1.3.4.zip.cosign.bundle",
@@ -42,14 +71,39 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/bot-core-1.3.4.zip.cosign.bundle"
       },
       {
-        "name": "whale-onebot-1.3.4.apk.cosign.bundle",
+        "name": "bot-core-1.3.4.zip.sha256",
+        "size": 85,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/bot-core-1.3.4.zip.sha256"
+      },
+      {
+        "name": "bot-core-1.3.4.zip.sha256.cosign.bundle",
         "size": 8881,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk.cosign.bundle"
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/bot-core-1.3.4.zip.sha256.cosign.bundle"
       },
       {
         "name": "receipt.md",
         "size": 839,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/receipt.md"
+      },
+      {
+        "name": "whale-onebot-1.3.4.apk",
+        "size": 111964846,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk"
+      },
+      {
+        "name": "whale-onebot-1.3.4.apk.cosign.bundle",
+        "size": 8881,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.3.4.apk.sha256",
+        "size": 89,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk.sha256"
+      },
+      {
+        "name": "whale-onebot-1.3.4.apk.sha256.cosign.bundle",
+        "size": 8881,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.4/whale-onebot-1.3.4.apk.sha256.cosign.bundle"
       }
     ]
   },
@@ -61,19 +115,14 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.3.3",
     "assets": [
       {
-        "name": "whale-onebot-1.3.3.apk.sha256",
-        "size": 89,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/whale-onebot-1.3.3.apk.sha256"
-      },
-      {
         "name": "bot-core-1.3.3.zip",
         "size": 2026206,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/bot-core-1.3.3.zip"
       },
       {
-        "name": "LICENSE",
-        "size": 34523,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/LICENSE"
+        "name": "bot-core-1.3.3.zip.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/bot-core-1.3.3.zip.cosign.bundle"
       },
       {
         "name": "bot-core-1.3.3.zip.sha256",
@@ -81,9 +130,24 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/bot-core-1.3.3.zip.sha256"
       },
       {
-        "name": "whale-onebot-1.3.3.apk",
-        "size": 111956654,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/whale-onebot-1.3.3.apk"
+        "name": "bot-core-1.3.3.zip.sha256.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/bot-core-1.3.3.zip.sha256.cosign.bundle"
+      },
+      {
+        "name": "LICENSE",
+        "size": 34523,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/LICENSE"
+      },
+      {
+        "name": "LICENSE.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/LICENSE.cosign.bundle"
+      },
+      {
+        "name": "receipt.md",
+        "size": 949,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/receipt.md"
       },
       {
         "name": "THIRD_PARTY_NOTICES.md",
@@ -96,9 +160,9 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/THIRD_PARTY_NOTICES.md.cosign.bundle"
       },
       {
-        "name": "bot-core-1.3.3.zip.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/bot-core-1.3.3.zip.cosign.bundle"
+        "name": "whale-onebot-1.3.3.apk",
+        "size": 111956654,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/whale-onebot-1.3.3.apk"
       },
       {
         "name": "whale-onebot-1.3.3.apk.cosign.bundle",
@@ -106,24 +170,14 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/whale-onebot-1.3.3.apk.cosign.bundle"
       },
       {
-        "name": "LICENSE.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/LICENSE.cosign.bundle"
-      },
-      {
-        "name": "bot-core-1.3.3.zip.sha256.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/bot-core-1.3.3.zip.sha256.cosign.bundle"
+        "name": "whale-onebot-1.3.3.apk.sha256",
+        "size": 89,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/whale-onebot-1.3.3.apk.sha256"
       },
       {
         "name": "whale-onebot-1.3.3.apk.sha256.cosign.bundle",
         "size": 8873,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/whale-onebot-1.3.3.apk.sha256.cosign.bundle"
-      },
-      {
-        "name": "receipt.md",
-        "size": 949,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.3/receipt.md"
       }
     ]
   },
@@ -135,34 +189,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.3.2",
     "assets": [
       {
-        "name": "LICENSE",
-        "size": 34523,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/LICENSE"
-      },
-      {
-        "name": "whale-onebot-1.3.2.apk.sha256",
-        "size": 89,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/whale-onebot-1.3.2.apk.sha256"
-      },
-      {
         "name": "bot-core-1.3.2.zip",
         "size": 2026201,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/bot-core-1.3.2.zip"
-      },
-      {
-        "name": "bot-core-1.3.2.zip.sha256",
-        "size": 85,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/bot-core-1.3.2.zip.sha256"
-      },
-      {
-        "name": "whale-onebot-1.3.2.apk",
-        "size": 111956654,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/whale-onebot-1.3.2.apk"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9903,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/THIRD_PARTY_NOTICES.md"
       },
       {
         "name": "bot-core-1.3.2.zip.cosign.bundle",
@@ -170,9 +199,9 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/bot-core-1.3.2.zip.cosign.bundle"
       },
       {
-        "name": "whale-onebot-1.3.2.apk.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/whale-onebot-1.3.2.apk.cosign.bundle"
+        "name": "bot-core-1.3.2.zip.sha256",
+        "size": 85,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/bot-core-1.3.2.zip.sha256"
       },
       {
         "name": "bot-core-1.3.2.zip.sha256.cosign.bundle",
@@ -180,9 +209,9 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/bot-core-1.3.2.zip.sha256.cosign.bundle"
       },
       {
-        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/THIRD_PARTY_NOTICES.md.cosign.bundle"
+        "name": "LICENSE",
+        "size": 34523,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/LICENSE"
       },
       {
         "name": "LICENSE.cosign.bundle",
@@ -190,14 +219,39 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/LICENSE.cosign.bundle"
       },
       {
-        "name": "whale-onebot-1.3.2.apk.sha256.cosign.bundle",
-        "size": 8881,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/whale-onebot-1.3.2.apk.sha256.cosign.bundle"
-      },
-      {
         "name": "receipt.md",
         "size": 949,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/receipt.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9903,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/THIRD_PARTY_NOTICES.md.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.3.2.apk",
+        "size": 111956654,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/whale-onebot-1.3.2.apk"
+      },
+      {
+        "name": "whale-onebot-1.3.2.apk.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/whale-onebot-1.3.2.apk.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.3.2.apk.sha256",
+        "size": 89,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/whale-onebot-1.3.2.apk.sha256"
+      },
+      {
+        "name": "whale-onebot-1.3.2.apk.sha256.cosign.bundle",
+        "size": 8881,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.2/whale-onebot-1.3.2.apk.sha256.cosign.bundle"
       }
     ]
   },
@@ -209,54 +263,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.3.1",
     "assets": [
       {
-        "name": "whale-onebot-1.3.1.apk",
-        "size": 111932007,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/whale-onebot-1.3.1.apk"
-      },
-      {
-        "name": "LICENSE",
-        "size": 34523,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/LICENSE"
-      },
-      {
-        "name": "whale-onebot-1.3.1.apk.sha256",
-        "size": 89,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/whale-onebot-1.3.1.apk.sha256"
-      },
-      {
         "name": "bot-core-1.3.1.zip",
         "size": 2023598,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/bot-core-1.3.1.zip"
-      },
-      {
-        "name": "bot-core-1.3.1.zip.sha256",
-        "size": 85,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/bot-core-1.3.1.zip.sha256"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9903,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/THIRD_PARTY_NOTICES.md"
-      },
-      {
-        "name": "LICENSE.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/LICENSE.cosign.bundle"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/THIRD_PARTY_NOTICES.md.cosign.bundle"
-      },
-      {
-        "name": "bot-core-1.3.1.zip.sha256.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/bot-core-1.3.1.zip.sha256.cosign.bundle"
-      },
-      {
-        "name": "whale-onebot-1.3.1.apk.cosign.bundle",
-        "size": 8881,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/whale-onebot-1.3.1.apk.cosign.bundle"
       },
       {
         "name": "bot-core-1.3.1.zip.cosign.bundle",
@@ -264,14 +273,59 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/bot-core-1.3.1.zip.cosign.bundle"
       },
       {
-        "name": "whale-onebot-1.3.1.apk.sha256.cosign.bundle",
+        "name": "bot-core-1.3.1.zip.sha256",
+        "size": 85,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/bot-core-1.3.1.zip.sha256"
+      },
+      {
+        "name": "bot-core-1.3.1.zip.sha256.cosign.bundle",
         "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/whale-onebot-1.3.1.apk.sha256.cosign.bundle"
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/bot-core-1.3.1.zip.sha256.cosign.bundle"
+      },
+      {
+        "name": "LICENSE",
+        "size": 34523,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/LICENSE"
+      },
+      {
+        "name": "LICENSE.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/LICENSE.cosign.bundle"
       },
       {
         "name": "receipt.md",
         "size": 949,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/receipt.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9903,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/THIRD_PARTY_NOTICES.md.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.3.1.apk",
+        "size": 111932007,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/whale-onebot-1.3.1.apk"
+      },
+      {
+        "name": "whale-onebot-1.3.1.apk.cosign.bundle",
+        "size": 8881,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/whale-onebot-1.3.1.apk.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.3.1.apk.sha256",
+        "size": 89,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/whale-onebot-1.3.1.apk.sha256"
+      },
+      {
+        "name": "whale-onebot-1.3.1.apk.sha256.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.1/whale-onebot-1.3.1.apk.sha256.cosign.bundle"
       }
     ]
   },
@@ -283,74 +337,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.3.0",
     "assets": [
       {
-        "name": "whale-onebot-1.3.0.apk.sha256",
-        "size": 90,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-1.3.0.apk.sha256"
-      },
-      {
         "name": "bot-core-1.3.0.zip",
         "size": 1990414,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/bot-core-1.3.0.zip"
-      },
-      {
-        "name": "whale-onebot-1.3.0.apk",
-        "size": 109859370,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-1.3.0.apk"
-      },
-      {
-        "name": "bot-core-1.3.0.zip.sha256",
-        "size": 86,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/bot-core-1.3.0.zip.sha256"
-      },
-      {
-        "name": "release-index.json",
-        "size": 33609,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/release-index.json"
-      },
-      {
-        "name": "release-index.json.sha256",
-        "size": 86,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/release-index.json.sha256"
-      },
-      {
-        "name": "whale-onebot-v1.3.0-src.tar.gz.sha256",
-        "size": 98,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-v1.3.0-src.tar.gz.sha256"
-      },
-      {
-        "name": "whale-onebot-v1.3.0-src.tar.gz",
-        "size": 16749542,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-v1.3.0-src.tar.gz"
-      },
-      {
-        "name": "LICENSE",
-        "size": 34523,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/LICENSE"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9903,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/THIRD_PARTY_NOTICES.md"
-      },
-      {
-        "name": "bot-core-1.3.0.zip.sha256.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/bot-core-1.3.0.zip.sha256.cosign.bundle"
-      },
-      {
-        "name": "release-index.json.cosign.bundle",
-        "size": 8881,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/release-index.json.cosign.bundle"
-      },
-      {
-        "name": "LICENSE.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/LICENSE.cosign.bundle"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
-        "size": 8873,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/THIRD_PARTY_NOTICES.md.cosign.bundle"
       },
       {
         "name": "bot-core-1.3.0.zip.cosign.bundle",
@@ -358,9 +347,64 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/bot-core-1.3.0.zip.cosign.bundle"
       },
       {
+        "name": "bot-core-1.3.0.zip.sha256",
+        "size": 86,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/bot-core-1.3.0.zip.sha256"
+      },
+      {
+        "name": "bot-core-1.3.0.zip.sha256.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/bot-core-1.3.0.zip.sha256.cosign.bundle"
+      },
+      {
+        "name": "LICENSE",
+        "size": 34523,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/LICENSE"
+      },
+      {
+        "name": "LICENSE.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/LICENSE.cosign.bundle"
+      },
+      {
+        "name": "receipt.md",
+        "size": 1273,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/receipt.md"
+      },
+      {
+        "name": "release-index.json",
+        "size": 33609,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/release-index.json"
+      },
+      {
+        "name": "release-index.json.cosign.bundle",
+        "size": 8881,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/release-index.json.cosign.bundle"
+      },
+      {
+        "name": "release-index.json.sha256",
+        "size": 86,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/release-index.json.sha256"
+      },
+      {
         "name": "release-index.json.sha256.cosign.bundle",
         "size": 8881,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/release-index.json.sha256.cosign.bundle"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9903,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
+        "size": 8873,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/THIRD_PARTY_NOTICES.md.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.3.0.apk",
+        "size": 109859370,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-1.3.0.apk"
       },
       {
         "name": "whale-onebot-1.3.0.apk.cosign.bundle",
@@ -368,9 +412,19 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-1.3.0.apk.cosign.bundle"
       },
       {
+        "name": "whale-onebot-1.3.0.apk.sha256",
+        "size": 90,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-1.3.0.apk.sha256"
+      },
+      {
         "name": "whale-onebot-1.3.0.apk.sha256.cosign.bundle",
         "size": 8881,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-1.3.0.apk.sha256.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-v1.3.0-src.tar.gz",
+        "size": 16749542,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-v1.3.0-src.tar.gz"
       },
       {
         "name": "whale-onebot-v1.3.0-src.tar.gz.cosign.bundle",
@@ -378,14 +432,14 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-v1.3.0-src.tar.gz.cosign.bundle"
       },
       {
+        "name": "whale-onebot-v1.3.0-src.tar.gz.sha256",
+        "size": 98,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-v1.3.0-src.tar.gz.sha256"
+      },
+      {
         "name": "whale-onebot-v1.3.0-src.tar.gz.sha256.cosign.bundle",
         "size": 8873,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/whale-onebot-v1.3.0-src.tar.gz.sha256.cosign.bundle"
-      },
-      {
-        "name": "receipt.md",
-        "size": 1273,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.3.0/receipt.md"
       }
     ]
   },
@@ -402,29 +456,14 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/bot-core-1.2.43.zip"
       },
       {
-        "name": "LICENSE",
-        "size": 34523,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/LICENSE"
-      },
-      {
-        "name": "whale-onebot-1.2.45-src.tar.gz",
-        "size": 16685740,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/whale-onebot-1.2.45-src.tar.gz"
-      },
-      {
-        "name": "whale-onebot-1.2.45.apk",
-        "size": 109802026,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/whale-onebot-1.2.45.apk"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9903,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/THIRD_PARTY_NOTICES.md"
-      },
-      {
         "name": "bot-core-1.2.43.zip.cosign.bundle",
         "size": 8909,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/bot-core-1.2.43.zip.cosign.bundle"
+      },
+      {
+        "name": "LICENSE",
+        "size": 34523,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/LICENSE"
       },
       {
         "name": "LICENSE.cosign.bundle",
@@ -432,9 +471,14 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/LICENSE.cosign.bundle"
       },
       {
-        "name": "whale-onebot-1.2.45.apk.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/whale-onebot-1.2.45.apk.cosign.bundle"
+        "name": "receipt.md",
+        "size": 881,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/receipt.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9903,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/THIRD_PARTY_NOTICES.md"
       },
       {
         "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
@@ -442,14 +486,24 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/THIRD_PARTY_NOTICES.md.cosign.bundle"
       },
       {
+        "name": "whale-onebot-1.2.45-src.tar.gz",
+        "size": 16685740,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/whale-onebot-1.2.45-src.tar.gz"
+      },
+      {
         "name": "whale-onebot-1.2.45-src.tar.gz.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/whale-onebot-1.2.45-src.tar.gz.cosign.bundle"
       },
       {
-        "name": "receipt.md",
-        "size": 881,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/receipt.md"
+        "name": "whale-onebot-1.2.45.apk",
+        "size": 109802026,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/whale-onebot-1.2.45.apk"
+      },
+      {
+        "name": "whale-onebot-1.2.45.apk.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.45/whale-onebot-1.2.45.apk.cosign.bundle"
       }
     ]
   },
@@ -466,19 +520,9 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/bot-core-1.2.43.zip"
       },
       {
-        "name": "whale-onebot-1.2.44-src.tar.gz",
-        "size": 16676450,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/whale-onebot-1.2.44-src.tar.gz"
-      },
-      {
-        "name": "whale-onebot-1.2.44.apk",
-        "size": 109797930,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/whale-onebot-1.2.44.apk"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9903,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/THIRD_PARTY_NOTICES.md"
+        "name": "bot-core-1.2.43.zip.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/bot-core-1.2.43.zip.cosign.bundle"
       },
       {
         "name": "LICENSE",
@@ -491,9 +535,14 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/LICENSE.cosign.bundle"
       },
       {
-        "name": "whale-onebot-1.2.44.apk.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/whale-onebot-1.2.44.apk.cosign.bundle"
+        "name": "receipt.md",
+        "size": 881,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/receipt.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9903,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/THIRD_PARTY_NOTICES.md"
       },
       {
         "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
@@ -501,19 +550,24 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/THIRD_PARTY_NOTICES.md.cosign.bundle"
       },
       {
+        "name": "whale-onebot-1.2.44-src.tar.gz",
+        "size": 16676450,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/whale-onebot-1.2.44-src.tar.gz"
+      },
+      {
         "name": "whale-onebot-1.2.44-src.tar.gz.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/whale-onebot-1.2.44-src.tar.gz.cosign.bundle"
       },
       {
-        "name": "bot-core-1.2.43.zip.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/bot-core-1.2.43.zip.cosign.bundle"
+        "name": "whale-onebot-1.2.44.apk",
+        "size": 109797930,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/whale-onebot-1.2.44.apk"
       },
       {
-        "name": "receipt.md",
-        "size": 881,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/receipt.md"
+        "name": "whale-onebot-1.2.44.apk.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.44/whale-onebot-1.2.44.apk.cosign.bundle"
       }
     ]
   },
@@ -525,39 +579,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.2.43",
     "assets": [
       {
-        "name": "whale-onebot-1.2.43.apk",
-        "size": 109793834,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/whale-onebot-1.2.43.apk"
-      },
-      {
         "name": "bot-core-1.2.42.zip",
         "size": 1972481,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/bot-core-1.2.42.zip"
-      },
-      {
-        "name": "whale-onebot-1.2.43-src.tar.gz",
-        "size": 16667695,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/whale-onebot-1.2.43-src.tar.gz"
-      },
-      {
-        "name": "LICENSE",
-        "size": 34523,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/LICENSE"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9903,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/THIRD_PARTY_NOTICES.md"
-      },
-      {
-        "name": "whale-onebot-1.2.43.apk.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/whale-onebot-1.2.43.apk.cosign.bundle"
-      },
-      {
-        "name": "whale-onebot-1.2.43-src.tar.gz.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/whale-onebot-1.2.43-src.tar.gz.cosign.bundle"
       },
       {
         "name": "bot-core-1.2.42.zip.cosign.bundle",
@@ -565,9 +589,9 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/bot-core-1.2.42.zip.cosign.bundle"
       },
       {
-        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
-        "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/THIRD_PARTY_NOTICES.md.cosign.bundle"
+        "name": "LICENSE",
+        "size": 34523,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/LICENSE"
       },
       {
         "name": "LICENSE.cosign.bundle",
@@ -578,6 +602,36 @@
         "name": "receipt.md",
         "size": 881,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/receipt.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9903,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/THIRD_PARTY_NOTICES.md.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.43-src.tar.gz",
+        "size": 16667695,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/whale-onebot-1.2.43-src.tar.gz"
+      },
+      {
+        "name": "whale-onebot-1.2.43-src.tar.gz.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/whale-onebot-1.2.43-src.tar.gz.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.43.apk",
+        "size": 109793834,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/whale-onebot-1.2.43.apk"
+      },
+      {
+        "name": "whale-onebot-1.2.43.apk.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.43/whale-onebot-1.2.43.apk.cosign.bundle"
       }
     ]
   },
@@ -589,64 +643,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.2.42",
     "assets": [
       {
-        "name": "LICENSE",
-        "size": 34523,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/LICENSE"
-      },
-      {
         "name": "bot-core-1.2.41.zip",
         "size": 1983327,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/bot-core-1.2.41.zip"
-      },
-      {
-        "name": "release-notes-1.2.42.md",
-        "size": 3193,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/release-notes-1.2.42.md"
-      },
-      {
-        "name": "bot-core-1.2.41.zip.sha256",
-        "size": 85,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/bot-core-1.2.41.zip.sha256"
-      },
-      {
-        "name": "LICENSE.sha256",
-        "size": 73,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/LICENSE.sha256"
-      },
-      {
-        "name": "release-notes-1.2.42.md.sha256",
-        "size": 89,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/release-notes-1.2.42.md.sha256"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md.sha256",
-        "size": 88,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/THIRD_PARTY_NOTICES.md.sha256"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9903,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/THIRD_PARTY_NOTICES.md"
-      },
-      {
-        "name": "whale-onebot-1.2.42.apk",
-        "size": 109797930,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-1.2.42.apk"
-      },
-      {
-        "name": "whale-onebot-1.2.42.apk.sha256",
-        "size": 89,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-1.2.42.apk.sha256"
-      },
-      {
-        "name": "whale-onebot-v1.3.8-src.tar.gz.sha256",
-        "size": 96,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-v1.3.8-src.tar.gz.sha256"
-      },
-      {
-        "name": "whale-onebot-v1.3.8-src.tar.gz",
-        "size": 16677221,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-v1.3.8-src.tar.gz"
       },
       {
         "name": "bot-core-1.2.41.zip.cosign.bundle",
@@ -654,24 +653,9 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/bot-core-1.2.41.zip.cosign.bundle"
       },
       {
-        "name": "LICENSE.sha256.cosign.bundle",
-        "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/LICENSE.sha256.cosign.bundle"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/THIRD_PARTY_NOTICES.md.cosign.bundle"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md.sha256.cosign.bundle",
-        "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/THIRD_PARTY_NOTICES.md.sha256.cosign.bundle"
-      },
-      {
-        "name": "LICENSE.cosign.bundle",
-        "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/LICENSE.cosign.bundle"
+        "name": "bot-core-1.2.41.zip.sha256",
+        "size": 85,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/bot-core-1.2.41.zip.sha256"
       },
       {
         "name": "bot-core-1.2.41.zip.sha256.cosign.bundle",
@@ -679,9 +663,44 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/bot-core-1.2.41.zip.sha256.cosign.bundle"
       },
       {
+        "name": "LICENSE",
+        "size": 34523,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/LICENSE"
+      },
+      {
+        "name": "LICENSE.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/LICENSE.cosign.bundle"
+      },
+      {
+        "name": "LICENSE.sha256",
+        "size": 73,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/LICENSE.sha256"
+      },
+      {
+        "name": "LICENSE.sha256.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/LICENSE.sha256.cosign.bundle"
+      },
+      {
+        "name": "receipt.md",
+        "size": 1441,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/receipt.md"
+      },
+      {
+        "name": "release-notes-1.2.42.md",
+        "size": 3193,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/release-notes-1.2.42.md"
+      },
+      {
         "name": "release-notes-1.2.42.md.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/release-notes-1.2.42.md.cosign.bundle"
+      },
+      {
+        "name": "release-notes-1.2.42.md.sha256",
+        "size": 89,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/release-notes-1.2.42.md.sha256"
       },
       {
         "name": "release-notes-1.2.42.md.sha256.cosign.bundle",
@@ -689,9 +708,39 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/release-notes-1.2.42.md.sha256.cosign.bundle"
       },
       {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9903,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/THIRD_PARTY_NOTICES.md.cosign.bundle"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.sha256",
+        "size": 88,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/THIRD_PARTY_NOTICES.md.sha256"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.sha256.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/THIRD_PARTY_NOTICES.md.sha256.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.42.apk",
+        "size": 109797930,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-1.2.42.apk"
+      },
+      {
         "name": "whale-onebot-1.2.42.apk.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-1.2.42.apk.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.42.apk.sha256",
+        "size": 89,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-1.2.42.apk.sha256"
       },
       {
         "name": "whale-onebot-1.2.42.apk.sha256.cosign.bundle",
@@ -699,19 +748,24 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-1.2.42.apk.sha256.cosign.bundle"
       },
       {
+        "name": "whale-onebot-v1.3.8-src.tar.gz",
+        "size": 16677221,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-v1.3.8-src.tar.gz"
+      },
+      {
         "name": "whale-onebot-v1.3.8-src.tar.gz.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-v1.3.8-src.tar.gz.cosign.bundle"
       },
       {
+        "name": "whale-onebot-v1.3.8-src.tar.gz.sha256",
+        "size": 96,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-v1.3.8-src.tar.gz.sha256"
+      },
+      {
         "name": "whale-onebot-v1.3.8-src.tar.gz.sha256.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/whale-onebot-v1.3.8-src.tar.gz.sha256.cosign.bundle"
-      },
-      {
-        "name": "receipt.md",
-        "size": 1441,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.42/receipt.md"
       }
     ]
   },
@@ -723,59 +777,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.2.41",
     "assets": [
       {
-        "name": "whale-onebot-1.2.41.apk",
-        "size": 109793834,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-1.2.41.apk"
-      },
-      {
-        "name": "whale-onebot-1.2.41.apk.sha256",
-        "size": 89,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-1.2.41.apk.sha256"
-      },
-      {
         "name": "bot-core-1.2.40.zip",
         "size": 1983043,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/bot-core-1.2.40.zip"
-      },
-      {
-        "name": "whale-onebot-v1.2.41-src.tar.gz",
-        "size": 16660906,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-v1.2.41-src.tar.gz"
-      },
-      {
-        "name": "bot-core-1.2.40.zip.sha256",
-        "size": 85,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/bot-core-1.2.40.zip.sha256"
-      },
-      {
-        "name": "whale-onebot-v1.2.41-src.tar.gz.sha256",
-        "size": 97,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-v1.2.41-src.tar.gz.sha256"
-      },
-      {
-        "name": "LICENSE",
-        "size": 34523,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/LICENSE"
-      },
-      {
-        "name": "LICENSE.sha256",
-        "size": 73,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/LICENSE.sha256"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9903,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/THIRD_PARTY_NOTICES.md"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md.sha256",
-        "size": 88,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/THIRD_PARTY_NOTICES.md.sha256"
-      },
-      {
-        "name": "release-notes-1.2.41.md",
-        "size": 6412,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/release-notes-1.2.41.md"
       },
       {
         "name": "bot-core-1.2.40.zip.cosign.bundle",
@@ -783,24 +787,9 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/bot-core-1.2.40.zip.cosign.bundle"
       },
       {
-        "name": "THIRD_PARTY_NOTICES.md.sha256.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/THIRD_PARTY_NOTICES.md.sha256.cosign.bundle"
-      },
-      {
-        "name": "LICENSE.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/LICENSE.cosign.bundle"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/THIRD_PARTY_NOTICES.md.cosign.bundle"
-      },
-      {
-        "name": "LICENSE.sha256.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/LICENSE.sha256.cosign.bundle"
+        "name": "bot-core-1.2.40.zip.sha256",
+        "size": 85,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/bot-core-1.2.40.zip.sha256"
       },
       {
         "name": "bot-core-1.2.40.zip.sha256.cosign.bundle",
@@ -808,9 +797,64 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/bot-core-1.2.40.zip.sha256.cosign.bundle"
       },
       {
+        "name": "LICENSE",
+        "size": 34523,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/LICENSE"
+      },
+      {
+        "name": "LICENSE.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/LICENSE.cosign.bundle"
+      },
+      {
+        "name": "LICENSE.sha256",
+        "size": 73,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/LICENSE.sha256"
+      },
+      {
+        "name": "LICENSE.sha256.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/LICENSE.sha256.cosign.bundle"
+      },
+      {
+        "name": "receipt.md",
+        "size": 1359,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/receipt.md"
+      },
+      {
+        "name": "release-notes-1.2.41.md",
+        "size": 6412,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/release-notes-1.2.41.md"
+      },
+      {
         "name": "release-notes-1.2.41.md.cosign.bundle",
         "size": 8909,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/release-notes-1.2.41.md.cosign.bundle"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9903,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/THIRD_PARTY_NOTICES.md.cosign.bundle"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.sha256",
+        "size": 88,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/THIRD_PARTY_NOTICES.md.sha256"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.sha256.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/THIRD_PARTY_NOTICES.md.sha256.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.41.apk",
+        "size": 109793834,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-1.2.41.apk"
       },
       {
         "name": "whale-onebot-1.2.41.apk.cosign.bundle",
@@ -818,9 +862,19 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-1.2.41.apk.cosign.bundle"
       },
       {
+        "name": "whale-onebot-1.2.41.apk.sha256",
+        "size": 89,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-1.2.41.apk.sha256"
+      },
+      {
         "name": "whale-onebot-1.2.41.apk.sha256.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-1.2.41.apk.sha256.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-v1.2.41-src.tar.gz",
+        "size": 16660906,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-v1.2.41-src.tar.gz"
       },
       {
         "name": "whale-onebot-v1.2.41-src.tar.gz.cosign.bundle",
@@ -828,14 +882,14 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-v1.2.41-src.tar.gz.cosign.bundle"
       },
       {
+        "name": "whale-onebot-v1.2.41-src.tar.gz.sha256",
+        "size": 97,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-v1.2.41-src.tar.gz.sha256"
+      },
+      {
         "name": "whale-onebot-v1.2.41-src.tar.gz.sha256.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/whale-onebot-v1.2.41-src.tar.gz.sha256.cosign.bundle"
-      },
-      {
-        "name": "receipt.md",
-        "size": 1359,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.41/receipt.md"
       }
     ]
   },
@@ -847,49 +901,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.2.40",
     "assets": [
       {
-        "name": "whale-onebot-1.2.40.apk.sha256",
-        "size": 91,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-1.2.40.apk.sha256"
-      },
-      {
-        "name": "release-index.json.sha256",
-        "size": 86,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/release-index.json.sha256"
-      },
-      {
-        "name": "release-index.json",
-        "size": 24036,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/release-index.json"
-      },
-      {
-        "name": "whale-onebot-1.2.40.apk",
-        "size": 109793753,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-1.2.40.apk"
-      },
-      {
-        "name": "whale-onebot-v1.2.40-src.tar.gz",
-        "size": 16605871,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-v1.2.40-src.tar.gz"
-      },
-      {
-        "name": "whale-onebot-v1.2.40-src.tar.gz.sha256",
-        "size": 99,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-v1.2.40-src.tar.gz.sha256"
-      },
-      {
         "name": "LICENSE",
         "size": 34523,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/LICENSE"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9903,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/THIRD_PARTY_NOTICES.md"
-      },
-      {
-        "name": "release-index.json.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/release-index.json.cosign.bundle"
       },
       {
         "name": "LICENSE.cosign.bundle",
@@ -897,14 +911,24 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/LICENSE.cosign.bundle"
       },
       {
-        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/THIRD_PARTY_NOTICES.md.cosign.bundle"
+        "name": "receipt.md",
+        "size": 1145,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/receipt.md"
       },
       {
-        "name": "whale-onebot-1.2.40.apk.cosign.bundle",
-        "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-1.2.40.apk.cosign.bundle"
+        "name": "release-index.json",
+        "size": 24036,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/release-index.json"
+      },
+      {
+        "name": "release-index.json.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/release-index.json.cosign.bundle"
+      },
+      {
+        "name": "release-index.json.sha256",
+        "size": 86,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/release-index.json.sha256"
       },
       {
         "name": "release-index.json.sha256.cosign.bundle",
@@ -912,14 +936,39 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/release-index.json.sha256.cosign.bundle"
       },
       {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9903,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/THIRD_PARTY_NOTICES.md.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.40.apk",
+        "size": 109793753,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-1.2.40.apk"
+      },
+      {
+        "name": "whale-onebot-1.2.40.apk.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-1.2.40.apk.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.40.apk.sha256",
+        "size": 91,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-1.2.40.apk.sha256"
+      },
+      {
         "name": "whale-onebot-1.2.40.apk.sha256.cosign.bundle",
         "size": 8909,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-1.2.40.apk.sha256.cosign.bundle"
       },
       {
-        "name": "whale-onebot-v1.2.40-src.tar.gz.sha256.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-v1.2.40-src.tar.gz.sha256.cosign.bundle"
+        "name": "whale-onebot-v1.2.40-src.tar.gz",
+        "size": 16605871,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-v1.2.40-src.tar.gz"
       },
       {
         "name": "whale-onebot-v1.2.40-src.tar.gz.cosign.bundle",
@@ -927,9 +976,14 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-v1.2.40-src.tar.gz.cosign.bundle"
       },
       {
-        "name": "receipt.md",
-        "size": 1145,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/receipt.md"
+        "name": "whale-onebot-v1.2.40-src.tar.gz.sha256",
+        "size": 99,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-v1.2.40-src.tar.gz.sha256"
+      },
+      {
+        "name": "whale-onebot-v1.2.40-src.tar.gz.sha256.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.40/whale-onebot-v1.2.40-src.tar.gz.sha256.cosign.bundle"
       }
     ]
   },
@@ -941,14 +995,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.2.39",
     "assets": [
       {
-        "name": "whale-onebot-1.2.39.apk",
-        "size": 109789657,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-1.2.39.apk"
-      },
-      {
-        "name": "whale-onebot-v1.2.39-src.tar.gz.sha256",
-        "size": 97,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-v1.2.39-src.tar.gz.sha256"
+        "name": "receipt.md",
+        "size": 1035,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/receipt.md"
       },
       {
         "name": "release-index.json",
@@ -956,14 +1005,9 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/release-index.json"
       },
       {
-        "name": "whale-onebot-1.2.39.apk.sha256",
-        "size": 89,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-1.2.39.apk.sha256"
-      },
-      {
-        "name": "whale-onebot-v1.2.39-src.tar.gz",
-        "size": 16592941,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-v1.2.39-src.tar.gz"
+        "name": "release-index.json.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/release-index.json.cosign.bundle"
       },
       {
         "name": "release-index.json.sha256",
@@ -971,24 +1015,24 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/release-index.json.sha256"
       },
       {
+        "name": "release-index.json.sha256.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/release-index.json.sha256.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.39.apk",
+        "size": 109789657,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-1.2.39.apk"
+      },
+      {
         "name": "whale-onebot-1.2.39.apk.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-1.2.39.apk.cosign.bundle"
       },
       {
-        "name": "whale-onebot-v1.2.39-src.tar.gz.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-v1.2.39-src.tar.gz.cosign.bundle"
-      },
-      {
-        "name": "release-index.json.cosign.bundle",
-        "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/release-index.json.cosign.bundle"
-      },
-      {
-        "name": "release-index.json.sha256.cosign.bundle",
-        "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/release-index.json.sha256.cosign.bundle"
+        "name": "whale-onebot-1.2.39.apk.sha256",
+        "size": 89,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-1.2.39.apk.sha256"
       },
       {
         "name": "whale-onebot-1.2.39.apk.sha256.cosign.bundle",
@@ -996,14 +1040,24 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-1.2.39.apk.sha256.cosign.bundle"
       },
       {
+        "name": "whale-onebot-v1.2.39-src.tar.gz",
+        "size": 16592941,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-v1.2.39-src.tar.gz"
+      },
+      {
+        "name": "whale-onebot-v1.2.39-src.tar.gz.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-v1.2.39-src.tar.gz.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-v1.2.39-src.tar.gz.sha256",
+        "size": 97,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-v1.2.39-src.tar.gz.sha256"
+      },
+      {
         "name": "whale-onebot-v1.2.39-src.tar.gz.sha256.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/whale-onebot-v1.2.39-src.tar.gz.sha256.cosign.bundle"
-      },
-      {
-        "name": "receipt.md",
-        "size": 1035,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.39/receipt.md"
       }
     ]
   },
@@ -1015,64 +1069,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.2.38",
     "assets": [
       {
-        "name": "release-index.json.sha256",
-        "size": 86,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/release-index.json.sha256"
-      },
-      {
         "name": "LICENSE",
         "size": 34523,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/LICENSE"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9223,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/THIRD_PARTY_NOTICES.md"
-      },
-      {
-        "name": "release-index.json",
-        "size": 21808,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/release-index.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 436,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/SHA256SUMS"
-      },
-      {
-        "name": "whale-onebot-1.2.38.apk",
-        "size": 109756810,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-1.2.38.apk"
-      },
-      {
-        "name": "whale-onebot-1.2.38.apk.sha256",
-        "size": 90,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-1.2.38.apk.sha256"
-      },
-      {
-        "name": "whale-onebot-v1.2.38-src.tar.gz",
-        "size": 5075480,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-v1.2.38-src.tar.gz"
-      },
-      {
-        "name": "whale-onebot-v1.2.38-src.tar.gz.sha256",
-        "size": 98,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-v1.2.38-src.tar.gz.sha256"
-      },
-      {
-        "name": "release-index.json.sha256.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/release-index.json.sha256.cosign.bundle"
-      },
-      {
-        "name": "SHA256SUMS.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/SHA256SUMS.cosign.bundle"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/THIRD_PARTY_NOTICES.md.cosign.bundle"
       },
       {
         "name": "LICENSE.cosign.bundle",
@@ -1080,9 +1079,54 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/LICENSE.cosign.bundle"
       },
       {
+        "name": "receipt.md",
+        "size": 1191,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/receipt.md"
+      },
+      {
+        "name": "release-index.json",
+        "size": 21808,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/release-index.json"
+      },
+      {
         "name": "release-index.json.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/release-index.json.cosign.bundle"
+      },
+      {
+        "name": "release-index.json.sha256",
+        "size": 86,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/release-index.json.sha256"
+      },
+      {
+        "name": "release-index.json.sha256.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/release-index.json.sha256.cosign.bundle"
+      },
+      {
+        "name": "SHA256SUMS",
+        "size": 436,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/SHA256SUMS"
+      },
+      {
+        "name": "SHA256SUMS.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/SHA256SUMS.cosign.bundle"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9223,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/THIRD_PARTY_NOTICES.md.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.38.apk",
+        "size": 109756810,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-1.2.38.apk"
       },
       {
         "name": "whale-onebot-1.2.38.apk.cosign.bundle",
@@ -1090,9 +1134,19 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-1.2.38.apk.cosign.bundle"
       },
       {
+        "name": "whale-onebot-1.2.38.apk.sha256",
+        "size": 90,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-1.2.38.apk.sha256"
+      },
+      {
         "name": "whale-onebot-1.2.38.apk.sha256.cosign.bundle",
         "size": 8909,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-1.2.38.apk.sha256.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-v1.2.38-src.tar.gz",
+        "size": 5075480,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-v1.2.38-src.tar.gz"
       },
       {
         "name": "whale-onebot-v1.2.38-src.tar.gz.cosign.bundle",
@@ -1100,14 +1154,14 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-v1.2.38-src.tar.gz.cosign.bundle"
       },
       {
+        "name": "whale-onebot-v1.2.38-src.tar.gz.sha256",
+        "size": 98,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-v1.2.38-src.tar.gz.sha256"
+      },
+      {
         "name": "whale-onebot-v1.2.38-src.tar.gz.sha256.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/whale-onebot-v1.2.38-src.tar.gz.sha256.cosign.bundle"
-      },
-      {
-        "name": "receipt.md",
-        "size": 1191,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.38/receipt.md"
       }
     ]
   },
@@ -1119,49 +1173,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.2.37",
     "assets": [
       {
-        "name": "whale-onebot-1.2.37.apk",
-        "size": 109765002,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-1.2.37.apk"
-      },
-      {
-        "name": "whale-onebot-1.2.37.apk.sha256",
-        "size": 91,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-1.2.37.apk.sha256"
-      },
-      {
-        "name": "whale-onebot-v1.2.37-src.tar.gz",
-        "size": 5060782,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-v1.2.37-src.tar.gz"
-      },
-      {
-        "name": "release-index.json",
-        "size": 20435,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/release-index.json"
-      },
-      {
-        "name": "whale-onebot-v1.2.37-src.tar.gz.sha256",
-        "size": 99,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-v1.2.37-src.tar.gz.sha256"
-      },
-      {
-        "name": "release-index.json.sha256",
-        "size": 86,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/release-index.json.sha256"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9223,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/THIRD_PARTY_NOTICES.md"
-      },
-      {
         "name": "LICENSE",
         "size": 34523,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/LICENSE"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 731,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/SHA256SUMS"
       },
       {
         "name": "LICENSE.cosign.bundle",
@@ -1169,14 +1183,14 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/LICENSE.cosign.bundle"
       },
       {
-        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/THIRD_PARTY_NOTICES.md.cosign.bundle"
+        "name": "receipt.md",
+        "size": 1191,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/receipt.md"
       },
       {
-        "name": "SHA256SUMS.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/SHA256SUMS.cosign.bundle"
+        "name": "release-index.json",
+        "size": 20435,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/release-index.json"
       },
       {
         "name": "release-index.json.cosign.bundle",
@@ -1184,24 +1198,39 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/release-index.json.cosign.bundle"
       },
       {
+        "name": "release-index.json.sha256",
+        "size": 86,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/release-index.json.sha256"
+      },
+      {
         "name": "release-index.json.sha256.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/release-index.json.sha256.cosign.bundle"
       },
       {
-        "name": "whale-onebot-1.2.37.apk.sha256.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-1.2.37.apk.sha256.cosign.bundle"
+        "name": "SHA256SUMS",
+        "size": 731,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/SHA256SUMS"
       },
       {
-        "name": "whale-onebot-v1.2.37-src.tar.gz.cosign.bundle",
+        "name": "SHA256SUMS.cosign.bundle",
         "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-v1.2.37-src.tar.gz.cosign.bundle"
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/SHA256SUMS.cosign.bundle"
       },
       {
-        "name": "whale-onebot-v1.2.37-src.tar.gz.sha256.cosign.bundle",
-        "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-v1.2.37-src.tar.gz.sha256.cosign.bundle"
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9223,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/THIRD_PARTY_NOTICES.md.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.37.apk",
+        "size": 109765002,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-1.2.37.apk"
       },
       {
         "name": "whale-onebot-1.2.37.apk.cosign.bundle",
@@ -1209,9 +1238,34 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-1.2.37.apk.cosign.bundle"
       },
       {
-        "name": "receipt.md",
-        "size": 1191,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/receipt.md"
+        "name": "whale-onebot-1.2.37.apk.sha256",
+        "size": 91,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-1.2.37.apk.sha256"
+      },
+      {
+        "name": "whale-onebot-1.2.37.apk.sha256.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-1.2.37.apk.sha256.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-v1.2.37-src.tar.gz",
+        "size": 5060782,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-v1.2.37-src.tar.gz"
+      },
+      {
+        "name": "whale-onebot-v1.2.37-src.tar.gz.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-v1.2.37-src.tar.gz.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-v1.2.37-src.tar.gz.sha256",
+        "size": 99,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-v1.2.37-src.tar.gz.sha256"
+      },
+      {
+        "name": "whale-onebot-v1.2.37-src.tar.gz.sha256.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.37/whale-onebot-v1.2.37-src.tar.gz.sha256.cosign.bundle"
       }
     ]
   },
@@ -1223,69 +1277,9 @@
     "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.2.36",
     "assets": [
       {
-        "name": "release-index.json",
-        "size": 18516,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/release-index.json"
-      },
-      {
-        "name": "channel.json",
-        "size": 831,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/channel.json"
-      },
-      {
         "name": "bot-core-1.2.36.manifest.json",
         "size": 29146,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/bot-core-1.2.36.manifest.json"
-      },
-      {
-        "name": "bot-core-1.2.36.zip",
-        "size": 1936318,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/bot-core-1.2.36.zip"
-      },
-      {
-        "name": "LICENSE",
-        "size": 34523,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/LICENSE"
-      },
-      {
-        "name": "whale-onebot-1.2.36.apk",
-        "size": 109695370,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-1.2.36.apk"
-      },
-      {
-        "name": "release-notes.md",
-        "size": 9284,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/release-notes.md"
-      },
-      {
-        "name": "THIRD_PARTY_NOTICES.md",
-        "size": 9223,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/THIRD_PARTY_NOTICES.md"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 780,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/SHA256SUMS"
-      },
-      {
-        "name": "whale-onebot-1.2.36.apk.sha256",
-        "size": 90,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-1.2.36.apk.sha256"
-      },
-      {
-        "name": "whale-onebot-v1.2.36-src.tar.gz",
-        "size": 4927800,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-v1.2.36-src.tar.gz"
-      },
-      {
-        "name": "whale-onebot-v1.2.36-src.tar.gz.sha256",
-        "size": 98,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-v1.2.36-src.tar.gz.sha256"
-      },
-      {
-        "name": "bot-core-1.2.36.zip.cosign.bundle",
-        "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/bot-core-1.2.36.zip.cosign.bundle"
       },
       {
         "name": "bot-core-1.2.36.manifest.json.cosign.bundle",
@@ -1293,29 +1287,19 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/bot-core-1.2.36.manifest.json.cosign.bundle"
       },
       {
-        "name": "LICENSE.cosign.bundle",
+        "name": "bot-core-1.2.36.zip",
+        "size": 1936318,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/bot-core-1.2.36.zip"
+      },
+      {
+        "name": "bot-core-1.2.36.zip.cosign.bundle",
         "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/LICENSE.cosign.bundle"
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/bot-core-1.2.36.zip.cosign.bundle"
       },
       {
-        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/THIRD_PARTY_NOTICES.md.cosign.bundle"
-      },
-      {
-        "name": "SHA256SUMS.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/SHA256SUMS.cosign.bundle"
-      },
-      {
-        "name": "release-index.json.cosign.bundle",
-        "size": 8893,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/release-index.json.cosign.bundle"
-      },
-      {
-        "name": "release-notes.md.cosign.bundle",
-        "size": 8909,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/release-notes.md.cosign.bundle"
+        "name": "channel.json",
+        "size": 831,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/channel.json"
       },
       {
         "name": "channel.json.cosign.bundle",
@@ -1323,9 +1307,74 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/channel.json.cosign.bundle"
       },
       {
+        "name": "LICENSE",
+        "size": 34523,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/LICENSE"
+      },
+      {
+        "name": "LICENSE.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/LICENSE.cosign.bundle"
+      },
+      {
+        "name": "receipt.md",
+        "size": 1371,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/receipt.md"
+      },
+      {
+        "name": "release-index.json",
+        "size": 18516,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/release-index.json"
+      },
+      {
+        "name": "release-index.json.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/release-index.json.cosign.bundle"
+      },
+      {
+        "name": "release-notes.md",
+        "size": 9284,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/release-notes.md"
+      },
+      {
+        "name": "release-notes.md.cosign.bundle",
+        "size": 8909,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/release-notes.md.cosign.bundle"
+      },
+      {
+        "name": "SHA256SUMS",
+        "size": 780,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/SHA256SUMS"
+      },
+      {
+        "name": "SHA256SUMS.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/SHA256SUMS.cosign.bundle"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 9223,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md.cosign.bundle",
+        "size": 8893,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/THIRD_PARTY_NOTICES.md.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.36.apk",
+        "size": 109695370,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-1.2.36.apk"
+      },
+      {
         "name": "whale-onebot-1.2.36.apk.cosign.bundle",
         "size": 8909,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-1.2.36.apk.cosign.bundle"
+      },
+      {
+        "name": "whale-onebot-1.2.36.apk.sha256",
+        "size": 90,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-1.2.36.apk.sha256"
       },
       {
         "name": "whale-onebot-1.2.36.apk.sha256.cosign.bundle",
@@ -1333,19 +1382,24 @@
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-1.2.36.apk.sha256.cosign.bundle"
       },
       {
+        "name": "whale-onebot-v1.2.36-src.tar.gz",
+        "size": 4927800,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-v1.2.36-src.tar.gz"
+      },
+      {
         "name": "whale-onebot-v1.2.36-src.tar.gz.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-v1.2.36-src.tar.gz.cosign.bundle"
       },
       {
+        "name": "whale-onebot-v1.2.36-src.tar.gz.sha256",
+        "size": 98,
+        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-v1.2.36-src.tar.gz.sha256"
+      },
+      {
         "name": "whale-onebot-v1.2.36-src.tar.gz.sha256.cosign.bundle",
         "size": 8893,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/whale-onebot-v1.2.36-src.tar.gz.sha256.cosign.bundle"
-      },
-      {
-        "name": "receipt.md",
-        "size": 1371,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.2.36/receipt.md"
       }
     ]
   },
@@ -2417,25 +2471,6 @@
         "name": "whale-onebot-1.1.8-beta.1.apk",
         "size": 109298462,
         "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.8-beta.1/whale-onebot-1.1.8-beta.1.apk"
-      }
-    ]
-  },
-  {
-    "tag_name": "v1.1.7",
-    "name": "1.1.7 — 自带环境与内置核心，启动回到秒级",
-    "prerelease": false,
-    "published_at": "2026-11-24T17:19:32Z",
-    "html_url": "https://github.com/18477514055/whale-onebot/releases/tag/v1.1.7",
-    "assets": [
-      {
-        "name": "SHA256SUMS",
-        "size": 90,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.7/SHA256SUMS"
-      },
-      {
-        "name": "whale-onebot-1.1.7.apk",
-        "size": 109294366,
-        "browser_download_url": "https://github.com/18477514055/whale-onebot/releases/download/v1.1.7/whale-onebot-1.1.7.apk"
       }
     ]
   }
