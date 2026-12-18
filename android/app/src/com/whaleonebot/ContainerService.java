@@ -1333,8 +1333,9 @@ public class ContainerService extends Service {
                         // 仅恢复意外退出的本体；保留用户明确停机意图。
                         if (!agentStopRequested && agentContainerReady && !isAgentRunning()) startAgentInternal();
                         // Q1 彻底拆树：QQ 协议端进程固定 WHALE_WITH_AGENT=0，不再在进程树内生杀内置核心（由独立 agentProc 常驻托管）
+                        // 2026-12-17：注入 WHALE_MSF_IPV4_ONLY=1，根治双栈宽带 PPPoE IPv6 MTU 1492 黑洞导致的 MSF 每 18 秒闪断循环
                         np = spawnInContainerTo(files,
-                                "cd /opt/whale && WHALE_WITH_AGENT=0 WHALE_SPOOF_PROC=1 WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
+                                "cd /opt/whale && WHALE_WITH_AGENT=0 WHALE_SPOOF_PROC=1 WHALE_MSF_IPV4_ONLY=1 WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
                                 + " WHALE_FAKE_MAC=" + fakeMac(files)
                                 + " WHALE_GNUTLS_LIB=/usr/lib/aarch64-linux-gnu/libgnutls.so.30"
                                 + " LD_PRELOAD=/opt/whale/native/libwhale-device.so "
@@ -2713,6 +2714,25 @@ public class ContainerService extends Service {
                 logLine("etc identity: /etc/hosts -> 127.0.1.1 " + host);
             }
             chmod644(etcHosts);
+            // 2026-12-17：写入标准 glibc /etc/gai.conf（IPv4 优先），避免双栈网络下优先走 IPv6 撞上 PPPoE MTU 1492 黑洞
+            File gaiConf = new File(etcDir, "gai.conf");
+            String gaiCur = readText(gaiConf);
+            boolean hasActiveV4Pref = false;
+            if (gaiCur != null) {
+                for (String ln : gaiCur.split("\n")) {
+                    String t = ln.trim();
+                    if (!t.startsWith("#") && t.startsWith("precedence") && t.contains("::ffff:0:0/96")) {
+                        hasActiveV4Pref = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasActiveV4Pref) {
+                String base = (gaiCur == null || gaiCur.isEmpty()) ? "" : (gaiCur.endsWith("\n") ? gaiCur : gaiCur + "\n");
+                writeUtf8(gaiConf, base + "precedence ::ffff:0:0/96  100\n");
+                logLine("etc identity: /etc/gai.conf -> ipv4-first");
+            }
+            chmod644(gaiConf);
         } catch (Throwable t) { logLine("etc identity sync FAIL: " + t); }
     }
 

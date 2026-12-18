@@ -484,10 +484,13 @@ export class EgressIpMonitor {
     const fn = this.fetchImpl || globalThis.fetch;
     if (typeof fn !== 'function') return this.snapshot();
     this.state.proxyConfigured = Boolean(proxyConfigured);
+    const isIpv4 = (ip) => /^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip);
+    // 优先使用纯 IPv4 探测端点，避免家庭宽带 IPv4/IPv6 双栈下同一宽带反复误报「出口 IP 跳变」
     const probes = [
-      { url: 'https://api.ipify.org?format=json', parse: (txt) => JSON.parse(txt)?.ip || '' },
-      { url: 'https://ifconfig.me/ip', parse: (txt) => txt.trim() },
-      { url: 'https://api.ip.sb/ip', parse: (txt) => txt.trim() }
+      { url: 'https://api4.ipify.org?format=json', parse: (txt) => JSON.parse(txt)?.ip || '' },
+      { url: 'https://ipv4.icanhazip.com', parse: (txt) => txt.trim() },
+      { url: 'https://4.ipw.cn', parse: (txt) => txt.trim() },
+      { url: 'https://api.ipify.org?format=json', parse: (txt) => JSON.parse(txt)?.ip || '' }
     ];
     let detectedIp = '';
     let lastErr = '';
@@ -537,7 +540,8 @@ export class EgressIpMonitor {
     }
 
     this.state.currentIp = detectedIp;
-    if (prevIp && prevIp !== detectedIp) {
+    const sameIpFamily = Boolean(prevIp && isIpv4(prevIp) === isIpv4(detectedIp));
+    if (prevIp && prevIp !== detectedIp && sameIpFamily) {
       this.state.changes.push({ at: now, from: prevIp, to: detectedIp });
       if (this.state.changes.length > 30) this.state.changes = this.state.changes.slice(-30);
       const recent30m = this.state.changes.filter((c) => now - Number(c.at || 0) <= 30 * 60_000).length;

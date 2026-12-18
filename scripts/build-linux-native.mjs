@@ -155,6 +155,7 @@ fs.writeFileSync(mapFile, `{
     qq_magic_napi_register;
     _ZN4node21IsEnvironmentStoppingEPN2v87IsolateE;
     NodeContextifyContextMetrics1;
+    PerfTrace;
   local:
     *;
 };\n`);

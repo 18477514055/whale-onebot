@@ -17,7 +17,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <netdb.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <netpacket/packet.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -56,6 +58,7 @@ static char g_mac_str[24] = "a8:a1:59:19:c4:52\n";
 static char g_spoof_exe[256] = "/opt/QQ/qq";
 static int g_has_mac = 0;
 static int g_spoof_proc = 0;
+static int g_ipv4_only = 0;
 static volatile int g_wrapper_loaded = 0;
 static int g_inited = 0;
 
@@ -63,11 +66,15 @@ static int (*real_open)(const char *, int, ...) = NULL;
 static int (*real_open64)(const char *, int, ...) = NULL;
 static int (*real_openat)(int, const char *, int, ...) = NULL;
 static int (*real_openat64)(int, const char *, int, ...) = NULL;
+static FILE *(*real_fopen)(const char *, const char *) = NULL;
+static FILE *(*real_fopen64)(const char *, const char *) = NULL;
 static ssize_t (*real_readlink)(const char *, char *, size_t) = NULL;
 static ssize_t (*real_readlinkat)(int, const char *, char *, size_t) = NULL;
 static int (*real_ioctl)(int, unsigned long, ...) = NULL;
 static int (*real_getifaddrs)(struct ifaddrs **) = NULL;
 static int (*real_uname)(struct utsname *) = NULL;
+static int (*real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
+static int (*real_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
 
 static void copy_str(char *dst, size_t dst_sz, const char *src, const char *fallback) {
     const char *v = (src && *src) ? src : fallback;
@@ -127,11 +134,15 @@ static void init_symbols(void) {
     if (!real_open64) real_open64 = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64");
     if (!real_openat) real_openat = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat");
     if (!real_openat64) real_openat64 = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64");
+    if (!real_fopen) real_fopen = (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen");
+    if (!real_fopen64) real_fopen64 = (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen64");
     if (!real_readlink) real_readlink = (ssize_t (*)(const char *, char *, size_t))dlsym(RTLD_NEXT, "readlink");
     if (!real_readlinkat) real_readlinkat = (ssize_t (*)(int, const char *, char *, size_t))dlsym(RTLD_NEXT, "readlinkat");
     if (!real_ioctl) real_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
     if (!real_getifaddrs) real_getifaddrs = (int (*)(struct ifaddrs **))dlsym(RTLD_NEXT, "getifaddrs");
     if (!real_uname) real_uname = (int (*)(struct utsname *))dlsym(RTLD_NEXT, "uname");
+    if (!real_connect) real_connect = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_NEXT, "connect");
+    if (!real_getaddrinfo) real_getaddrinfo = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))dlsym(RTLD_NEXT, "getaddrinfo");
 }
 
 __attribute__((constructor))
@@ -160,6 +171,10 @@ static void whale_identity_init(void) {
     if (env_spoof_proc && strcmp(env_spoof_proc, "1") == 0) {
         g_spoof_proc = 1;
     }
+    const char *env_ipv4_only = getenv("WHALE_MSF_IPV4_ONLY");
+    if (env_ipv4_only && strcmp(env_ipv4_only, "1") == 0) {
+        g_ipv4_only = 1;
+    }
     const char *env_spoof_exe = getenv("WHALE_SPOOF_EXE");
     if (env_spoof_exe && env_spoof_exe[0] == '/') {
         copy_str(g_spoof_exe, sizeof(g_spoof_exe), env_spoof_exe, "/opt/QQ/qq");
@@ -178,6 +193,7 @@ static void whale_identity_init(void) {
         unsetenv("WHALE_FAKE_KERNEL_VERSION");
         unsetenv("WHALE_FAKE_MAC");
         unsetenv("WHALE_SPOOF_PROC");
+        unsetenv("WHALE_MSF_IPV4_ONLY");
         unsetenv("WHALE_SPOOF_EXE");
         unsetenv("WHALE_SPOOF_EXE_NOW");
     }
@@ -233,16 +249,71 @@ static char *read_all_fd(int fd, size_t *out_len) {
     return buf;
 }
 
+static int is_all_digits(const char *s, size_t n) {
+    if (n == 0 || n > 12) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+    }
+    return 1;
+}
+
+static int parse_positive_int(const char *s, size_t n) {
+    int v = 0;
+    for (size_t i = 0; i < n; i++) {
+        v = v * 10 + (s[i] - '0');
+    }
+    return v;
+}
+
+static int is_self_pid_or_tid(int id) {
+    if (id <= 0) return 0;
+    if (id == (int)getpid()) return 1;
+#ifdef SYS_gettid
+    if (id == (int)syscall(SYS_gettid)) return 1;
+#endif
+    char task_path[64];
+    snprintf(task_path, sizeof(task_path), "/proc/self/task/%d", id);
+    return access(task_path, F_OK) == 0;
+}
+
+/* 匹配 /proc/self/<suffix>、/proc/thread-self/<suffix>、/proc/<pid|tid>/<suffix>、
+ * /proc/(self|thread-self|<pid>)/task/<tid>/<suffix> 以及顶级 /proc/<suffix>（如 /proc/mounts）。
+ * 根治 wrapper.node O3 模块通过 /proc/self/task/%d/maps 与 /proc/%d/status 绕过只认 getpid() 的旧过滤。 */
 static int is_proc_self_file(const char *path, const char *suffix) {
     if (!path || strncmp(path, "/proc/", 6) != 0) return 0;
     const char *rest = path + 6;
-    if (strncmp(rest, "self/", 5) == 0) {
-        return strcmp(rest + 5, suffix) == 0;
-    }
     if (strcmp(rest, suffix) == 0) return 1;
-    char pidbuf[32];
-    snprintf(pidbuf, sizeof(pidbuf), "%d/%s", (int)getpid(), suffix);
-    return strcmp(rest, pidbuf) == 0;
+
+    const char *after_owner = NULL;
+    if (strncmp(rest, "self/", 5) == 0) {
+        after_owner = rest + 5;
+    } else if (strncmp(rest, "thread-self/", 12) == 0) {
+        after_owner = rest + 12;
+    } else {
+        const char *slash = strchr(rest, '/');
+        if (slash && is_all_digits(rest, (size_t)(slash - rest))) {
+            int id = parse_positive_int(rest, (size_t)(slash - rest));
+            if (is_self_pid_or_tid(id)) {
+                after_owner = slash + 1;
+            }
+        }
+    }
+    if (!after_owner) return 0;
+    if (strcmp(after_owner, suffix) == 0) return 1;
+    if (strncmp(after_owner, "task/", 5) == 0) {
+        const char *tid_start = after_owner + 5;
+        const char *slash = strchr(tid_start, '/');
+        if (slash && is_all_digits(tid_start, (size_t)(slash - tid_start))) {
+            return strcmp(slash + 1, suffix) == 0;
+        }
+    }
+    return 0;
+}
+
+static int is_global_unicast_ipv6(const struct in6_addr *addr6) {
+    if (!addr6) return 0;
+    /* 2000::/3 覆盖全部公网 IPv6（含 2409:...），放行 ::1 回环、::ffff:0:0/96 IPv4 映射、fe80::/10 链路本地与 fc00::/7 */
+    return (addr6->s6_addr[0] & 0xe0) == 0x20;
 }
 
 static int is_sys_net_mac(const char *path) {
@@ -326,9 +397,10 @@ static int filter_proc_fd(const char *path, int raw_fd) {
         char *src = read_all_fd(raw_fd, &len);
         close(raw_fd);
         if (!src) return -1;
-        char *out = (char *)malloc(len + 1);
+        char *out = (char *)malloc(len + 4096);
         if (!out) { free(src); return -1; }
         size_t olen = 0;
+        size_t ocap = len + 4096;
         char *p = src;
         int is_smaps = is_proc_self_file(path, "smaps");
         int hiding_smap_block = 0;
@@ -339,31 +411,76 @@ static int filter_proc_fd(const char *path, int raw_fd) {
             p[llen] = '\0';
             int is_header = (!is_smaps) || (strchr(p, '-') != NULL && isxdigit((unsigned char)p[0]));
             int hide = 0;
+            const char *rootfs_mark = NULL;
             if (is_header) {
+                rootfs_mark = strstr(p, "/files/rootfs/");
+                int has_android_data = (strstr(p, "/data/data/") != NULL || strstr(p, "/data/user/") != NULL);
                 hide = (strstr(p, "libwhale-device") != NULL
                         || strstr(p, "libonebot-node-host") != NULL
                         || strstr(p, "/opt/whale/") != NULL
                         || strstr(p, "loader.node") != NULL
                         || strstr(p, "whale-onebot") != NULL
-                        || strstr(p, "com.whaleonebot") != NULL
                         || strstr(p, "native-cache") != NULL
                         || strstr(p, "native-shim") != NULL
                         || strstr(p, "libexec/proot") != NULL
                         || strstr(p, "/proot") != NULL
-                        || strstr(p, "/data/data/") != NULL
-                        || strstr(p, "/data/user/") != NULL
                         || strstr(p, "/apex/") != NULL
                         || strstr(p, "/system/bin/") != NULL
-                        || strstr(p, "/vendor/lib") != NULL);
+                        || strstr(p, "/system/lib") != NULL
+                        || strstr(p, "/vendor/lib") != NULL
+                        || (has_android_data && !rootfs_mark)
+                        || (!rootfs_mark && strstr(p, "com.whaleonebot") != NULL));
                 hiding_smap_block = is_smaps ? hide : 0;
             } else {
                 hide = hiding_smap_block;
             }
-            p[llen] = saved;
             if (!hide) {
-                memcpy(out + olen, p, llen);
-                olen += llen;
+                /* Android PRoot 宿主机内核会在 /proc/maps 写出 /data/data/<pkg>/files/rootfs/...：
+                 * 不能整行删掉（否则 wrapper.node 与 libc 会全消失），而是剥离 rootfs 宿主机前缀还原标准 Linux 路径，
+                 * 并在 wrapper.node 加载后把 node 主程序路径统一伪装为 /opt/QQ/qq。 */
+                const char *write_src = p;
+                size_t write_len = llen;
+                char rewrite_buf[1024];
+                if (is_header && llen < sizeof(rewrite_buf) - 64) {
+                    const char *path_pos = strchr(p, '/');
+                    if (path_pos) {
+                        size_t prefix_len = (size_t)(path_pos - p);
+                        const char *clean_path = path_pos;
+                        if (rootfs_mark && rootfs_mark >= path_pos) {
+                            clean_path = rootfs_mark + 13; /* 指向 "/files/rootfs" 末尾的 '/' */
+                        }
+                        if (g_spoof_proc && g_wrapper_loaded &&
+                            (strncmp(clean_path, "/usr/local/node/bin/node", 24) == 0
+                             || strncmp(clean_path, "/usr/local/bin/node", 19) == 0
+                             || strncmp(clean_path, "/usr/bin/node", 13) == 0)) {
+                            const char *tail = strchr(clean_path, '\n');
+                            int n = snprintf(rewrite_buf, sizeof(rewrite_buf), "%.*s%s%s",
+                                             (int)prefix_len, p, g_spoof_exe, tail ? "\n" : "");
+                            if (n > 0 && (size_t)n < sizeof(rewrite_buf)) {
+                                write_src = rewrite_buf;
+                                write_len = (size_t)n;
+                            }
+                        } else if (clean_path != path_pos) {
+                            size_t cplen = strlen(clean_path);
+                            if (prefix_len + cplen < sizeof(rewrite_buf)) {
+                                memcpy(rewrite_buf, p, prefix_len);
+                                memcpy(rewrite_buf + prefix_len, clean_path, cplen);
+                                write_src = rewrite_buf;
+                                write_len = prefix_len + cplen;
+                            }
+                        }
+                    }
+                }
+                if (olen + write_len > ocap) {
+                    ocap = (olen + write_len) * 2;
+                    char *nb = (char *)realloc(out, ocap);
+                    if (!nb) { p[llen] = saved; free(out); free(src); return -1; }
+                    out = nb;
+                }
+                memcpy(out + olen, write_src, write_len);
+                olen += write_len;
             }
+            p[llen] = saved;
             p += llen;
         }
         int mfd = make_mem_fd(out, olen);
@@ -551,18 +668,105 @@ int getifaddrs(struct ifaddrs **ifap) {
     init_symbols();
     if (!real_getifaddrs) { errno = ENOSYS; return -1; }
     int r = real_getifaddrs(ifap);
-    if (r == 0 && g_has_mac && ifap && *ifap) {
-        for (struct ifaddrs *ifa = *ifap; ifa != NULL; ifa = ifa->ifa_next) {
-            if (!ifa->ifa_name || strcmp(ifa->ifa_name, "lo") == 0) continue;
-            if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_PACKET) {
-                struct sockaddr_ll *sll = (struct sockaddr_ll *)ifa->ifa_addr;
-                if (sll->sll_halen == 6) {
-                    memcpy(sll->sll_addr, g_mac, 6);
+    if (r == 0 && ifap && *ifap) {
+        struct ifaddrs *prev = NULL;
+        struct ifaddrs *ifa = *ifap;
+        while (ifa != NULL) {
+            if (g_ipv4_only && prev != NULL && ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET6) {
+                const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+                if (is_global_unicast_ipv6(&sin6->sin6_addr)) {
+                    /* 保持头指针 *ifap 不变，确保 freeifaddrs(*ifap) 仍释放原分配块 */
+                    prev->ifa_next = ifa->ifa_next;
+                    ifa = ifa->ifa_next;
+                    continue;
+                }
+            }
+            if (g_has_mac && ifa->ifa_name && strcmp(ifa->ifa_name, "lo") != 0) {
+                if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_PACKET) {
+                    struct sockaddr_ll *sll = (struct sockaddr_ll *)ifa->ifa_addr;
+                    if (sll->sll_halen == 6) {
+                        memcpy(sll->sll_addr, g_mac, 6);
+                    }
+                }
+            }
+            prev = ifa;
+            ifa = ifa->ifa_next;
+        }
+    }
+    return r;
+}
+
+int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    if (g_ipv4_only && addr && addr->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+        if (is_global_unicast_ipv6(&sin6->sin6_addr)) {
+            errno = ENETUNREACH;
+            return -1;
+        }
+    }
+    if (!real_connect) { errno = ENOSYS; return -1; }
+    return real_connect(sockfd, addr, addrlen);
+}
+
+int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    if (!real_getaddrinfo) return EAI_SYSTEM;
+    if (g_ipv4_only && node && *node && strchr(node, ':') == NULL && (!hints || hints->ai_family == AF_UNSPEC)) {
+        struct addrinfo v4_hints;
+        if (hints) {
+            memcpy(&v4_hints, hints, sizeof(v4_hints));
+        } else {
+            memset(&v4_hints, 0, sizeof(v4_hints));
+        }
+        v4_hints.ai_family = AF_INET;
+        int r4 = real_getaddrinfo(node, service, &v4_hints, res);
+        if (r4 == 0) return 0;
+    }
+    return real_getaddrinfo(node, service, hints, res);
+}
+
+static FILE *whale_fopen_impl(const char *path, const char *mode, FILE *(*orig)(const char *, const char *)) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    maybe_arm_on_path(path);
+    if (path && mode && mode[0] == 'r' && strchr(mode, '+') == NULL) {
+        if (is_sys_net_mac(path)) {
+            int fd = make_mem_fd(g_mac_str, strlen(g_mac_str));
+            if (fd >= 0) {
+                FILE *fp = fdopen(fd, "r");
+                if (fp) return fp;
+                close(fd);
+            }
+        }
+        if (is_proc_filtered_target(path) && real_open) {
+            int raw = real_open(path, O_RDONLY | O_CLOEXEC);
+            if (raw >= 0) {
+                int mfd = filter_proc_fd(path, raw);
+                if (mfd >= 0) {
+                    FILE *fp = fdopen(mfd, "r");
+                    if (fp) return fp;
+                    close(mfd);
                 }
             }
         }
     }
-    return r;
+    if (!orig) { errno = ENOSYS; return NULL; }
+    return orig(path, mode);
+}
+
+FILE *fopen(const char *path, const char *mode) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    return whale_fopen_impl(path, mode, real_fopen);
+}
+
+FILE *fopen64(const char *path, const char *mode) {
+    if (!g_inited) whale_identity_init();
+    init_symbols();
+    return whale_fopen_impl(path, mode, real_fopen64 ? real_fopen64 : real_fopen);
 }
 
 int open(const char *path, int flags, ...) {

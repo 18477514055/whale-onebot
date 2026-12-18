@@ -1805,7 +1805,9 @@ function buildApp({
         if (m) targetMap.set(chatKey, { kind: m[1], id: m[2] });
       }
     }
-    const targets = [...targetMap.values()];
+    const allTargets = [...targetMap.values()];
+    // 防风控读风暴：单次重登最多错峰补课 12 个会话，优先覆盖群聊且拉长间隔（2.5~4s 随机抖动）
+    const targets = allTargets.slice(0, 12);
     const rawCount = Number(cfgNow.onebot?.catchupHistoryCount);
     // 默认 40 条与配置对齐，尊重显式调优上限（1~200），防刚上线拉爆 MSF
     const count = Math.max(1, Math.min(200, Number.isFinite(rawCount) && rawCount > 0 ? Math.round(rawCount) : 40));
@@ -1814,8 +1816,9 @@ function buildApp({
       const { kind, id } = targets[idx];
       if (ingestStopping) break;
       if (idx > 0) {
-        // 严格串行 + 1.5s 错峰间隔，避免短时间密集请求触发 QQ 服务端限流/-10003
-        await new Promise((r) => setTimeout(r, 1500));
+        // 严格串行 + 2.5~4.0s 随机错峰间隔，避免短时间密集查询触发 1502/风控
+        const jitterGap = 2500 + Math.floor(Math.random() * 1500);
+        await new Promise((r) => setTimeout(r, jitterGap));
         if (ingestStopping) break;
       }
       const chatKey = `${kind}:${id}`;

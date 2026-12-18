@@ -237,7 +237,11 @@ function checkResult(raw, sideEffect = false, key = 'result', step = '') {
       console.log('[native-rejected] step=' + (step || 'unknown') + ' result=' + raw[key]
         + ' detail=' + JSON.stringify(detail) + ' keys=' + Object.keys(raw).slice(0, 24).join(','));
     } catch { /* 诊断失败绝不影响报错本体 */ }
-    throw new BridgeError('NATIVE_REJECTED', 'Native operation was rejected', { retcode: 1500, outcome: 'rejected' });
+    throw new BridgeError('NATIVE_REJECTED', 'Native operation was rejected', {
+      retcode: 1500,
+      outcome: 'rejected',
+      nativeResult: raw[key]
+    });
   }
   return raw;
 }

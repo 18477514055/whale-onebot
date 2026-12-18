@@ -1014,6 +1014,24 @@ function healthCountHook(code, extra) {
         trafficBucket.outboundFail += n;
         if (silence) silence.noteOutboundFail(String(extra?.code ?? 'unknown'));
         healthAnomaly.noteOutboundFail(String(extra?.code ?? extra?.retcode ?? 'unknown'), Date.now());
+        if (Number(extra?.nativeResult) === 1006507) {
+          applyRiskDefenseLevel('yellow', 'native_rejected_1006507');
+          monitorLog.record({
+            code: 'RISK_YELLOW',
+            message: '检测到原生风控拒绝码 1006507，已自动切入黄灯降速缓冲以降低踢号风险',
+            meta: { nativeResult: 1006507, action: String(extra?.action || '') }
+          });
+        }
+        break;
+      case 'NATIVE_REJECTED_SIGNAL':
+        if (Number(extra?.nativeResult) === 1006507) {
+          applyRiskDefenseLevel('yellow', 'native_rejected_1006507');
+          monitorLog.record({
+            code: 'RISK_YELLOW',
+            message: '原生通道返回风控拒绝码 1006507，已自动降速观察（不踢下线）',
+            meta: { nativeResult: 1006507, action: String(extra?.action || '') }
+          });
+        }
         break;
       case 'OUTBOUND_BLOCKED':
         trafficBucket.outboundBlocked += n;
@@ -1495,11 +1513,50 @@ if (!consistencyReport.ok) {
   });
 }
 
+// 2026-12-17：加载 wrapper.node 前清理残留的纯 IPv6 msfnethistory_* 缓存（防止双栈宽带 IPv6 MTU 1492 黑洞
+// 把 MSF 锁死在每 18 秒断连重连循环里，并保留备份目录供事后核对）
+if (process.platform === 'linux' && process.env.WHALE_MSF_IPV4_ONLY !== '0') {
+  try {
+    const msfDir = path.join(STATE, 'global', 'nt_data', 'msf');
+    if (fs.existsSync(msfDir)) {
+      const files = fs.readdirSync(msfDir).filter((f) => f.startsWith('msfnethistory_'));
+      for (const fname of files) {
+        const fpath = path.join(msfDir, fname);
+        const raw = fs.readFileSync(fpath, 'latin1');
+        // 命中任意公网 IPv6（2000::/3，如 2409:... / 2408:... / 240e:...）即视为需要切回纯净 IPv4 池
+        if (/\b2[0-9a-f]{3}:[0-9a-f:]+/i.test(raw)) {
+          const bakDir = path.join(msfDir, '.bak-ipv6-reset');
+          fs.mkdirSync(bakDir, { recursive: true, mode: 0o700 });
+          const bakPath = path.join(bakDir, `${fname}.${Date.now()}`);
+          fs.copyFileSync(fpath, bakPath);
+          fs.unlinkSync(fpath);
+          log(`MSF_IPV6_CACHE_CLEARED file=${fname} backup=${path.basename(bakPath)}`);
+          monitorLog.record({
+            code: 'MSF_IPV6_CACHE_CLEARED',
+            message: `启动前检测到 MSF 缓存包含易触发 18 秒闪断的公网 IPv6 节点（${fname}），已备份并重置为纯净 IPv4 池`
+          });
+        }
+      }
+    }
+  } catch (e) {
+    log('MSF_IPV6_CACHE_CLEAN_WARN ' + (e?.message || e));
+  }
+}
+
 // loader.node 加载完毕、dlopen(wrapper.node) 前彻底清除全部 WHALE_* 与 LD_PRELOAD 环境变量（防止 getenv 暴露）
 for (const envKey of Object.keys(process.env)) {
   if ((envKey.startsWith('WHALE_') && envKey !== 'WHALE_KEEP_ENV') || envKey === 'LD_PRELOAD') {
     delete process.env[envKey];
   }
+}
+
+// 显式触发一次 libc open(WRAPPER) 以武装 libwhale-device.so（g_wrapper_loaded=1），
+// 避免 ld-linux.so 内部 syscall 绕过 PLT open 导致 /proc/self/exe、cmdline、comm 与 maps 主程序伪装未武装
+if (!IS_WIN) {
+  try {
+    const armFd = fs.openSync(WRAPPER, 'r');
+    fs.closeSync(armFd);
+  } catch {}
 }
 
 if (IS_WIN) process.dlopen(mod, WRAPPER);
@@ -2607,14 +2664,21 @@ function initializeSession() {
       } else if (s === '1' || s === 'online' || s === 'connected') {
         const activeStorm = ssoStorm.snapshot().count >= 3;
         const anomalyEval = healthAnomaly.evaluate(now);
-        if (anomalyEval.msfFlapStorm && now - lastMsfFlapStormEmitAt >= 10 * 60_000) {
+        if ((anomalyEval.msfFlapStorm || anomalyEval.msfMicroFlapCluster) && now - lastMsfFlapStormEmitAt >= 10 * 60_000) {
           lastMsfFlapStormEmitAt = now;
-          log(`MSF_FLAP_STORM_OBSERVED flaps2m=${anomalyEval.msfFlaps2m} threshold=${anomalyEval.msfFlapStormThreshold}`);
+          const isStorm = anomalyEval.msfFlapStorm;
+          log(`MSF_FLAP_STORM_OBSERVED flaps2m=${anomalyEval.msfFlaps2m} flaps10m=${anomalyEval.msfFlaps10m} threshold10m=${anomalyEval.msfFlap10mThreshold}`);
+          applyRiskDefenseLevel('yellow', isStorm ? 'msf_flap_storm_2m' : 'msf_micro_flap_cluster_10m');
+          monitorLog.record({
+            code: 'RISK_YELLOW',
+            message: `MSF 长连接近期频繁微闪断（2 分钟 ${anomalyEval.msfFlaps2m} 次 / 10 分钟 ${anomalyEval.msfFlaps10m} 次），已自动切入黄灯降速保护`,
+            meta: { msfFlaps2m: anomalyEval.msfFlaps2m, msfFlaps10m: anomalyEval.msfFlaps10m }
+          });
           healthEmit({
             kind: 'error', code: 'MSF_FLAP_STORM_OBSERVED', evidence: 'observed',
-            rule: { id: 'msfFlapStorm2m', threshold: anomalyEval.msfFlapStormThreshold, actual: anomalyEval.msfFlaps2m },
-            snapshot: { phase: state.phase, msfFlaps2m: anomalyEval.msfFlaps2m, outboundFailCount: anomalyEval.outboundFailCount },
-            detail: `MSF 高频瞬断（2 分钟内 0→1 抖动 ${anomalyEval.msfFlaps2m} 次，纯观测不自动重登；请检查原生网络线程与 CPU 占用）`
+            rule: { id: isStorm ? 'msfFlapStorm2m' : 'msfMicroFlap10m', threshold: isStorm ? anomalyEval.msfFlapStormThreshold : anomalyEval.msfFlap10mThreshold, actual: isStorm ? anomalyEval.msfFlaps2m : anomalyEval.msfFlaps10m },
+            snapshot: { phase: state.phase, msfFlaps2m: anomalyEval.msfFlaps2m, msfFlaps10m: anomalyEval.msfFlaps10m, outboundFailCount: anomalyEval.outboundFailCount },
+            detail: `MSF 高频微闪断（2 分钟 ${anomalyEval.msfFlaps2m} 次 / 10 分钟 ${anomalyEval.msfFlaps10m} 次，已自动黄灯降速不重登）`
           });
         }
         const awaitingWakeVerify = Boolean(anomalyEval.postWakePending || anomalyEval.postWakeSilentSuspected);

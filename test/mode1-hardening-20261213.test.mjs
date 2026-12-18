@@ -261,3 +261,72 @@ test('M1-9: 补齐 NodeContextifyContextMetrics1 导出、legacy 同步 libonebo
   const fetchSrc = fs.readFileSync(new URL('../android/app/src/com/whaleonebot/ui/QqDebFetch.java', import.meta.url), 'utf8');
   assert.match(fetchSrc, /replace\("\/qqfile\/QQNTV2\/",\s*"\/qqfile\/qqntv2\/"\)/);
 });
+
+test('M1-10: 补齐 PerfTrace 导出、只读查询频控、MSF 10m 微闪断/1006507 黄灯降速与 EgressIpMonitor 防双栈假跳变', async () => {
+  const hostSrc = fs.readFileSync(new URL('../src/native/node-host.cc', import.meta.url), 'utf8');
+  assert.match(hostSrc, /int PerfTrace\(/);
+  const buildSrc = fs.readFileSync(new URL('../scripts/build-linux-native.mjs', import.meta.url), 'utf8');
+  assert.match(buildSrc, /PerfTrace;/);
+
+  // 1) MSF 10 分钟微闪断窗口聚类检测
+  const { createHealthAnomalyTracker } = await import('../android/container-watchdog.mjs');
+  const tracker = createHealthAnomalyTracker({ msfFlap10mThreshold: 6, msfFlapStormThreshold: 5 });
+  const base = 1_700_000_000_000;
+  for (let i = 0; i < 6; i += 1) {
+    tracker.noteMsfStatus('0', base + i * 90_000);
+    tracker.noteMsfStatus('1', base + i * 90_000 + 50);
+  }
+  const ev = tracker.evaluate(base + 6 * 90_000);
+  assert.equal(ev.msfFlapStorm, false, '2 分钟内不足 5 次不触发 2m 风暴');
+  assert.equal(ev.msfFlaps10m, 6);
+  assert.equal(ev.msfMicroFlapCluster, true, '10 分钟内 6 次微闪断应触发聚类预警');
+
+  // 2) EgressIpMonitor 不应把 IPv4 <-> IPv6 同宽带双栈探测误判为跳变
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-egress-v4v6-'));
+  try {
+    let call = 0;
+    const fakeFetch = async () => {
+      call += 1;
+      const body = call === 1 ? JSON.stringify({ ip: '117.135.93.16' }) : '2409:8a1e:70d2:6120::1';
+      return { ok: true, status: 200, text: async () => body };
+    };
+    const mlog = new MonitorEventLog(dir);
+    const em = new EgressIpMonitor(dir, { monitorLog: mlog, fetchImpl: fakeFetch });
+    await em.probeOnce({ isLoginBaseline: true });
+    await em.probeOnce({ isLoginBaseline: false });
+    const snap = em.snapshot();
+    assert.equal(snap.changes.length, 0, 'IPv4 与 IPv6 跨地址族不应记为出口 IP 跳变');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3) core.mjs 原生只读查询温和频控与 1006507 信号透传
+  const coreSrc = fs.readFileSync(new URL('../src/protocol/core.mjs', import.meta.url), 'utf8');
+  assert.match(coreSrc, /HEAVY_NATIVE_READ_ACTIONS/);
+  assert.match(coreSrc, /Native read rate cap reached/);
+  assert.match(coreSrc, /NATIVE_REJECTED_SIGNAL/);
+
+  const botSrc = fs.readFileSync(new URL('../android/container-bot.mjs', import.meta.url), 'utf8');
+  assert.match(botSrc, /native_rejected_1006507/);
+  assert.match(botSrc, /msfMicroFlapCluster/);
+});
+
+test('M1-11: device-identity.c 拦截 fopen/task-tid maps、剥离 PRoot rootfs 前缀并阻断公网 IPv6 防 18 秒闪断', () => {
+  const devSrc = fs.readFileSync(new URL('../src/native/device-identity.c', import.meta.url), 'utf8');
+  assert.match(devSrc, /FILE \*fopen\(const char \*path, const char \*mode\)/);
+  assert.match(devSrc, /FILE \*fopen64\(const char \*path, const char \*mode\)/);
+  assert.match(devSrc, /int connect\(int sockfd, const struct sockaddr \*addr, socklen_t addrlen\)/);
+  assert.match(devSrc, /int getaddrinfo\(/);
+  assert.match(devSrc, /WHALE_MSF_IPV4_ONLY/);
+  assert.match(devSrc, /is_global_unicast_ipv6/);
+  assert.match(devSrc, /\/files\/rootfs\//);
+  assert.match(devSrc, /strncmp\(after_owner, "task\/", 5\)/);
+
+  const csSrc = fs.readFileSync(new URL('../android/app/src/com/whaleonebot/ContainerService.java', import.meta.url), 'utf8');
+  assert.match(csSrc, /WHALE_MSF_IPV4_ONLY=1/);
+  assert.match(csSrc, /precedence ::ffff:0:0\/96/);
+
+  const botSrc = fs.readFileSync(new URL('../android/container-bot.mjs', import.meta.url), 'utf8');
+  assert.match(botSrc, /MSF_IPV6_CACHE_CLEARED/);
+  assert.match(botSrc, /fs\.openSync\(WRAPPER,\s*'r'\)/);
+});

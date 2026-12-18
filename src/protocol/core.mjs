@@ -48,6 +48,12 @@ const LIGHT_STATE_ACTIONS = new Set([
 // 读侧媒体下载/重取动作：需要触发 NTQQ 原生 downloadRichMedia 落盘，默认 10s 超时容易把稍大图/视频直接截杀
 const MEDIA_VIDEO_READ_ACTIONS = new Set(['get_message_videos']);
 const MEDIA_READ_ACTIONS = new Set(['get_message_images', 'get_msg', 'get_image', 'get_record', 'get_file']);
+// 高成本原生只读查询：防重登/群友批量查询瞬间扫爆 MSF 长连接（温和节流，不影响正常聊天）
+const HEAVY_NATIVE_READ_ACTIONS = new Set([
+  'get_group_msg_history', 'get_friend_msg_history',
+  'get_group_member_list', 'get_friend_list', 'get_group_list',
+  'get_stranger_info', 'get_group_member_info'
+]);
 const SEND_DEDUP_ACTIONS = new Set([
   'send_msg', 'send_private_msg', 'send_group_msg',
   'send_group_forward_msg', 'send_private_forward_msg', 'send_forward_msg'
@@ -123,6 +129,8 @@ export class OneBotCore extends EventEmitter {
   #globalWriteHour = [];
   #lightStateMinute = [];
   #lightStatePerGroup5Min = new Map();
+  #heavyReadMinute = [];
+  #activeHeavyReads = 0;
   #dedupRecords = new Map(); // fingerprint -> Map<chatKey, lastTs>
   #lastHighRiskWrite = -Infinity;
   #highRiskDayKey = '';
@@ -132,7 +140,7 @@ export class OneBotCore extends EventEmitter {
   #coldStartFirstDay = false;
   #writePaceChain = Promise.resolve();
   #lastPaceAt = -Infinity;
-  constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 850, writeJitterMaxMs, maxWritePaceWaitMs, globalMaxPerMinute, globalMaxPerHour, lightStateMaxPerMinute, lightStateMaxPerGroup5Min: options_lightStateMaxPerGroup5Min, dedupWindowMs = 600000, dedupMaxTargets, highRiskWriteMinGapMs, highRiskDailyCap, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock, outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected', onOutbound, onHealthEvent} = {}) {
+  constructor({profile, bridge = new OfflineBridge(), timeoutMs = 10000, minimumWriteIntervalMs = 850, writeJitterMaxMs, maxWritePaceWaitMs, globalMaxPerMinute, globalMaxPerHour, lightStateMaxPerMinute, lightStateMaxPerGroup5Min: options_lightStateMaxPerGroup5Min, heavyReadMaxPerMinute, maxConcurrentHeavyReads, dedupWindowMs = 600000, dedupMaxTargets, highRiskWriteMinGapMs, highRiskDailyCap, maxConcurrent = 16, proofMaxAgeMs = 30000, maxAsyncPending = 64, maxAsyncBytes = 8 * 1024 * 1024, rateLimitIntervalMs = 500, maxRatePending = 64, maxRateBytes = 8 * 1024 * 1024, maxRateWaitMs = 60000, clock, outcomeStore, statusFromBackground = false, readOnly = false, freezeOnUnknown = false, authorizationPolicy = 'online-proof', conversationPolicy = 'protected', onOutbound, onHealthEvent} = {}) {
     super();
     const hasCustomClock = typeof clock === 'function';
     const resolvedClock = hasCustomClock ? clock : () => performance.now();
@@ -173,6 +181,13 @@ export class OneBotCore extends EventEmitter {
     this.lightStateMaxPerGroup5Min = Number.isSafeInteger(options_lightStateMaxPerGroup5Min) && options_lightStateMaxPerGroup5Min >= 0
       ? options_lightStateMaxPerGroup5Min
       : (minimumWriteIntervalMs > 0 ? 12 : 0);
+    // 原生重型只读查询温和限流（防刚上线 catchup/扫成员瞬间把 MSF 打到 1502；默认 45/min、并发 4，0=关闭）
+    this.heavyReadMaxPerMinute = Number.isSafeInteger(heavyReadMaxPerMinute) && heavyReadMaxPerMinute >= 0
+      ? heavyReadMaxPerMinute
+      : (minimumWriteIntervalMs > 0 ? 45 : 0);
+    this.maxConcurrentHeavyReads = Number.isSafeInteger(maxConcurrentHeavyReads) && maxConcurrentHeavyReads >= 0
+      ? maxConcurrentHeavyReads
+      : (minimumWriteIntervalMs > 0 ? 4 : 0);
     this.dedupWindowMs = Number.isSafeInteger(dedupWindowMs) && dedupWindowMs >= 0 ? dedupWindowMs : 600000;
     this.dedupMaxTargets = Number.isSafeInteger(dedupMaxTargets) && dedupMaxTargets >= 0
       ? dedupMaxTargets
@@ -703,10 +718,26 @@ export class OneBotCore extends EventEmitter {
     //   最长挡满整个等待窗口 ⇒ 多群同时活跃就像卡死。同群仍然串行（保序 + 防重复），跨群并行。
     const writeKey = mutation ? this.#writeKey(action, params) : '';
     const isLightState = mutation && LIGHT_STATE_ACTIONS.has(action);
+    const isHeavyRead = !mutation && HEAVY_NATIVE_READ_ACTIONS.has(action);
     if (this.#active >= this.maxConcurrent || (mutation && !isLightState && this.#mutatingChats.has(writeKey))) {
       return result(1429, null, 'Busy; action not submitted');
     }
     let dispatchNow = this.clock();
+    if (isHeavyRead) {
+      if (this.maxConcurrentHeavyReads > 0 && this.#activeHeavyReads >= this.maxConcurrentHeavyReads) {
+        this.metrics.riskBlocked++;
+        return result(1429, null, `Native read concurrency cap reached (${this.maxConcurrentHeavyReads})`);
+      }
+      if (this.heavyReadMaxPerMinute > 0) {
+        const readCap = Math.max(4, Math.floor(this.heavyReadMaxPerMinute * this.#effectiveRateScale()));
+        this.#heavyReadMinute = this.#heavyReadMinute.filter((t) => dispatchNow - t < 60_000);
+        if (this.#heavyReadMinute.length >= readCap) {
+          this.metrics.riskBlocked++;
+          return result(1429, null, `Native read rate cap reached (${readCap}/min)`);
+        }
+        this.#heavyReadMinute.push(dispatchNow);
+      }
+    }
     if (mutation) {
       const antiRiskPre = this.#checkAntiRiskWrite(action, params, writeKey, dispatchNow);
       if (antiRiskPre.blocked) return result(antiRiskPre.retcode, null, antiRiskPre.wording);
@@ -749,7 +780,7 @@ export class OneBotCore extends EventEmitter {
         return result(1429, null, 'Busy; action not submitted');
       }
     }
-    this.#active++; if (mutation && !isLightState) this.#mutatingChats.add(writeKey);
+    this.#active++; if (mutation && !isLightState) this.#mutatingChats.add(writeKey); if (isHeavyRead) this.#activeHeavyReads++;
     const controller=new AbortController();
     this.#controllers.add(controller);
     const abortQuick=()=>controller.abort();
@@ -834,8 +865,16 @@ export class OneBotCore extends EventEmitter {
         epoch,
         code: String(error?.retcode ?? (submitted ? 1504 : 1503)),
         nativeCode: String(error?.code ?? error?.name ?? ''),
+        nativeResult: error?.nativeResult ?? null,
         outcome: String(error?.outcome ?? '')
       });
+      if (error?.nativeResult === 1006507 || error?.nativeResult === 1006501) {
+        this.#healthOutbound('NATIVE_REJECTED_SIGNAL', {
+          action, mutation, reading, epoch,
+          nativeResult: error.nativeResult,
+          code: String(error.nativeResult)
+        });
+      }
       if(persistenceFailed)return result(1503,null,'Action was not submitted because its outcome record could not be saved');
       if(!submitted&&quickGuard&&!this.#quickValid(quickGuard))return result(1503,null,'Quick operation context expired');
       if(!submitted&&error instanceof BridgeError&&error.code==='STALE_QUICK_OPERATION')return result(1503,null,'Quick operation context expired');
@@ -917,6 +956,7 @@ export class OneBotCore extends EventEmitter {
       }
       const release=()=>{
         this.#active--;
+        if (isHeavyRead && this.#activeHeavyReads > 0) this.#activeHeavyReads--;
         this.#scheduleRate();
       };
       // A timeout ends the client request, but a probe or native operation

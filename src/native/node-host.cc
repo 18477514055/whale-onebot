@@ -47,6 +47,13 @@ int NodeContextifyContextMetrics1(char** out_list, int max_count, int max_len) {
   return n;
 }
 
+// [layer: protocol] 官方 Linux QQ 主程序 /opt/QQ/qq 导出的性能打点符号（反汇编实证 5 参 C 接口）。
+// wrapper.node 经 loadSymbolFromShell("PerfTrace") 探测，提供无副作用空实现以消除 dlsym failed PerfTrace。
+extern "C" __attribute__((visibility("default")))
+int PerfTrace(int /*event_type*/, const char* /*name*/, const char* /*arg3*/, int /*arg4*/, const char* /*arg5*/) {
+  return 0;
+}
+
 namespace node {
 __attribute__((visibility("default")))
 bool IsEnvironmentStopping(v8::Isolate* isolate) {

@@ -142,7 +142,9 @@ export function createHealthAnomalyTracker({
   shortMsfZeroMaxMs = 5_000,
   msfFlapWindowMs = 2 * 60_000,
   msfFlapThreshold = 3,
-  msfFlapStormThreshold = 5
+  msfFlapStormThreshold = 5,
+  msfFlap10mWindowMs = 10 * 60_000,
+  msfFlap10mThreshold = 6
 } = {}) {
   let msfZeroSince = 0;
   const shortMsfRecoveries = [];
@@ -233,7 +235,9 @@ export function createHealthAnomalyTracker({
       const postWakeSilentSuspected = postWakePending && postWakeAt > 0 && postWakeElapsedMs >= postWakeObserveMs;
       const recentMsfFlaps = shortMsfRecoveries.filter(at => now >= at && now - at <= msfFlapWindowMs).length;
       const msfFlaps2m = rollingShortMsfRecoveries.filter(at => now >= at && now - at <= msfFlapWindowMs).length;
+      const msfFlaps10m = rollingShortMsfRecoveries.filter(at => now >= at && now - at <= msfFlap10mWindowMs).length;
       const msfFlapStorm = msfFlaps2m >= msfFlapStormThreshold;
+      const msfMicroFlapCluster = msfFlaps10m >= msfFlap10mThreshold;
       // Repeated short 0→1 callbacks with an unconfirmed send and no later
       // traffic are noteworthy, not proof of a lost login. Keep this separate
       // from anyDegraded: observing it must never cut off the same live bridge.
@@ -258,6 +262,9 @@ export function createHealthAnomalyTracker({
         msfFlaps2m,
         msfFlapStormThreshold,
         msfFlapStorm,
+        msfFlaps10m,
+        msfFlap10mThreshold,
+        msfMicroFlapCluster,
         replyPathSuspected,
         anyDegraded,
         reason
@@ -274,6 +281,8 @@ export function createHealthAnomalyTracker({
         recentMsfFlaps: ev.recentMsfFlaps,
         msfFlaps2m: ev.msfFlaps2m,
         msfFlapStorm: ev.msfFlapStorm,
+        msfFlaps10m: ev.msfFlaps10m,
+        msfMicroFlapCluster: ev.msfMicroFlapCluster,
         replyPathSuspected: ev.replyPathSuspected,
         postWakeAt,
         postWakePending,
