@@ -2004,6 +2004,7 @@ export class WhaleLinuxDaemon {
       const riskProfile = readJson(path.join(bp.stateDir, 'risk-profile.json'));
       const consistency = readJson(path.join(bp.stateDir, 'consistency.json'));
       const egress = readJson(path.join(bp.stateDir, 'egress.json'));
+      const forensics = readJson(path.join(bp.stateDir, 'forensics-latest.json'));
       const botJson = readJson(path.join(bp.stateDir, 'bot.json'));
       const botEvs = readMonitorEventsFile(path.join(bp.stateDir, 'monitor-events.jsonl'), limit);
       for (const ev of botEvs) {
@@ -2018,6 +2019,16 @@ export class WhaleLinuxDaemon {
         riskDefense: botJson?.riskDefense || null,
         coldStartWarmup: botJson?.coldStartWarmup || null,
         callbackStats: botJson?.callbackStats || null,
+        forensics: forensics ? {
+          capturedAt: forensics.capturedAt || 0,
+          reason: forensics.reason || '',
+          msfFlaps5m: Number(forensics.msfFlaps5m || 0),
+          fdCount: forensics.fdCount ?? null,
+          memfdCount: forensics.memfdCount ?? null,
+          topActions60m: Array.isArray(forensics.topActions60m) ? forensics.topActions60m.slice(0, 10) : [],
+          topRejects60m: Array.isArray(forensics.topRejects60m) ? forensics.topRejects60m.slice(0, 10) : [],
+          last5mTimeline: Array.isArray(forensics.last5mTimeline) ? forensics.last5mTimeline.slice(-25) : []
+        } : null,
         consistency: consistency ? {
           ok: Boolean(consistency.ok),
           checkedAt: consistency.checkedAt || 0,

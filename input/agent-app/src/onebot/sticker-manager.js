@@ -252,6 +252,12 @@ export class StickerManager {
     if (!force && this.syncedAt && now - this.syncedAt < ttl) {
       return { entries: this.entries, fromCache: true };
     }
+    // 2026-12-18：fetchFavEmojiList 在 QQ 3.2.36 上若连续返回 result=7 decode failed，
+    // 失败后必须按 6 小时退避，绝不能因 syncedAt===0 在每回合聊天都重打一遍必报错的原生接口（本地表情库照常可用）。
+    const failCooldownMs = 6 * 3600 * 1000;
+    if (!force && this.syncFailAt && now - this.syncFailAt < failCooldownMs) {
+      return { entries: this.entries, fromCache: true, backoff: true };
+    }
     if (this.syncing) {
       if (!force) return this.syncing;
       // 强同步不能被在途的普通同步吞掉：调用方（QQ 收藏自动收藏路径）刚加完收藏就
@@ -296,9 +302,13 @@ export class StickerManager {
         const nextEntries = mergeStickerLibrary(this.entries, fetched);
         this.saveEntries(nextEntries);
         this.syncedAt = Date.now();
+        this.syncFailAt = 0;
+        this.syncFailCount = 0;
         return { entries: this.entries, fromCache: false };
       } catch (error) {
-        // 同步失败不致命：本地缓存继续用
+        // 同步失败不致命：记录退避时间戳，本地缓存继续用，避免每回合重复撞报错接口
+        this.syncFailAt = Date.now();
+        this.syncFailCount = (this.syncFailCount || 0) + 1;
         return { entries: this.entries, fromCache: true, error: String(error?.message ?? error) };
       }
     })();
@@ -528,9 +538,12 @@ export class StickerManager {
     if (!this.judgedKeys) this.judgedKeys = new Set();
     if (this.judgedKeys.has(srcKey)) return null;
     const now = Date.now();
+    // 2026-12-18：群聊斗图刷屏防并发轰炸——两次自动收藏判断至少间隔 15 秒
+    if (this._lastAutoCollectAt && now - this._lastAutoCollectAt < 15000) return null;
     this.judgeTimes = (this.judgeTimes || []).filter((t) => now - t < 3600000);
     const cap = Math.max(1, Number(cfg.maxCollectPerHour) || 10);
     if (this.judgeTimes.length >= cap) return null;
+    this._lastAutoCollectAt = now;
     this.judgedKeys.add(srcKey);
     // 只增不减会随判过的图片数无限涨（约 10 张/小时封顶也一样）；超上限时丢最旧的一批
     if (this.judgedKeys.size > 2000) {
@@ -546,23 +559,25 @@ export class StickerManager {
 
     let pick = null;
     let usedUrl = media.url;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
+    // 最多试 2 次（404/地址不合法等确定性错误直接跳过 0 重试），避免拉图 3 连重试冲击 CDN 与日志
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
       // 图片链接是一次性的：每次重新取一条新链接再下载，失败就再来一次
-      const url = await this.#refreshImageUrl(message, media.url);
+      const url = attempt === 1 ? media.url : await this.#refreshImageUrl(message, media.url);
       usedUrl = url;
       try {
         pick = await this.#judgeSticker({ ...media, url }, message);
         break;
       } catch (error) {
-        if (attempt < 3) {
+        const errMsg = String(error?.message ?? error);
+        const permanent = /HTTP 404|HTTP 403|HTTP 400|不合法|无效|为空|超限/i.test(errMsg);
+        if (!permanent && attempt < 2) {
           await new Promise((resolve) => {
-            const timer = setTimeout(resolve, 800 * attempt);
+            const timer = setTimeout(resolve, 1000);
             timer.unref?.();
           });
           continue;
         }
-        // 三次都拿不到图就安静放弃，不要打扰群聊
-        log.info('[sticker] 取图或判断失败（已重试 3 次），这次跳过：' + (error?.message ?? error));
+        log.info(`[sticker] 取图或判断失败（第 ${attempt} 次），这次跳过：` + errMsg);
         return null;
       }
     }
@@ -606,30 +621,38 @@ export class StickerManager {
     return { count, limit: 500, full, checkedAt: this.qqCountAt || 0 };
   }
 
-  /** QQ 收藏表情有上限（非会员 500 个）；满了就改存本地库。结果缓存 10 分钟。 */
+  /** QQ 收藏表情有上限（非会员 500 个）；满了或原生接口异常就改存本地库。成功缓存 10 分钟，失败熔断 6 小时。 */
   async #qqFavoritesFull() {
     const now = Date.now();
     if (this.qqCountAt && now - this.qqCountAt < 600000) return this.qqFull === true;
-    if (typeof this.onebot?.call !== 'function') return false;
-    // 失败也记一笔（60 秒）：协议端不可达时，表情页不必每次都等它超时（2026-09-27 审查 P2）
-    if (this.qqFailAt && now - this.qqFailAt < 60000) return false;
+    if (typeof this.onebot?.call !== 'function') return true;
+    // 2026-12-18：fetchFavEmojiList 报 result=7 / retcode=1500 时保守返回 true（直接走稳定的本地表情库，
+    // 绝不每 60 秒重打一遍原生接口也不继续硬撞 add_custom_face 引发第二轮 1500 报错）。
+    const failCooldownMs = 6 * 3600 * 1000;
+    if (this.qqFailAt && now - this.qqFailAt < failCooldownMs) return true;
+    if (this.qqWriteBlockedUntil && now < this.qqWriteBlockedUntil) return true;
     try {
-      const data = await this.onebot.call('fetch_custom_face_detail', { count: 500 }, 30000, null);
+      const data = await this.onebot.call('fetch_custom_face_detail', { count: 500 }, 15000, null);
       const list = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : null);
-      if (!list) return false;
+      if (!list) {
+        this.qqFailAt = now;
+        return true;
+      }
       this.qqCountAt = now;
       this.qqCount = list.length;
       this.qqFull = list.length >= 500;
+      this.qqFailAt = 0;
       if (this.qqFull) log.info('[sticker] QQ 收藏表情已满（' + list.length + '/500），这张改存本地库');
       return this.qqFull;
     } catch {
       this.qqFailAt = now;
-      return false;
+      return true;
     }
   }
 
-  /** 把图加进 QQ 收藏表情（协议端 add_custom_face）；成功返回 emojiId。 */
+  /** 把图加进 QQ 收藏表情（协议端 add_custom_face）；成功返回 emojiId，失败后熔断云端写入 6 小时并退回本地库。 */
   async #addToQqFavorites(url) {
+    if (this.qqWriteBlockedUntil && Date.now() < this.qqWriteBlockedUntil) return null;
     /*__local_qq_fav_path__*/ // 先落盘再传路径（本地补丁）：add_custom_face 只认协议端本机真实文件
     // 为什么必须落盘：NapCat 对 base64:// 与 https:// 都会 ENOENT stat，只接受真实路径。
     // 落盘用作者自己的 #writeAsset（含 id 校验/containment/0600/原子写），下载用 safeFetchBinary
@@ -653,7 +676,11 @@ export class StickerManager {
     } catch (error) {
       const msg = String(error?.message ?? error);
       const maybeFull = /full|limit|上限|超过|超出|500/i.test(msg);
-      log.info('[sticker] 加进 QQ 收藏失败' + (maybeFull ? '（可能收藏已满）' : '') + '，改存本地库：' + msg);
+      // 遇到原生拒绝（1500/decode failed/result=7）熔断 QQ 云端写入 6 小时，后续表情直接进本地库，功能不受影响且不再刷报错
+      if (/1500|rejected|decode failed|result=7|isExist/i.test(msg) || maybeFull) {
+        this.qqWriteBlockedUntil = Date.now() + 6 * 3600 * 1000;
+      }
+      log.info('[sticker] 加进 QQ 收藏失败' + (maybeFull ? '（可能收藏已满）' : '（已暂停云端写入 6h）') + '，改存本地库：' + msg);
       return null;
     }
   }

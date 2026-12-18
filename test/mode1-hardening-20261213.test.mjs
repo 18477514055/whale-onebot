@@ -330,3 +330,66 @@ test('M1-11: device-identity.c 拦截 fopen/task-tid maps、剥离 PRoot rootfs 
   assert.match(botSrc, /MSF_IPV6_CACHE_CLEARED/);
   assert.match(botSrc, /fs\.openSync\(WRAPPER,\s*'r'\)/);
 });
+
+test('M1-12: 表情云端熔断、合并转发按需防双击、多群串行逐群已读、夜间模式隐藏安全线与监测中心行为回放', async () => {
+  // 1) 夜间模式隐藏安全线判定（支持跨午夜区间，响应概率减半、每分钟 3 条、全局 10 条）
+  const { evaluateNightMode } = await import('../input/agent-app/src/core/util.js');
+  const nightCfg = { antiRisk: { enabled: true, nightMode: { enabled: true, start: '23:30', end: '07:00' } } };
+  // 北京时间 02:15 (UTC 18:15 前一天)
+  const at0215 = Date.UTC(2026, 11, 17, 18, 15, 0);
+  const resNight = evaluateNightMode(nightCfg, at0215);
+  assert.equal(resNight.active, true);
+  assert.equal(resNight.probScale, 0.5);
+  assert.equal(resNight.maxPerMinute, 3);
+  assert.equal(resNight.globalMaxPerMinute, 3);
+  assert.equal(resNight.globalMaxPerHour, 10);
+  // 北京时间 14:00 (UTC 06:00)
+  const at1400 = Date.UTC(2026, 11, 18, 6, 0, 0);
+  assert.equal(evaluateNightMode(nightCfg, at1400).active, false);
+
+  // 2) 合并转发遇到原生拒绝（result=5/1500）禁止补打第二次 message_id 且命中 10 分钟负缓存
+  const { readForwardMessages } = await import('../input/agent-app/src/onebot/forward-reader.js');
+  let calls = 0;
+  const fakeOnebot = {
+    async call(action) {
+      calls += 1;
+      assert.equal(action, 'get_forward_msg');
+      throw new Error('OneBot get_forward_msg 失败: retcode=1500 Native operation rejected');
+    }
+  };
+  await assert.rejects(() => readForwardMessages(fakeOnebot, 999881, [{ type: 'forward', data: { id: 'fwd_00000000000000000000000000000001_1' } }]));
+  assert.equal(calls, 1, '原生拒绝后严禁补发第二次 get_forward_msg({ message_id })');
+  const cached = await readForwardMessages(fakeOnebot, 999881, [{ type: 'forward', data: { id: 'fwd_00000000000000000000000000000001_1' } }]);
+  assert.deepEqual(cached, [], '同一转发 10 分钟内应命中负缓存不再重复打原生接口');
+  assert.equal(calls, 1);
+
+  // 3) BehaviorForensicsTracker 统计 action/原生拒绝码并原子落盘 forensics-latest.json
+  const { BehaviorForensicsTracker, MONITOR_EVENT_CATALOG } = await import('../src/protocol/monitor-telemetry.mjs');
+  assert.ok(MONITOR_EVENT_CATALOG.PRE_OFFLINE_FORENSICS);
+  const fdir = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-forensics-'));
+  try {
+    const ft = new BehaviorForensicsTracker(fdir);
+    ft.recordAction('send_group_msg', { ok: true, retcode: 0 });
+    ft.recordAction('get_forward_msg', { ok: false, retcode: 1500, nativeResult: 5 });
+    ft.recordMsf('0');
+    const snap = ft.saveSnapshot({ reason: 'kicked_1006501' });
+    assert.equal(snap.msfFlaps5m, 1);
+    assert.equal(snap.topRejects60m[0].key, 'get_forward_msg:r5');
+    assert.equal(fs.existsSync(path.join(fdir, 'forensics-latest.json')), true);
+  } finally {
+    fs.rmSync(fdir, { recursive: true, force: true });
+  }
+
+  // 4) 静态回归：表情熔断 + 串行逐群已读 + 双端夜间模式开关（不暴露隐藏安全线）
+  const stSrc = fs.readFileSync(new URL('../input/agent-app/src/onebot/sticker-manager.js', import.meta.url), 'utf8');
+  assert.match(stSrc, /this\.syncFailAt/);
+  assert.match(stSrc, /this\.qqWriteBlockedUntil/);
+  const sndSrc = fs.readFileSync(new URL('../input/agent-app/src/onebot/sender.js', import.meta.url), 'utf8');
+  assert.match(sndSrc, /this\._readQueue/);
+  assert.match(sndSrc, /#drainReadQueue/);
+  assert.match(sndSrc, /cooldown1504Until/);
+  const schemaSrc = fs.readFileSync(new URL('../runtime-core/config-schema.json', import.meta.url), 'utf8');
+  assert.match(schemaSrc, /antiRisk\.nightMode\.enabled/);
+  assert.match(schemaSrc, /antiRisk\.nightMode\.start/);
+  assert.match(schemaSrc, /antiRisk\.nightMode\.end/);
+});

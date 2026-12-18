@@ -116,6 +116,13 @@ export const MONITOR_EVENT_CATALOG = Object.freeze({
     explain: '上游模型渠道返回频率超限或额度不足，导致本轮未能正常出字。',
     advice: '可切换备用模型，或在配置里稍微调低插话频率。'
   },
+  PRE_OFFLINE_FORENSICS: {
+    category: 'diagnostic',
+    severity: 'warn',
+    title: '掉线前 5 分钟行为与错误回放',
+    explain: '系统在检测到踢下线或票据失效的瞬间，自动保存了此前 5 分钟内的接口调用频次、原生报错码、MSF 闪断次数与进程资源快照，用于持续打磨机器人拟人度。',
+    advice: '在监测中心查看高频报错接口或异常动作序列，逐项修正不像正常 QQ 的代码反应。'
+  },
   CONSISTENCY_WARN: {
     category: 'diagnostic',
     severity: 'warn',
@@ -623,5 +630,144 @@ export class CallbackObserver {
       counts: { ...this.counts },
       samples: { ...this.samples }
     };
+  }
+}
+
+/**
+ * 2026-12-18：协议行为与掉线前 5 分钟回放追踪器（服务「长期监测 + 逐步打磨非正常 QQ 反应」）。
+ * - 维护 1 分钟窗口（随 TRAFFIC_MINUTE 落盘）与 60 分钟滚动汇总（action 频次 + 原生拒绝码）
+ * - 维护最近 5 分钟环形事件流（最多 120 条关键动作/报错/MSF 闪断）
+ * - 定期及掉线瞬间原子落盘 <stateDir>/forensics-latest.json，供 Web 与 Android 监测中心直接展示。
+ */
+export class BehaviorForensicsTracker {
+  constructor(stateDir, { maxRing = 120, ringWindowMs = 5 * 60_000 } = {}) {
+    this.stateDir = stateDir;
+    this.filePath = stateDir ? path.join(stateDir, 'forensics-latest.json') : '';
+    this.maxRing = maxRing;
+    this.ringWindowMs = ringWindowMs;
+    this.ring = [];
+    this.minuteActions = {};
+    this.minuteRejects = {};
+    this.actionEvents60m = [];
+    this.msfFlaps5m = [];
+    this._lastPersistAt = 0;
+  }
+
+  #prune(now) {
+    const cut5m = now - this.ringWindowMs;
+    while (this.ring.length && this.ring[0].at < cut5m) this.ring.shift();
+    while (this.msfFlaps5m.length && this.msfFlaps5m[0] < cut5m) this.msfFlaps5m.shift();
+    const cut60m = now - 3600_000;
+    while (this.actionEvents60m.length && this.actionEvents60m[0].at < cut60m) this.actionEvents60m.shift();
+  }
+
+  recordAction(action, { ok = true, retcode = 0, nativeResult = null, nativeCode = '', now = Date.now() } = {}) {
+    const act = String(action || 'unknown').slice(0, 64);
+    this.minuteActions[act] = (this.minuteActions[act] || 0) + 1;
+    let rejectKey = '';
+    if (!ok || (Number(retcode) && Number(retcode) !== 0)) {
+      rejectKey = nativeResult != null
+        ? `${act}:r${nativeResult}`
+        : `${act}:rc${retcode || nativeCode || 'err'}`;
+      this.minuteRejects[rejectKey] = (this.minuteRejects[rejectKey] || 0) + 1;
+    }
+    this.actionEvents60m.push({ at: now, action: act, rejectKey });
+    if (this.actionEvents60m.length > 4000) this.actionEvents60m.splice(0, this.actionEvents60m.length - 3000);
+    const interesting = !ok || Boolean(rejectKey)
+      || /^(send_|mark_|set_|get_forward|fetch_custom_face|add_custom_face|group_poke|friend_poke|delete_msg)/.test(act);
+    if (interesting) {
+      this.ring.push({
+        at: now,
+        kind: rejectKey ? 'error' : 'action',
+        action: act,
+        retcode: Number(retcode) || 0,
+        ...(nativeResult != null ? { nativeResult } : {}),
+        ...(nativeCode ? { nativeCode: String(nativeCode).slice(0, 32) } : {})
+      });
+      if (this.ring.length > this.maxRing) this.ring.splice(0, this.ring.length - this.maxRing);
+    }
+    this.#prune(now);
+  }
+
+  recordMsf(status, now = Date.now()) {
+    const s = String(status ?? '');
+    if (s === '0' || s === '2' || s === 'disconnected') {
+      this.msfFlaps5m.push(now);
+      this.ring.push({ at: now, kind: 'msf', action: `msf_status_${s}`, retcode: 0 });
+      if (this.ring.length > this.maxRing) this.ring.splice(0, this.ring.length - this.maxRing);
+    }
+    this.#prune(now);
+  }
+
+  sampleProcessFds() {
+    if (process.platform !== 'linux') return { fdCount: null, memfdCount: null };
+    try {
+      const entries = fs.readdirSync('/proc/self/fd');
+      let memfdCount = 0;
+      for (const fd of entries) {
+        try {
+          const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+          if (target.includes('memfd:')) memfdCount += 1;
+        } catch {}
+      }
+      return { fdCount: entries.length, memfdCount };
+    } catch {
+      return { fdCount: null, memfdCount: null };
+    }
+  }
+
+  consumeMinuteSummary(now = Date.now()) {
+    const actionCounts = { ...this.minuteActions };
+    const nativeRejects = { ...this.minuteRejects };
+    this.minuteActions = {};
+    this.minuteRejects = {};
+    const { fdCount, memfdCount } = this.sampleProcessFds();
+    if (now - this._lastPersistAt >= 5 * 60_000) {
+      this.saveSnapshot({ reason: 'periodic_5m', now });
+    }
+    return { actionCounts, nativeRejects, fdCount, memfdCount };
+  }
+
+  buildSnapshot({ reason = 'live', now = Date.now() } = {}) {
+    this.#prune(now);
+    const acts60 = {};
+    const rejs60 = {};
+    for (const ev of this.actionEvents60m) {
+      acts60[ev.action] = (acts60[ev.action] || 0) + 1;
+      if (ev.rejectKey) rejs60[ev.rejectKey] = (rejs60[ev.rejectKey] || 0) + 1;
+    }
+    const topActions60m = Object.entries(acts60)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 12)
+      .map(([action, count]) => ({ action, count }));
+    const topRejects60m = Object.entries(rejs60)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 12)
+      .map(([key, count]) => ({ key, count }));
+    const { fdCount, memfdCount } = this.sampleProcessFds();
+    return {
+      v: 1,
+      capturedAt: now,
+      reason: String(reason || 'live'),
+      msfFlaps5m: this.msfFlaps5m.length,
+      fdCount,
+      memfdCount,
+      topActions60m,
+      topRejects60m,
+      last5mTimeline: this.ring.slice(-40)
+    };
+  }
+
+  saveSnapshot({ reason = 'live', now = Date.now() } = {}) {
+    const snap = this.buildSnapshot({ reason, now });
+    this._lastPersistAt = now;
+    if (!this.filePath) return snap;
+    try {
+      fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+      const tmp = `${this.filePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(snap, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, this.filePath);
+    } catch {}
+    return snap;
   }
 }

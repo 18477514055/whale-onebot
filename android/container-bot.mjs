@@ -79,7 +79,7 @@ function resolveProjectModuleUrl(relPath) {
 }
 const [
   { auditClientConsistency },
-  { MonitorEventLog, RiskProfileStore, EgressIpMonitor, CallbackObserver },
+  { MonitorEventLog, RiskProfileStore, EgressIpMonitor, CallbackObserver, BehaviorForensicsTracker },
   { createProxiedFetch, normalizeProxyUrl, resolveConfiguredProxyUrl },
   { buildDesktopCgiUa }
 ] = await Promise.all([
@@ -468,6 +468,7 @@ const state = {
 const monitorLog = new MonitorEventLog(STATE, { botId: BOT_ID_ENV });
 const riskProfileStore = new RiskProfileStore(STATE);
 const callbackObserver = new CallbackObserver(monitorLog);
+const behaviorForensics = new BehaviorForensicsTracker(STATE);
 const egressMonitor = new EgressIpMonitor(STATE, {
   monitorLog,
   fetchImpl: createProxiedFetch({ getProxyUrl: resolveActiveEgressProxyUrl }),
@@ -826,6 +827,8 @@ function flushTrafficMinute(force = false) {
   const now = Date.now();
   if (!force && now - lastTrafficFlushAt < 60_000) return;
   const b = trafficBucket;
+  const forensicsMin = behaviorForensics.consumeMinuteSummary(now);
+  const hasActionActivity = Object.keys(forensicsMin.actionCounts).length > 0 || Object.keys(forensicsMin.nativeRejects).length > 0;
   const total = b.inboundBatches + b.inboundMessages + b.inboundProcessed
     + b.outboundAttempts + b.outboundOk + b.outboundFail + b.outboundBlocked;
   trafficBucket = {
@@ -839,7 +842,7 @@ function flushTrafficMinute(force = false) {
     outboundBlocked: 0
   };
   lastTrafficFlushAt = now;
-  if (!total && !force) return;
+  if (!total && !hasActionActivity && !force) return;
   const line = JSON.stringify({
     v: 1,
     tsWall: now,
@@ -852,7 +855,11 @@ function flushTrafficMinute(force = false) {
     windowEndAt: now,
     phase: state.phase,
     msfStatus: String(state.msfStatus ?? ''),
-    ...b
+    ...b,
+    actionCounts: forensicsMin.actionCounts,
+    nativeRejects: forensicsMin.nativeRejects,
+    fdCount: forensicsMin.fdCount,
+    memfdCount: forensicsMin.memfdCount
   });
   const w = healthWriter;
   if (w && w.connected === true) {
@@ -1036,6 +1043,14 @@ function healthCountHook(code, extra) {
       case 'OUTBOUND_BLOCKED':
         trafficBucket.outboundBlocked += n;
         if (silence) silence.noteBlocked(n);
+        break;
+      case 'ACTION_OBSERVED':
+        behaviorForensics.recordAction(extra?.action, {
+          ok: extra?.ok !== false,
+          retcode: extra?.retcode ?? 0,
+          nativeResult: extra?.nativeResult ?? null,
+          nativeCode: extra?.nativeCode ?? ''
+        });
         break;
       default: break;
     }
@@ -2510,6 +2525,16 @@ async function evaluateLimitedMsfHardFreeze() {
       log('SSO_TICKET_STORM_REVOKED code=' + errCode + ' count=' + stormEval.count
         + ' durMs=' + stormEval.activeDurationMs + ' inboundSilentMs=' + inboundSilentMs
         + ' (skipped gentle-wake & quick-rebuild to protect account)');
+      try {
+        const fSnap = behaviorForensics.saveSnapshot({ reason: 'sso_ticket_revoked_' + errCode });
+        const topRej = (fSnap.topRejects60m || []).slice(0, 4).map((r) => `${r.key}×${r.count}`).join('、') || '无';
+        const topAct = (fSnap.topActions60m || []).slice(0, 4).map((a) => `${a.action}×${a.count}`).join('、') || '无';
+        monitorLog.record({
+          code: 'PRE_OFFLINE_FORENSICS',
+          message: `票据失效前快照：5m闪断 ${fSnap.msfFlaps5m} 次 · 60m高频接口[${topAct}] · 原生拒绝[${topRej}] · FD=${fSnap.fdCount ?? '-'}(memfd=${fSnap.memfdCount ?? '-'})`,
+          meta: { reason: 'sso_ticket_revoked_' + errCode, msfFlaps5m: fSnap.msfFlaps5m, fdCount: fSnap.fdCount, memfdCount: fSnap.memfdCount }
+        });
+      } catch {}
       const revokedMsg = 'QQ 会话持续返回票据错误（' + errCode + ' ×' + stormEval.count + '），已停止本次会话，请手动扫码重新上线';
       authenticated = false;
       if (initStarted) {
@@ -2654,6 +2679,7 @@ function initializeSession() {
       const now = Date.now();
       state.msfStatus = s;
       healthAnomaly.noteMsfStatus(s, now);
+      behaviorForensics.recordMsf(s, now);
       if (isMsfDisconnectedStatus(s)) {
         originalChat?.setMsfStatus?.(s);
         scheduleMsfDisconnectRecovery(s);
@@ -2875,6 +2901,16 @@ async function startBot() {
           message: detailDesc || '账号已被腾讯安全中心或其他终端踢下线',
           meta: { sameDevice: ki?.sameDevice, kickType: ki?.kickType }
         });
+        try {
+          const fSnap = behaviorForensics.saveSnapshot({ reason: 'kicked_1006501' });
+          const topRej = (fSnap.topRejects60m || []).slice(0, 4).map((r) => `${r.key}×${r.count}`).join('、') || '无';
+          const topAct = (fSnap.topActions60m || []).slice(0, 4).map((a) => `${a.action}×${a.count}`).join('、') || '无';
+          monitorLog.record({
+            code: 'PRE_OFFLINE_FORENSICS',
+            message: `被踢前快照：5m闪断 ${fSnap.msfFlaps5m} 次 · 60m高频接口[${topAct}] · 原生拒绝[${topRej}] · FD=${fSnap.fdCount ?? '-'}(memfd=${fSnap.memfdCount ?? '-'})`,
+            meta: { reason: 'kicked_1006501', msfFlaps5m: fSnap.msfFlaps5m, fdCount: fSnap.fdCount, memfdCount: fSnap.memfdCount }
+          });
+        } catch {}
         applyRiskDefenseLevel('red', 'native_kicked_offline');
         authenticated = false;
         const kicked = classifyLoginError('1006501', detailDesc || '账号已被腾讯安全中心或其他终端踢下线');

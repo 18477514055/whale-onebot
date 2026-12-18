@@ -67,6 +67,7 @@ final class HealthArchiveScreen extends Screen {
     private JSONObject localRiskProfile;
     private JSONObject localConsistency;
     private JSONObject localEgress;
+    private JSONObject localForensics;
     private List<JSONObject> localMonitorEvents = new ArrayList<>();
 
     HealthArchiveScreen(AppShell shell) {
@@ -292,6 +293,7 @@ final class HealthArchiveScreen extends Screen {
         localRiskProfile = readJsonFileSafe(new File(qqStateDir, "risk-profile.json"));
         localConsistency = readJsonFileSafe(new File(qqStateDir, "consistency.json"));
         localEgress = readJsonFileSafe(new File(qqStateDir, "egress.json"));
+        localForensics = readJsonFileSafe(new File(qqStateDir, "forensics-latest.json"));
         List<JSONObject> evs = new ArrayList<>();
         File evFile = new File(qqStateDir, "monitor-events.jsonl");
         if (evFile.isFile()) {
@@ -383,6 +385,39 @@ final class HealthArchiveScreen extends Screen {
             kv(c0, "公网出口 IP", curIp + (changed ? "（登录时：" + loginIp + "，已变化）" : "（与登录一致）") + (viaProxy ? " · 已挂代理" : " · 直连"));
         } else {
             kv(c0, "公网出口 IP", "待首次在线观测");
+        }
+
+        // 行为与报错长期体检（60m 接口频次 / 原生拒绝码 / FD 与掉线前 5m 回放）
+        if (localForensics != null) {
+            StringBuilder fb = new StringBuilder();
+            org.json.JSONArray topActs = localForensics.optJSONArray("topActions60m");
+            org.json.JSONArray topRejs = localForensics.optJSONArray("topRejects60m");
+            fb.append("5m闪断 ").append(localForensics.optInt("msfFlaps5m", 0)).append(" 次");
+            if (localForensics.has("fdCount") && !localForensics.isNull("fdCount")) {
+                fb.append(" · FD=").append(localForensics.optInt("fdCount", 0))
+                        .append("(memfd=").append(localForensics.optInt("memfdCount", 0)).append(")");
+            }
+            if (topActs != null && topActs.length() > 0) {
+                fb.append("\n60m高频接口：");
+                for (int i = 0; i < Math.min(5, topActs.length()); i++) {
+                    JSONObject a = topActs.optJSONObject(i);
+                    if (a == null) continue;
+                    if (i > 0) fb.append(" · ");
+                    fb.append(a.optString("action", "")).append("×").append(a.optInt("count", 0));
+                }
+            }
+            if (topRejs != null && topRejs.length() > 0) {
+                fb.append("\n60m原生拒绝：");
+                for (int i = 0; i < Math.min(5, topRejs.length()); i++) {
+                    JSONObject r = topRejs.optJSONObject(i);
+                    if (r == null) continue;
+                    if (i > 0) fb.append(" · ");
+                    fb.append(r.optString("key", "")).append("×").append(r.optInt("count", 0));
+                }
+            }
+            kv(c0, "协议行为体检", fb.toString());
+        } else {
+            kv(c0, "协议行为体检", "运行满 5 分钟或发生掉线后自动生成行为回放");
         }
 
         // 最近人话事件流

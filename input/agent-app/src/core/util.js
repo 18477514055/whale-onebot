@@ -102,6 +102,46 @@ export function minuteOfDayInZone(ts = Date.now()) {
   return d.getUTCHours() * 60 + d.getUTCMinutes();
 }
 
+function parseClockMinutes(value, fallback) {
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(String(value ?? '').trim());
+  return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
+}
+
+/**
+ * 夜间模式判定（北京时间 Asia/Shanghai，支持跨午夜区间如 23:30~07:00）。
+ * 内置隐藏安全线（不对外暴露配置项）：
+ * - 响应概率自动减半（probScale = 0.5）
+ * - 每分钟最多发 3 条消息（单会话与全局均 <= 3）
+ * - 全局最多 10 条（每小时上限 <= 10）
+ */
+export function evaluateNightMode(cfg = {}, ts = Date.now()) {
+  const ar = cfg?.antiRisk || {};
+  if (ar.enabled === false) return { active: false, probScale: 1, maxPerMinute: null, globalMaxPerMinute: null, globalMaxPerHour: null };
+  const nm = ar.nightMode && typeof ar.nightMode === 'object' ? ar.nightMode : null;
+  const legacySp = ar.sleepPresence && typeof ar.sleepPresence === 'object' ? ar.sleepPresence : null;
+  const enabled = nm ? nm.enabled !== false : (legacySp ? legacySp.enabled !== false : false);
+  if (!enabled) return { active: false, probScale: 1, maxPerMinute: null, globalMaxPerMinute: null, globalMaxPerHour: null };
+  const startStr = String(nm?.start ?? legacySp?.sleepStart ?? '00:00').trim() || '00:00';
+  const endStr = String(nm?.end ?? legacySp?.sleepEnd ?? '07:00').trim() || '07:00';
+  const s = parseClockMinutes(startStr, 0);
+  const e = parseClockMinutes(endStr, 7 * 60);
+  if (s === e) return { active: false, probScale: 1, maxPerMinute: null, globalMaxPerMinute: null, globalMaxPerHour: null };
+  const cur = minuteOfDayInZone(ts);
+  const active = s < e ? (cur >= s && cur < e) : (cur >= s || cur < e);
+  if (!active) {
+    return { active: false, start: startStr, end: endStr, probScale: 1, maxPerMinute: null, globalMaxPerMinute: null, globalMaxPerHour: null };
+  }
+  return {
+    active: true,
+    start: startStr,
+    end: endStr,
+    probScale: 0.5,
+    maxPerMinute: 3,
+    globalMaxPerMinute: 3,
+    globalMaxPerHour: 10
+  };
+}
+
 export function escapeCqText(text) {
   return String(text ?? '').replace(/\[CQ:/gi, '[CQ：');
 }

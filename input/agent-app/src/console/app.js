@@ -1594,10 +1594,13 @@ function buildApp({
       || text.includes('[合并转发') || text.includes('[转发消息') || text.includes('[卡片聊天记录');
     // 「消息类型」页可以关掉自动展开（一条 20 条的记录展开后是几千字符，还要跟着进存档与
     // 后续每一轮的上下文）。**被 @ 的那条仍然展开** —— 用户点名要看的东西不该再多花一轮
-    // 工具调用；关掉后正文留占位符，模型需要时自己调 read_forward。
-    const autoExpand = cfgNow.messageTypes?.expandForward !== false || mentionsSelf;
+    // 2026-12-18：合并转发卡片收敛为「仅私聊或明确 @ 机器人时自动展开」；
+    // 普通群聊旁听消息不再在收到瞬间无差别调 getMultiMsg（避免一天打爆数十次 result=5 服务端拒绝），
+    // 仍保留占位符与 resId，模型决定要回复且需要查看内容时可调用 read_forward 工具按需展开。
+    const expandAllowed = cfgNow.messageTypes?.expandForward !== false;
+    const autoExpand = expandAllowed && (kind === 'private' || mentionsSelf || cfgNow.messageTypes?.expandForwardPassiveGroup === true);
     if (!isSelf && segments && looksForward && event.message_id != null && !autoExpand) {
-      log('[ingest] 合并转发未自动展开（「消息类型」页关着）：占位符已存档，需要时模型可调 read_forward');
+      log('[ingest] 群聊旁听合并转发按需延迟展开：已留占位符，回复需要时模型可调 read_forward');
     }
     const hasAtName = Boolean(segments?.some((segment) =>
       segment?.type === 'at' && String(segment?.data?.qq ?? '') !== 'all'));

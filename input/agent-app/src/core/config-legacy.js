@@ -510,6 +510,11 @@ export const DEFAULT_CONFIG = {
       sleepStart: '00:00',
       sleepEnd: '07:00'
     },
+    nightMode: {
+      enabled: true,
+      start: '00:00',
+      end: '07:00'
+    },
     coldStartHours: 48,
     highRiskWriteMinGapMs: 3000,
     highRiskDailyCap: 20

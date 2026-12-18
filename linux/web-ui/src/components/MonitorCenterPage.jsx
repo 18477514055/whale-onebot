@@ -654,8 +654,31 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
                       {cbCount > 0 && (
                         <span className="f-pill">原生回调观测：{cbCount} 次</span>
                       )}
+                      {tb.forensics && (
+                        <span
+                          className={`f-pill ${(tb.forensics.topRejects60m?.length || 0) > 0 ? 'warn' : 'ok'}`}
+                          title="按 60 分钟窗口统计的接口频次、原生报错与进程 FD/memfd 采样"
+                        >
+                          行为体检：60m拒绝 {(tb.forensics.topRejects60m || []).reduce((s, r) => s + Number(r.count || 0), 0)} 次
+                          {tb.forensics.fdCount != null ? ` · FD ${tb.forensics.fdCount}(memfd ${tb.forensics.memfdCount ?? 0})` : ''}
+                        </span>
+                      )}
                     </div>
                   </div>
+                  {tb.forensics && ((tb.forensics.topActions60m?.length || 0) > 0 || (tb.forensics.topRejects60m?.length || 0) > 0) && (
+                    <div className="caption" style={{ lineHeight: 1.55 }}>
+                      {tb.forensics.topActions60m?.length > 0 && (
+                        <span>
+                          60m高频接口：{tb.forensics.topActions60m.slice(0, 6).map((a) => `${a.action}×${a.count}`).join(' · ')}
+                        </span>
+                      )}
+                      {tb.forensics.topRejects60m?.length > 0 && (
+                        <span style={{ marginLeft: 10, color: '#fbbf24' }}>
+                          原生拒绝：{tb.forensics.topRejects60m.slice(0, 5).map((r) => `${r.key}×${r.count}`).join(' · ')}
+                        </span>
+                      )}
+                    </div>
+                  )}
                   {expandedConsistencyKey === cKey && tb.consistency?.checks?.length > 0 && (
                     <div className="f-log-box" style={{ fontSize: 12, padding: '8px 10px' }}>
                       {tb.consistency.checks.map((ck) => (

@@ -132,7 +132,7 @@ import { memesForPrompt } from '../memes/store.js';
 import { visibleImpressions, memoryVisibilityOf } from './memory-visibility.js';
 import { knowledgeEnabled } from '../knowledge/store.js';
 import { buildReminderNote, reminderNoteCost } from './reminders.js';
-import { ZONE_OFFSET_MS, minuteOfDayInZone, randInt, createEventBus, todayKey, sanitizeUserText } from './util.js';
+import { ZONE_OFFSET_MS, minuteOfDayInZone, randInt, createEventBus, todayKey, sanitizeUserText, evaluateNightMode } from './util.js';
 import { readFollowUpAt, readProactiveAttempts, readProactiveState, writeFollowUpAt, writeProactiveAttempt, writeProactiveChatAttempts } from './proactive-state.js';
 import { pickCommitmentFollowup, pickInterestShare, markProactiveV2Sent } from './proactive-v2.js';
 import { createKnowledgeHub } from '../features/bili-behavior/knowledge-hub.mjs';
@@ -1039,22 +1039,30 @@ export class Orchestrator {
         conversationMode: conversation.mode
       };
     }
-    // 接活心情引擎对群聊闲聊插话意愿的调节（用户 Q2/Q9）：
-    // 只影响群聊普通闲聊随机概率；被 @、关键词、私聊 100% 豁免。
+    // 接活心情引擎对群聊闲聊插话意愿的调节（用户 Q2/Q9）+ 夜间模式自动响应概率减半：
+    // 只影响群聊普通闲聊随机概率；被 @、关键词、私聊不受此缩放（但受发信安全线约束）。
     let chatStoreCfg = storeConfigForChat(chatKey);
-    if (cfg.moodEngine?.enabled !== false && cfg.moodEngine?.affectParticipation !== false) {
-      try {
-        const factor = behaviorOf(currentMood(DATA_DIR, chatKey)).participationFactor;
-        if (factor < 0.999) {
-          const basePct = Number(chatStoreCfg.randomPercent) || 0;
-          const scaledPct = Math.max(0, Math.min(100, Math.round(basePct * factor)));
-          chatStoreCfg = {
-            ...chatStoreCfg,
-            randomPercent: scaledPct,
-            contextTier: scaledPct <= 0 ? 1 : (scaledPct >= 100 ? 4 : 3)
-          };
-        }
-      } catch { /* 心情读取失败不影响聊天主流程 */ }
+    {
+      let probMultiplier = 1;
+      if (cfg.moodEngine?.enabled !== false && cfg.moodEngine?.affectParticipation !== false) {
+        try {
+          const factor = behaviorOf(currentMood(DATA_DIR, chatKey)).participationFactor;
+          if (factor < 0.999) probMultiplier *= factor;
+        } catch { /* 心情读取失败不影响聊天主流程 */ }
+      }
+      const nightState = evaluateNightMode(cfg);
+      if (nightState.active) {
+        probMultiplier *= nightState.probScale;
+      }
+      if (probMultiplier < 0.999) {
+        const basePct = Number(chatStoreCfg.randomPercent) || 0;
+        const scaledPct = Math.max(0, Math.min(100, Math.round(basePct * probMultiplier)));
+        chatStoreCfg = {
+          ...chatStoreCfg,
+          randomPercent: scaledPct,
+          contextTier: scaledPct <= 0 ? 1 : (scaledPct >= 100 ? 4 : 3)
+        };
+      }
     }
     const result = resolveContextTier({
       triggerEntries: entries,
@@ -1754,23 +1762,31 @@ export class Orchestrator {
 
     // ── 档位：响应时带多少条已读历史 ──
     let liveStoreCfg = storeConfigForChat(chatKey);
-    if (!String(chatKey).startsWith('private:') && cfgNow.moodEngine?.enabled !== false && cfgNow.moodEngine?.affectParticipation !== false) {
-      try {
-        const factor = behaviorOf(currentMood(DATA_DIR, chatKey), {
-          moodCfg: cfgNow.moodEngine,
-          serious: false,
-          isPrivate: false
-        }).participationFactor;
-        if (factor < 0.999) {
-          const basePct = Number(liveStoreCfg.randomPercent) || 0;
-          const scaledPct = Math.max(0, Math.min(100, Math.round(basePct * factor)));
-          liveStoreCfg = {
-            ...liveStoreCfg,
-            randomPercent: scaledPct,
-            contextTier: scaledPct <= 0 ? 1 : (scaledPct >= 100 ? 4 : 3)
-          };
-        }
-      } catch { /* ignore */ }
+    if (!String(chatKey).startsWith('private:')) {
+      let probMultiplier = 1;
+      if (cfgNow.moodEngine?.enabled !== false && cfgNow.moodEngine?.affectParticipation !== false) {
+        try {
+          const factor = behaviorOf(currentMood(DATA_DIR, chatKey), {
+            moodCfg: cfgNow.moodEngine,
+            serious: false,
+            isPrivate: false
+          }).participationFactor;
+          if (factor < 0.999) probMultiplier *= factor;
+        } catch { /* ignore */ }
+      }
+      const nightState = evaluateNightMode(cfgNow);
+      if (nightState.active) {
+        probMultiplier *= nightState.probScale;
+      }
+      if (probMultiplier < 0.999) {
+        const basePct = Number(liveStoreCfg.randomPercent) || 0;
+        const scaledPct = Math.max(0, Math.min(100, Math.round(basePct * probMultiplier)));
+        liveStoreCfg = {
+          ...liveStoreCfg,
+          randomPercent: scaledPct,
+          contextTier: scaledPct <= 0 ? 1 : (scaledPct >= 100 ? 4 : 3)
+        };
+      }
     }
     tierResult ||= resolveContextTier({
       triggerEntries,

@@ -851,8 +851,9 @@ export class OneBotCore extends EventEmitter {
       const data=await Promise.race([operationPromise,new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;controller.abort();reject(new Error('Deadline'));},operationTimeout);})]);
       if (data === capabilityWithdrawn) return unavailableAction();
       if(submitted && latching)this.outcomeStore?.confirmed();
-      // ★ D290：发送成功（native 已接受）记 OUTBOUND_OK。
+      // ★ D290：发送成功（native 已接受）记 OUTBOUND_OK；全量 action 同步上报 ACTION_OBSERVED 供长期行为监测。
       if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_OK', { action, mutation, latching, epoch });
+      this.#healthOutbound('ACTION_OBSERVED', { action, ok: true, retcode: 0, mutation, reading });
       return result(0,data??null);
     } catch (error) {
       this.metrics.failures++;
@@ -875,6 +876,15 @@ export class OneBotCore extends EventEmitter {
           code: String(error.nativeResult)
         });
       }
+      this.#healthOutbound('ACTION_OBSERVED', {
+        action,
+        ok: false,
+        retcode: Number(error?.retcode ?? (timedOut ? 1502 : 1500)),
+        nativeResult: error?.nativeResult ?? null,
+        nativeCode: String(error?.code ?? error?.name ?? ''),
+        mutation,
+        reading
+      });
       if(persistenceFailed)return result(1503,null,'Action was not submitted because its outcome record could not be saved');
       if(!submitted&&quickGuard&&!this.#quickValid(quickGuard))return result(1503,null,'Quick operation context expired');
       if(!submitted&&error instanceof BridgeError&&error.code==='STALE_QUICK_OPERATION')return result(1503,null,'Quick operation context expired');

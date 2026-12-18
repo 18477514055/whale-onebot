@@ -5,7 +5,7 @@
 // - 发出的每一条记进 ChatStore（self=true，供下一次运行当"自己的发言"）
 import { getConfig, DEFAULT_CONFIG } from '../core/config.js';
 import { isAppChatKey, defaultChannelTransport } from '../core/channel-transport.js';
-import { sleep, sleepAbortable, randInt, createSendChain, formatClockTime, todayKey } from '../core/util.js';
+import { sleep, sleepAbortable, randInt, createSendChain, formatClockTime, todayKey, evaluateNightMode } from '../core/util.js';
 import { mdToPlain, splitForQQ } from '../llm/md-to-plain.js';
 import { shapeBubbles, splitTwoStageReply } from '../llm/bubble-shape.js';
 import { isBotSleepingNow } from '../features/mood-engine.js';
@@ -257,6 +257,9 @@ export class SendQueue {
     this.globalMinuteTimes = [];
     this.globalHourTimes = [];
     this.crossChatDedup = new Map(); // normalizedText -> Map<chatKey, ts>
+    this.cooldown1504Until = new Map(); // chatKey -> ts（1504 回执超时后单会话冷静退避 60s）
+    this._readQueue = new Map(); // chatKey -> { messageId, silentAbsorb, enqueuedAt }（全局串行逐群已读 FIFO）
+    this._readQueueRunning = false;
     this._lastSleepPresence = null;
     this.mentionCache = new Map(); // chatKey -> { at, members }（协议端成员名单，10 分钟缓存）
     this.mentionDirectoryPending = new Map(); // chatKey -> Promise
@@ -347,14 +350,27 @@ export class SendQueue {
 
   #checkRate(chatKey, textForDedup = '') {
     const now = Date.now();
-    const cfg = getConfig().send || {};
+    const fullCfg = getConfig();
+    const cfg = fullCfg.send || {};
+    const night = evaluateNightMode(fullCfg, now);
+    // 2026-12-18：单会话 1504 回执超时后冷静退避 60 秒，避免 13 秒内连续撞发双 1504
+    const cd1504 = this.cooldown1504Until.get(chatKey) || 0;
+    if (cd1504 > now) {
+      const waitSec = Math.max(1, Math.ceil((cd1504 - now) / 1000));
+      const msg = `该会话刚出现发送回执超时（1504），冷静保护中（还剩 ${waitSec}s），暂不连发`;
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'cooldown1504', snapshot: { chatKey }, detail: msg });
+      throw new Error(msg);
+    }
     const minute = (this.minuteTimes.get(chatKey) || []).filter((t) => now - t < 60000);
     const hour = (this.hourTimes.get(chatKey) || []).filter((t) => now - t < 3600000);
-    const maxPerMinute = Math.max(1, Number(cfg.maxPerMinute) || DEFAULT_MAX_PER_MINUTE);
+    const baseMaxPerMin = Math.max(1, Number(cfg.maxPerMinute) || DEFAULT_MAX_PER_MINUTE);
+    const maxPerMinute = night.active ? Math.min(baseMaxPerMin, night.maxPerMinute) : baseMaxPerMin;
     const maxPerHour = Math.max(1, Number(cfg.maxPerHour) || DEFAULT_MAX_PER_HOUR);
     if (minute.length >= maxPerMinute) {
-      const msg = `发送频率超限（单会话每分钟最多 ${maxPerMinute} 条），请等一会再发`;
-      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'sendRateMinute', snapshot: { chatKey }, detail: msg });
+      const msg = night.active
+        ? `夜间模式安全线保护（每分钟最多 ${maxPerMinute} 条），请稍后再发`
+        : `发送频率超限（单会话每分钟最多 ${maxPerMinute} 条），请等一会再发`;
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: night.active ? 'nightSendRateMinute' : 'sendRateMinute', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
     }
     if (hour.length >= maxPerHour) {
@@ -362,19 +378,29 @@ export class SendQueue {
       reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'sendRateHour', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
     }
-    // P1 全局跨会话安全速率桶（仅当配置显式启用/默认 >0 时生效）
-    const gMinCap = Number(cfg.globalMaxPerMinute);
-    const gHrCap = Number(cfg.globalMaxPerHour);
+    // P1 全局跨会话安全速率桶 + 夜间模式隐藏安全线（每分钟 <=3 条，全局 <=10 条）
+    const rawGMin = Number(cfg.globalMaxPerMinute);
+    const rawGHr = Number(cfg.globalMaxPerHour);
+    const gMinCap = night.active
+      ? (Number.isFinite(rawGMin) && rawGMin > 0 ? Math.min(rawGMin, night.globalMaxPerMinute) : night.globalMaxPerMinute)
+      : rawGMin;
+    const gHrCap = night.active
+      ? (Number.isFinite(rawGHr) && rawGHr > 0 ? Math.min(rawGHr, night.globalMaxPerHour) : night.globalMaxPerHour)
+      : rawGHr;
     this.globalMinuteTimes = this.globalMinuteTimes.filter((t) => now - t < 60000);
     this.globalHourTimes = this.globalHourTimes.filter((t) => now - t < 3600000);
     if (Number.isFinite(gMinCap) && gMinCap > 0 && this.globalMinuteTimes.length >= gMinCap) {
-      const msg = `全账号发信频次触顶（跨群每分钟最多 ${gMinCap} 条，防风控保护），请稍后再发`;
-      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'globalSendRateMinute', snapshot: { chatKey }, detail: msg });
+      const msg = night.active
+        ? `夜间模式安全线保护（全局每分钟最多 ${gMinCap} 条），请稍后再发`
+        : `全账号发信频次触顶（跨群每分钟最多 ${gMinCap} 条，防风控保护），请稍后再发`;
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: night.active ? 'nightGlobalRateMinute' : 'globalSendRateMinute', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
     }
     if (Number.isFinite(gHrCap) && gHrCap > 0 && this.globalHourTimes.length >= gHrCap) {
-      const msg = `全账号发信频次触顶（跨群每小时最多 ${gHrCap} 条，防风控保护）`;
-      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'globalSendRateHour', snapshot: { chatKey }, detail: msg });
+      const msg = night.active
+        ? `夜间模式安全线保护（夜间全局最多 ${gHrCap} 条），已压低频次`
+        : `全账号发信频次触顶（跨群每小时最多 ${gHrCap} 条，防风控保护）`;
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: night.active ? 'nightGlobalRateHour' : 'globalSendRateHour', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
     }
     // P1 跨群 10 分钟相似文案去重闸门（防止群发营销特征触发风控）
@@ -412,25 +438,81 @@ export class SendQueue {
   }
 
   /**
-   * P1 防风控行为闭环：收到消息后模拟真人阅读延迟（1.2~3.8s）自动标记已读，消除「只收不读」机器人特征。
+   * P1 防风控行为闭环（2026-12-18 升级为全局串行 FIFO 逐群点读队列）：
+   * - 活跃周期内不放弃任何群的监听与已读；
+   * - 同一个群排队期间多次来消息只保留最新 messageId（合并去重）；
+   * - 全局严格按先后顺序一个群一个群依次标已读，切群之间插入拟人查看间隔（2.2~5.5s，夜间 4.5~9.0s），
+   *   消除多群同时并发发 mark_msg_as_read 导致的非人类特征与 CANCELLED 报错。
    */
   scheduleAutoReadReceipt(chatKey, messageId, { silentAbsorb = false } = {}) {
     if (!messageId || typeof this.onebot?.markMessageRead !== 'function') return false;
-    const ar = getConfig().antiRisk || {};
+    const fullCfg = getConfig();
+    const ar = fullCfg.antiRisk || {};
     if (ar.enabled === false || ar.autoReadReceipt?.enabled === false) return false;
     const isPrivate = String(chatKey || '').startsWith('private:');
-    const prob = silentAbsorb
+    const night = evaluateNightMode(fullCfg);
+    const baseProb = silentAbsorb
       ? Number(ar.autoReadReceipt?.silentAbsorbProb ?? 0.4)
       : Number(isPrivate ? (ar.autoReadReceipt?.privateProb ?? 1.0) : (ar.autoReadReceipt?.groupProb ?? 0.85));
+    const prob = night.active ? baseProb * night.probScale : baseProb;
     if (Math.random() > Math.max(0, Math.min(1, prob))) return false;
-    const minMs = Math.max(300, Number(ar.autoReadReceipt?.minDelayMs) || 1200);
-    const maxMs = Math.max(minMs, Number(ar.autoReadReceipt?.maxDelayMs) || 3800);
-    const delayMs = randInt(minMs, maxMs);
-    const timer = setTimeout(() => {
-      this.onebot.markMessageRead(messageId).catch(() => {});
-    }, delayMs);
-    timer.unref?.();
+    const key = String(chatKey || messageId);
+    const prev = this._readQueue.get(key);
+    this._readQueue.set(key, {
+      messageId,
+      silentAbsorb,
+      enqueuedAt: prev ? prev.enqueuedAt : Date.now()
+    });
+    if (this._readQueue.size > 128) {
+      this._readQueue.delete(this._readQueue.keys().next().value);
+    }
+    if (!this._readQueueRunning) {
+      void this.#drainReadQueue();
+    }
     return true;
+  }
+
+  async #drainReadQueue() {
+    if (this._readQueueRunning) return;
+    this._readQueueRunning = true;
+    let processedCount = 0;
+    try {
+      while (this._readQueue.size > 0) {
+        const firstEntry = this._readQueue.entries().next().value;
+        if (!firstEntry) break;
+        const [chatKey, item] = firstEntry;
+        this._readQueue.delete(chatKey);
+        const fullCfg = getConfig();
+        const ar = fullCfg.antiRisk || {};
+        if (ar.enabled === false || ar.autoReadReceipt?.enabled === false) break;
+        const night = evaluateNightMode(fullCfg);
+        const minMs = Math.max(300, Number(ar.autoReadReceipt?.minDelayMs) || 1200);
+        const maxMs = Math.max(minMs, Number(ar.autoReadReceipt?.maxDelayMs) || 3800);
+        // 第一个群等待拟人阅读延迟；切换到下一个群时插入「切群间隔」（像真人依次点进不同群）
+        const waitMs = processedCount === 0
+          ? randInt(minMs, maxMs)
+          : (night.active ? randInt(4500, 9000) : randInt(2200, 5500));
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, waitMs);
+          t.unref?.();
+        });
+        // 断线状态下不硬撞协议端，避免触发无意义 CANCELLED
+        if (this.onebot?.connected === false) continue;
+        // 排队等待期间如果同一群又更新了更新的消息 ID，一并顺带读最新那条
+        const newer = this._readQueue.get(chatKey);
+        let midToRead = item.messageId;
+        if (newer) {
+          midToRead = newer.messageId;
+          this._readQueue.delete(chatKey);
+        }
+        try {
+          await this.onebot.markMessageRead(midToRead);
+        } catch { /* 已读失败不影响主流程 */ }
+        processedCount += 1;
+      }
+    } finally {
+      this._readQueueRunning = false;
+    }
   }
 
   /**
@@ -575,8 +657,11 @@ export class SendQueue {
       return data;
     } catch (error) {
       // 命中腾讯群禁言拒发（result=120 / retcode 120）时自动写入懒禁言缓存，避免连续重撞
+      const emsg = String(error?.message ?? error);
+      if (Number(error?.retcode) === 1504 || /\bretcode\s*[=:]\s*1504\b|MEDIA_SEND_UNCONFIRMED|Action outcome unknown/i.test(emsg)) {
+        this.cooldown1504Until.set(chatKey, Date.now() + 60_000);
+      }
       if (chatKey.startsWith('group:')) {
-        const emsg = String(error?.message ?? error);
         if (Number(error?.retcode) === 120 || /\bresult\s*=\s*120\b|\bretcode\s*[=:]\s*120\b|禁言|shut\s*up/i.test(emsg)) {
           this.noteGroupBan(chatKey.slice('group:'.length), 300);
         }
