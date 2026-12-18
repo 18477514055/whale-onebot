@@ -89,3 +89,8 @@ android/app/assets/native/
 
 # 由 dsh-ledger-memory 追加
 /qq-onebot-ledger-memory/**
+
+# 本机专用脱敏映射（含真实账号/姓名/内网地址 → 占位符）；export-public-tree / scan-public-tree 运行时读取
+/.redaction-map.local.json
+# dsh 台账插件在仓库根落的状态文件（仅本机）
+/.ledger-memory.json

@@ -21,7 +21,7 @@ import { CredentialVault } from '../linux/daemon/vault.mjs';
 
 test('local-account-guard: standalone mode without WHALE_STANDALONE_SELF_ID dynamically latches real QQ and preserves HTTP 401 as ONEBOT_AUTH_FAILED', async () => {
   assert.equal(resolveExplicitStandaloneAccountId({}), '');
-  assert.equal(resolveExplicitStandaloneAccountId({ WHALE_STANDALONE_SELF_ID: '3847163515' }), '3847163515');
+  assert.equal(resolveExplicitStandaloneAccountId({ WHALE_STANDALONE_SELF_ID: '100000003' }), '100000003');
 
   const prev = process.env.WHALE_STANDALONE_SELF_ID;
   delete process.env.WHALE_STANDALONE_SELF_ID;
@@ -46,7 +46,7 @@ test('local-account-guard: standalone mode without WHALE_STANDALONE_SELF_ID dyna
         }
         if (action === 'get_login_info') {
           if (mode === 'switched') return { user_id: '2999999999', nickname: 'other' };
-          return { user_id: '3847163515', nickname: 'realbot' };
+          return { user_id: '100000003', nickname: 'realbot' };
         }
         return { message_id: 42 };
       }
@@ -63,8 +63,8 @@ test('local-account-guard: standalone mode without WHALE_STANDALONE_SELF_ID dyna
 
     // 1. Real QQ UIN (not 100000001) succeeds and latches
     const info = await client.call('get_login_info');
-    assert.equal(info.user_id, '3847163515');
-    assert.equal(client.selfInfo?.user_id, '3847163515');
+    assert.equal(info.user_id, '100000003');
+    assert.equal(client.selfInfo?.user_id, '100000003');
 
     // 2. Subsequent send succeeds under latched identity
     const sent = await client.call('send_group_msg', { group_id: 123456, message: 'hi' });
@@ -97,7 +97,7 @@ test('incident-pilot: distinguishes ONEBOT_AUTH_FAILED / LOCAL_ACCOUNT_MISMATCH 
 
   const mismatchSem = normalizeIncidentSemantics({
     code: 'LOCAL_ACCOUNT_GUARD',
-    message: 'Local account guard: ws identity account mismatch (got=3847163515 expected=100000001)'
+    message: 'Local account guard: ws identity account mismatch (got=100000003 expected=100000001)'
   });
   assert.equal(mismatchSem.semanticCode, 'LOCAL_ACCOUNT_MISMATCH');
 
@@ -205,7 +205,7 @@ test('privacy hygiene: no personal QQ/group examples in actor-id, mood-engine, q
   for (const rel of files) {
     const text = fs.readFileSync(path.resolve(rel), 'utf8');
     assert.ok(!text.includes('100000002'), `leaked personal id in ${rel}`);
-    assert.ok(!text.includes('3072766705'), `leaked personal id in ${rel}`);
+    assert.ok(!text.includes('100000005'), `leaked personal id in ${rel}`);
     assert.ok(!text.includes('200000003'), `leaked group id in ${rel}`);
     assert.ok(!text.includes('200000004'), `leaked group id in ${rel}`);
   }
