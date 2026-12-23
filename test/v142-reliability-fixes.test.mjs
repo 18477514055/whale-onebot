@@ -88,24 +88,30 @@ test('local-account-guard: standalone mode without WHALE_STANDALONE_SELF_ID dyna
   }
 });
 
-test('incident-pilot: distinguishes ONEBOT_AUTH_FAILED / LOCAL_ACCOUNT_MISMATCH / 1429 and auto-resolves on recovery', async () => {
+test('incident-pilot: missing source is unknown, structured returns are facts; recovery still auto-resolves', async () => {
   const authSem = normalizeIncidentSemantics({
     code: 'LOCAL_ACCOUNT_GUARD',
     message: 'Local account guard: http identity probe failed: OneBot get_login_info HTTP 401 (retcode=1401 Authentication required)'
   });
-  assert.equal(authSem.semanticCode, 'ONEBOT_AUTH_FAILED');
+  assert.equal(authSem.semanticCode, 'UNKNOWN_ERROR');
+  assert.equal(authSem.platform, 'unknown');
 
   const mismatchSem = normalizeIncidentSemantics({
     code: 'LOCAL_ACCOUNT_GUARD',
     message: 'Local account guard: ws identity account mismatch (got=100000003 expected=100000001)'
   });
-  assert.equal(mismatchSem.semanticCode, 'LOCAL_ACCOUNT_MISMATCH');
+  assert.equal(mismatchSem.semanticCode, 'UNKNOWN_ERROR');
+  assert.equal(mismatchSem.source, 'unknown');
 
   const rateSem = normalizeIncidentSemantics({
     code: 'OneBotActionError',
     message: 'OneBot send_group_msg failed (retcode=1429)'
   });
-  assert.equal(rateSem.semanticCode, 'SEND_RATE_BLOCKED');
+  assert.equal(rateSem.semanticCode, 'UNKNOWN_ERROR');
+  const returned = normalizeIncidentSemantics({ source: 'sender', platform: 'qq', retcode: 1429 });
+  assert.equal(returned.semanticCode, 'ONEBOT_RET_1429');
+  assert.match(returned.titleZh, /retcode=1429/);
+  assert.doesNotMatch(returned.titleZh + returned.adviceZh, /防刷|限流|限频/);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-inc-auto-'));
   try {

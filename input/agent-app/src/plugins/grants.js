@@ -118,7 +118,7 @@ function cleanGrants(state, now) {
  * @param {object} options { uses, ttlMs, target, preview, now } —— target 为空 = 动作级（兼容旧路径）；
  *   preview 非空时通行证只对**同一段预览内容**有效（评论/弹幕不能批了 A 文案再发 B 文案）。
  */
-export function grantApproval(dataDir, pluginId, action, { uses = 1, ttlMs = 10 * 60_000, target = '', preview = '', previewKey: providedPreviewKey, manifestHash = '', now = Date.now() } = {}) {
+export function grantApproval(dataDir, pluginId, action, { uses = 1, ttlMs = 10 * 60_000, target = '', preview = '', previewKey: providedPreviewKey, manifestHash = '', scopeKey = '', now = Date.now() } = {}) {
   const key = assertAction(action);
   const count = Math.max(1, Math.min(MAX_USES, Math.floor(Number(uses) || 1)));
   const ttl = Math.max(60_000, Math.min(MAX_TTL_MS, Math.floor(Number(ttlMs) || 10 * 60_000)));
@@ -131,9 +131,11 @@ export function grantApproval(dataDir, pluginId, action, { uses = 1, ttlMs = 10 
   const grants = cleanGrants(state, now);
   // 同 (动作, 目标, 预览) 的重复批准：次数累加、有效期取更晚（不至于把刚批的几分钟覆盖成更短）
   const previous = grants.find((entry) => entry.action === key && String(entry.target || '') === wanted
+    && (entry.scopeKey || '') === scopeKey && (entry.manifestHash || '') === manifestHash
     && String(entry.previewKey || '') === keyPreview);
   const entry = {
     action: key,
+    ...(scopeKey ? { scopeKey } : {}),
     target: wanted,
     ...(keyPreview ? { previewKey: keyPreview } : {}),
     // 授权绑定**当时那份 manifest**：升级后权限面一变，旧通行证就不再匹配。
@@ -156,7 +158,7 @@ export function grantApproval(dataDir, pluginId, action, { uses = 1, ttlMs = 10 
  * @returns {{approved:boolean, reason:string, expiresAt:number, usesLeft:number, receipt?:object}}
  * receipt 用于失败退还：只回 use、不续期 —— 退还的额度立刻对下一次可用。
  */
-export function checkApproval(dataDir, pluginId, action, { consume = false, target = '', preview = '', manifestHash = '', now = Date.now() } = {}) {
+export function checkApproval(dataDir, pluginId, action, { consume = false, target = '', preview = '', manifestHash = '', scopeKey = '', now = Date.now() } = {}) {
   const key = assertAction(action);
   const wanted = normalizeTarget(target);
   const keyPreview = previewKey(preview);
@@ -165,15 +167,15 @@ export function checkApproval(dataDir, pluginId, action, { consume = false, targ
   }
   const state = load(dataDir, pluginId);
   const grants = cleanGrants(state, now);
-  const match = grants.find((entry) => entry.action === key
+  const hit = grants.find((entry) => entry.action === key
+    && (entry.scopeKey || '') === scopeKey
+    && (!manifestHash || !entry.manifestHash || entry.manifestHash === manifestHash)
     && Number(entry.usesLeft) > 0
     && (String(entry.target || '') === '' || String(entry.target) === wanted)
     && String(entry.previewKey || '') === keyPreview);
   // 传了当前 manifest 指纹就必须匹配：升级后旧授权自动失效。
   // 没有指纹的老授权（引入绑定之前签发、或直接调用 grantApproval 的旧路径）
   // 在第一次检查时补绑到当前版本 —— 它们本来就是为当前这版批准的。
-  const hit = match && (!manifestHash || !match.manifestHash
-    || String(match.manifestHash) === String(manifestHash)) ? match : null;
   if (hit && manifestHash && !hit.manifestHash) {
     hit.manifestHash = String(manifestHash);
     state.approvals = grants;
@@ -204,7 +206,7 @@ export function checkApproval(dataDir, pluginId, action, { consume = false, targ
     return {
       approved: true, reason: '', expiresAt: Number(hit.expiresAt),
       usesLeft: Math.max(0, Number(hit.usesLeft)),
-      receipt: { action: key, target: String(hit.target || ''), previewKey: String(hit.previewKey || ''), refunded: false }
+      receipt: { action: key, scopeKey, manifestHash: hit.manifestHash, target: String(hit.target || ''), previewKey: String(hit.previewKey || ''), refunded: false }
     };
   }
   state.approvals = grants;
@@ -218,6 +220,7 @@ export function refundApproval(dataDir, pluginId, receipt) {
   const state = load(dataDir, pluginId);
   const grants = cleanGrants(state, Date.now());
   const hit = grants.find((entry) => entry.action === receipt.action
+    && (entry.scopeKey || '') === (receipt.scopeKey || '') && entry.manifestHash === receipt.manifestHash
     && String(entry.target || '') === String(receipt.target || '')
     && String(entry.previewKey || '') === String(receipt.previewKey || ''));
   if (hit) {
@@ -263,7 +266,7 @@ export function clearPluginGrants(dataDir, pluginId) {
  */
 export function requestPendingApproval(dataDir, {
   pluginId, pluginName = '', action, label = '', target = '', preview = '',
-  manifestHash = '', retry = null, now = Date.now()
+  manifestHash = '', scopeKey = '', retry = null, now = Date.now()
 } = {}) {
   const key = assertAction(action);
   const wanted = normalizeTarget(target);
@@ -273,11 +276,12 @@ export function requestPendingApproval(dataDir, {
   // 同 (动作, 目标, 预览) 才去重：同目标换了评论正文时必须是一条新的待批，
   // 否则管理员看到的是旧文案、批准后却能发出新文案（2026-10-24 审查 P1）。
   const existing = list.find((item) => item.pluginId === pluginId && item.action === key
+    && (item.scopeKey || '') === scopeKey && (item.manifestHash || '') === manifestHash
     && String(item.target || '') === wanted && String(item.previewKey || '') === keyPreview);
   if (existing) return { ...existing, duplicate: true };
   // 批准后自动重试用的原始调用：只存可以重放的非敏感参数，且限制体积（参数可能在配置/待批里被手改）。
   const retryCopy = retry && typeof retry === 'object' && typeof retry.tool === 'string' && retry.args && typeof retry.args === 'object'
-    ? { tool: retry.tool.slice(0, 80), args: retry.args, chatKey: String(retry.chatKey || '').slice(0, 80) }
+    ? { tool: retry.tool.slice(0, 80), args: retry.args, chatKey: String(retry.chatKey || '').slice(0, 160) }
     : null;
   const retryOk = retryCopy && JSON.stringify(retryCopy).length <= 8000 ? retryCopy : null;
   const entry = {
@@ -292,6 +296,7 @@ export function requestPendingApproval(dataDir, {
     ...(keyPreview ? { previewKey: keyPreview } : {}),
     ...(manifestHash ? { manifestHash: String(manifestHash) } : {}),
     ...(retryOk ? { retry: retryOk } : {}),
+    ...(scopeKey ? { scopeKey, chatKey: retryCopy?.chatKey || '' } : {}),
     createdAt: now,
     expiresAt: now + PENDING_TTL_MS
   };
@@ -334,7 +339,7 @@ export function approvePendingApproval(dataDir, id, { uses = 1, ttlMs = 10 * 60_
   // 先写通行证、再从待批队列移除：反过来的话两步之间崩溃会让管理员"批准了但没生效"
   //（2026-10-24 审查 P2）。失败时待批仍在，可以重试。
   const grant = grantApproval(dataDir, hit.pluginId, hit.action, {
-    uses, ttlMs, target: hit.target, previewKey: hit.previewKey, manifestHash: hit.manifestHash || manifestHash, now
+    uses, ttlMs, target: hit.target, previewKey: hit.previewKey, manifestHash: hit.manifestHash || manifestHash, scopeKey: hit.scopeKey, now
   });
   savePending(dataDir, list.filter((item) => item !== hit));
   return { pending: hit, grant };

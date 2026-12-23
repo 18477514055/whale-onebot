@@ -154,6 +154,10 @@ export function serveBridgeIPC(channel, bridge) {
         const proof = await target.probe({ signal: controller.signal });
         if (target.attached === false || controller.signal.aborted) throw unavailable('not_started');
         value = { proof, actions: target.capabilities().filter(knownAction), generation };
+        // Piggyback on the existing proof. A legacy host with no information never claims support.
+        try {
+          value.media = {image:target.supportsMediaSend?.('image') === true, record:target.supportsMediaSend?.('record') === true};
+        } catch { /* optional capability is unavailable; keep the proof */ }
       } else {
         value = await target.call(action, params, { signal: controller.signal });
       }
@@ -210,6 +214,7 @@ export class IPCBridge extends EventEmitter {
   #channel;
   #requests = new Map();
   #actions = [];
+  #media = {};
   #lastId = 0;
   #closed = false;
   #generation;
@@ -236,10 +241,13 @@ export class IPCBridge extends EventEmitter {
   }
 
   capabilities() { return [...this.#actions]; }
+  supportsMediaSend(kind) {
+    return !this.#closed && this.#proofAvailable && (kind==='image' || kind==='record') && this.#media[kind] === true;
+  }
   isReattaching() { return this.#awaitingReattachmentProof; }
   async probe({ signal } = {}) {
     const sequence = ++this.#probeSequence;
-    const { proof, actions, generation } = await this.#request('probe',
+    const { proof, actions, generation, media } = await this.#request('probe',
       this.#requireIdentityCommit ? { deferEventPublication: true } : {}, signal);
     if (signal?.aborted || this.#closed || !Number.isSafeInteger(generation) || generation < this.#minimumGeneration ||
         (this.#generation !== undefined && generation < this.#generation) || sequence < this.#acceptedProbe)
@@ -264,6 +272,7 @@ export class IPCBridge extends EventEmitter {
       throw unavailable('not_started');
     }
     this.#actions = actions.filter(knownAction);
+    this.#media = {image:media?.image === true,record:media?.record === true};
     this.#generation = generation;
     this.#sessionId = proof.sessionId;
     this.#uid = nativeSession ? proof.uid : undefined;

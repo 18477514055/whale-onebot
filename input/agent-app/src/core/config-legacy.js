@@ -876,10 +876,9 @@ export const DEFAULT_CONFIG = {
     // 收藏判定的「判定标准」（可选）：只写"收什么 / 不收什么"，身份那句由代码补在前面。
     // 留空 = 内置默认（行为与之前完全一致）；填了 = 用配置的，上限 2000 字。
     collectCriteria: '',
-    // 发表情包的积极程度（0=不鼓励 1=偶尔 2=较积极 3=很积极）。
-    // 这是在提示词层面引导模型"更愿意用表情回应"，不是强制每次都发 ——
-    // 强制会显得机械，引导才能让它在合适的时候自然用上。
-    encourage: 2
+    // 两项只引导已决定发送的闲聊气泡，不参与唤醒或发送调度。颜文字是文字，不受图库开关影响。
+    encourage: 2,
+    kaomojiEncourage: 2
   },
   // QQ 平台能力（协议端 SnowLuma ≥1.14.20 提供）：每个开关关掉后，对应工具会从模型工具表
   // 里摘除、提示词也不再教用法（与"表情包/搜索/ASR"同一口径，避免模型调用必然失败的工具）。
@@ -933,9 +932,10 @@ export const DEFAULT_CONFIG = {
   messageTypes: {
     // 入站自动展开「合并转发 / 聊天记录卡片」。关掉后正文只留一行占位符
     // （[合并转发聊天记录] / [卡片聊天记录 …]），模型需要时自己调 read_forward 展开；
-    // **被 @ 的那条仍然自动展开** —— 用户点名要看的东西不该再多花一轮工具调用。
+    // 总开关也约束私聊和被 @ 的消息；普通群聊旁听需显式打开第二项。
     // 一条 20 条的记录展开后是几千字符，而且会跟着进存档与后续每一轮的上下文，省的是这块。
     expandForward: true,
+    expandForwardPassiveGroup: false,
     // 视频画面（get_message_images 抽 4 帧拼 2×2）。关掉后视频只剩声音（get_message_audio），
     // 提示词同步改成"你只能拿到声音"，不再教它调一个对视频什么都不给的工具。
     videoFrames: true,
@@ -1160,7 +1160,7 @@ export const DEFAULT_CONFIG = {
     awakeHours: 17,
     sleepHours: 7,
     sleepJitterMinutes: 25,
-    // 休眠期被 @ / 私聊时的半梦半醒延迟与简短困倦语态
+    // 休息时段被 @ / 私聊时延迟简短回复，只有低精力才表现困意
     drowsyReplyEnabled: true,
     // 低社交电量时的群聊回复概率倍率（基于用户当前群回复概率乘算，默认 50%，允许 0~100%）
     lowBatteryReplyPercent: 50,
@@ -1705,6 +1705,12 @@ function migrateConfig(parsed) {
       : (/^https?:\/\//i.test(url) ? url.slice(0, 500) : '');
   }
   out.skills.allowPrivateIndex = out.skills.allowPrivateIndex === true;
+  // 共享界面的枚举值可能是字符串；只规整表达档位，不动图库开关和收藏设置。
+  if (isPlainObject(out.sticker)) {
+    for (const key of ['encourage', 'kaomojiEncourage']) {
+      out.sticker[key] = normalizeExpressionLevel(out.sticker[key], DEFAULT_CONFIG.sticker[key]);
+    }
+  }
   // 记忆容量/保留期：夹在可解释范围内；手写条目不受影响。
   if (isPlainObject(out.memory)) {
     const max = Math.round(Number(out.memory.maxImpressionsPerPerson));
@@ -1750,6 +1756,7 @@ function migrateConfig(parsed) {
   } else {
     out.messageTypes = {
       expandForward: out.messageTypes.expandForward !== false,
+      expandForwardPassiveGroup: out.messageTypes.expandForwardPassiveGroup === true,
       videoFrames: out.messageTypes.videoFrames !== false,
       images: out.messageTypes.images !== false,
       stickers: out.messageTypes.stickers !== false,
@@ -2141,6 +2148,12 @@ export function imageGenKeyHosts(imageGen) {
   return hosts;
 }
 
+/** 保留显式 0；旧版数字字符串也接受，空串、布尔值和非整数不当成档位。 */
+export function normalizeExpressionLevel(value, fallback = 2) {
+  if (typeof value === 'string' && value.trim()) value = Number(value);
+  return Number.isInteger(value) ? Math.max(0, Math.min(3, value)) : fallback;
+}
+
 /** 真对象判定（排除 null / 数组 / 标量）——人设段这类"必须是对象"的字段用它兜底。 */
 const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
@@ -2284,7 +2297,7 @@ export function loadConfig() {
 }
 
 let currentConfig = null;
-let saveTimers = new Map();
+let pendingSave = null;
 const timeControlListeners = new Set();
 
 export function onTimeControlChange(listener) {
@@ -2897,6 +2910,12 @@ export function acceptOneBotHandoff(transport, required = false) {
   if (!isPlainObject(before) || !isPlainObject(disk) || !isPlainObject(disk.onebot)) conflict();
   before.onebot = { ...before.onebot, ...transport };
   if (JSON.stringify(before) !== JSON.stringify(disk)) conflict();
+  // Android 已经写入且校验了新基线。旧基线的自动迁移不能在交接后突然重写整份文件。
+  // 保留已迁移的内存配置，下一次显式保存照常写入；不取消用户排队的保存或绕开冲突保护。
+  if (pendingSave?.automatic) {
+    clearTimeout(pendingSave.timer);
+    pendingSave = null;
+  }
   cfg.onebot = { ...cfg.onebot, ...transport };
   lastDiskText = raw;
   lastConfigConflict = null;
@@ -2958,17 +2977,20 @@ export function conversationConfigForChat(chatKey) {
 }
 
 /** 防抖保存：高频小改动合并写盘。 */
-export function scheduleConfigSave() {
+export function scheduleConfigSave({ automatic = false } = {}) {
   if (PLATFORM_INSTANCE?.id) return; // Workers consume the logical bot configuration; never race to rewrite it.
-  clearTimeout(saveTimers.get('cfg'));
-  saveTimers.set('cfg', setTimeout(() => {
+  if (automatic && pendingSave && !pendingSave.automatic) return;
+  clearTimeout(pendingSave?.timer);
+  const timer = setTimeout(() => {
+    pendingSave = null;
     try {
       // 与 updateConfig 共用同一落盘路径：外部修改检测、冲突备份、原子写、0600 都只维护一处。
       writeConfigFile(getConfig());
     } catch (error) {
       console.error('[config] 保存失败:', error);
     }
-  }, 400));
+  }, 400);
+  pendingSave = { timer, automatic };
 }
 
 /*__local_config_conflict_guard_v0913__*/

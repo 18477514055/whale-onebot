@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_CATCHUP_REPLY_WINDOW_MS, MAX_CATCHUP_REPLY_WINDOW_MS,
-  catchupReplyWindowMs, isFreshForReply, catchupLogLine
+  catchupReplyWindowMs, isFreshForReply, catchupLogLine, earlierDelivery
 } from '../input/agent-app/src/core/catchup-policy.js';
 
 test('默认窗口 30 分钟；非法值回落默认；上限一天', () => {
@@ -13,6 +13,25 @@ test('默认窗口 30 分钟；非法值回落默认；上限一天', () => {
   assert.equal(catchupReplyWindowMs({ onebot: { catchupReplyWindowMs: -5 } }), DEFAULT_CATCHUP_REPLY_WINDOW_MS);
   assert.equal(catchupReplyWindowMs({ onebot: { catchupReplyWindowMs: 5 * 60 * 1000 } }), 5 * 60 * 1000);
   assert.equal(catchupReplyWindowMs({ onebot: { catchupReplyWindowMs: 99 * 24 * 3600 * 1000 } }), MAX_CATCHUP_REPLY_WINDOW_MS);
+});
+
+test('连接秒严格早于才判断：年龄本身、无可核时间、本人回显都不能当作旧普通群消息', () => {
+  const input = { post_type: 'message', message_type: 'group', time: '99', user_id: 2 };
+  const check = extra => earlierDelivery({ ...input, ...extra }, 100999, '1');
+  assert.equal(check({}), 'earlierGroupRecordOnly');
+  for (const time of [100, 101, 0, -1, ' ', null, undefined, '1e1', true, 99.5, NaN]) assert.equal(check({time}), '');
+  assert.equal(check({post_type:'message_sent'}), '');
+  assert.equal(check({user_id:'1'}), '');
+  assert.equal(earlierDelivery(input, 0, '1'), '');
+  assert.equal(earlierDelivery(input, 100999, null), '');
+  assert.equal(check({message_type:'private'}), 'earlierDirect');
+  assert.equal(check({message:[{type:'at',data:{qq:'all'}}]}), 'earlierGroupRecordOnly');
+  assert.equal(check({message:[{type:'at',data:{qq:1}}]}), 'earlierDirect');
+  assert.equal(check({raw_message:'[CQ:at,qq=1]'}), 'earlierDirect');
+  const quoted = { ...input, message:[{type:'reply',data:{id:'32'}}] };
+  assert.equal(earlierDelivery(quoted,100999,'1',()=>({self:true})), 'earlierDirect');
+  assert.equal(earlierDelivery(quoted,100999,'1',()=>({senderId:'3'})), 'earlierGroupRecordOnly');
+  assert.equal(earlierDelivery(quoted,100999,'1',()=>null), '');
 });
 
 test('窗口边界：等于窗口算新消息，超过一毫秒就不算', () => {

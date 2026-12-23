@@ -21,7 +21,7 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
  * 「按群设置」：独立单群详情子页架构（告别弹窗遮挡），支持：
  * <ul>
  *   <li>非 Hook 一键刷新全部群名（Web CGI 优先）+ 本地群名缓存 + 手动修改群备注；</li>
- *   <li>锁定「完整生命周期」模式，逐群精调回复概率（0~100）、被 @ 冷却、戳一戳冷却；</li>
+ *   <li>逐群精调回复概率（0~100）、被 @ 冷却、戳一戳冷却，不重写对话模式；</li>
  *   <li>逐群独立人设覆盖（{@code personaPerChat["group:<id>"]}）与记忆隔离开关；</li>
  *   <li>保存后严格保持当前滚动位置不回顶。</li>
  * </ul>
@@ -29,6 +29,9 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 final class PerGroupScreen extends Screen {
 
     private final BotConfigHost cfg;
+    private final BotConfigScreen.SaveSession saves;
+    private Map<String, Object> initial;
+    private boolean leaving;
 
     private Object data;
     private boolean loaded;
@@ -72,6 +75,7 @@ final class PerGroupScreen extends Screen {
     PerGroupScreen(AppShell shell, BotConfigHost host) {
         super(shell);
         this.cfg = host;
+        this.saves = new BotConfigScreen.SaveSession(this, host);
     }
 
     @Override
@@ -98,15 +102,8 @@ final class PerGroupScreen extends Screen {
         row.setPadding(dp(Theme.S3), dp(Theme.S2), dp(Theme.S2), dp(Theme.S2));
         TextView discard = Ui.button(activity, t, "重新载入", false);
         discard.setOnClickListener(v -> {
-            loaded = false;
-            probDraft.clear();
-            mentionCdDraft.clear();
-            pokeCdDraft.clear();
-            personaDraft.clear();
-            isolatedMemDraft.clear();
-            ensureLoaded();
-            render();
-            host().toast("已恢复为已保存配置");
+            if (hasUnsavedChanges()) saves.confirmDiscard(this::reload);
+            else reload();
         });
         TextView saveBtn = Ui.button(activity, t, "保存配置", true);
         saveBtn.setOnClickListener(v -> {
@@ -137,16 +134,32 @@ final class PerGroupScreen extends Screen {
     @Override
     boolean handleBack() {
         if (selectedGroupId != null) {
-            applyDetailInputs(selectedGroupId);
+            if (!applyDetailInputs(selectedGroupId)) return true;
             selectedGroupId = null;
             savedDetailScrollY = 0;
             render();
+            return true;
+        }
+        if (!leaving && hasUnsavedChanges()) {
+            saves.confirmDiscard(() -> { leaving = true; shell.handleBack(); });
             return true;
         }
         return false;
     }
 
     // ------------------------------------------------------------------ 数据
+
+    private void reload() {
+        loaded = false;
+        ensureLoaded();
+        if (loadError != null && initial != null) {
+            host().toast(loadError + "，草稿保留");
+            loadError = null;
+            return;
+        }
+        render();
+        if (loadError == null) host().toast("已恢复为已保存配置");
+    }
 
     private void ensureLoaded() {
         if (loaded) return;
@@ -158,7 +171,15 @@ final class PerGroupScreen extends Screen {
                 loadError = "读不到 config.json";
                 return;
             }
-            data = BotConfigJson.parse(json);
+            loadForm(BotConfigJson.parse(json));
+        } catch (Throwable ex) {
+            loadError = "读取配置失败：" + ex.getMessage();
+        }
+    }
+
+    private void loadForm(Object doc) {
+            if (!BotConfigJson.isObject(doc)) throw new IllegalArgumentException("配置不是对象");
+            data = doc;
             List<Object> list = BotConfigJson.asArray(BotConfigJson.get(data, "allow.groups"));
             Map<String, Object> ps = BotConfigJson.asObject(BotConfigJson.get(data, "store.groupSliderPos"));
             Map<String, Object> mcd = BotConfigJson.asObject(BotConfigJson.get(data, "conversation.groupMentionCooldownSec"));
@@ -166,7 +187,7 @@ final class PerGroupScreen extends Screen {
             Map<String, Object> ppc = BotConfigJson.asObject(BotConfigJson.get(data, "personaPerChat"));
             Map<String, Object> mpc = BotConfigJson.asObject(BotConfigJson.get(data, "memoryPerChat"));
             Object gd = BotConfigJson.get(data, "groupDefaults");
-            int fallback = intOf(BotConfigJson.get(gd, "randomPercent"),
+            int fallback = intOf(BotConfigJson.displayValue(data, "groupDefaults.randomPercent"),
                     intOf(BotConfigJson.get(data, "store.contextSliderPos"),
                             intOf(BotConfigJson.get(data, "store.randomPercent"), 5)));
             globalRandomPercent = fallback;
@@ -212,9 +233,8 @@ final class PerGroupScreen extends Screen {
                 }
                 isolatedMemDraft.put(id, iso);
             }
-        } catch (Throwable ex) {
-            loadError = "读取配置失败：" + ex.getMessage();
-        }
+            initial = form();
+            if (!probDraft.containsKey(selectedGroupId)) selectedGroupId = null;
     }
 
     // ------------------------------------------------------------------ 渲染
@@ -222,8 +242,8 @@ final class PerGroupScreen extends Screen {
     private void render() {
         if (body == null) return;
         if (pageScroll != null) {
-            if (selectedGroupId == null) savedListScrollY = pageScroll.getScrollY();
-            else savedDetailScrollY = pageScroll.getScrollY();
+            if (globalProbInput != null) savedListScrollY = pageScroll.getScrollY();
+            else if (selectedGroupId != null) savedDetailScrollY = pageScroll.getScrollY();
         }
         globalProbInput = null;
         globalMentionInput = null;
@@ -264,7 +284,11 @@ final class PerGroupScreen extends Screen {
         gBox.addView(Ui.text(activity, "所有选择「跟随全局」的群统一生效此处数值；也可点进某个群单独覆盖。",
                 Theme.T_CAP, t.textSecondary), marginTop(4));
 
-        gBox.addView(Ui.text(activity, "全局随机回复概率 %（默认 5，0 = 仅 @ 与关键词）", Theme.T_CAP, t.textSecondary), marginTop(Theme.S2));
+        gBox.addView(Ui.text(activity, "全局随机回复概率 %（0 = 仅 @ 与关键词）", Theme.T_CAP, t.textSecondary), marginTop(Theme.S2));
+        String notice = BotConfigJson.aliasNotice(data, "groupDefaults.randomPercent");
+        if (!notice.isEmpty()) gBox.addView(Ui.text(activity, notice, Theme.T_CAP, t.textPrimary), marginTop(Theme.S1));
+        if (Boolean.TRUE.equals(BotConfigJson.get(data, "store.unifiedTier")))
+            gBox.addView(Ui.text(activity, "当前启用统一概率。单群概率只保存、不生效；需在主动发言分组关闭统一概率。", Theme.T_CAP, t.textPrimary), marginTop(Theme.S1));
         globalProbInput = numBox(String.valueOf(globalRandomPercent), "0~100");
         gBox.addView(globalProbInput, marginTop(Theme.S1));
 
@@ -285,7 +309,7 @@ final class PerGroupScreen extends Screen {
         gBox.addView(cdRow, marginTop(Theme.S2));
 
         LinearLayout actRow = Ui.row(activity);
-        TextView applyAllBtn = Ui.button(activity, t, "全部群恢复跟随全局", false);
+        TextView applyAllBtn = Ui.button(activity, t, "名单内群跟随全局", false);
         applyAllBtn.setOnClickListener(v -> {
             if (!applyGlobalInputs()) return;
             for (String gid : probDraft.keySet()) {
@@ -294,20 +318,20 @@ final class PerGroupScreen extends Screen {
                 mentionCdDraft.put(gid, null);
                 pokeCdDraft.put(gid, null);
             }
-            host().toast("已将全部群设为跟随全局，点底部「保存配置」生效");
+            host().toast("名单内群已设为跟随全局，点底部「保存配置」生效");
             render();
         });
         TextView refreshBtn = Ui.button(activity, t,
                 refreshingNames ? "刷新群名中…" : "刷新全部群名", false);
         Ui.enabled(refreshBtn, !refreshingNames);
         refreshBtn.setOnClickListener(v -> {
-            applyGlobalInputs();
+            if (!applyGlobalInputs()) return;
             refreshingNames = true;
             render();
             WhitelistPicker.refreshAllGroupNames(activity, count -> {
                 refreshingNames = false;
                 host().toast(count > 0 ? ("已刷新 " + count + " 个群名") : "已完成同步（未拉取到的群可点进手动设备注）");
-                render();
+                if (selectedGroupId == null && applyGlobalInputs()) render();
             });
         });
         actRow.addView(applyAllBtn, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
@@ -367,6 +391,7 @@ final class PerGroupScreen extends Screen {
         card.setFocusable(true);
         Ui.press(card, 0.985f);
         card.setOnClickListener(v -> {
+            if (!applyGlobalInputs()) return;
             if (pageScroll != null) savedListScrollY = pageScroll.getScrollY();
             selectedGroupId = id;
             savedDetailScrollY = 0;
@@ -393,6 +418,7 @@ final class PerGroupScreen extends Screen {
         remarkBtn.setOnClickListener(v -> ModelsScreen.W.textDialog(activity, t, "修改群备注（群 " + id + "）",
                 "仅保存于本机，优先于拉取群名展示；留空则恢复默认", name, InputType.TYPE_CLASS_TEXT, false, null,
                 val -> {
+                    if (!applyDetailInputs(id)) return;
                     WhitelistPicker.saveGroupRemark(activity, id, val);
                     host().toast("已更新群备注");
                     render();
@@ -414,6 +440,7 @@ final class PerGroupScreen extends Screen {
                 idx -> {
                     if ((idx == 1) == customMode) return;
                     overrideDraft.put(id, idx == 1);
+                    if (idx == 1) probDraft.put(id, globalRandomPercent);
                     if (idx == 0) {
                         probDraft.put(id, globalRandomPercent);
                         mentionCdDraft.put(id, null);
@@ -459,8 +486,7 @@ final class PerGroupScreen extends Screen {
                 Theme.T_CAP, t.textSecondary), marginTop(Theme.S1));
         TextView pickPersonaBtn = Ui.button(activity, t, "选择本群专属人设", false);
         pickPersonaBtn.setOnClickListener(v -> {
-            applyDetailInputs(id);
-            choosePersonaForGroup(id);
+            if (applyDetailInputs(id)) choosePersonaForGroup(id);
         });
         extBox.addView(pickPersonaBtn, marginTop(Theme.S2));
 
@@ -589,71 +615,78 @@ final class PerGroupScreen extends Screen {
 
     // ------------------------------------------------------------------ 保存
 
+    // 记录界面初值而非原始 JSON，防止把回退值、舍入值或跟随状态实体化。
+    private Map<String, Object> form() {
+        Map<String, Object> values = new LinkedHashMap<>();
+        values.put("groupDefaults.randomPercent", globalRandomPercent);
+        values.put("groupDefaults.mentionCooldownSec", globalMentionCooldown);
+        values.put("groupDefaults.pokeCooldownSec", globalPokeCooldown);
+        for (String id : probDraft.keySet()) {
+            boolean custom = Boolean.TRUE.equals(overrideDraft.get(id));
+            values.put("store.groupSliderPos/" + id, custom ? probDraft.get(id) : null);
+            values.put("conversation.groupMentionCooldownSec/" + id, custom ? mentionCdDraft.get(id) : null);
+            values.put("conversation.groupPokeCooldownSec/" + id, custom ? pokeCdDraft.get(id) : null);
+            values.put("personaPerChat/group:" + id, personaDraft.get(id));
+            values.put("memoryPerChat/group:" + id, isolatedMemDraft.get(id));
+        }
+        return values;
+    }
+
+    private boolean changed(EditText box, Integer value) {
+        return box != null && !box.getText().toString().equals(value == null ? "" : value.toString());
+    }
+
+    @Override boolean hasUnsavedChanges() {
+        return initial != null && (!initial.equals(form()) || changed(globalProbInput, globalRandomPercent)
+                || changed(globalMentionInput, globalMentionCooldown) || changed(globalPokeInput, globalPokeCooldown)
+                || changed(detailProbInput, probDraft.get(selectedGroupId))
+                || changed(detailMentionInput, mentionCdDraft.get(selectedGroupId))
+                || changed(detailPokeInput, pokeCdDraft.get(selectedGroupId)));
+    }
+
     private void save() {
+        if (initial == null || loadError != null) { host().toast("请先重新载入配置"); return; }
         try {
+            Map<String, Object> values = form();
+            if (values.equals(initial)) { host().toast("没有需要保存的改动"); return; }
             Object out = BotConfigJson.deepCopy(data);
-            // 同步保存「全部群全局默认」与底层 store/conversation 全局默认值
-            BotConfigJson.set(out, "conversation.mode", "lifecycle");
-            BotConfigJson.set(out, "conversation.unifiedMode", Boolean.TRUE);
-            BotConfigJson.set(out, "store.unifiedTier", Boolean.FALSE);
-            BotConfigJson.set(out, "store.contextSliderPos", new BotConfigJson.Num(String.valueOf(globalRandomPercent)));
-            BotConfigJson.set(out, "store.randomPercent", new BotConfigJson.Num(String.valueOf(globalRandomPercent)));
-            BotConfigJson.set(out, "conversation.mentionCooldownSec", new BotConfigJson.Num(String.valueOf(globalMentionCooldown)));
-            BotConfigJson.set(out, "conversation.pokeCooldownSec", new BotConfigJson.Num(String.valueOf(globalPokeCooldown)));
-            BotConfigJson.set(out, "groupDefaults.randomPercent", new BotConfigJson.Num(String.valueOf(globalRandomPercent)));
-            BotConfigJson.set(out, "groupDefaults.mentionCooldownSec", new BotConfigJson.Num(String.valueOf(globalMentionCooldown)));
-            BotConfigJson.set(out, "groupDefaults.pokeCooldownSec", new BotConfigJson.Num(String.valueOf(globalPokeCooldown)));
-
-            for (Map.Entry<String, Integer> e : probDraft.entrySet()) {
-                boolean custom = Boolean.TRUE.equals(overrideDraft.get(e.getKey()));
-                if (!custom) {
-                    removeKey(out, "store.groupSliderPos", e.getKey());
-                    removeKey(out, "conversation.groupMentionCooldownSec", e.getKey());
-                    removeKey(out, "conversation.groupPokeCooldownSec", e.getKey());
-                } else {
-                    setObjectKey(out, "store.groupSliderPos", e.getKey(),
-                            new BotConfigJson.Num(String.valueOf(e.getValue())));
-                    Integer mVal = mentionCdDraft.get(e.getKey());
-                    if (mVal == null) removeKey(out, "conversation.groupMentionCooldownSec", e.getKey());
-                    else setObjectKey(out, "conversation.groupMentionCooldownSec", e.getKey(),
-                            new BotConfigJson.Num(String.valueOf(mVal)));
-                    Integer pVal = pokeCdDraft.get(e.getKey());
-                    if (pVal == null) removeKey(out, "conversation.groupPokeCooldownSec", e.getKey());
-                    else setObjectKey(out, "conversation.groupPokeCooldownSec", e.getKey(),
-                            new BotConfigJson.Num(String.valueOf(pVal)));
+            for (String path : values.keySet()) {
+                Object value = values.get(path);
+                if (java.util.Objects.equals(value, initial.get(path))) continue;
+                if (path.startsWith("groupDefaults.")) {
+                    BotConfigJson.setEdited(out, path, value);
+                    continue;
                 }
-            }
-            for (Map.Entry<String, String> e : personaDraft.entrySet()) {
-                String key = "group:" + e.getKey();
-                String val = e.getValue() == null ? "" : e.getValue().trim();
-                if (val.isEmpty()) {
-                    removeKey(out, "personaPerChat", key);
-                } else {
-                    LinkedHashMap<String, Object> entry = new LinkedHashMap<String, Object>();
-                    entry.put("templateId", val);
-                    String md = findPersonaText(val);
-                    if (!md.isEmpty()) entry.put("roleText", md);
-                    setObjectKey(out, "personaPerChat", key, entry);
+                // 群标识按映射的字面键处理，不能当成 JSON 路径的一部分。
+                int separator = path.indexOf('/');
+                String parent = path.substring(0, separator), key = path.substring(separator + 1);
+                if (parent.equals("personaPerChat") || parent.equals("memoryPerChat")) {
+                    Map<String, Object> entries = BotConfigJson.asObject(BotConfigJson.get(out, parent));
+                    Object old = entries == null ? null : entries.get(key);
+                    if (old != null && !BotConfigJson.isObject(old)) throw new IllegalArgumentException("旧群配置结构异常，未写入");
+                    Map<String, Object> entry = old == null ? new LinkedHashMap<>() : BotConfigJson.asObject(old);
+                    if (parent.equals("personaPerChat")) {
+                        String template = (String) value;
+                        entry.remove("templateId");
+                        entry.remove("roleText");
+                        entry.remove("botName");
+                        if (!template.isEmpty()) {
+                            entry.put("templateId", template);
+                            String text = findPersonaText(template);
+                            if (!text.isEmpty()) entry.put("roleText", text);
+                        }
+                    } else if (Boolean.TRUE.equals(value)) entry.put("isolated", true);
+                    else entry.remove("isolated");
+                    value = entry.isEmpty() ? null : entry;
                 }
+                if (value == null) removeKey(out, parent, key);
+                else setObjectKey(out, parent, key, value);
             }
-            for (Map.Entry<String, Boolean> e : isolatedMemDraft.entrySet()) {
-                String key = "group:" + e.getKey();
-                if (!Boolean.TRUE.equals(e.getValue())) {
-                    removeKey(out, "memoryPerChat", key);
-                } else {
-                    LinkedHashMap<String, Object> entry = new LinkedHashMap<String, Object>();
-                    entry.put("isolated", Boolean.TRUE);
-                    setObjectKey(out, "memoryPerChat", key, entry);
-                }
-            }
-
-            if (!cfg.saveConfigJson(BotConfigJson.write(out))) {
-                host().toast("保存失败，改动仍在当前页面");
-                return;
-            }
-            data = out;
-            host().toast("已保存按群配置");
-            render();
+            saves.save(data, out, result -> {
+                loadForm(result);
+                host().toast("已保存按群配置");
+                render();
+            });
         } catch (Throwable ex) {
             host().toast("保存失败：" + ex.getMessage());
         }
@@ -676,8 +709,9 @@ final class PerGroupScreen extends Screen {
     private static void setObjectKey(Object root, String parentPath, String key, Object value) {
         Map<String, Object> m = BotConfigJson.asObject(BotConfigJson.get(root, parentPath));
         if (m == null) {
+            if (BotConfigJson.has(root, parentPath)) throw new IllegalArgumentException("旧配置不是映射：" + parentPath);
             m = new LinkedHashMap<String, Object>();
-            BotConfigJson.set(root, parentPath, m);
+            BotConfigJson.setEdited(root, parentPath, m);
         }
         m.put(key, value);
     }

@@ -15,3 +15,5 @@ export function createClient({Transport,ActionError,LegacyClient,instance,option
   return new Guard(options);
 }
 export function toolDefs() { return []; } // v11 builtins provided by the historical engine
+// Receiving notify/poke works independently. The built-in bridge has no verified outgoing nudge.
+export function allowsBuiltin(name) { return name !== 'send_poke'; }

@@ -596,9 +596,9 @@ final class IntimacyScreen extends Screen {
                         (quadLabel.length() > 0 ? quadLabel : "自然平稳")
                                 + String.format(Locale.US, "（P%+.2f · A%+.2f · D%+.2f）", padP, padA, padD));
                 if (!Double.isNaN(battery)) {
-                    String sText = Double.isNaN(sleepP) ? "" : (" · 睡眠压力 " + Math.round(sleepP * 100) + "%");
-                    kv(curCard.body, "社交电量", numText(battery) + " / 100" + sText);
+                    kv(curCard.body, "社交电量", numText(battery) + " / 100" + (battery < 25 ? " · 不太想多聊" : ""));
                 }
+                if (!Double.isNaN(sleepP)) kv(curCard.body, "睡眠压力", Math.round(sleepP * 100) + "%");
                 double pFactor = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "modulation.participationFactor"));
                 double dScale = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "modulation.delayScale"));
                 double maxB = BotConfigJson.numOf(BotConfigJson.get(moodOverviewTree, "modulation.maxBubbles"));

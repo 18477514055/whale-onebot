@@ -161,13 +161,16 @@ function normalizeComment(raw) {
  * 归一化单条子回复。
  * @param {any} raw
  */
-function normalizeReply(raw) {
+function normalizeReply(raw, rootRpid) {
   if (!raw || typeof raw !== 'object') return null;
   const rpid = toIdString(raw.rpid_str ?? raw.rpid);
   if (!rpid) return null;
 
+  const parent = toIdString(raw.parent_str ?? raw.parentRpid ?? raw.parent);
   return {
     rpid,
+    rootRpid: String(rootRpid),
+    parentRpid: parent && parent !== '0' ? parent : String(rootRpid),
     text: String(raw.text ?? raw.content?.message ?? raw.message ?? ''),
     author: String(raw.author ?? raw.member?.uname ?? ''),
     authorId: toIdString(raw.authorId ?? raw.member?.mid ?? raw.mid ?? ''),
@@ -205,6 +208,9 @@ export function createBiliAdapter({ call, selfUid, logger = console } = {}) {
       err.action = action;
       if (cause && typeof cause === 'object') {
         if (cause.code !== undefined) err.code = cause.code;
+        if (cause.outcome !== undefined) err.outcome = cause.outcome;
+        if (cause.retcode !== undefined) err.retcode = cause.retcode;
+        if (cause.blockedEntry) err.blockedEntry = cause.blockedEntry;
         if (cause.isVerify !== undefined) err.isVerify = cause.isVerify;
         if (cause.verify !== undefined) err.verify = cause.verify;
       }
@@ -416,7 +422,7 @@ export function createBiliAdapter({ call, selfUid, logger = console } = {}) {
     const body = unwrapData(res) ?? {};
     const rpid = toIdString(body.rpid_str ?? body.rpid ?? body.reply?.rpid_str ?? body.reply?.rpid ?? '');
     return {
-      ok: Boolean(res?.ok ?? true),
+      ok: Boolean(rpid) && res?.ok !== false && body.ok !== false && res?.status !== 'failed' && !Number(res?.retcode),
       rpid,
     };
   }
@@ -443,7 +449,7 @@ export function createBiliAdapter({ call, selfUid, logger = console } = {}) {
       if (rawReplies.length === 0) break;
 
       for (const item of rawReplies) {
-        const reply = normalizeReply(item);
+        const reply = normalizeReply(item, rootRpid);
         if (reply) collected.push(reply);
         if (collected.length >= limit) break;
       }

@@ -2,7 +2,7 @@
 //
 // 依据（2026-12-01 P1 专门对齐拍板）：
 // - P1-Q1：低社交电量下，群聊回复概率 = 用户设定群概率 × (lowBatteryReplyPercent / 100)（默认 50%，支持 0–100% 任意调节），
-//          同时表达风格同步改变（字数/气泡变短、更懒散）。
+//          同时减少闲聊，精力独立决定困意。
 // - P1-Q2：开启 3 项非提示词硬调制：① 气泡数与单条字数上限；② 拟人打字/阅读延迟系数；③ 模型采样温度微调（严肃求助自动归零）。
 //          不开启 PAD 对贴表情权重的额外压制。
 // - P1-Q3：自动从当前人设推导默认 PAD 基线 T0，并允许配置页覆盖基线与波动倍率。
@@ -78,15 +78,14 @@ export function derivePersonaPadBaseline(personaCfg = null, moodCfg = null) {
   return { p: round3(p), a: round3(a), d: round3(d), source };
 }
 
-/**
- * 依据 (P, A, D, 社交电量 B, 睡眠压力 S) 映射到直观中文象限状态。
- */
-export function classifyPadQuadrant({ p = 0, a = 0, d = 0, socialBattery = 75, sleepPressure = 0.25 } = {}) {
-  if (socialBattery < 25) {
-    return { id: 'social_low', label: '社恐省电', summary: '社交电量见底，想省着点说话' };
+// [layer: core] 与 mood-engine 的 tired/exhausted 同一界线。未知精力、作息、睡眠压力和社交意愿都不能单独推出困意。
+export const lowEnergy = energy => Number.isFinite(energy) && energy >= 0 && energy < 40;
+export function classifyPadQuadrant({ p = 0, a = 0, socialBattery = 75, energy } = {}) {
+  if (lowEnergy(energy)) {
+    return { id: 'sleepy', label: '有点困', summary: '精力偏低，节奏放慢、话偏短' };
   }
-  if (sleepPressure >= 0.78) {
-    return { id: 'sleepy', label: '犯困省流', summary: '睡眠压力较高，节奏放慢、话偏短' };
+  if (socialBattery < 25) {
+    return { id: 'social_low', label: '想安静一会儿', summary: '不太想多聊，少主动接话' };
   }
   if (p >= 0.22 && a >= 0.18) {
     return { id: 'excited', label: '元气兴奋', summary: '开心且兴致高，爱接话有梗' };
@@ -161,7 +160,8 @@ export function advancePadState(prev, {
 
   // 向下兼容旧版 0~100 刻度
   const compatMood = round1(clamp((p + 1) * 50, 0, 100));
-  const compatEnergy = round1(clamp((1 - sleepPressure) * 60 + socialBattery * 0.4, 0, 100));
+  // 旧兼容估值曾混入 40% 社交电量。仅无主精力数据时保留独立的压力换算，不用于判困。
+  const compatEnergy = round1((1 - sleepPressure) * 100);
   const quadrant = classifyPadQuadrant({ p, a, d, socialBattery, sleepPressure });
 
   return {
@@ -226,17 +226,18 @@ export function applyPadImpulse(state, {
     sleepPressure: round3(sleepPressure),
     quadrant,
     compatMood: round1(clamp((p + 1) * 50, 0, 100)),
-    compatEnergy: round1(clamp((1 - sleepPressure) * 60 + socialBattery * 0.4, 0, 100))
+    compatEnergy: round1((1 - sleepPressure) * 100)
   };
 }
 
 /**
  * 纯函数：计算 P1 拍板的 3 项非提示词硬调制 + 低电量可调百分比乘算。
- * - P1-Q1：低电量(B < 25)按用户设定群概率 × (lowBatteryReplyPercent / 100) 乘算，25..45 平滑过渡；同时风格同步变短懒散。
+ * - P1-Q1：低电量(B < 25)按用户设定群概率 × (lowBatteryReplyPercent / 100) 乘算，25..45 平滑过渡；同时减少闲聊。
  * - P1-Q2：仅调制 ① maxBubbles/maxChars、② delayScale、③ tempDelta（严肃场景自动熔断归零）。
  *          不压制贴表情/发梗图权重。
  */
 export function computePadModulation(padState, {
+  energy = padState?.energy,
   moodCfg = null,
   serious = false,
   isPrivate = false
@@ -245,7 +246,7 @@ export function computePadModulation(padState, {
   const p = clamp(padState?.p ?? 0.12, PAD_PLEASURE_FLOOR, PAD_PLEASURE_CEIL);
   const a = clamp(padState?.a ?? 0, -1, 1);
   const battery = clamp(padState?.socialBattery ?? 80, 0, 100);
-  const sleep = clamp(padState?.sleepPressure ?? 0.25, 0, 1);
+  const tired = lowEnergy(energy);
 
   // 低电量回复倍率（默认 50%，允许用户调为 0–100% 任意百分比）
   const lowPct = clamp(
@@ -293,10 +294,12 @@ export function computePadModulation(padState, {
   let maxBubbles = 2;
   let maxChars = 110;
   let styleDirective = '语气自然平和，正常聊天节奏。';
-  if (batteryTier === 'low' || sleep >= 0.78) {
+  if (tired || batteryTier === 'low') {
     maxBubbles = 1;
     maxChars = 55;
-    styleDirective = '此刻社交电量偏低/略感疲惫：回复尽量精炼、一两句收尾、略显懒散省电，不要长篇大论。';
+    styleDirective = tired
+      ? '精力偏低，可以自然流露一点困意，简短回应，不必反复强调。'
+      : '头脑清醒，只是不想多聊。少接话，不主动开新话题；有人找时精炼友好地回应，不必解释原因。';
   } else if (p <= -0.18) {
     maxBubbles = 1;
     maxChars = 65;
@@ -319,7 +322,7 @@ export function computePadModulation(padState, {
   const modDelayOn = cfg.hardModulateDelay !== false;
   let delayScale = 1.0;
   if (modDelayOn) {
-    if (batteryTier === 'low' || sleep >= 0.78) delayScale = 1.28;
+    if (tired || batteryTier === 'low') delayScale = 1.28;
     else if (a >= 0.25) delayScale = 0.84;
     else if (a <= -0.20) delayScale = 1.16;
   }

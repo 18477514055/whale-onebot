@@ -1,18 +1,15 @@
 package com.whaleonebot.ui;
 
-import android.content.Intent;
 import android.graphics.Typeface;
-import android.net.Uri;
-import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.CompoundButton;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import com.whaleonebot.BackgroundPolicy;
 import com.whaleonebot.net.MirrorFetch;
 
 import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
@@ -26,14 +23,12 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
  *   <li>三大分组白底卡片（每项配专属矢量图标 + 实时状态摘要，彻底消灭全页重复齿轮/推子图标与平铺杂乱感）：
  *       ① 机器人与部署（机器人与核心 / 环境配置）
  *       ② 更新与数据（版本与国内镜像 / 备份中心 / 远程设备与配对）
- *       ③ 外观与保活（外观主题 / 自动重启保活）。</li>
+ *       ③ 本机后台运行、外观与系统检查。</li>
  * </ol>
  */
 final class SettingsScreen extends Screen {
 
     private TextView themeValue;
-    private TextView watchdogValue;
-    private Switch watchdogSwitch;
 
     SettingsScreen(AppShell shell) {
         super(shell);
@@ -80,7 +75,7 @@ final class SettingsScreen extends Screen {
         col.addView(buildWizardHeroCard(remote), topMargin(dp(Theme.S3)));
 
         // ---------------- 分组 1：机器人与部署 ----------------
-        col.addView(groupLabel("全局模型库与部署"));
+        col.addView(groupLabel("全局资源与部署"));
         LinearLayout g1 = Ui.addCard(col, activity, t, 0);
 
         int providerCount = 0;
@@ -96,6 +91,12 @@ final class SettingsScreen extends Screen {
                 providerCount > 0 ? (providerCount + " 个渠道") : "待配置",
                 providerCount > 0 ? Ui.TONE_OK : Ui.TONE_WARN,
                 v -> shell.pushModelLibrary()));
+
+        g1.addView(Ui.divider(activity, t));
+        g1.addView(groupRow(IconView.BOX, "全局扩展库",
+                remote ? "请在目标设备上管理插件、MCP 和技能" : "集中配置插件、MCP 和技能，再由各机器人选用",
+                remote ? "需在本机管理" : "本机", Ui.TONE_NEUTRAL,
+                v -> shell.pushExtensionLibrary(null)));
 
         g1.addView(Ui.divider(activity, t));
 
@@ -160,8 +161,9 @@ final class SettingsScreen extends Screen {
                 Ui.TONE_NEUTRAL,
                 v -> shell.pushRemoteDevices(false)));
 
-        // ---------------- 分组 3：外观与保活 ----------------
-        col.addView(groupLabel("外观与保活"));
+        if (!remote && !BotRegistry.isRemoteMode()) addBackgroundSettings(col);
+        else col.addView(Ui.text(activity, "后台运行与最近任务请在对应手机上设置。", Theme.T_CAP, t.textSecondary), topMargin(dp(Theme.S3)));
+        col.addView(groupLabel("外观与系统检查"));
         LinearLayout g3 = Ui.addCard(col, activity, t, 0);
 
         themeValue = Ui.text(activity, "当前主题：" + t.name + "（仅作用于本机 App）", Theme.T_CAP, t.textSecondary);
@@ -174,47 +176,13 @@ final class SettingsScreen extends Screen {
                 v -> shell.push(AppShell.P_THEME)));
 
         g3.addView(Ui.divider(activity, t));
-
-        boolean enabled = remote ? rm.activeSnapshot().watchdogEnabled : com.whaleonebot.Watchdog.isEnabled(activity);
-        watchdogValue = Ui.text(activity, watchdogText(enabled), Theme.T_CAP, t.textSecondary);
-        watchdogSwitch = new Switch(activity);
-        watchdogSwitch.setChecked(enabled);
-        watchdogSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                if (remote) {
-                    watchdogValue.setText(watchdogText(isChecked));
-                    new Thread(() -> {
-                        try {
-                            rm.callActiveRpc("watchdog.set", new org.json.JSONObject().put("enabled", isChecked), 8000);
-                            rm.triggerSnapshotRefresh();
-                        } catch (Throwable ex) {
-                            activity.runOnUiThread(() -> host().toast("远端自动重启设置失败：" + ex.getMessage()));
-                        }
-                    }, "remote-wd").start();
-                    return;
-                }
-                com.whaleonebot.Watchdog.setEnabled(activity, isChecked);
-                watchdogValue.setText(watchdogText(isChecked));
-                if (isChecked) {
-                    if (!com.whaleonebot.ContainerService.isRunning()
-                            && com.whaleonebot.ui.SetupState.read(activity.getFilesDir()).env) {
-                        com.whaleonebot.ContainerService.start(activity);
-                    }
-                    showAutostartDialog();
-                }
-            }
-        });
-        g3.addView(groupSwitchRow(IconView.POWER, "自动重启保活", watchdogValue, watchdogSwitch, remote));
-
-        g3.addView(Ui.divider(activity, t));
         int kaScore = remote ? rm.activeSnapshot().keepAliveScore : KeepAliveInspector.inspect(activity).score;
-        String kaBadge = remote ? (rm.activeSnapshot().netProxyHijack ? "代理风险" : (kaScore + " 分"))
+        String kaBadge = remote ? (rm.activeSnapshot().netProxyHijack ? "代理或 VPN" : (kaScore + " 分"))
                 : (kaScore + " 分");
         g3.addView(groupRow(
                 IconView.SHIELD,
-                "登录健康与系统保活自检仪",
-                "逐项检查电池白名单、自启动、精确闹钟与 VPN 代理劫持",
+                "监测中心",
+                "平台登录、故障档案、网络自检与保活设置",
                 kaBadge,
                 kaScore < 70 || (remote && rm.activeSnapshot().netProxyHijack) ? Ui.TONE_WARN : Ui.TONE_OK,
                 v -> shell.pushLoginHealth()));
@@ -254,7 +222,8 @@ final class SettingsScreen extends Screen {
         tlp.rightMargin = dp(Theme.S2);
 
         LinearLayout head = Ui.row(activity);
-        head.addView(Ui.strong(activity, "一键部署向导", Theme.T_CARD, t.textPrimary));
+        head.addView(Ui.strong(activity, "一键部署向导", Theme.T_CARD, t.textPrimary),
+                new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams plp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
         plp.leftMargin = dp(8);
         head.addView(Ui.pill(activity, t, remote ? "远端可用" : "推荐", Ui.TONE_OK), plp);
@@ -299,7 +268,8 @@ final class SettingsScreen extends Screen {
         blp.rightMargin = dp(Theme.S2);
 
         LinearLayout titleRow = Ui.row(activity);
-        titleRow.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary));
+        titleRow.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary),
+                new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
         if (pillText != null && pillText.length() > 0) {
             LinearLayout.LayoutParams plp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
             plp.leftMargin = dp(8);
@@ -317,7 +287,48 @@ final class SettingsScreen extends Screen {
         return row;
     }
 
-    private LinearLayout groupSwitchRow(int icon, String title, TextView subView, Switch sw, boolean remoteBadge) {
+    private void addBackgroundSettings(LinearLayout col) {
+        col.addView(groupLabel("后台运行 · 本机"));
+        LinearLayout card = Ui.addCard(col, activity, t, 0);
+        TextView summary = Ui.text(activity, "", Theme.T_CAP, t.textSecondary);
+        Runnable update = () -> summary.setText(BackgroundPolicy.enabled(activity)
+                ? "划掉任务卡后，允许的机器人继续运行。按 Home 不停止。系统仍可能限制后台运行。"
+                : "划掉任务卡后全部停止。按 Home 或关闭开关本身不会停机。下方选择保留，重新开启后生效。");
+        update.run();
+        card.addView(groupSwitchRow(IconView.POWER, "本机后台运行", summary, BackgroundPolicy.enabled(activity), on -> {
+            BackgroundPolicy.setEnabled(activity, on);
+            update.run();
+            return true;
+        }));
+        int count = 0;
+        for (BotRegistry.Bot bot : BotRegistry.list()) {
+            if (!BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind)) continue;
+            count++;
+            card.addView(Ui.divider(activity, t));
+            card.addView(groupSwitchRow(IconView.CHAT, bot.name,
+                    Ui.text(activity, "划卡后继续运行，不改变平台开关。", Theme.T_CAP, t.textSecondary),
+                    BackgroundPolicy.botEnabled(activity, bot.id), on -> {
+                        BackgroundPolicy.setBotEnabled(activity, bot.id, on);
+                        return true;
+                    }));
+        }
+        if (count == 0) card.addView(Ui.text(activity, "新建本机机器人后，可在这里单独设置。", Theme.T_CAP, t.textSecondary));
+        card.addView(Ui.divider(activity, t));
+        boolean restricted = android.os.Build.VERSION.SDK_INT >= 35;
+        card.addView(groupSwitchRow(IconView.CPU, "开机恢复",
+                Ui.text(activity, restricted ? "当前系统不支持开机启动此服务，请手动打开。"
+                        : "需开启后台运行和自愈。仅尝试恢复上次运行的服务，不自动登录 QQ。", Theme.T_CAP, t.textSecondary),
+                !restricted && BackgroundPolicy.bootEnabled(activity),
+                restricted ? null : on -> BackgroundPolicy.setBootEnabled(activity, on)));
+        card.addView(Ui.divider(activity, t));
+        card.addView(groupSwitchRow(IconView.PALETTE, "隐藏最近任务卡",
+                Ui.text(activity, "仅隐藏本机任务卡。前台通知保留，点击返回工作台；隐藏后请在应用内停止。", Theme.T_CAP, t.textSecondary),
+                BackgroundPolicy.hidden(activity), on -> BackgroundPolicy.setHidden(activity, on)));
+    }
+
+    private interface Toggle { boolean change(boolean on); }
+
+    private LinearLayout groupSwitchRow(int icon, String title, TextView subView, boolean checked, Toggle toggle) {
         LinearLayout row = Ui.row(activity);
         row.setPadding(0, dp(Theme.S1 + 2), 0, dp(Theme.S1 + 2));
         row.setMinimumHeight(dp(Theme.TOUCH + 8));
@@ -334,18 +345,28 @@ final class SettingsScreen extends Screen {
         blp.leftMargin = dp(Theme.S3);
         blp.rightMargin = dp(Theme.S2);
 
-        LinearLayout titleRow = Ui.row(activity);
-        titleRow.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary));
-        if (remoteBadge) {
-            LinearLayout.LayoutParams plp = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
-            plp.leftMargin = dp(8);
-            titleRow.addView(Ui.pill(activity, t, "远端", Ui.TONE_OK), plp);
-        }
-        box.addView(titleRow, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        box.addView(Ui.strong(activity, title, Theme.T_BODY, t.textPrimary), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
         box.addView(subView, topMargin(dp(3)));
         row.addView(box, blp);
 
+        Switch sw = new Switch(activity);
+        sw.setContentDescription(title + "，" + subView.getText());
+        sw.setMinimumHeight(dp(Theme.TOUCH));
+        sw.setMinimumWidth(dp(Theme.TOUCH));
+        sw.setChecked(checked);
         row.addView(sw, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        if (toggle == null) {
+            sw.setEnabled(false);
+            return row;
+        }
+        sw.setOnCheckedChangeListener((button, on) -> {
+            if (RemoteBridge.isRemote() || !toggle.change(on)) {
+                sw.setChecked(!on);
+                host().toast("未能更改本机设置，请检查系统限制后重试");
+            }
+            sw.setContentDescription(title + "，" + subView.getText());
+        });
+        row.setOnClickListener(v -> sw.performClick());
         return row;
     }
 
@@ -373,12 +394,6 @@ final class SettingsScreen extends Screen {
         } catch (Throwable ignored) {
             return url;
         }
-    }
-
-    private static String watchdogText(boolean enabled) {
-        return enabled
-                ? "被系统杀掉后约 3 分钟内自动拉起"
-                : "关闭后被杀不会自动拉起";
     }
 
     private String readLocalProxyBadge() {
@@ -472,27 +487,6 @@ final class SettingsScreen extends Screen {
                 })
                 .setNegativeButton("取消", null)
                 .show();
-    }
-
-    private void showAutostartDialog() {
-        PromptSheet.confirm(
-                activity, t,
-                "建议同时允许自启动",
-                "否则被系统清理后不会再拉起。请在应用详情里允许自启动。",
-                "去设置",
-                () -> {
-                    try {
-                        Intent intent = new Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:" + activity.getPackageName()));
-                        activity.startActivity(intent);
-                    } catch (Throwable e) {
-                        android.util.Log.w("WhaleUI", "打开应用详情失败", e);
-                        host().toast("无法打开应用详情");
-                    }
-                },
-                null, null,
-                "知道了");
     }
 
     @Override

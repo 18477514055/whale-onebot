@@ -23,6 +23,7 @@
 // 负数 = 空转烧 CPU）。校验失败一律返回 `{ ok:false, error }`，由调用方决定怎么报。
 import path from 'node:path';
 import { secretFieldKeys } from './secrets.js';
+import { validatePluginScope } from './scope.js';
 
 export const PLUGIN_API_VERSION = 2;
 
@@ -348,6 +349,11 @@ export function parsePluginManifest(raw, { dir = '' } = {}) {
   const description = str(raw.description);
   if (description.length > MAX_DESCRIPTION) return { ok: false, error: `description 太长（上限 ${MAX_DESCRIPTION} 字）` };
 
+  let platforms;
+  if (raw.platforms !== undefined) {
+    try { platforms = validatePluginScope({ platforms: raw.platforms }).platforms; }
+    catch { return { ok: false, error: 'platforms 必须为平台标识数组' }; }
+  }
   const capabilities = raw.capabilities;
   if (!Array.isArray(capabilities) || capabilities.length === 0) {
     return { ok: false, error: 'capabilities 必须是非空数组（哪怕只声明 ["tools"]）' };
@@ -471,6 +477,7 @@ export function parsePluginManifest(raw, { dir = '' } = {}) {
     ok: true,
     manifest: {
       id, apiVersion, name, version, description,
+      ...(platforms ? { platforms } : {}),
       dir: dir || '',                 // 插件目录（宿主起进程时的 cwd 与 --allow-fs-read 目标）
       entry: entryAbs || entry,
       capabilities: [...capabilities],

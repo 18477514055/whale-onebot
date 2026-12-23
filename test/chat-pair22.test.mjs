@@ -1,0 +1,50 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {randomUUID} from 'node:crypto';
+import {ChatPair} from '../input/agent-app/src/rooms/pair.js';
+import {RoomStore} from '../input/agent-app/src/rooms/store.js';
+function setup(t,loopbackTest=true){
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'chat-test-'));
+  const db=new RoomStore(dir,'A'),seen=[];
+  const pair=new ChatPair(db,dir,async (history,shared)=>{seen.push({history,shared});return 'robot';},{loopbackTest});
+  t.after(()=>{pair.close();db.close();fs.rmSync(dir,{recursive:true,force:true});});
+  return {db,pair,seen};
+}
+const host='127.0.0.1';
+test('one-time TLS chat invite admits one member, never projects old history, never grants work',async t=>{
+  const a=setup(t),b=setup(t),c=setup(t);const {id}=a.db.create('test');
+  await a.db.say(id,'private',randomUUID(),async()=>'private assistant');
+  a.db.propose(id,'private work');
+  const {code}=await a.pair.invite(id,{host,friend:true});
+  await assert.rejects(a.pair.join({code}));
+  const {room}=await b.pair.join({code,friend:true});
+  assert.equal(room.humanCount,2);assert.ok(room.joined);assert.deepEqual(room.messages,[]);assert.deepEqual(room.tasks,[]);
+  assert.equal(a.db.friends().length,1);assert.equal(b.db.friends().length,1);
+  await assert.rejects(c.pair.join({code}));
+  const chat=await b.pair.say(room.id,{text:'帮我写插件',requestId:randomUUID()});
+  assert.equal(chat.messages.length,2);assert.equal(chat.messages[0].author,'');assert.equal(chat.messages[1].text,'robot');
+  assert.equal(a.seen[0].history.length,1);assert.equal(a.seen[0].shared,true);
+  assert.equal(a.db.view(id).tasks.length,0);assert.throws(()=>a.db.propose(id,'test'),{status:403});
+  const other=await a.pair.invite(id,{host});const third=await c.pair.join({...other,friend:true});
+  assert.equal(third.room.humanCount,3);assert.deepEqual(third.room.messages,[]);assert.equal(c.db.friends().length,0);
+  assert.equal((await b.pair.view(room.id)).messages.length,2);
+  a.pair.revoke(id);assert.equal(a.db.view(id).humanCount,1);assert.equal(a.db.view(id).everMulti,true);
+  await assert.rejects(b.pair.view(room.id));assert.throws(()=>a.db.propose(id,'test'),{status:403});
+  const again=await a.pair.invite(id,{host,friend:true,friendId:a.db.friends()[0].peer});
+  await assert.rejects(c.pair.join({...again,friend:true}));
+  assert.equal((await b.pair.join({...again,friend:true})).room.humanCount,2);
+});
+test('network scope, replacement, revocation and simultaneous invitation redemption',async t=>{
+  const a=setup(t),b=setup(t),c=setup(t),d=setup(t,false);const {id}=a.db.create('one');
+  await assert.rejects(d.pair.invite(d.db.create('two').id,{host}));
+  for(const ip of ['0.0.0.0','example.com','1.1.1.1','::1'])await assert.rejects(a.pair.invite(id,{host:ip}));
+  const old=await a.pair.invite(id,{host}),fresh=await a.pair.invite(id,{host});
+  await assert.rejects(b.pair.join(old));
+  const both=await Promise.allSettled([b.pair.join(fresh),c.pair.join(fresh)]);
+  assert.equal(both.filter(x=>x.status==='fulfilled').length,1);assert.equal(a.db.view(id).humanCount,2);
+  a.pair.revoke(id);const pending=await a.pair.invite(id,{host});a.pair.revoke(id);
+  await assert.rejects(c.pair.join(pending));
+});

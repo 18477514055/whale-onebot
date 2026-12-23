@@ -1,19 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiJson } from '../api.js';
+import { configIndex, selectConfig } from '../utils/configIndex.js';
 import { ToolQuickInsertBar, insertTextAtCursor } from './ToolsManagePanel.jsx';
 
 const PROMPT_TOOL_PATHS = new Set(['persona.roleText', 'persona.customRules']);
 
-function PromptTextareaWithTools({ value, placeholder, onChange, config }) {
+function PromptTextareaWithTools({ value, placeholder, onChange, config, peerId, botId, label }) {
   const taRef = useRef(null);
   return (
     <div className="col" style={{ gap: 6, width: '100%' }}>
       <ToolQuickInsertBar
+        peerId={peerId}
+        botId={botId}
         config={config}
         onPickTool={(toolId) => insertTextAtCursor(taRef.current, value ?? '', toolId, onChange)}
       />
       <textarea
         ref={taRef}
+        aria-label={label}
         className="f-textarea"
         rows={5}
         value={value ?? ''}
@@ -46,28 +50,28 @@ function setByPath(obj, dotted, value) {
   return clone;
 }
 
-export default function ConfigEditor({ schema, config, onChange, onSave, saving, groupFilter = null, title = '', subtitle = '' }) {
-  const groups = useMemo(() => {
-    const raw = schema?.groups || [];
-    const nonEmpty = raw.filter((g) => (g.sections || []).some((s) => (s.fields || []).length > 0));
-    if (Array.isArray(groupFilter) && groupFilter.length > 0) {
-      return nonEmpty.filter((g) => groupFilter.includes(g.id));
-    }
-    return nonEmpty;
-  }, [schema, groupFilter]);
-  const [activeGroupId, setActiveGroupId] = useState(groups[0]?.id || 'group-0');
-  const [tierMode, setTierMode] = useState('basic'); // 'basic' | 'all'
+export default function ConfigEditor({ schema, config, onChange, onSave, saving, peerId, botId,
+  qqOnly = false, initialQuery = '', onNavigate, title, subtitle }) {
+  const index = useMemo(() => configIndex(schema), [schema]);
+  const [activeGroupId, setActiveGroupId] = useState(qqOnly ? 'group-0' : 'group-1');
+  const [tierMode, setTierMode] = useState('all');
   const [presets, setPresets] = useState([]);
   const [presetMsg, setPresetMsg] = useState('');
-  const [query, setQuery] = useState('');
+  const [undoStack, setUndoStack] = useState([]);
+  const [query, setQuery] = useState(initialQuery);
+  const searching = Boolean(query.trim());
+  const { groups, active, pages, sections, count } = useMemo(() => selectConfig(index,
+    { query, groupId: activeGroupId, basic: tierMode === 'basic', qqOnly }),
+  [index, query, activeGroupId, tierMode, qqOnly]);
   const searchRef = useRef(null);
   const rootRef = useRef(null);
 
   useEffect(() => {
+    if (qqOnly) return;
     apiJson('/api/host/presets').then((r) => {
       if (Array.isArray(r?.presets)) setPresets(r.presets);
     }).catch(() => {});
-  }, []);
+  }, [qqOnly]);
 
   const applyPreset = (preset) => {
     if (!preset?.patch) return;
@@ -85,8 +89,9 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
     };
     const next = mergeSafe(config, preset.patch);
     next.behaviorPreset = preset.id;
+    setUndoStack((prev) => [...prev.slice(-19), { label: `套用预设「${preset.name}」`, snapshot: structuredClone(config || {}) }]);
     onChange(next);
-    setPresetMsg(`已套用预设「${preset.name}」（保留 Key/白名单/人设），点「保存并重载」生效`);
+    setPresetMsg(`已套用预设「${preset.name}」（保留 Key/白名单/人设），可点「撤销修改」还原或点「保存并重载」生效`);
   };
 
   const exportPresetJson = async () => {
@@ -119,12 +124,6 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
   };
 
   useEffect(() => {
-    if (groups.length && !groups.some((g) => g.id === activeGroupId)) {
-      setActiveGroupId(groups[0].id);
-    }
-  }, [groups, activeGroupId]);
-
-  useEffect(() => {
     const onKey = (e) => {
       // 仅当前可见标签页响应 Ctrl+S / Ctrl+F，杜绝后台隐藏标签页误保存
       if (!rootRef.current || rootRef.current.offsetParent === null) return;
@@ -134,50 +133,38 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
         searchRef.current?.focus();
       } else if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (!saving) onSave();
+        if (!saving && index.total) onSave();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onSave, saving]);
+  }, [onSave, saving, index.total]);
 
-  const filteredSections = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const matchTier = (f) => tierMode === 'all' || f.tier === 'basic' || !f.tier;
-    if (q) {
-      const matched = [];
-      for (const g of groups) {
-        for (const s of g.sections || []) {
-          const fields = (s.fields || []).filter((f) =>
-            (f.label || '').toLowerCase().includes(q)
-            || (f.path || '').toLowerCase().includes(q)
-            || (f.hint || '').toLowerCase().includes(q)
-          );
-          if (fields.length) matched.push({ ...s, groupTitle: g.title, fields });
-        }
-      }
-      return matched;
-    }
-    const g = groups.find((x) => x.id === activeGroupId) || groups[0];
-    if (!g) return [];
-    const secs = (g.sections || [])
-      .map((s) => ({ ...s, groupTitle: g.title, fields: (s.fields || []).filter(matchTier) }))
-      .filter((s) => s.fields.length > 0);
-    // 若该分组没有标注 basic 字段，自动退回展示该分组全量字段，绝不出现空卡片
-    return secs.length > 0 ? secs : (g.sections || []).map((s) => ({ ...s, groupTitle: g.title }));
-  }, [groups, activeGroupId, query, tierMode]);
+  const updateField = (path, val) => {
+    setUndoStack((prev) => [...prev.slice(-19), { label: path, snapshot: structuredClone(config || {}) }]);
+    onChange(setByPath(config, path, val));
+  };
 
-  const updateField = (path, val) => onChange(setByPath(config, path, val));
+  const handleUndo = () => {
+    setUndoStack((prev) => {
+      if (!prev.length) return prev;
+      const last = prev[prev.length - 1];
+      onChange(last.snapshot);
+      setPresetMsg(`已撤销最近一次修改（${last.label}）`);
+      return prev.slice(0, -1);
+    });
+  };
 
   const renderField = (f) => {
     const raw = getByPath(config, f.path);
     const factor = f.factor && f.factor > 0 ? f.factor : 1;
+    if (f.readOnly) return <span className="muted">{String(raw ?? f.values?.[0] ?? '—')}（只读）</span>;
 
     if (f.type === 'bool') {
       const checked = raw === undefined ? Boolean(f.defBool) : Boolean(raw);
       return (
         <label className="row" style={{ cursor: 'pointer' }}>
-          <input type="checkbox" checked={checked} onChange={(e) => updateField(f.path, e.target.checked)} />
+          <input type="checkbox" aria-label={f.label} checked={checked} onChange={(e) => updateField(f.path, e.target.checked)} />
           <span className="muted">{checked ? '已开启' : '已关闭'}</span>
         </label>
       );
@@ -189,6 +176,7 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
         <input
           className="f-input"
           type="number"
+          aria-label={f.label}
           step={f.type === 'dec' ? '0.01' : '1'}
           value={display}
           placeholder={f.hasRange ? `${f.min} ~ ${f.max}` : ''}
@@ -202,8 +190,12 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
     }
 
     if (f.type === 'enum' && Array.isArray(f.values)) {
+      // 旧配置未存档位时显示核心默认值，选中后仍写数字；其他枚举保持原来的字符串语义。
+      const expressionLevel = f.path === 'sticker.encourage' || f.path === 'sticker.kaomojiEncourage';
       return (
-        <select className="f-select" value={raw ?? f.values[0] ?? ''} onChange={(e) => updateField(f.path, e.target.value)}>
+        <select className="f-select" aria-label={f.label}
+          value={raw ?? (expressionLevel ? 2 : f.values[0] ?? '')}
+          onChange={(e) => updateField(f.path, expressionLevel ? Number(e.target.value) : e.target.value)}>
           {f.values.map((v, i) => (
             <option key={v} value={v}>{(f.valueLabels && f.valueLabels[i]) || v}</option>
           ))}
@@ -215,6 +207,7 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
       if (PROMPT_TOOL_PATHS.has(f.path)) {
         return (
           <PromptTextareaWithTools
+            peerId={peerId} botId={botId} label={f.label}
             value={raw ?? ''}
             placeholder={f.placeholder || ''}
             config={config}
@@ -226,6 +219,7 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
         <textarea
           className="f-textarea"
           rows={3}
+          aria-label={f.label}
           value={raw ?? ''}
           placeholder={f.placeholder || ''}
           onChange={(e) => updateField(f.path, e.target.value)}
@@ -239,6 +233,7 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
         <input
           className="f-input"
           value={arr.join(', ')}
+          aria-label={f.label}
           placeholder="多项以英文逗号分隔"
           onChange={(e) => updateField(f.path, e.target.value.split(',').map((s) => s.trim()).filter(Boolean))}
         />
@@ -252,6 +247,7 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
           key={`${f.path}:${text}`}
           className="f-input mono"
           defaultValue={text}
+          aria-label={f.label}
           placeholder='JSON 映射，如 {"123456": 0.3}'
           onBlur={(e) => {
             try {
@@ -266,6 +262,7 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
     return (
       <input
         className="f-input"
+        aria-label={f.label}
         value={raw ?? ''}
         placeholder={f.placeholder || ''}
         onChange={(e) => updateField(f.path, e.target.value)}
@@ -279,29 +276,33 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
         <div className="row-between">
           <div>
             <div style={{ fontWeight: 600, fontSize: 15 }}>
-              {title || `运行端共享配置面板（${groups.length} 组）`}
+              {title} · {index.groups.length} 组 {index.total} 项
             </div>
-            <div className="caption">{subtitle || '与 Android 端 BotConfigSchema 100% 同源，按 Ctrl+F 快速搜索 · Ctrl+S 保存热重载'}</div>
+            <div className="caption">{subtitle}</div>
           </div>
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-            <div className="segmented" role="tablist">
-              <button role="tab" aria-selected={tierMode === 'basic'} className={`segmented-btn ${tierMode === 'basic' ? 'active' : ''}`} onClick={() => setTierMode('basic')}>
-                常用设置
+            {!searching && <div className="segmented" role="group" aria-label="显示范围">
+              <button aria-pressed={tierMode === 'all'} className={`segmented-btn ${tierMode === 'all' ? 'active' : ''}`} onClick={() => setTierMode('all')}>
+                完整分组
               </button>
-              <button role="tab" aria-selected={tierMode === 'all'} className={`segmented-btn ${tierMode === 'all' ? 'active' : ''}`} onClick={() => setTierMode('all')}>
-                全部高级参数
+              <button aria-pressed={tierMode === 'basic'} className={`segmented-btn ${tierMode === 'basic' ? 'active' : ''}`} onClick={() => setTierMode('basic')}>
+                常用快捷
               </button>
-            </div>
+            </div>}
             <input
               ref={searchRef}
+              type="search"
               className="f-input"
-              style={{ width: 220 }}
-              placeholder="搜索配置项或路径 (Ctrl+F)…"
-              aria-label="搜索配置项"
+              style={{ width: 260, maxWidth: '100%' }}
+              placeholder="搜索全部分组、路径、专页 (Ctrl+F)"
+              aria-label="搜索全部配置与专页"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
-            <button className="f-btn primary" disabled={saving} onClick={onSave} title="保存并热重载 (Ctrl+S)">
+            <button className="f-btn" disabled={saving || undoStack.length === 0} onClick={handleUndo} title="撤销最近一次配置更改（对齐手机端逆向撤销）">
+              ↶ 撤销 ({undoStack.length})
+            </button>
+            <button className="f-btn primary" disabled={saving || !index.total} onClick={onSave} title="保存并热重载 (Ctrl+S)">
               {saving ? '保存中…' : '保存并重载'}
             </button>
           </div>
@@ -328,25 +329,33 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
           </div>
         )}
         {presetMsg && <div className="caption" style={{ marginTop: 6, color: 'var(--colorBrandForeground1)' }}>{presetMsg}</div>}
-        {!query && (
-          <div className="row" style={{ marginTop: 12, gap: 6 }}>
-            {groups.map((g) => (
-              <button
-                key={g.id}
-                className={`f-btn sm ${activeGroupId === g.id ? 'primary' : 'subtle'}`}
-                onClick={() => setActiveGroupId(g.id)}
-              >
-                {g.title}
-              </button>
-            ))}
-          </div>
-        )}
+        {!searching && ['core', 'qq'].map(owner => {
+          const owned = groups.filter(g => g.owner === owner);
+          if (!owned.length) return null;
+          return <div key={owner} className="row" style={{ marginTop: 'var(--spacingVerticalM)' }}>
+            <strong>{owner === 'qq' ? 'QQ 相关' : '机器人本体'}</strong>
+            {owned.map(g => <button key={g.id} aria-pressed={active?.id === g.id}
+              className={`f-btn sm ${active?.id === g.id ? 'primary' : 'subtle'}`}
+              onClick={() => setActiveGroupId(g.id)}>{g.title} ({g.count})</button>)}
+          </div>;
+        })}
+        {onNavigate && pages.length > 0 && <div className="row" style={{ marginTop: 'var(--spacingVerticalM)' }}>
+          <strong>专页</strong>
+          {pages.map(p => (
+            <button className="f-btn sm" key={p.id} onClick={() => onNavigate(p)}>{p.title}</button>
+          ))}
+        </div>}
+        <div className="caption" role="status" style={{ marginTop: 'var(--spacingVerticalM)' }}>
+          {!index.total ? '未取得配置目录，请刷新后重试。' : searching
+            ? (count || pages.length ? `全部分组中找到 ${count} 项配置、${pages.length} 个专页` : '未找到匹配项，请尝试其他名称或路径。')
+            : !count ? '该组没有常用项，请切换到「完整分组」。' : `当前分组显示 ${count} / ${active.count} 项`}
+        </div>
       </div>
 
-      {filteredSections.map((sec, idx) => (
+      {sections.map((sec, idx) => (
         <div className="f-card" key={`${sec.groupTitle}-${sec.title}-${idx}`}>
           <div className="f-card-header">
-            <h2 className="f-card-title">{sec.groupTitle} · {sec.title}</h2>
+            <h2 className="f-card-title">{sec.owner === 'qq' ? 'QQ 相关' : '机器人本体'} / {sec.groupTitle} / {sec.title}</h2>
             <span className="f-pill">{sec.fields.length} 项</span>
           </div>
           {sec.note && <div className="caption" style={{ marginBottom: 10 }}>{sec.note}</div>}
@@ -354,15 +363,18 @@ export default function ConfigEditor({ schema, config, onChange, onSave, saving,
             {sec.fields.map((f) => (
               <div
                 key={f.path}
+                data-config-path={f.path}
                 className="f-list-row"
-                style={{ display: 'grid', gridTemplateColumns: 'minmax(200px, 1fr) minmax(220px, 1.15fr)', alignItems: 'center' }}
+                style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', overflowWrap: 'anywhere' }}
               >
                 <div>
                   <div style={{ fontWeight: 600, fontSize: 13 }}>{f.label}</div>
                   {f.hint && <div className="caption">{f.hint}</div>}
-                  <div className="caption mono" style={{ opacity: 0.72 }}>{f.path}</div>
+                  <div className="caption mono">{f.path}</div>
                 </div>
-                <div>{renderField(f)}</div>
+                <div>{qqOnly && sec.owner !== 'qq'
+                  ? <button className="f-btn sm" onClick={() => onNavigate({ id: 'global-config', query: f.path })}>在工作台定位</button>
+                  : renderField(f)}</div>
               </div>
             ))}
           </div>

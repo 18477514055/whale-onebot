@@ -96,8 +96,9 @@ test('a timed-out probe is never re-probed (it already spent its budget)', async
 
 test('a wrong identity is never retried and is reported as an identity problem', async () => {
   const client = connect(makeUpstream(otherAccount, ok));
-  await assert.rejects(client.call('send_group_msg', {group_id: 1, message: 'x'}), /identity is missing or not the fixed expected account/);
+  await assert.rejects(client.call('send_group_msg', {group_id: 1, message: 'x'}), /http identity account mismatch/);
   assert.equal(client.httpCalls, 1);
+  assert.equal(client.wsCalls, 0);
 });
 
 test('a transient rejection followed by a healthy probe still dispatches', async () => {
@@ -119,9 +120,41 @@ test('a wedged HTTP channel does not silence a WS-verified bot', async () => {
   assert.equal(client.dualVerified, false);
 });
 
+test('旧 HTTP 验身失败不能将业务动作转投新连接或已重新配置的同一连接', async () => {
+  for (const mode of ['socket','config']) {
+    const pending = Promise.withResolvers();
+    const client = connect(makeUpstream(() => pending.promise, ok));
+    const operation = client.call('send_group_msg', {});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(client.httpCalls, 1);
+    const epoch = client.connectionEpoch;
+    if (mode === 'socket') client.socket = new FakeSocket();
+    else {
+      const url = client.httpUrl;
+      client.httpUrl = 'http://127.0.0.1:13801';
+      client.httpUrl = url;
+    }
+    pending.reject(new Error('timeout'));
+    await assert.rejects(operation, {code:'LOCAL_ACCOUNT_GUARD'});
+    assert.notEqual(client.connectionEpoch, epoch);
+    assert.equal(client.wsCalls, 0);
+  }
+});
+
+test('业务写入报错即使带 transportFailure 标记也不得改用 WS 再写一次', async () => {
+  const failure = Object.assign(new Error('lost receipt'), {transportFailure:true, outcome:'unknown'});
+  const client = connect(makeUpstream(action => {
+    if (action === 'get_login_info') return ok();
+    throw failure;
+  }, ok));
+  await assert.rejects(client.call('send_group_msg', {}), error => error === failure);
+  assert.equal(client.httpCalls, 2);
+  assert.equal(client.wsCalls, 0);
+});
+
 test('a wrong identity on the fallback channel is still refused, never dispatched', async () => {
   const client = connect(makeUpstream(refuse, otherAccount));
-  await assert.rejects(client.call('send_group_msg', {group_id: 1, message: 'x'}), /ws identity is missing or not the fixed expected account/);
+  await assert.rejects(client.call('send_group_msg', {group_id: 1, message: 'x'}), /ws identity account mismatch/);
   // ws probe answered with a foreign account: one probe, zero dispatches
   assert.equal(client.wsCalls, 1);
 });

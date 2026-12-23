@@ -8,11 +8,7 @@ import BotDashboardPanel from './BotDashboardPanel.jsx';
 import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
 
-// 仅属于 QQ / OneBot 平台的 config.json 分组（含群管、空间说说/群日报、好友申请/群黑话）
-const QQ_SPECIFIC_GROUPS = [
-  'group-0', 'group-2', 'group-3', 'group-4', 'group-5',
-  'group-10', 'group-12', 'group-14', 'group-15', 'group-17', 'group-19'
-];
+import { readBotConfig } from '../utils/configIndex.js';
 
 const PLATFORM_META = {
   qq: { label: 'QQ', icon: '💬' },
@@ -47,7 +43,12 @@ const BILI_DEFAULT_SETTINGS = {
   'read.maxPerVideo': 20,
   'read.order': 'hot',
   'read.storeToLibrary': true,
+  'write.grantsVersion': 1,
   'write.enabled': false,
+  'write.likeEnabled': false,
+  'write.favoriteEnabled': false,
+  'write.coinEnabled': false,
+  'write.followEnabled': false,
   'write.commentPerDay': 10,
   'write.commentPerVideo': 1,
   'write.likePerDay': 50,
@@ -134,7 +135,8 @@ export default function PlatformDetailPage({
   const [qqGroups, setQqGroups] = useState([]);
   const [qqFriends, setQqFriends] = useState([]);
   const [qqListsLoading, setQqListsLoading] = useState(false);
-  const [biliTier, setBiliTier] = useState('basic'); // 'basic' | 'all'
+  const [biliTier, setBiliTier] = useState('all');
+  const [loadedStore, setLoadedStore] = useState('');
 
   const fetchQqLiveLists = async () => {
     setQqListsLoading(true);
@@ -156,6 +158,7 @@ export default function PlatformDetailPage({
 
   // B 站专属状态（与 Android BiliSettings / BiliPlatformScreen 1:1 对齐）
   const [biliBindingId, setBiliBindingId] = useState('initial-bilibili');
+  const storeId = platform === 'bilibili' ? `bilibili:${biliBindingId}` : platform;
   const [biliInfo, setBiliInfo] = useState(null);
   const [biliCookie, setBiliCookie] = useState('');
   const [biliSettings, setBiliSettings] = useState(BILI_DEFAULT_SETTINGS);
@@ -200,9 +203,12 @@ export default function PlatformDetailPage({
         if (!dirtyRef.current || forceConfig) {
           try {
             const cfgRes = await callPeerRpc(peerId, 'config.load', { botId });
-            setConfig(cfgRes?.config || (cfgRes?.json ? JSON.parse(cfgRes.json) : {}));
+            const next = readBotConfig(cfgRes);
+            if (dirtyRef.current && !forceConfig) return;
+            setConfig(next);
+            setLoadedStore('qq');
             if (forceConfig) { setDirty(false); dirtyRef.current = false; setConflictNotice(null); }
-          } catch {}
+          } catch (err) { notify(`读取 QQ 配置失败：${err.message}`); }
         }
       } else if (platform === 'bilibili') {
         try { setBiliInfo(await callPeerRpc(peerId, 'bili.status', { botId, bindingId: biliBindingId })); } catch {}
@@ -210,8 +216,9 @@ export default function PlatformDetailPage({
           try {
             const bsRes = await callPeerRpc(peerId, 'bili.settingsGet', { botId, bindingId: biliBindingId });
             const parsed = bsRes?.settings || (bsRes?.json ? JSON.parse(bsRes.json) : null);
-            if (parsed && typeof parsed === 'object') {
+            if (bsRes?.ok !== false && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (!biliDirtyRef.current || forceConfig)) {
               setBiliSettings({ ...BILI_DEFAULT_SETTINGS, ...parsed });
+              setLoadedStore(`bilibili:${biliBindingId}`);
               if (forceConfig) { setBiliDirty(false); biliDirtyRef.current = false; }
             }
           } catch {}
@@ -242,7 +249,8 @@ export default function PlatformDetailPage({
           try {
             const dcRes = await callPeerRpc(peerId, 'douyin.configGet', { botId });
             const parsed = dcRes?.config || (dcRes?.json ? JSON.parse(dcRes.json) : null);
-            if (parsed && typeof parsed === 'object') {
+            if (dcRes?.ok !== false && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (!douyinDirtyRef.current || forceConfig)) {
+              setLoadedStore('douyin');
               setDouyinConfig({
                 ...DOUYIN_DEFAULT_CONFIG,
                 ...parsed,
@@ -284,7 +292,7 @@ export default function PlatformDetailPage({
   }, [peerId, botId, platform, isLocal, hostApiPrefix, logRole, biliBindingId, biliPage]);
 
   useEffect(() => {
-    refresh(true);
+    refresh(false);
     const t = setInterval(() => refresh(false), isLocal ? 4000 : 6000);
     return () => clearInterval(t);
   }, [refresh, isLocal]);
@@ -335,7 +343,8 @@ export default function PlatformDetailPage({
   const handleSaveQqConfig = async () => {
     setBusy(true);
     try {
-      await callPeerRpc(peerId, 'config.save', { botId, config, json: JSON.stringify(config, null, 2) });
+      const result = await callPeerRpc(peerId, 'config.save', { botId, config, json: JSON.stringify(config, null, 2) });
+      if (result?.ok === false) throw new Error(result.error || '运行端未接受配置');
       setDirty(false);
       setConflictNotice(null);
       emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: '保存 QQ 平台配置', updatedAt: Date.now() });
@@ -350,12 +359,13 @@ export default function PlatformDetailPage({
   const handleSaveBiliSettings = async () => {
     setBusy(true);
     try {
-      await callPeerRpc(peerId, 'bili.settingsSet', {
+      const result = await callPeerRpc(peerId, 'bili.settingsSet', {
         botId,
         bindingId: biliBindingId,
         settings: biliSettings,
         json: JSON.stringify(biliSettings)
       });
+      if (result?.ok === false) throw new Error(result.error || '运行端未接受配置');
       setBiliDirty(false);
       setConflictNotice(null);
       emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: '保存 B 站平台配置', updatedAt: Date.now() });
@@ -370,11 +380,12 @@ export default function PlatformDetailPage({
   const handleSaveDouyinConfig = async () => {
     setBusy(true);
     try {
-      await callPeerRpc(peerId, 'douyin.configSet', {
+      const result = await callPeerRpc(peerId, 'douyin.configSet', {
         botId,
         config: douyinConfig,
         json: JSON.stringify(douyinConfig)
       });
+      if (result?.ok === false) throw new Error(result.error || '运行端未接受配置');
       setDouyinDirty(false);
       setConflictNotice(null);
       emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: '保存抖音平台配置', updatedAt: Date.now() });
@@ -412,6 +423,10 @@ export default function PlatformDetailPage({
 
   const showLoginForm = platform === 'qq' && (!qqHealth?.online || expandLogin || Boolean(qrUrl) || Boolean(qrImgB64));
   const originLabel = origin === 'device' ? `机器详情 (${peer?.name || peerId})` : (origin === 'monitor' ? '监测中心' : '全部机器人');
+  const returnToBot = (destination) => {
+    if ((dirty || biliDirty || douyinDirty) && !window.confirm('放弃当前平台尚未保存的设置并返回工作台？')) return;
+    onBackToBot(destination);
+  };
 
   return (
     <div className="col" style={{ gap: 'var(--spacingVerticalL)' }}>
@@ -420,14 +435,15 @@ export default function PlatformDetailPage({
           <div className="command-breadcrumb">
             <button className="crumb-link" onClick={onBackToOrigin}>{originLabel}</button>
             {' / '}
-            <button className="crumb-link" onClick={onBackToBot}>{botName || botId}</button>
+            <button className="crumb-link" onClick={() => returnToBot()}>{botName || botId}</button>
             {' / '}
             {plMeta.icon} {plMeta.label} 专属页
           </div>
           <h1 className="command-title">{plMeta.icon} {botName || botId} · {plMeta.label}</h1>
         </div>
         <div className="row" style={{ gap: 8 }}>
-          <button className="f-btn" onClick={onBackToBot}>← 返回机器人详情</button>
+          <button className="f-btn" onClick={() => returnToBot()}>← 机器人工作台</button>
+          <button className="f-btn" onClick={() => returnToBot({ id: 'global-config' })}>全部配置</button>
           <button className="f-btn" onClick={() => refresh(false)}>↻ 刷新</button>
         </div>
       </header>
@@ -506,14 +522,32 @@ export default function PlatformDetailPage({
           </section>
 
           {!qqHealth.online && (qqHealth.offlineAlert || qqHealth.ssoInvalid || qqHealth.anomalyDegraded || qqHealth.msfDisconnected) && (
-            <section className="f-card accent-border row-between" style={{ borderColor: 'var(--statusErrFg)', padding: '12px 16px' }}>
+            <section className="f-card accent-border row-between" style={{ borderColor: 'var(--statusErrFg)', padding: '12px 16px', flexWrap: 'wrap', gap: 10 }}>
               <div>
-                <strong>⚠ QQ 会话已掉线或需要重新扫码授权</strong>
-                <div className="caption">{qqHealth.offlineMessage || qqHealth.badge} · 点击右侧立即拉取最新二维码</div>
+                <strong>
+                  {qqHealth.localTicketStop
+                    ? '🛡️ 本地票据规则已保护停止（未注销本机登录凭据）'
+                    : qqHealth.nativeOfflineNotice
+                      ? '⚠ 收到 QQ 原生明确下线通知（native.lifecycle）'
+                      : qqHealth.quickLoginResultCode === '140022015'
+                        ? '⚠ 本次手动免扫码快登已被原生拒绝（140022015），请改用扫码登录'
+                        : '⚠ QQ 会话已掉线或需要重新登录授权'}
+                </strong>
+                <div className="caption">
+                  {qqHealth.offlineMessage || qqHealth.badge}
+                  {qqHealth.quickRecord && qqHealth.quickRecord !== 'unknown' ? ` · 快登资格：${qqHealth.quickRecordLabel}` : ''}
+                </div>
               </div>
-              <button className="f-btn primary sm" disabled={busy} onClick={() => { setExpandLogin(true); runAction('请求 QQ 二维码', () => callPeerRpc(peerId, 'login.requestQr', { botId })); }}>
-                立即扫码上线
-              </button>
+              <div className="row" style={{ gap: 8 }}>
+                {qqHealth.quickLoginResultCode !== '140022015' && (
+                  <button className="f-btn primary sm" disabled={busy} onClick={() => { setExpandLogin(true); runAction('发起免扫码快登', () => callPeerRpc(peerId, 'login.quickLogin', { botId })); }}>
+                    ⚡ 优先免扫码快登
+                  </button>
+                )}
+                <button className={`f-btn sm ${qqHealth.quickLoginResultCode === '140022015' ? 'primary' : ''}`} disabled={busy} onClick={() => { setExpandLogin(true); runAction('请求 QQ 二维码', () => callPeerRpc(peerId, 'login.requestQr', { botId })); }}>
+                  获取扫码二维码
+                </button>
+              </div>
             </section>
           )}
 
@@ -539,13 +573,17 @@ export default function PlatformDetailPage({
               <div className="grid-2" style={{ alignItems: 'center' }}>
                 <div className="col">
                   <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
-                    <button className="f-btn primary" disabled={busy} onClick={() => runAction('请求 QQ 二维码', () => callPeerRpc(peerId, 'login.requestQr', { botId }))}>获取 / 刷新二维码</button>
-                    <button className="f-btn" disabled={busy} onClick={() => runAction('发起免扫码快登', () => callPeerRpc(peerId, 'login.quickLogin', { botId }))}>⚡ 免扫码快登</button>
+                    <button className={`f-btn ${qqHealth.quickLoginResultCode !== '140022015' ? 'primary' : ''}`} disabled={busy} onClick={() => runAction('发起免扫码快登', () => callPeerRpc(peerId, 'login.quickLogin', { botId }))}>⚡ 免扫码快登（优先）</button>
+                    <button className={`f-btn ${qqHealth.quickLoginResultCode === '140022015' ? 'primary' : ''}`} disabled={busy} onClick={() => runAction('请求 QQ 二维码', () => callPeerRpc(peerId, 'login.requestQr', { botId }))}>获取 / 刷新二维码</button>
                     {qrImgB64 && <button className="f-btn" onClick={handleDownloadQr}>保存二维码图片</button>}
                     {qrUrl && <button className="f-btn" onClick={() => { navigator.clipboard?.writeText(qrUrl); notify('已复制授权链接'); }}>复制授权链接</button>}
                     <button className="f-btn" disabled={busy} onClick={() => runAction('清旧连接重出码', () => callPeerRpc(peerId, 'login.forceRelogin', { botId, mode: 'qr' }))}>清旧连接重出码</button>
                   </div>
-                  <div className="caption">已关闭后台循环刷码，需要上线时按需点击「获取二维码」或「⚡ 免扫码快登」（首次或换设备名请先扫码一次）。</div>
+                  <div className="caption">
+                    快登状态：{qqHealth.quickRecordLabel}{qqHealth.quickStage && qqHealth.quickStage !== 'idle' ? ` · 阶段 ${qqHealth.quickStage}` : ''}
+                    {qqHealth.quickLoginResultCode ? ` · 返回码 ${qqHealth.quickLoginResultCode}` : ''}
+                    。本地保护停止不会注销旧凭据；如快登返回 140022015 请改用单次扫码，绝不自动循环刷码。
+                  </div>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'center' }}>
                   {qrImgB64 ? (
@@ -583,7 +621,8 @@ export default function PlatformDetailPage({
           </div>
           <div className="row" style={{ gap: 8, alignItems: 'center' }}>
             <span className="caption">账号槽位 ID：</span>
-            <input className="f-input" style={{ maxWidth: 220 }} value={biliBindingId} onChange={(e) => setBiliBindingId(e.target.value.trim() || 'initial-bilibili')} />
+            <input className="f-input" style={{ maxWidth: 220 }} disabled={busy || biliDirty} value={biliBindingId} onChange={(e) => setBiliBindingId(e.target.value.trim() || 'initial-bilibili')} />
+            {biliDirty && <span className="caption">请先保存当前槽位的设置。</span>}
           </div>
           <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
             <button className="f-btn primary" disabled={busy} onClick={() => runAction('启动 B 站', () => callPeerRpc(peerId, 'bili.start', { botId, bindingId: biliBindingId }))}>启动 B 站</button>
@@ -663,7 +702,10 @@ export default function PlatformDetailPage({
       )}
 
       {/* ==================== 子栏 2：平台专属配置（严格分流） ==================== */}
-      {subTab === 'config' && platform === 'qq' && (() => {
+      {subTab === 'config' && loadedStore !== storeId && <div role="status" className="f-card row-between">
+        尚未读取到当前平台配置，读取成功后可编辑。<button className="f-btn" onClick={() => refresh(false)}>重试</button>
+      </div>}
+      {subTab === 'config' && loadedStore === storeId && platform === 'qq' && (() => {
         const allowGroups = Array.isArray(config?.allow?.groups) ? config.allow.groups.map(String) : [];
         const allowPrivate = Array.isArray(config?.allow?.private) ? config.allow.private.map(String) : [];
         const gd = config?.groupDefaults || {
@@ -846,9 +888,13 @@ export default function PlatformDetailPage({
             <ConfigEditor
               schema={schema}
               config={config}
-              groupFilter={QQ_SPECIFIC_GROUPS}
+              qqOnly peerId={peerId} botId={botId}
+              onNavigate={page => {
+                if (page.id === 'qq') return;
+                returnToBot(page.platform ? { id: 'global-config', query: page.title } : page);
+              }}
               title="QQ 平台详细参数配置"
-              subtitle="支持「常用 / 全部高级参数」一键切换与行为场景预设套用"
+              subtitle="这里编辑 QQ 相关分组；搜索覆盖全部配置，本体项目在工作台修改。"
               onChange={(next) => { setConfig(next); setDirty(true); }}
               saving={busy}
               onSave={handleSaveQqConfig}
@@ -857,17 +903,17 @@ export default function PlatformDetailPage({
         );
       })()}
 
-      {subTab === 'config' && platform === 'bilibili' && (
+      {subTab === 'config' && loadedStore === storeId && platform === 'bilibili' && (
         <div className="col" style={{ gap: 14 }}>
           <section className="f-card row-between">
             <div>
-              <h2 className="f-card-title">📺 B 站平台专属配置（36 项，与手机端 1:1 同步）</h2>
-              <div className="caption">读写路径：bili.settingsGet / bili.settingsSet（槽位 {biliBindingId}），绝不混入任何 QQ/OneBot 字段。</div>
+              <h2 className="f-card-title">📺 B 站平台专属配置</h2>
+              <div className="caption">仅修改当前 B 站账号（槽位 {biliBindingId}）。</div>
             </div>
             <div className="row" style={{ gap: 8 }}>
               <div className="segmented" role="tablist">
-                <button role="tab" aria-selected={biliTier === 'basic'} className={`segmented-btn ${biliTier === 'basic' ? 'active' : ''}`} onClick={() => setBiliTier('basic')}>常用设置</button>
-                <button role="tab" aria-selected={biliTier === 'all'} className={`segmented-btn ${biliTier === 'all' ? 'active' : ''}`} onClick={() => setBiliTier('all')}>全部 36 项</button>
+                <button role="tab" aria-selected={biliTier === 'all'} className={`segmented-btn ${biliTier === 'all' ? 'active' : ''}`} onClick={() => setBiliTier('all')}>完整分组</button>
+                <button role="tab" aria-selected={biliTier === 'basic'} className={`segmented-btn ${biliTier === 'basic' ? 'active' : ''}`} onClick={() => setBiliTier('basic')}>常用快捷</button>
               </div>
               <button className="f-btn" disabled={busy} onClick={() => { setBiliSettings({ ...BILI_DEFAULT_SETTINGS }); setBiliDirty(true); notify('已载入 B 站默认参数，点保存生效'); }}>恢复默认</button>
               <button className="f-btn primary" disabled={busy || !biliDirty} onClick={handleSaveBiliSettings}>
@@ -960,14 +1006,40 @@ export default function PlatformDetailPage({
               </label>
             </div>
             <div className="f-divider" />
+            <div className="caption" style={{ fontWeight: 600 }}>五类写操作独立分权（对齐手机端 1.3.22，默认全部关闭，互不影响）：</div>
+            {biliSettings['write.grantsVersion'] === 0 && (
+              <div className="f-card accent-border" style={{ padding: '8px 12px', borderColor: 'var(--statusWarnFg)' }}>
+                <span>⚠ 检测到旧版总闸配置，保存前请勾选下方五类权限确认迁移范围。</span>
+                <label className="row" style={{ gap: 6, marginTop: 4 }}>
+                  <input type="checkbox" checked={Boolean(biliSettings['write.confirmMigration'])} onChange={(e) => setBiliField('write.confirmMigration', e.target.checked)} />
+                  <span>我已核对并确认旧版写权限迁移至五类分权</span>
+                </label>
+              </div>
+            )}
             <div className="grid-2">
               <label className="row" style={{ gap: 8, alignItems: 'center' }}>
                 <input type="checkbox" checked={Boolean(biliSettings['write.enabled'])} onChange={(e) => setBiliField('write.enabled', e.target.checked)} />
-                <strong>开启 B 站写操作总闸（评论/点赞/投币/关注）</strong>
+                <strong>1. 允许发表评论 / 回复（write.enabled）</strong>
+              </label>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['write.likeEnabled'])} onChange={(e) => setBiliField('write.likeEnabled', e.target.checked)} />
+                <strong>2. 允许视频点赞（write.likeEnabled）</strong>
+              </label>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['write.favoriteEnabled'])} onChange={(e) => setBiliField('write.favoriteEnabled', e.target.checked)} />
+                <strong>3. 允许收藏视频（write.favoriteEnabled）</strong>
+              </label>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['write.coinEnabled'])} onChange={(e) => setBiliField('write.coinEnabled', e.target.checked)} />
+                <strong>4. 允许投币（write.coinEnabled）</strong>
+              </label>
+              <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" checked={Boolean(biliSettings['write.followEnabled'])} onChange={(e) => setBiliField('write.followEnabled', e.target.checked)} />
+                <strong>5. 允许关注 UP 主（write.followEnabled）</strong>
               </label>
               <label className="row" style={{ gap: 8, alignItems: 'center' }}>
                 <input type="checkbox" checked={Boolean(biliSettings['write.reviewBeforeSend'])} onChange={(e) => setBiliField('write.reviewBeforeSend', e.target.checked)} />
-                <span>发评论前需人工审核（推荐开启）</span>
+                <span>发评论前需人工审核</span>
               </label>
               <label className="row" style={{ gap: 8, alignItems: 'center' }}>
                 <input type="checkbox" checked={Boolean(biliSettings['write.replyOnly'])} onChange={(e) => setBiliField('write.replyOnly', e.target.checked)} />
@@ -1073,18 +1145,18 @@ export default function PlatformDetailPage({
           ) : (
             <section className="f-card row-between">
               <span className="caption">已折叠私信轮询、直播间弹幕、资料库浓缩与风控退避等高级项（均已配置安全默认值）。</span>
-              <button className="f-btn sm subtle" onClick={() => setBiliTier('all')}>展开全部 36 项 ▾</button>
+              <button className="f-btn sm subtle" onClick={() => setBiliTier('all')}>展开完整分组</button>
             </section>
           )}
         </div>
       )}
 
-      {subTab === 'config' && platform === 'douyin' && (
+      {subTab === 'config' && loadedStore === storeId && platform === 'douyin' && (
         <div className="col" style={{ gap: 14 }}>
           <section className="f-card row-between">
             <div>
-              <h2 className="f-card-title">🎵 抖音平台专属配置（与手机端 1:1 同步）</h2>
-              <div className="caption">读写路径：douyin.configGet / douyin.configSet，绝不混入任何 QQ/OneBot 字段。</div>
+              <h2 className="f-card-title">🎵 抖音平台专属配置</h2>
+              <div className="caption">仅修改当前机器人的抖音权限与浏览计划。</div>
             </div>
             <button className="f-btn primary" disabled={busy || !douyinDirty} onClick={handleSaveDouyinConfig}>
               {busy ? '保存中…' : (douyinDirty ? '保存抖音配置' : '已同步')}

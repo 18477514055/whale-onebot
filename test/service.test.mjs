@@ -1,11 +1,11 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {createServer} from 'node:http';
 import {createHmac} from 'node:crypto';
 import {fork} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
 import {once} from 'node:events';
 import {EventEmitter} from 'node:events';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -18,7 +18,9 @@ import {checkOfflineOneBot, checkOfflineRoundtripReverse, openRoundtripReverseRe
 import {OfflineBridge, OneBotCore} from '../src/core.mjs';
 import {createOneBotService, createSessionService} from '../src/service.mjs';
 import { BOT_UIN, OWNER_UIN } from '../src/config/account.mjs';
-const parentRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../.tmp');
+// Synchronized checkouts can briefly hard-link an owner.lock. Use the OS test
+// directory so the production single-link check and EBUSY injection are independent.
+const parentRoot=fs.realpathSync(os.tmpdir());
 function root(t, close=()=>{}) {
   fs.mkdirSync(parentRoot,{recursive:true});
   const parent=fs.mkdtempSync(path.join(parentRoot,'service-'));
@@ -165,7 +167,8 @@ test('background refresh continues while all client request slots are occupied',
   const pending=[];
   let app;
   app=await createSessionService({projectRoot:root(t,()=>app?.close()),token:'synthetic-token-0123456789',
-    port:0,timeoutMs:1500,proofMaxAgeMs:500,verifyEveryMs:20,
+    // Exercise all 16 client slots, not the separate four-heavy-read production quota.
+    port:0,timeoutMs:1500,proofMaxAgeMs:500,verifyEveryMs:20,minimumWriteIntervalMs:0,
     session:{
       getMsgService:()=>({addKernelMsgListener:()=>1,removeKernelMsgListener(){}}),
       getBuddyService:()=>({getBuddyListV2:()=>new Promise(resolve=>pending.push(resolve))}),

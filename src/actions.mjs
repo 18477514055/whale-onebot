@@ -49,7 +49,7 @@ add('send_forward_msg', {messages:'nodes'}, true);
 add('upload_group_file send_group_file', {group_id:'id', file:'string', name:'string'}, true);
 add('upload_private_file send_private_file', {user_id:'id', file:'string', name:'string'}, true);
 add('mark_msg_as_read mark_group_msg_as_read mark_private_msg_as_read', {}, true);
-add('set_msg_emoji_like', {message_id:'messageId'}, true);
+add('set_msg_emoji_like set_group_reaction', {message_id:'messageId'}, true);
 add('get_message_images get_message_audio', {message_id:'messageId'});
 // 视频落地（2026-11-23）：QQ 的视频地址带 rkey 会过期，运行端要抽帧就得有本地文件。
 // 返回的是协议端在本机落盘的绝对路径（两端同一个容器文件系统）。
@@ -57,7 +57,7 @@ add('get_message_videos', {message_id:'messageId'});
 add('get_msg_emoji_likes', {message_id:'messageId'});
 add('fetch_emoji_like', {message_id:'messageId'});
 add('get_emoji_likes');
-add('fetch_ptt_text', {message_id:'messageId'});
+add('fetch_ptt_text get_ptt_text get_record_text', {message_id:'messageId'});
 add('set_qq_profile', {}, true);
 add('set_self_longnick', {}, true);
 add('set_qq_avatar', {file:'string'}, true);
@@ -94,14 +94,14 @@ add('get_known_chats');
 // 只读；读法与 get_group_info 相同（getGroupDetailInfo 回调），失败项只进 failed。
 add('get_chat_names');
 // P0/P1 第二批（2026-11-18）：本机 QQ build 上真实存在的内核方法（见 debug_native_surface 实测）
-add('get_group_notice', {group_id:'id'});
+add('get_group_notice _get_group_notice', {group_id:'id'});
 add('del_group_notice', {group_id:'id', notice_id:'string'}, true);
 // 群公告写（2026-11-23 补齐）：内核 publishGroupBulletin 需要 qun.qq.com 的 pskey，
 // 现在能从 tipOff.getPskey 取到（真机 debug_native_surface 实证）。image 只收本地绝对路径。
 add('send_group_notice', {group_id:'id', content:'string'}, true);
-add('get_group_system_msg', {count:'number'});
+add('get_group_system_msg'); // count is optional; normalize the default before dispatch
 add('get_doubt_friends_add_request', {count:'number'});
-add('friend_poke', {user_id:'id'}, true);
+add('friend_poke send_poke', {user_id:'id'}, true);
 // 低风控免 Hook 拓展接口（2026-11-27）：官方 Web CGI / N-API 公开服务（绝不落盘或记录明文 Cookie/p_skey）
 add('get_group_file_url', {group_id:'id', file_id:'string'});
 add('get_essence_msg_list', {group_id:'id'});
@@ -129,7 +129,7 @@ export const ALIASES = Object.freeze({send_message:'send_msg'});
 // MUST NOT poison the global outcome latch: repeating them is harmless, while
 // latching on an unconfirmable cosmetic write would freeze every later send.
 export const NON_LATCHING_ACTIONS = Object.freeze(new Set([
-  'group_poke', 'friend_poke', 'set_online_status', 'set_input_status',
+  'group_poke', 'friend_poke', 'send_poke', 'set_online_status', 'set_input_status',
   'mark_msg_as_read', 'mark_group_msg_as_read', 'mark_private_msg_as_read',
   'add_custom_face', 'set_qq_avatar',
   'set_group_special_title', 'send_qzone_msg', 'comment_qzone', 'like_qzone',
@@ -151,12 +151,22 @@ export function normalizeGroupHistoryParams(input) {
 }
 export function normalizeHistoryParams(input, peerField) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('History parameters must be an object');
-  if (Object.keys(input).some(key => ![peerField, 'count', 'message_seq'].includes(key))) throw new TypeError('Unsupported history parameter or uncalibrated direction flag');
+  if (Object.keys(input).some(key => ![peerField, 'count', 'message_seq', 'message_id', 'reverse_order'].includes(key))) throw new TypeError('Unsupported history parameter');
   const peer = input[peerField];
   if (!['string', 'number'].includes(typeof peer) || !/^[1-9]\d{0,15}$/.test(String(peer)) || !Number.isSafeInteger(Number(peer))) throw new TypeError('Invalid history peer');
   const count = input.count === undefined ? 20 : input.count;
   if (!['string', 'number'].includes(typeof count) || !/^[1-9]\d{0,2}$/.test(String(count)) || Number(count) > 100) throw new TypeError('History count must be 1 through 100');
   const result = { [peerField]: Number(peer), count: Number(count) };
+  if (Object.hasOwn(input, 'message_id')) {
+    if (Object.hasOwn(input, 'message_seq')) throw new TypeError('Use one history cursor');
+    const mid = input.message_id;
+    if (mid !== 0 && mid !== '0') {
+      result.message_id = positiveId(mid, 'message_id');
+      if (result.message_id > 2147483647) throw new TypeError('Invalid history message ID');
+    }
+  }
+  if (Object.hasOwn(input, 'reverse_order') && (!result.message_id || ![true, 'true'].includes(input.reverse_order)))
+    throw new TypeError('Only anchored past history is supported');
   if (input.message_seq !== undefined) {
     const seq = input.message_seq;
     if (!['string', 'number'].includes(typeof seq) || (typeof seq === 'number' && !Number.isSafeInteger(seq)) || !/^[1-9]\d{0,18}$/.test(String(seq)) || BigInt(seq) > 9223372036854775807n) throw new TypeError('History message_seq must be an exact positive int64');
@@ -164,6 +174,12 @@ export function normalizeHistoryParams(input, peerField) {
   }
   return result;
 }
+function positiveId(value, key) {
+  if (!['string', 'number'].includes(typeof value) || !/^[1-9]\d{0,15}$/.test(String(value)) ||
+      !Number.isSafeInteger(Number(value))) throw new TypeError(`Invalid ${key}`);
+  return Number(value);
+}
+
 export function validateParams(action, input) {
   if (input === undefined) input = {};
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('params must be an object');
@@ -218,10 +234,58 @@ export function validateParams(action, input) {
     }
     return { image: img.trim() };
   }
+  if (action === 'search_local_msgs') {
+    const group = Object.hasOwn(params, 'group_id'), direct = Object.hasOwn(params, 'user_id');
+    if ((group && direct) || Object.keys(params).some(key => !['keyword', 'count', 'group_id', 'user_id'].includes(key)))
+      throw new TypeError('Expected at most one search conversation');
+    const keyword = typeof params.keyword === 'string' ? params.keyword.trim() : '';
+    if (!keyword || keyword.length > 200) throw new TypeError('Expected a keyword of 1 to 200 characters');
+    const count = Object.hasOwn(params, 'count') ? positiveId(params.count, 'count') : 20;
+    if (count > 100) throw new TypeError('Expected a search count of 1 to 100');
+    const result = { keyword, count };
+    if (group) result.group_id = positiveId(params.group_id, 'group_id');
+    if (direct) result.user_id = positiveId(params.user_id, 'user_id');
+    return result;
+  }
   if (action === 'get_group_msg_history') return normalizeGroupHistoryParams(params);
+  if (action === 'get_group_system_msg') {
+    const count = Object.hasOwn(params,'count') ? positiveId(params.count,'count') : 20;
+    if (count > 200 || Object.keys(params).some(k=>k!=='count')) throw new TypeError('Expected a count of 1 to 200');
+    return {count};
+  }
   if (action === 'get_friend_msg_history') return normalizeHistoryParams(params, 'user_id');
   for (const field of ['__proto__', 'prototype', 'constructor']) if (Object.hasOwn(params,field)) throw new TypeError('Invalid parameter');
+  if (['friend_poke', 'group_poke', 'send_poke'].includes(action)) {
+    const group = Object.hasOwn(params, 'group_id');
+    if (Object.keys(params).some(key => !['group_id', 'user_id', 'target_id'].includes(key)) ||
+        (action === 'friend_poke' && group) || (action === 'group_poke' && !group))
+      throw new TypeError('Invalid poke destination');
+    const user_id = positiveId(params.user_id, 'user_id');
+    // A hint may corroborate the recipient, never override a protected-account check.
+    if (Object.hasOwn(params, 'target_id') && positiveId(params.target_id, 'target_id') !== user_id)
+      throw new TypeError('Conflicting poke target');
+    return group ? { group_id: positiveId(params.group_id, 'group_id'), user_id } : { user_id };
+  }
+  if (['send_forward_msg', 'send_group_forward_msg', 'send_private_forward_msg'].includes(action) && Object.hasOwn(params, 'message')) {
+    if (Object.hasOwn(params, 'messages')) throw new TypeError('Expected message or messages, not both');
+    params.messages = params.message;
+    delete params.message;
+  }
   if (action === 'fetch_sys_faces' && Object.keys(params).length) throw new TypeError('System face catalog takes no parameters');
+  if (action === 'set_group_reaction') {
+    if (Object.keys(params).some(k => !['message_id','group_id','code','is_set'].includes(k)))
+      throw new TypeError('Invalid group reaction');
+    const normalized = validateParams('set_msg_emoji_like', {
+      message_id: params.message_id, emoji_id: params.code, set: params.is_set,
+    });
+    return { message_id: normalized.message_id, code: normalized.emoji_id, is_set: normalized.set,
+      ...(Object.hasOwn(params, 'group_id') ? { group_id: positiveId(params.group_id, 'group_id') } : {}) };
+  }
+  if (['get_ptt_text','get_record_text'].includes(action)) {
+    const message_id = positiveId(params.message_id, 'message_id');
+    if (message_id > 2147483647 || Object.keys(params).length !== 1) throw new TypeError('Invalid voice message');
+    return { message_id };
+  }
   if (action === 'set_msg_emoji_like') {
     const { message_id, emoji_id, set = true } = params;
     if (Object.keys(params).some(key => !['message_id', 'emoji_id', 'set'].includes(key)) ||
@@ -404,6 +468,12 @@ export function validateParams(action, input) {
   }
   if (['mark_msg_as_read', 'mark_group_msg_as_read', 'mark_private_msg_as_read'].includes(action)) {
     const keys = Object.keys(params);
+    if (keys.length === 2 && Object.hasOwn(params, 'message_id')) {
+      const hint = action === 'mark_group_msg_as_read' ? 'group_id' : action === 'mark_private_msg_as_read' ? 'user_id' : 'target_id';
+      const message_id = positiveId(params.message_id, 'message_id');
+      if (!Object.hasOwn(params, hint) || message_id > 2147483647) throw new TypeError('Invalid read session hint');
+      return { message_id, [hint]: positiveId(params[hint], hint) };
+    }
     const [target] = keys;
     if (keys.length !== 1 || !['message_id', 'group_id', 'user_id'].includes(target) ||
         (action === 'mark_group_msg_as_read' && target === 'user_id') ||

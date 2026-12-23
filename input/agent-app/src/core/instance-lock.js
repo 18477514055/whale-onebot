@@ -25,7 +25,7 @@ const LOCK_NAME = '.server.lock';
 // 空/半写锁在这个窗口内视为"另一个进程正在创建"，不抢。
 const FRESH_LOCK_GRACE_MS = 5000;
 const MAX_ATTEMPTS = 55;   // ≈ FRESH_LOCK_GRACE_MS / 100ms + 余量
-const activeLocks = new Map();   // resolvedFile -> { count }
+const activeLocks = new Map();   // resolvedFile -> { count, runId }
 
 function sleep(ms) {
   try {
@@ -67,7 +67,7 @@ function lockFsError(action, file, error) {
 }
 
 function makeHandle(file) {
-  return { file, release: () => releaseLock(file) };
+  return { file, runId: activeLocks.get(file).runId, release: () => releaseLock(file) };
 }
 
 let exitHookInstalled = false;
@@ -107,9 +107,12 @@ function lockState(file) {
 }
 
 /** 先写临时文件，再原子发布到锁名。返回 true=拿到，false=已存在（走状态判断）。 */
-function publishLock(file) {
+function publishLock(file, runId) {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  const payload = JSON.stringify({ pid: process.pid, hostname: os.hostname(), startedAt: Date.now() });
+  // Non-secret generation marker for the local shell. Never use it to authorize requests.
+  const payload = JSON.stringify({ pid: process.pid, hostname: os.hostname(), startedAt: Date.now(), runId,
+    botId: process.env.QQ_AGENT_ROBOT_ID || process.env.WHALE_BOT_ID || '', coreId: process.env.WHALE_CORE_ID || '',
+    managed: !!process.env.QQ_AGENT_BINDING_ID });
   let fd;
   try {
     fd = fs.openSync(tmp, 'wx', 0o600);
@@ -229,15 +232,16 @@ export function acquireInstanceLock(dataDir, { log = () => {} } = {}) {
     throw lockFsError('创建数据目录', dataDir, error);
   }
 
+  const runId = crypto.randomUUID();
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     let published = false;
     try {
-      published = publishLock(file);
+      published = publishLock(file, runId);
     } catch (error) {
       throw lockFsError('写入实例锁', file, error);
     }
     if (published) {
-      activeLocks.set(file, { count: 1 });
+      activeLocks.set(file, { count: 1, runId });
       installExitHook();
       return makeHandle(file);
     }

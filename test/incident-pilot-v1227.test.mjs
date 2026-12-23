@@ -19,22 +19,25 @@ function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('normalizeIncidentSemantics 智能语义归一化、平台识别与业务限额降级', () => {
+test('normalizeIncidentSemantics 仅呈现来源及结构事实，不把旧通知策略当诊断', () => {
   const s1 = normalizeIncidentSemantics({
     code: 'OneBotActionError',
     source: 'sender',
+    platform: 'qq', httpStatus: 504,
     message: 'OneBot send_group_msg HTTP 504'
   });
   assert.equal(s1.semanticCode, 'ONEBOT_HTTP_504');
   assert.equal(s1.platform, 'qq');
-  assert.equal(s1.severityOverride, 'critical');
+  assert.equal(s1.severityOverride, null);
+  assert.match(s1.titleZh, /HTTP 504/);
 
   const s2 = normalizeIncidentSemantics({
     code: 'Error',
     source: 'tool:get_message_images',
     message: '错误：图片获取失败：视频抽帧失败（服务器上需要可用的 ffmpeg/ffprobe）'
   });
-  assert.equal(s2.semanticCode, 'FFMPEG_MISSING');
+  assert.equal(s2.semanticCode, 'TOOL_ERROR');
+  assert.doesNotMatch(s2.titleZh + s2.adviceZh, /缺少|过期|ffmpeg/);
   assert.equal(s2.platform, 'qq');
 
   const s3 = normalizeIncidentSemantics({
@@ -42,7 +45,7 @@ test('normalizeIncidentSemantics 智能语义归一化、平台识别与业务�
     source: 'tool:web_search',
     message: '错误：搜索失败：The operation was aborted due to timeout'
   });
-  assert.equal(s3.semanticCode, 'TOOL_TIMEOUT');
+  assert.equal(s3.semanticCode, 'TOOL_ERROR');
   assert.equal(s3.platform, 'agent');
 
   const s4 = normalizeIncidentSemantics({
@@ -50,15 +53,15 @@ test('normalizeIncidentSemantics 智能语义归一化、平台识别与业务�
     source: 'tool:life_feed_next',
     message: '错误：今天已经分享 2 次了，明天再继续'
   });
-  assert.equal(s4.semanticCode, 'EXPECTED_LIMIT');
-  assert.equal(s4.severityOverride, 'info');
+  assert.equal(s4.semanticCode, 'TOOL_ERROR');
+  assert.equal(s4.severityOverride, null);
 
   const s5 = normalizeIncidentSemantics({
     code: 'Error',
     source: 'tool:share_bilibili',
     message: '错误：【B站】分享失败'
   });
-  assert.equal(s5.semanticCode, 'BILI_TOOL_ERR');
+  assert.equal(s5.semanticCode, 'TOOL_ERROR');
   assert.equal(s5.platform, 'bilibili');
 });
 
@@ -77,6 +80,7 @@ test('IncidentPilotManager v1.2.27 剥离动态正文防指纹膨胀、离线守
     // 1. 同语义码 + 不同聊天正文：在 60m 内必须合并成同一行，绝不因正文不同新建散行
     const i1 = mgr.capture(new Error('错误：第1条「你好」：OneBot send_group_msg 失败: retcode=1500'), {
       source: 'tool:send_message',
+      platform: 'qq', retcode: 1500,
       category: 'tool',
       severity: 'warning',
       chatKey: 'group:10001'
@@ -84,6 +88,7 @@ test('IncidentPilotManager v1.2.27 剥离动态正文防指纹膨胀、离线守
     clock += 120_000;
     const i2 = mgr.capture(new Error('错误：第2条「换了一句完全不同的正文」：OneBot send_group_msg 失败: retcode=1500'), {
       source: 'tool:send_message',
+      platform: 'qq', retcode: 1500,
       category: 'tool',
       severity: 'warning',
       chatKey: 'group:10001'
@@ -91,17 +96,21 @@ test('IncidentPilotManager v1.2.27 剥离动态正文防指纹膨胀、离线守
     assert.equal(i1.id, i2.id, '剥离动态正文后同群同类报错应合并为 1 行');
     assert.equal(i2.count, 2);
     assert.equal(i2.semanticCode, 'ONEBOT_RET_1500');
+    assert.notEqual(i1.eventId, i2.eventId, '告警去重不等于两次事件为同一操作');
+    assert.doesNotMatch(i2.titleZh + i2.adviceZh, /禁言|撤回|权限/);
 
     // 2. LOCAL_ACCOUNT_GUARD 即使跨不同群也全局折叠成 1 条
     const g1 = mgr.capture(new Error('Local account guard: connection or configuration is not current'), {
       code: 'LOCAL_ACCOUNT_GUARD',
       source: 'sender',
+      platform: 'qq',
       category: 'external_write',
       chatKey: 'group:10001'
     });
     const g2 = mgr.capture(new Error('Local account guard: connection or configuration is not current'), {
       code: 'LOCAL_ACCOUNT_GUARD',
       source: 'sender',
+      platform: 'qq',
       category: 'external_write',
       chatKey: 'group:20002'
     });

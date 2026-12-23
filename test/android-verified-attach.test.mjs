@@ -12,5 +12,7 @@ test('verified attachment waits for every binding, consumes one request, ignores
  String current=BindingControl.queue("robot");ok(current!=null&&!current.equals(old));BindingControl.launch(null,"robot",old);ok(BindingControl.queue("robot")==null);BindingControl.stopAll();BindingControl.launch(null,"robot",current);ok(BindingControl.verifiedTicket(null,"robot","a")==null);
  }} `;
  const check=path.join(base,'Check.java');fs.writeFileSync(check,fixture);
- for(const [bin,args] of [['javac',['--release','8','-encoding','UTF-8','-cp',jar,'-d',base,'android/app/src/com/whaleonebot/BindingControl.java',check]],['java',['-cp',base+path.delimiter+jar,'com.whaleonebot.Check']]]){const result=spawnSync(bin,args,{encoding:'utf8'});assert.equal(result.status,0,result.stderr||String(result.error));}
+ const registry=path.join(base,'BotRegistry.java');
+ fs.writeFileSync(registry,'package com.whaleonebot.ui; public class BotRegistry { public static class Bot {public String id;} public static Bot primary(){throw new AssertionError();} }');
+ for(const [bin,args] of [['javac',['--release','8','-encoding','UTF-8','-cp',jar,'-d',base,'android/app/src/com/whaleonebot/BindingControl.java',registry,check]],['java',['-cp',base+path.delimiter+jar,'com.whaleonebot.Check']]]){const result=spawnSync(bin,args,{encoding:'utf8'});assert.equal(result.status,0,result.stderr||String(result.error));}
 });

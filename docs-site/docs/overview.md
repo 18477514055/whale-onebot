@@ -1,18 +1,23 @@
 # 产品总览与架构
 
-Whale OneBot 的目标是搭建一套**在任何机器上都可以运行的聊天机器人程序**，配套自研 **OneBot 11** 协议端 `whale-onebot`。
+Whale OneBot 是一套**全平台自托管聊天机器人与 OneBot 11 协议端体系**，支持 **Android / Windows / Linux / WSL2 / Docker** 五端一致运行与双向加密 P2P 跨设备主控。
 
-## 三件独立产物
+## 十个独立可发布单元（各自独立 SemVer）
 
-| 产物 | 版本号 | 作用 |
-|---|---|---|
-| **协议端（`whale-onebot-protocol`）** | `v1.0.0` | 与 NapCat / SnowLuma 同类的独立 OneBot 11 协议端，单可执行文件下载即跑，对外开放标准 HTTP + 正/反向 WebSocket |
-| **机器人核心（`whale-core`）** | `v1.2.31` | 人格、记忆库、知识库、群游戏与多平台编排（262 条 Headless API），可独立升级 |
-| **多端壳（Shells）** | Android `v1.2.31` / PC & Linux `v1.3.0` | Android APK、Linux 自包含包与 Docker、Windows 自包含包、Electron 双角色桌面控制台 |
+| 类别 | 产物与形态 | 当前演进版本 | 说明 |
+|---|---|---|---|
+| **手机端入口** | Android 壳（`whale-onebot-<ver>.apk`） + 手机内置环境包 | `v1.3.32` / Env `v1.1.8` | 手机原生工作台，内置多平台、监测分型、独立聊天室、全局模型/扩展库 |
+| **电脑端入口** | 桌面控制台（Windows `setup.exe`/`green.zip` + Linux `AppImage`） | `v1.4.5` | 单窗口多标签页、双角色（既可本机跑机器人，又可 P2P 操控全部设备） |
+| **无头服务器与容器** | Linux 裸包（`x64`/`arm64`）、Windows 裸包（`x64`）、Docker 镜像 | `v1.4.5` | 内嵌 Node.js v24.20.0 + 自研原生扩展，零腾讯二进制，开箱即用 |
+| **内置核心与后端** | `bot-core-<ver>.zip`（含 QQ / B 站 / 抖音桥接） + 平台后端 ×3 | `v1.3.32` | 人格、记忆、知识库、跨群调度、夜间模式、独立聊天室、插件/MCP/技能 |
+| **独立协议端** | 协议端 SEA（Win / Linux x64 / Linux arm64） + 桌面协议端 | `v1.1.5` | 与 NapCat / SnowLuma 同类独立 OneBot 11 协议服务，直连 NoneBot2 / Koishi |
 
-## 架构分层
+## 核心架构分层（单向依赖）
 
-- **协议层（`src/protocol/`、`src/actions.mjs`）**：130 个 OneBot 11 标准 action，第三方框架（NoneBot2 / Koishi）只面向此契约。
-- **QQ 原生桥（`src/bridge/native-bridge.mjs` + `src/native/`）**：通过 QQ 官方原生模块的公开 N-API 接口在独立 Node v24 进程运行，不注入 QQ 进程、不 Hook 内存。
-- **多端宿主层（`linux/daemon/`、`desktop/`、`android/`）**：管理单机多 bot 实例（目录排他锁 + 动态端口）、AES-256-GCM 凭据保险箱、双向加密 P2P 控制与健康档案。
-- **按端分叉的保活策略**：Android 手机端遵循移动端省电与保守观测防封号红线；Linux / Windows 端采用 `systemd --user` 与宿主管家进程监管。
+1. **协议层（`src/`）**：统一 OneBot 11 契约、非 Hook 常用动作（群回应、语音转文字、合并转发只读解包、群公告/搜索/OCR/媒体分路）、冷启动预热与行为取证。严禁将机器人业务策略耦合进协议层。
+2. **共享运行与配置核（`runtime-core/` + `android/health/`）**：21 组 **422 项**真源同步配置 Schema、6 套主题、健康事件五元组、静默四象限结算与不可重放单次扫码/快登意图协议。
+3. **内置核心（`input/agent-app/`）**：记忆与人设、40% 参与率与多机器人群聊指向、抖动保护、独立聊天室与技能候选部署/回退。
+4. **多端外壳（`android/`、`linux/`、`desktop/`、`windows/`）**：
+   - **事故分型监测中心**：严格分离「本地票据规则保护停止（`local.ticket_rule`）」与「QQ 原生明确下线通知（`native.lifecycle`）」，支持登录段复算、分钟双轨、被动资源预警、快登六时点（T0~T5）取证、掉线前 5 分钟动作回放及全平台异常登录直达；
+   - **本地保护不等于注销**：保留手动免扫码快登入口，明确区分 `140022015` 拒绝与改用单次扫码，严禁自动循环刷码；
+   - **全局模型库与全局扩展库（插件/MCP/技能）**：设备级统一管理，支持通过双向加密 P2P RPC 跨设备操作。

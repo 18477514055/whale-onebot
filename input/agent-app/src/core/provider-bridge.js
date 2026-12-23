@@ -73,8 +73,9 @@ export async function buildAssistantSystemPrompt({
       if (m && typeof m === 'object') {
         const label = m.label || m.moodLabel || m.stateLabel || '平静';
         const energy = m.energy != null ? `${Math.round(Number(m.energy) * (Number(m.energy) <= 1 ? 100 : 1))}%` : '';
-        const sleepTxt = m.sleeping ? '处于休眠/半梦半醒时段' : '清醒活跃时段';
+        const sleepTxt = m.sleeping ? '休息时段，简短回应' : '日常时段';
         sections.push(`【当前实时心情与作息】\n情绪状态：${label}${energy ? ` · 精力：${energy}` : ''} · 作息：${sleepTxt}。请自然地将此刻状态融入语气中，无需生硬播报数值。`);
+        if (m.padModulation?.batteryTier === 'low') sections.push('不太想多聊，简短回应，不主动另起话题。');
       }
     } catch { /* ignore */ }
   }

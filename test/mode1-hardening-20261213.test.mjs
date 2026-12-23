@@ -393,3 +393,63 @@ test('M1-12: 表情云端熔断、合并转发按需防双击、多群串行逐�
   assert.match(schemaSrc, /antiRisk\.nightMode\.start/);
   assert.match(schemaSrc, /antiRisk\.nightMode\.end/);
 });
+
+test('M1-13 (v1.3.16): P0-1 机器人核心去读风暴与生命周期按需补历史 + P0-2/P1 手机壳加固回归', async () => {
+  // 1) binding-monitor：已验证在线态 0 次多余 get_login_info 轮询
+  const { monitorBinding } = await import('../input/agent-app/src/core/binding-monitor.js');
+  let loginCalls = 0;
+  const fakeOb = {
+    connected: true,
+    dualVerified: true,
+    onStatus() {},
+    async call(action) {
+      if (action === 'get_login_info') loginCalls += 1;
+      return {};
+    }
+  };
+  monitorBinding(fakeOb);
+  assert.equal(loginCalls, 0, 'binding-monitor 初始化及在线已验身态不得立刻打 get_login_info');
+
+  // 2) store.findMemberName 走本地 SQLite 毫秒级命中（0 网络）
+  const { ChatStore } = await import('../input/agent-app/src/core/store.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-m13-'));
+  try {
+    const store = new ChatStore(0, { dataDir: tmpDir, filename: 'msg.sqlite' });
+    store.appendIncoming('group:123456', {
+      mid: '1001',
+      ts: Date.now(),
+      senderId: '777888',
+      senderName: '小鲸测试员',
+      text: '大家好'
+    });
+    assert.equal(store.findMemberName('group:123456', '777888'), '小鲸测试员');
+    assert.equal(store.findMemberName('group:123456', '999999'), null);
+    store.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3) 静态架构契约：取消登录扫 12 群、改生命周期开头按需单群补历史、移除空闲探活与逐群 get_group_info
+  const appSrc = fs.readFileSync(new URL('../input/agent-app/src/console/app.js', import.meta.url), 'utf8');
+  assert.match(appSrc, /catchUpChatOnLifecycleStart/);
+  assert.match(appSrc, /MEMBER_NAMES_CACHE_FILE/);
+  assert.match(appSrc, /store\.findMemberName/);
+  assert.doesNotMatch(appSrc, /onebot\.call\(\s*['"]get_robot_uin_range['"]/);
+  assert.doesNotMatch(appSrc, /onebot\.call\(\s*['"]get_stranger_info['"]/);
+  assert.doesNotMatch(appSrc, /scheduleCatchUp\(\)/);
+
+  const orchSrc = fs.readFileSync(new URL('../input/agent-app/src/core/orchestrator.js', import.meta.url), 'utf8');
+  assert.match(orchSrc, /GROUP_NAMES_CACHE_FILE/);
+  assert.match(orchSrc, /warmGroupNamesFromList/);
+  assert.match(orchSrc, /ensureChatHistoryOnCycleStart/);
+  assert.doesNotMatch(orchSrc, /this\.onebot\.getGroupInfo\(/);
+
+  // 4) Android 手机壳：默认启用 PRoot seccomp（不再硬编码 PROOT_NO_SECCOMP=1）、动态 DNS、WakeLock 续租、flock、脱敏
+  const csSrc = fs.readFileSync(new URL('../android/app/src/com/whaleonebot/ContainerService.java', import.meta.url), 'utf8');
+  assert.match(csSrc, /isSeccompFallbackEnabled/);
+  assert.match(csSrc, /PROOT_SECCOMP=enabled/);
+  assert.match(csSrc, /syncDynamicResolvConf/);
+  assert.match(csSrc, /WAKE_LOCK_RENEW_PERIOD_MS/);
+  assert.match(csSrc, /tryAcquireInstanceLock/);
+  assert.match(csSrc, /LogSecretRedactor\.redact/);
+});

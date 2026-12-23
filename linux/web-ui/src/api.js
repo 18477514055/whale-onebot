@@ -47,6 +47,37 @@ export async function callPeerRpc(peerId, method, params = {}) {
   return res.result;
 }
 
+// Never route through a peer console or forward a browser session on redirect.
+export async function callDesktopChat(body, signal) {
+  const response = await fetch('/api/desktop-chat', {
+    method:'POST', mode:'same-origin', credentials:'same-origin', cache:'no-store', redirect:'error', signal,
+    headers:{...getAuthHeaders(), 'X-Whale-Chat':'desktop'}, body:JSON.stringify(body)
+  });
+  if (!response.ok) throw Object.assign(new Error('Chat request failed'), {status:response.status});
+  return response.json();
+}
+
+export async function deviceExtensions(peerId, change, signal) {
+  if (peerId !== 'local' || (change && change.peerId !== peerId)) throw new Error('仅支持本机扩展库');
+  return apiJson('/api/extension-library?peerId=local', {
+    method:change ? 'POST' : 'GET', mode:'same-origin', redirect:'error', cache:'no-store', signal,
+    headers:{'X-Whale-Library':'desktop'}, ...(change ? {body:JSON.stringify(change)} : {})
+  });
+}
+
+/** 显式通过 P2P RPC 读写已配对远端设备自己的扩展库（绝不回退到本机扩展库）。 */
+export async function remoteDeviceExtensions(peerId, change, signal) {
+  if (!peerId || peerId === 'local') throw new Error('请使用本机扩展库专用接口');
+  return apiJson(`/api/peers/${encodeURIComponent(peerId)}/extension-library`, {
+    method: change ? 'POST' : 'GET',
+    mode: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+    signal,
+    ...(change ? { body: JSON.stringify(change) } : {})
+  });
+}
+
 export async function callPeerConsole(peerId, consolePath, { method = 'GET', body } = {}) {
   const clean = consolePath.startsWith('/') ? consolePath.slice(1) : consolePath;
   return await apiJson(`/api/peers/${encodeURIComponent(peerId)}/console/${clean}`, {

@@ -186,13 +186,17 @@ public final class DouyinSessionVerifier {
         final Context app = ctx.getApplicationContext();
         Thread t = new Thread(() -> {
             try { Thread.sleep(20_000L); } catch (InterruptedException e) { return; }
-            while (!Thread.currentThread().isInterrupted()) {
+            while (keepAliveThread == Thread.currentThread() && !Thread.currentThread().isInterrupted()) {
                 try {
-                    java.util.List<com.whaleonebot.ui.BotRegistry.Bot> bots = com.whaleonebot.ui.BotRegistry.list();
-                    for (com.whaleonebot.ui.BotRegistry.Bot b : bots) {
-                        DouyinSessionStore.Summary s = DouyinSessionStore.summary(app, b.id);
+                    org.json.JSONArray bots = BindingControl.bots(app.getFilesDir());
+                    for (int i = 0; i < bots.length(); i++) {
+                        if (keepAliveThread != Thread.currentThread()) return;
+                        org.json.JSONObject b = bots.getJSONObject(i);
+                        if (!BackgroundPolicy.eligible(app, b) || !BackgroundPolicy.active(b, "douyin")) continue;
+                        String id = b.getString("id");
+                        DouyinSessionStore.Summary s = DouyinSessionStore.summary(app, id);
                         if (s.saved && !"expired".equals(s.state)) {
-                            probeOnce(app, b.id);
+                            probeOnce(app, id);
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -207,6 +211,12 @@ public final class DouyinSessionVerifier {
         t.setDaemon(true);
         keepAliveThread = t;
         t.start();
+    }
+
+    static synchronized void stopKeepAliveLoop() {
+        Thread t = keepAliveThread;
+        keepAliveThread = null;
+        if (t != null) t.interrupt();
     }
 
     /** 独立热重启抖音探活服务并立刻校验一次。 */

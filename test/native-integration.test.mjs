@@ -749,6 +749,11 @@ test('voice transcription reads a cached or newly translated result from the exa
   assert.deepEqual((await fetch()).data, { text: 'Synthetic transcript' });
   assert.equal(reads, 3);
   assert.equal(translations, 1);
+  for (const name of ['get_record_text','get_ptt_text']) {
+    assert.deepEqual((await s.request(name, { message_id })).data, { text: 'Synthetic transcript' });
+    assert.equal((await s.request(name, {message_id:0})).retcode,1400);
+  }
+  assert.equal(translations, 1);
   voice.pttElement.text = '';
   mode = 'changed';
   assert.equal((await fetch()).retcode, 1502);
@@ -1565,6 +1570,76 @@ test('get_message_videos lands a received video as a local path', async t => {
   const plainId = s.bridge.messages.put(noVideo);
   const none = await s.request('get_message_videos', { message_id: plainId });
   assert.equal(none.retcode, 1404);
+});
+
+test('explicit image recovery uses native bytes even if a stale but well-formed CDN URL is present', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-visual-'));
+  t.after(() => fs.rmSync(dir, {recursive:true,force:true}));
+  const img = path.join(dir, 'fixture.png');
+  const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+  fs.writeFileSync(img, bytes);
+  const pic = {elementType:2,elementId:'7',picElement:{fileName:'fixture.png',picUrl:'https://gchat.qpic.cn/stale.png'}};
+  const m=raw({elements:[pic]});let calls=0;
+  const s=await setup(t,{readNativeMessage:()=>({result:0,msgList:[m]}),downloadRichMedia(p){
+    calls++;s.listener().onRichMediaDownloadComplete({msgId:m.msgId,msgElementId:p.elementId,filePath:img});
+  }});
+  const message_id=s.bridge.messages.put(m);
+  await s.request('get_msg',{message_id});assert.equal(calls,0);
+  const result=await s.request('get_message_images',{message_id});
+  assert.equal(result.retcode,0);assert.equal(calls,1);assert.equal(result.data[0].data.url,'base64://'+bytes.toString('base64'));
+  s.listener().onRichMediaDownloadComplete({msgId:m.msgId,msgElementId:7,filePath:img});
+  const cached=await s.request('get_message_images',{message_id});
+  assert.equal(cached.data[0].data.url,result.data[0].data.url);
+  assert.equal(calls,1,'a matching completed transfer needs no new download');
+});
+
+test('media read tolerates identical reindexing but rejects replacement, eviction and sender changes',async t=>{
+  const m=raw({elements:[{elementType:2,elementId:'7',picElement:{fileName:'fixture.png',picUrl:'https://gchat.qpic.cn/a.png'}}]});
+  let refresh;
+  const s=await setup(t,{readNativeMessage(){refresh();return {result:0,msgList:[m]};}});
+  const message_id=s.bridge.messages.put(m);
+  const read=()=>s.bridge.call('get_message_images',{message_id});
+  refresh=()=>s.bridge.messages.put(structuredClone(m));
+  assert.equal((await read())[0].type,'image');
+  for (const patch of [{senderUin:'90123'},{elements:[{...m.elements[0],elementId:'9'}]},null]) {
+    s.bridge.messages.put(m);
+    refresh=()=>patch ? s.bridge.messages.put({...m,...patch}) : s.bridge.messages.clear();
+    await assert.rejects(read(),{code:'MEDIA_INDEX_CHANGED',retcode:1503});
+  }
+});
+
+test('video file fallback uses one verified read; a failed native landing is not a successful empty list',async t=>{
+  const video={elementType:3,elementId:'1',fileElement:{fileName:'example.mp4'}};
+  const m=raw({elements:[video]});let reads=0;
+  const s=await setup(t,{readNativeMessage:()=>{reads++;return {result:0,msgList:[m]};},downloadRichMedia(){throw Error('synthetic failure');}});
+  const message_id=s.bridge.messages.put(m);
+  const r=await s.request('get_message_videos',{message_id});
+  assert.equal(r.retcode,1502);assert.equal(reads,1);assert.equal(r.data,null);
+});
+
+test('mixed video never consumes a callback for a different element or a string failure',async t=>{
+  const m=raw({elements:[{elementType:5,elementId:'77',videoElement:{fileName:'fixture.mp4'}},
+    {elementType:3,elementId:'78',fileElement:{fileName:'other.txt'}}]});
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'whale-videocb-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const filePath=path.join(dir,'other.txt');fs.writeFileSync(filePath,'not a video');
+  const s=await setup(t,{readNativeMessage:()=>({result:0,msgList:[m]}),downloadRichMedia(){
+    s.listener().onRichMediaDownloadComplete({msgId:m.msgId,elementId:'78',filePath});
+    setTimeout(()=>s.bridge.detach(),80);
+  }});
+  s.bridge.rememberRichMediaDownload({msgId:m.msgId,elementId:'77',filePath,result:'1'});
+  assert.equal(s.bridge.richMediaCompletions.size,0);
+  const message_id=s.bridge.messages.put(m);
+  await assert.rejects(s.bridge.call('get_message_videos',{message_id}),{code:'STALE_SESSION'});
+});
+
+test('video landing refuses stale session completions and purges the old callback map',async t=>{
+  const m=raw({elements:[{elementType:5,elementId:'77',videoElement:{fileName:'fixture.mp4'}}]});
+  const s=await setup(t,{readNativeMessage:()=>({result:0,msgList:[m]}),downloadRichMedia(){s.bridge.detach();}});
+  const message_id=s.bridge.messages.put(m);
+  s.bridge.rememberRichMediaDownload({msgId:'123',elementId:'22',filePath:'/not/a/real/file'});
+  await assert.rejects(s.bridge.call('get_message_videos',{message_id}),{code:'STALE_SESSION'});
+  assert.equal(s.bridge.richMediaCompletions.size,0);
 });
 
 test('a picture whose inline download completes is delivered as a data URL', async t => {

@@ -53,6 +53,7 @@ if (platform === 'qq') {
     'container-health-writer.mjs', 'binding-host.mjs', 'bili-protocol-host.mjs']) {
     addFile('payload/opt/whale/' + f, path.join(root, 'android', f));
   }
+  addTree('payload/opt/whale/health', path.join(root, 'android', 'health'));
 }
 // 3) 其它平台把宿主侧桥接一起带上（bilibili/douyin 的协议端与媒体层都在 src/platforms 下，已含）
 

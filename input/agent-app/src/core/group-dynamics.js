@@ -141,6 +141,11 @@ export function isBurstSpam(entries = []) {
 export function mentionsOtherMember(entry, selfId = '') {
   if (!entry) return false;
   const selfStr = String(selfId || '').trim();
+  // [layer: core] SQLite 存档实际用 mentionsOther、reply.senderId；此前只读旧格式 atOther，刚聊过的人转身问别人仍触发续聊。
+  if (entry.mentionsSelf === true) return false;
+  if (entry.mentionsOther === true) return true;
+  if (entry.reply?.senderId && selfStr) return String(entry.reply.senderId) !== selfStr;
+  if (entry.reply?.self === false) return true;
   if (Array.isArray(entry.atUsers) && entry.atUsers.length) {
     const others = entry.atUsers
       .map((x) => String(x || '').trim())
@@ -466,7 +471,10 @@ export async function evaluateLiteToM({
   chatKey = '',
   triggerEntries = [],
   recentEntries = [],
+  dialogue = null,
   botName = '',
+  selfId = '',
+  asideOnly = false,
   sticky = false,
   isDirect = false,
   isPrivate = false,
@@ -497,6 +505,9 @@ export async function evaluateLiteToM({
   const reactCooldownMs = Math.max(0, Number(reactionCooldownSec) || 0) * 1000;
   const bcCooldownMs = Math.max(0, Number(backchannelCooldownSec) || 0) * 1000;
 
+  // [layer: core] 参与机会不等于被点名。分开判断“问谁”和“是否有合适的参与角度”。
+  const listen = {action:'SILENT_ABSORB', addressedTo:'specific_other', source:'other_conversation'};
+  if (asideOnly && (typeof chatFn !== 'function' || isBurstSpam(triggerEntries))) return listen;
   // Q16 防风暴：纯水群复读在窗口内低频节流，不白烧主模型 RPM
   if (isBurstSpam(triggerEntries)) {
     const throttled = tracker ? tracker.canThrottleSpam(chatKey, Date.now(), 60_000) : false;
@@ -534,14 +545,16 @@ export async function evaluateLiteToM({
     };
   }
 
-  const recentLines = (Array.isArray(recentEntries) ? recentEntries : []).slice(-8).map((m) => {
-    const who = m.self ? `我(${botName || '机器人'})` : String(m.senderName || m.senderId || '群友');
-    return `${who}: ${String(m.text || '').replace(/\s+/g, ' ').slice(0, 120)}`;
-  });
-  const triggerLines = (Array.isArray(triggerEntries) ? triggerEntries : []).slice(-6).map((m) => {
-    const who = String(m.senderName || m.senderId || '群友');
-    return `${who}: ${String(m.text || '').replace(/\s+/g, ' ').slice(0, 160)}`;
-  });
+  const render = (m, current) => {
+    const mid = /^-?[1-9]\d*$/.test(String(m.mid ?? '')) ? `#${m.mid} ` : '';
+    const who = m.self ? '我' : String(m.senderName || '群友').replace(/\s+/g,' ').slice(0,32);
+    const link = dialogue?.relation(m) || (mentionsOtherMember(m,selfId) ? '对别人说' : '');
+    const hint = current && dialogue?.hint(m);
+    return `${mid}${link ? `〔${link}〕` : ''}${who}: ${String(m.text || '').replace(/\s+/g,' ').slice(0,current ? 160 : 120)}${hint ? `（${hint}）` : ''}`;
+  };
+  const recentLines = (Array.isArray(recentEntries) ? recentEntries : []).slice(-8).map(m => render(m,false));
+  const currentRows = (Array.isArray(triggerEntries) ? triggerEntries : []).filter(m => m && !m.self).slice(-6);
+  const triggerLines = currentRows.map(m => render(m,true));
 
   const effectiveReactAllowed = reactionAllowed && reactChance > 0 && (!tracker || tracker.canReaction(chatKey, reactCooldownMs));
   const effectiveBcAllowed = backchannelAllowed && bcChance > 0 && (!tracker || tracker.canBackchannel(chatKey, bcCooldownMs));
@@ -556,9 +569,14 @@ export async function evaluateLiteToM({
   const sysPrompt = [
     '你是群聊社会意图调度器（Lite-ToM）。只输出一个严格 JSON 对象，不要任何解释。',
     `你的名字是「${botName || '机器人'}」。本条消息已经通过了群聊回复概率抽样，属于你本来就有机会自然搭话的时刻；当前未直接 @ 你，对话粘性=${sticky ? '高(刚在和对方聊)' : '普通'}。`,
-    '★ 平衡原则：只在确实不适合插嘴时（如两人私下对接事务、严肃冲突敏感话题、或纯无意义刷屏）选 SILENT_ABSORB；只要话题开放、能自然接话/有共鸣/有梗/延续对话，不要过度沉默，优先选 FULL_TURN。',
+    '先选本批要接的那一行，再分清发言人、话里的对象、被谈论的人和引用原作者。箭头表示定向关系。只用历史还原对话，不要把历史 @、转述、旧问题或第三人称提及认成本轮叫你。',
+    '同一人接着你给他的答案问“那第二个呢”可以是 self；同一句接着别人给他的答案就不是。中间有插话时按话题和回复关系判断。不要只凭“你”、问号、粘性或距离最近就认领。',
+    asideOnly ? '本批涉及他人或引用对象不明。别人对另一位的要求不能代答；若另有涉及自己的部分，也可以从本人角度补充、澄清或接梗。'
+      : '公共话题可自然加入；专门问别人或其他机器人的问题不替对方回答。',
     '判断字段：',
     '- addressed_to: "self" | "specific_other" | "group_open" | "self_monologue"',
+    '- focus_mid: 只填所选本批行首的消息号字符串，不填历史或引用中的编号；不确定填空串。',
+    '- participation: "answer"（答自己收到的提问）| "comment"（旁观补充或说自己的部分）| "listen"（旁听）',
     '- speaker_intent: "venting" | "seeking_help" | "joking" | "sharing_info" | "provoking"',
     '- social_safety: "safe" | "sensitive_conflict" | "private_context"',
     `- recommended_action: 必须是 ${allowedActions.join(' | ')} 之一`,
@@ -585,10 +603,17 @@ export async function evaluateLiteToM({
     const raw = resp?.message?.content ?? resp?.content ?? (typeof resp === 'string' ? resp : '');
     const parsed = parseLooseJson(raw);
     if (!parsed || typeof parsed !== 'object') {
+      if (asideOnly) return listen;
       return { action: 'FULL_TURN', addressedTo: 'group_open', speakerIntent: 'sharing_info', socialSafety: 'safe', inferredNeed: '', source: 'parse_fallback' };
     }
+    const requested = String(parsed.focus_mid ?? '').trim().replace(/^#/, '');
+    const focusMid = /^-?[1-9]\d*$/.test(requested) && currentRows.some(m => String(m.mid) === requested) ? requested : '';
+    const observing = asideOnly || parsed.addressed_to === 'specific_other';
+    const comment = parsed.participation === 'comment' || (!parsed.participation && parsed.speaker_intent === 'joking');
+    if (parsed.participation === 'listen' || (observing && (parsed.social_safety !== 'safe' || !comment))) return listen;
     let action = String(parsed.recommended_action || 'SILENT_ABSORB').trim().toUpperCase();
     if (!allowedActions.includes(action)) action = 'SILENT_ABSORB';
+    if (currentRows.length > 1 && (action === 'BACKCHANNEL' || (action === 'REACTION_ONLY' && !focusMid))) action = 'FULL_TURN';
     // 严肃求助问题降级保护：不随便用短句附和糊弄
     if (serious && action === 'BACKCHANNEL') action = 'FULL_TURN';
 
@@ -610,7 +635,8 @@ export async function evaluateLiteToM({
 
     return {
       action,
-      addressedTo: String(parsed.addressed_to || 'group_open'),
+      focusMid,
+      addressedTo: asideOnly ? 'specific_other' : String(parsed.addressed_to || 'group_open'),
       speakerIntent: String(parsed.speaker_intent || 'sharing_info'),
       socialSafety: String(parsed.social_safety || 'safe'),
       inferredNeed: String(parsed.inferred_need || '').slice(0, 60),
@@ -619,6 +645,7 @@ export async function evaluateLiteToM({
       source: 'lite_tom_main_no_think'
     };
   } catch (err) {
+    if (asideOnly) return listen;
     log.warn('[lite-tom] 调用失败，平滑回退 FULL_TURN:', err?.message ?? err);
     return {
       action: 'FULL_TURN',

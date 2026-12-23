@@ -15,7 +15,7 @@ import java.util.Map;
  * 看板系列页面共用的取数通道：把「运行端控制台在哪个端口」「怎么带鉴权头」「怎么解析」
  * 这三件事收敛到一处，各子页只写 {@code DashApi.json("api/chats")} 这一句。
  *
- * <p><b>写通道只有一处</b>：{@link #post}，仅供对账页做「解锁 / 重试失败」；其余页面只读。
+ * <p>读写均按当前机器人路由。远控时 GET 缓存只在同一设备、机器人和路径内复用。
  *
  * <p><b>鉴权口径</b>：控制台无令牌时 {@code authorize()} 只放行「远端是回环 + {@code Host: 127.0.0.1:<port>}」，
  * 所以每个请求都显式写 Host 头（与 {@code MainActivity.requestAgentConfigReload} 同口径）。
@@ -59,24 +59,20 @@ final class DashApi {
         return activeBotId;
     }
 
-    /** 容器内运行端配置（Q13：按当前选中的 botId 动态路由，非主机器人优先读独立 instance-data/<coreId>/config.json）。 */
-    static File configFile(Context c) {
-        String bid = activeBotId;
-        if (bid != null && !bid.isEmpty()) {
-            try {
-                BotRegistry.Bot rec = BotRegistry.get(bid);
-                BotRegistry.Bot primary = BotRegistry.primary();
-                boolean isPrimary = rec == null || primary == null || bid.equals(primary.id) || "whale-1".equals(bid);
-                if (!isPrimary && rec.coreInstanceId != null && !rec.coreInstanceId.isEmpty()) {
-                    File instCfg = new File(c.getFilesDir(), "rootfs/opt/whale/instance-data/" + rec.coreInstanceId + "/config.json");
-                    if (instCfg.isFile()) return instCfg;
-                }
-            } catch (Throwable ignored) {}
+    /** 主进程、独立核心、旧版分机器人目录。非主配置不存在也不能借用主配置。 */
+    static File botConfig(File files, BotRegistry.Bot bot, boolean primary) {
+        if (primary) return new File(files, "rootfs/agent/data/config.json");
+        String core = bot.coreInstanceId;
+        if (core == null || core.isEmpty() || core.equals("legacy-" + bot.id)) {
+            // 旧实例后来以独立本体启动时，launchExtra 也会写入 instance-data。
+            if (com.whaleonebot.ContainerService.isExtraBotAgentRunning(bot.id)) {
+                if (core == null || core.isEmpty()) core = bot.id;
+            } else return new File(files, "rootfs/agent/data/bots/" + bot.id + "/config.json");
         }
-        return new File(c.getFilesDir(), "rootfs/agent/data/config.json");
+        return new File(files, "rootfs/opt/whale/instance-data/" + core + "/config.json");
     }
 
-    /** 控制台端口：读 {@code server.port}，读不到退回 41907。 */
+    /** 远程时端口由宿主解析；只有本机主进程允许使用默认端口。 */
     static int port(Context c) {
         com.whaleonebot.remote.RemoteControlManager rm = com.whaleonebot.remote.RemoteControlManager.peek();
         if (rm != null && rm.isRemote()) return DEFAULT_PORT;
@@ -84,39 +80,54 @@ final class DashApi {
     }
 
     static int localPort(Context c) {
-        int p = ModelsScreen.U.consolePortOf(readText(configFile(c)));
-        if (p > 0) return p;
-        // A managed binding worker runs its own console on an ephemeral port. Only its own status file names it.
-        int live = liveBindingConsolePort(c);
-        return live > 0 ? live : DEFAULT_PORT;
+        String id = activeBotId;
+        BotRegistry.Bot primary, bot;
+        synchronized (BotRegistry.class) {
+            if (BotRegistry.isRemoteMode()) return 0;
+            primary = BotRegistry.primary();
+            bot = id.isEmpty() ? primary : BotRegistry.get(id);
+            if (bot == null && !id.isEmpty()) return 0;
+        }
+        return botPort(c.getFilesDir(), bot, bot == primary);
     }
 
-    /** Port of a running binding worker, read only from the status file its supervisor writes. */
-    private static int liveBindingConsolePort(Context c) {
-        File bindings = new File(c.getFilesDir(), "rootfs/opt/whale/bindings");
-        File[] bots = bindings.listFiles();
-        if (bots == null) return 0;
+    static int botPort(File files, BotRegistry.Bot bot, boolean primary) {
+        if (bot != null && (!bot.enabled || !BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind))) return 0;
+        File config = botConfig(files, bot, primary);
+        int port = ModelsScreen.U.consolePortOf(readText(config));
+        if (port > 0) return port >= 1024 ? port : 0;
+        int live = bot == null ? 0 : liveBindingConsolePort(files, bot);
+        return live == 0 && primary ? DEFAULT_PORT : Math.max(0, live);
+    }
+
+    /** Only the selected bot's own supervisor may supply an ephemeral port. */
+    private static int liveBindingConsolePort(File files, BotRegistry.Bot bot) {
+        String core = bot.coreInstanceId;
+        boolean legacy = core == null || core.isEmpty() || core.equals("legacy-" + bot.id);
         long now = System.currentTimeMillis();
         int best = 0;
-        long bestAt = 0;
-        for (File bot : bots) {
-            File status = new File(bot, "binding-status.json");
+        for (BotRegistry.Binding slot : bot.bindings) {
+            if (!slot.id.matches("[A-Za-z0-9_-]{1,64}")) continue;
+            File status = new File(files, "rootfs/opt/whale/" + (legacy ? "bindings/" :
+                    "instance-data/" + core + "/channels/" + slot.id + "/") + bot.id + "/binding-status.json");
             if (!status.isFile() || status.length() <= 0 || status.length() > 65536) continue;
             try {
                 org.json.JSONObject doc = new org.json.JSONObject(new String(
                         java.nio.file.Files.readAllBytes(status.toPath()), java.nio.charset.StandardCharsets.UTF_8));
                 long at = doc.optLong("updatedAt", 0L);
                 org.json.JSONArray rows = doc.optJSONArray("bindings");
-                if (at <= 0 || at > now || now - at > 30_000L || rows == null) continue;
+                if (!bot.id.equals(doc.optString("botId")) || at <= 0 || at > now || now - at > 30_000L || rows == null) continue;
                 for (int i = 0; i < rows.length(); i++) {
                     org.json.JSONObject row = rows.optJSONObject(i);
-                    int port = row == null ? 0 : row.optInt("consolePort", 0);
-                    String state = row == null ? "" : row.optString("state", "");
+                    if (row == null || !slot.id.equals(row.optString("id")) || !slot.platform.equals(row.optString("platform"))
+                            || !slot.accountId.equals(row.optString("selfId"))) continue;
+                    int port = row.optInt("consolePort", 0);
+                    String state = row.optString("state", "");
                     // The worker's console is up from "starting"; a QQ worker without an account never reaches "verified".
                     boolean serving = "verified".equals(state) || "starting".equals(state) || "disconnected".equals(state);
-                    if (port > 0 && port < 65536 && serving && at > bestAt) {
+                    if (port >= 1024 && port < 65536 && serving) {
+                        if (best != 0 && port != best) return -1;
                         best = port;
-                        bestAt = at;
                     }
                 }
             } catch (Throwable ignored) {}
@@ -150,12 +161,52 @@ final class DashApi {
         return get(port, path, timeoutMs);
     }
 
+    /** Both ends check the same decoded target before cache lookup or loopback I/O. */
+    static String remoteTarget(String path, String botId) {
+        if (path == null || path.isEmpty() || path.startsWith("//") || botId == null) throw new IllegalArgumentException();
+        java.net.URI uri = java.net.URI.create(path.startsWith("/") ? path : "/" + path);
+        String route = uri.getPath();
+        if (uri.getRawAuthority() != null || uri.getRawFragment() != null || route == null || !route.startsWith("/")
+                || route.contains("//") || route.matches("(?s).*[\\\\%?#\\p{Cntrl}].*")) throw new IllegalArgumentException();
+        for (String segment : route.split("/")) {
+            if (".".equals(segment) || "..".equals(segment)) throw new IllegalArgumentException();
+        }
+        String lower = route.toLowerCase(java.util.Locale.ROOT);
+        if (lower.equals("/api/rooms") || lower.startsWith("/api/rooms/")
+                || lower.equals("/api/mcp/select") || lower.startsWith("/api/mcp/select/")
+                || lower.equals("/api/extension-library") || lower.startsWith("/api/extension-library/")
+                || lower.equals("/api/desktop-chat") || lower.startsWith("/api/desktop-chat/")) throw new SecurityException();
+        String query = uri.getRawQuery();
+        boolean seen = false;
+        if (query != null) for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (!"botId".equals(decodeQuery(eq < 0 ? pair : pair.substring(0, eq)))) continue;
+            String id = eq < 0 ? "" : decodeQuery(pair.substring(eq + 1));
+            if (seen || id.isEmpty() || (!botId.isEmpty() && !botId.equals(id))) throw new IllegalArgumentException();
+            botId = id;
+            seen = true;
+        }
+        if (!botId.isEmpty() && !botId.matches("[a-zA-Z0-9_-]{1,64}")) throw new IllegalArgumentException();
+        return botId;
+    }
+
+    private static String decodeQuery(String raw) {
+        try { return java.net.URLDecoder.decode(raw, "UTF-8"); }
+        catch (java.io.UnsupportedEncodingException impossible) { throw new AssertionError(impossible); }
+    }
+
     /** 指定端口的 GET（远程模式下自动经 P2P 加密隧道代理到远端回环控制台，带自适应 SWR 本地缓存实现 0ms 秒开）。 */
     static String get(int port, final String path, final int timeoutMs) {
         final com.whaleonebot.remote.RemoteControlManager rm = com.whaleonebot.remote.RemoteControlManager.peek();
         if (rm != null && rm.isRemote()) {
             final String peerId = rm.activePeerId();
-            final String cacheKey = (peerId == null ? "" : peerId) + "|" + path;
+            if (peerId == null) return null;
+            final String botId;
+            try { botId = remoteTarget(path, activeBotId); }
+            catch (RuntimeException invalid) { return null; }
+            final String cacheKey = peerId + "|" + botId + "|" + path;
+            // An old caller without a pinned bot follows the host's current primary. Never cache that alias.
+            if (botId.isEmpty()) return fetchRemoteDashRaw(rm, peerId, botId, path, timeoutMs);
             final RemoteDashCacheEntry hit = REMOTE_CACHE.get(cacheKey);
             final long now = System.currentTimeMillis();
             final long freshTtl = rm.isCurrentChannelFast() ? 3000L : 12_000L;
@@ -167,10 +218,9 @@ final class DashApi {
                 if (REMOTE_IN_FLIGHT.add(cacheKey)) {
                     Thread t = new Thread(() -> {
                         try {
-                            String body = fetchRemoteDashRaw(rm, path, timeoutMs);
-                            if (body != null && peerId != null && peerId.equals(rm.activePeerId())) {
-                                putRemoteCache(cacheKey, body);
-                            }
+                            String body = fetchRemoteDashRaw(rm, peerId, botId, path, timeoutMs);
+                            if (body != null) REMOTE_CACHE.replace(cacheKey, hit, new RemoteDashCacheEntry(body, System.currentTimeMillis()));
+                            else REMOTE_CACHE.remove(cacheKey, hit);
                         } finally {
                             REMOTE_IN_FLIGHT.remove(cacheKey);
                         }
@@ -180,12 +230,12 @@ final class DashApi {
                 }
                 return hit.body;
             }
-            String body = fetchRemoteDashRaw(rm, path, timeoutMs);
+            String body = fetchRemoteDashRaw(rm, peerId, botId, path, timeoutMs);
             if (body != null) {
                 putRemoteCache(cacheKey, body);
                 return body;
             }
-            return hit == null ? null : hit.body;
+            return null;
         }
         return getLocal(port, path, timeoutMs);
     }
@@ -195,26 +245,34 @@ final class DashApi {
         REMOTE_CACHE.put(key, new RemoteDashCacheEntry(body, System.currentTimeMillis()));
     }
 
-    private static String fetchRemoteDashRaw(com.whaleonebot.remote.RemoteControlManager rm, String path, int timeoutMs) {
+    private static String fetchRemoteDashRaw(com.whaleonebot.remote.RemoteControlManager rm, String peerId, String botId, String path, int timeoutMs) {
         try {
             org.json.JSONObject req = new org.json.JSONObject()
                     .put("path", path)
                     .put("timeoutMs", timeoutMs);
+            if (!botId.isEmpty()) req.put("botId", botId);
+            if (!peerId.equals(rm.activePeerId())) return null;
             org.json.JSONObject res = rm.callActiveRpc("dash.get", req, Math.max(8000, timeoutMs + 3000));
-            return res.optBoolean("ok", false) ? res.optString("body", null) : null;
+            return peerId.equals(rm.activePeerId()) && res.optBoolean("ok", false) ? res.optString("body", null) : null;
         } catch (Throwable th) {
             return null;
         }
     }
 
     static String getLocal(int port, String path, int timeoutMs) {
+        return getLocal(port, path, timeoutMs, "");
+    }
+
+    private static String getLocal(int port, String path, int timeoutMs, String token) {
         if (port <= 0) return null;
         HttpURLConnection c = null;
         try {
             URL url = new URL("http://127.0.0.1:" + port
                     + (path.startsWith("/") ? path : "/" + path));
-            c = (HttpURLConnection) url.openConnection();
+            c = (HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
             c.setRequestMethod("GET");
+            c.setInstanceFollowRedirects(false);
+            if (!token.isEmpty()) c.setRequestProperty("x-console-token", token);
             c.setConnectTimeout(timeoutMs);
             c.setReadTimeout(timeoutMs);
             c.setUseCaches(false);
@@ -243,7 +301,7 @@ final class DashApi {
         }
     }
 
-    // ---------------------------------------------------------------- 写通道（仅对账用）
+    // ---------------------------------------------------------------- 写通道
 
     /** 一次写请求的结果：HTTP 码 + 响应正文（非 200 时正文来自 errorStream，用来显示原因）。 */
     static final class Resp {
@@ -276,12 +334,6 @@ final class DashApi {
         }
     }
 
-    /**
-     * POST 一个 JSON 到控制台（**唯一**的写入口，只给对账页用：解锁 / 重试失败）。
-     *
-     * <p>鉴权口径与 {@link #get} 相同（回环 + {@code Host: 127.0.0.1:<port>} 头）；
-     * 非 200 也会把错因读回来，方便页面如实显示「409 需要确认」这类话。
-     */
     /** 统一的 JSON 读写结果包装，便于原生配置/运营/市场页一行调用且透明支持本机与远控 P2P。 */
     static final class Result {
         final boolean ok;
@@ -310,8 +362,66 @@ final class DashApi {
     }
 
     static Result post(Activity a, String path, String jsonBody, int timeoutMs) {
-        int p = port(a);
-        Resp r = post(p, path, jsonBody, timeoutMs);
+        return result(post(port(a), path, jsonBody, timeoutMs));
+    }
+
+    private static boolean currentLocal(String id, BotRegistry.Bot bot, boolean main) {
+        com.whaleonebot.remote.RemoteControlManager rm = com.whaleonebot.remote.RemoteControlManager.peek();
+        return (rm == null || !rm.isRemote()) && !BotRegistry.isRemoteMode() && id.equals(activeBotId)
+                && bot != null && bot.enabled && BotRegistry.get(id) == bot && (BotRegistry.primary() == bot) == main
+                && BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind)
+                && (main ? com.whaleonebot.ContainerService.isAgentRunning() && !com.whaleonebot.ContainerService.isExtraBotAgentRunning(id)
+                         : com.whaleonebot.ContainerService.isExtraBotAgentRunning(id));
+    }
+
+    // Check the selected data directory's generation before sending a console token or a library item.
+    // No default port, binding fallback, chat grant, remote proxy or automatic replay on mismatch.
+    static Result extensionLocal(Context ctx, String id, String path, String body, int timeoutMs) {
+        Result changed = new Result(false, null, "本机机器人或运行实例已变化，请启动对应本体并刷新", 409);
+        try {
+            if (id == null || !id.matches("[A-Za-z0-9_-]{1,64}") || path == null ||
+                    !path.matches("/api/(?:config|(?:mcp|skills)(?:/[a-z-]+)*(?:\\?[^#\\r\\n]*)?)")) return changed;
+            BotRegistry.Bot bot = BotRegistry.get(id);
+            boolean main = bot == BotRegistry.primary();
+            if (!currentLocal(id,bot,main)) return changed;
+            CoreInventory.Instance core = BotRegistry.coreForBot(id);
+            if (core == null || !id.equals(core.ownerId) || !BotRegistry.KIND_BUILTIN.equals(core.kind)
+                    || !core.id.equals(bot.coreInstanceId) || !core.id.matches("[A-Za-z0-9_-]{1,71}")) return changed;
+            File base = ctx.getFilesDir().getCanonicalFile();
+            File config = botConfig(base,bot,main);
+            File lock = new File(config.getParentFile(), ".server.lock");
+            if (!config.equals(config.getCanonicalFile()) || !lock.equals(lock.getCanonicalFile())
+                    || !config.isFile() || config.length()>8*1024*1024 || !lock.isFile() || lock.length()>4096) return changed;
+            String raw = readText(config);
+            int port = ModelsScreen.U.consolePortOf(raw);
+            if (port < 1024 || port > 65535) return changed;
+            if (!main) {
+                int primary = ModelsScreen.U.consolePortOf(readText(new File(base,"rootfs/agent/data/config.json")));
+                if (port != 41930 + Math.abs(id.hashCode()%400) || port == (primary>0 ? primary : DEFAULT_PORT)) return changed;
+            }
+            for (BotRegistry.Bot other : BotRegistry.list()) if (other != bot && com.whaleonebot.ContainerService.isExtraBotAgentRunning(other.id)
+                    && port == 41930 + Math.abs(other.id.hashCode()%400)) return changed;
+            String stamp = readText(lock);
+            org.json.JSONObject holder = new org.json.JSONObject(stamp);
+            String run = holder.getString("runId");
+            if (!run.matches("[a-f0-9-]{36}") || holder.getBoolean("managed") || !id.equals(holder.getString("botId"))
+                    || !(main ? "" : core.id).equals(holder.getString("coreId"))) return changed;
+            String health = getLocal(port,"/healthz",Math.min(timeoutMs,3000));
+            if (health == null || !run.equals(new org.json.JSONObject(health).optString("consoleRunId"))
+                    || !stamp.equals(readText(lock)) || !currentLocal(id,bot,main) || !core.id.equals(bot.coreInstanceId)) return changed;
+            Object value = BotConfigJson.get(BotConfigJson.parse(raw),"server.token");
+            String token = value == BotConfigJson.MISSING ? "" : (String)value;
+            if (!token.matches("[ -~]{0,8192}")) return changed;
+            Result response;
+            if (body == null) {
+                String data = getLocal(port,path,timeoutMs,token);
+                response = data == null ? new Result(false,null,"读取本机控制台失败，请检查授权和版本") : result(new Resp(200,data));
+            } else response = result(postLocal(port,path,body,timeoutMs,token));
+            return currentLocal(id,bot,main) && stamp.equals(readText(lock)) ? response : changed;
+        } catch (Exception invalid) { return changed; }
+    }
+
+    private static Result result(Resp r) {
         if (r == null) return new Result(false, null, "连不上运行端接口");
         Object parsed = null;
         try {
@@ -322,42 +432,7 @@ final class DashApi {
     }
 
     static Result delete(Activity a, String path, String jsonBody, int timeoutMs) {
-        int p = port(a);
-        com.whaleonebot.remote.RemoteControlManager rm = com.whaleonebot.remote.RemoteControlManager.peek();
-        if (rm != null && rm.isRemote()) {
-            // 远控兼容：若远端不支持 DELETE，安全返回提示
-            return post(a, path, jsonBody, timeoutMs);
-        }
-        if (p <= 0) return new Result(false, null, "运行端端口无效");
-        HttpURLConnection c = null;
-        try {
-            URL url = new URL("http://127.0.0.1:" + p + (path.startsWith("/") ? path : "/" + path));
-            c = (HttpURLConnection) url.openConnection();
-            c.setRequestMethod("DELETE");
-            c.setConnectTimeout(timeoutMs);
-            c.setReadTimeout(timeoutMs);
-            c.setUseCaches(false);
-            c.setRequestProperty("Accept", "application/json");
-            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            try { c.setRequestProperty("Host", "127.0.0.1:" + p); } catch (Throwable ignored) {}
-            if (jsonBody != null && jsonBody.length() > 0) {
-                c.setDoOutput(true);
-                byte[] bytes = jsonBody.getBytes("UTF-8");
-                java.io.OutputStream out = c.getOutputStream();
-                try { out.write(bytes); out.flush(); } finally { try { out.close(); } catch (Throwable ignored) {} }
-            }
-            int code = c.getResponseCode();
-            java.io.InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
-            String body = is == null ? "" : readAll(is);
-            Resp r = new Resp(code, body);
-            Object parsed = null;
-            try { if (body.trim().length() > 0) parsed = BotConfigJson.parse(body); } catch (Throwable ignored) {}
-            return r.ok() ? new Result(true, parsed, null) : new Result(false, parsed, r.reason());
-        } catch (Throwable th) {
-            return new Result(false, null, String.valueOf(th.getMessage()));
-        } finally {
-            if (c != null) try { c.disconnect(); } catch (Throwable ignored) {}
-        }
+        return result(request(a, "DELETE", path, jsonBody, timeoutMs));
     }
 
     static String str(Map<String, Object> m, String key, String fallback) {
@@ -369,26 +444,13 @@ final class DashApi {
         return s.length() == 0 ? fallback : s;
     }
 
-    /** 通用 JSON 请求（支持 GET / POST / PUT / DELETE，本地直连，远控回落 dash.post）。 */
+    /** 通用 JSON 请求；旧宿主的 dash.post 会忽略 method，因此非 POST 只走 console_http。 */
     static Resp request(Context c, String method, String path, String jsonBody, int timeoutMs) {
         String m = (method == null || method.trim().isEmpty()) ? "POST" : method.trim().toUpperCase(java.util.Locale.ROOT);
         int p = port(c);
         if ("POST".equals(m)) return post(p, path, jsonBody, timeoutMs);
         com.whaleonebot.remote.RemoteControlManager rm = com.whaleonebot.remote.RemoteControlManager.peek();
-        if (rm != null && rm.isRemote()) {
-            try {
-                org.json.JSONObject req = new org.json.JSONObject()
-                        .put("method", m)
-                        .put("path", path)
-                        .put("body", jsonBody == null ? "{}" : jsonBody)
-                        .put("timeoutMs", timeoutMs);
-                org.json.JSONObject res = rm.callActiveRpc("dash.post", req, Math.max(8000, timeoutMs + 3000));
-                REMOTE_CACHE.clear();
-                return new Resp(res.optInt("code", -1), res.optString("body", ""));
-            } catch (Throwable th) {
-                return new Resp(-1, "");
-            }
-        }
+        if (rm != null && rm.isRemote()) return requestRemote(rm, m, path, jsonBody, timeoutMs);
         if (p <= 0) return new Resp(-1, "");
         HttpURLConnection conn = null;
         try {
@@ -420,20 +482,27 @@ final class DashApi {
 
     static Resp post(int port, String path, String jsonBody, int timeoutMs) {
         com.whaleonebot.remote.RemoteControlManager rm = com.whaleonebot.remote.RemoteControlManager.peek();
-        if (rm != null && rm.isRemote()) {
-            try {
-                org.json.JSONObject req = new org.json.JSONObject()
-                        .put("path", path)
-                        .put("body", jsonBody == null ? "{}" : jsonBody)
-                        .put("timeoutMs", timeoutMs);
-                org.json.JSONObject res = rm.callActiveRpc("dash.post", req, Math.max(8000, timeoutMs + 3000));
-                REMOTE_CACHE.clear();
-                return new Resp(res.optInt("code", -1), res.optString("body", ""));
-            } catch (Throwable th) {
-                return new Resp(-1, String.valueOf(th.getMessage()));
-            }
-        }
+        if (rm != null && rm.isRemote()) return requestRemote(rm, "POST", path, jsonBody, timeoutMs);
         return postLocal(port, path, jsonBody, timeoutMs);
+    }
+
+    private static Resp requestRemote(com.whaleonebot.remote.RemoteControlManager rm, String method,
+                                      String path, String jsonBody, int timeoutMs) {
+        final String botId;
+        try { botId = remoteTarget(path, activeBotId); }
+        catch (SecurityException denied) { return new Resp(403, "仅限本机访问"); }
+        catch (IllegalArgumentException invalid) { return new Resp(400, "无效的机器人或路径"); }
+        try {
+            boolean post = "POST".equals(method);
+            org.json.JSONObject req = new org.json.JSONObject().put("method", method).put("path", path)
+                    .put("body", post && jsonBody == null ? "{}" : jsonBody).put("timeoutMs", timeoutMs);
+            if (!botId.isEmpty()) req.put("botId", botId);
+            org.json.JSONObject res = rm.callActiveRpc(post ? "dash.post" : "console_http", req, Math.max(8000, timeoutMs + 3000));
+            if (!"GET".equals(method)) REMOTE_CACHE.clear();
+            return new Resp(res.optInt(post ? "code" : "status", -1), res.optString("body", ""));
+        } catch (Exception th) {
+            return new Resp(-1, String.valueOf(th.getMessage()));
+        }
     }
 
     static Resp postLocal(int port, String path, String jsonBody, int timeoutMs) {
@@ -446,7 +515,7 @@ final class DashApi {
         try {
             URL url = new URL("http://127.0.0.1:" + port
                     + (path.startsWith("/") ? path : "/" + path));
-            c = (HttpURLConnection) url.openConnection();
+            c = (HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
             c.setRequestMethod("POST");
             c.setInstanceFollowRedirects(false);
             if (!consoleToken.isEmpty()) c.setRequestProperty("x-console-token", consoleToken);

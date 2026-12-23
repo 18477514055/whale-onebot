@@ -1,6 +1,6 @@
 // Community-documented official web contract (not an Open Platform SDK):
 // https://github.com/SocialSisterYi/bilibili-API-collect/blob/917a90a/docs/login/login_action/QR.md
-// No cookie jar, callback URL exchange, refresh token, redirects or implicit retry.
+// No cookie jar, callback URL exchange or redirects. Only a pending status GET can recover once.
 const origin = 'https://passport.bilibili.com';
 const base = origin + '/x/passport-login/web/qrcode/';
 const scan = origin + '/h5-app/passport/login/scan?';
@@ -46,10 +46,11 @@ function approvedCookies(headers, now) {
   return Array.from(values, ([k,v]) => `${k}=${v}`).join('; ');
 }
 
-export function createPassportChallenge({onApproved, fetchImpl = globalThis.fetch, now = Date.now}) {
+export function createPassportChallenge({onApproved, onStage, fetchImpl = globalThis.fetch, now = Date.now}) {
   if (typeof onApproved !== 'function') throw unavailable();
   const controller = new AbortController();
-  let status = 'idle', expiresAt, nextPoll, key, busy = false;
+  let status = 'idle', expiresAt, nextPoll, key, busy = false, pollRetryUsed = false;
+  const transient = Symbol('pending poll unavailable');
   const snapshot = () => ({status});
   const active = () => ['starting','waiting','scanned'].includes(status);
   function stop(end) {
@@ -57,9 +58,15 @@ export function createPassportChallenge({onApproved, fetchImpl = globalThis.fetc
     return snapshot();
   }
   function expire() { if (active() && now() >= expiresAt) stop('expired'); }
-  async function get(url) {
+  async function get(url, polling=false) {
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]);
-    const res = await fetchImpl(url, {method:'GET', redirect:'error', credentials:'omit', cache:'no-store', signal});
+    let res;
+    try { res = await fetchImpl(url, {method:'GET', redirect:'error', credentials:'omit', cache:'no-store', signal}); }
+    catch(e){
+      if(polling && (e?.name==='TimeoutError'||['EAI_AGAIN','ETIMEDOUT','ECONNRESET','ENETUNREACH','UND_ERR_CONNECT_TIMEOUT'].includes(e?.cause?.code)))throw transient;
+      throw unavailable();
+    }
+    if(polling && [502,503,504].includes(res.status) && !res.redirected && (!res.url || res.url===url))throw transient;
     if (res.status !== 200 || res.redirected || (res.url && res.url !== url)) throw unavailable();
     const body = await res.json();
     if (body?.code !== 0 || !body.data) throw unavailable();
@@ -82,13 +89,14 @@ export function createPassportChallenge({onApproved, fetchImpl = globalThis.fetc
       if (busy || !['waiting','scanned'].includes(status) || now() < nextPoll) return snapshot();
       busy = true; nextPoll = now()+PASSPORT_POLL_MS;
       try {
-        const {data,headers} = await get(base+'poll?qrcode_key='+key);
+        const {data,headers} = await get(base+'poll?qrcode_key='+key,true);
         expire(); if (!active()) return snapshot();
         switch (data.code) {
           case 86101: status = 'waiting'; break;
-          case 86090: status = 'scanned'; break;
+          case 86090: status = 'scanned'; onStage?.('qr_scanned'); break;
           case 86038: return stop('expired');
           case 0:
+            onStage?.('qr_session');
             await onApproved(approvedCookies(headers, now()), {
               refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token.trim() : '',
             });
@@ -96,7 +104,12 @@ export function createPassportChallenge({onApproved, fetchImpl = globalThis.fetc
             break;
           default: return stop('failed');
         }
-      } catch { if (active()) stop('failed'); }
+      } catch(e) {
+        expire();
+        // [layer: protocol] Never regenerate a QR or retry validation/persistence after approval.
+        if(active() && e===transient && !pollRetryUsed){pollRetryUsed=true;nextPoll=now()+PASSPORT_POLL_MS;}
+        else if(active()) stop('failed');
+      }
       finally { busy = false; }
       return snapshot();
     },

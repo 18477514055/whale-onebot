@@ -2,7 +2,7 @@
   "version": 1,
   "name": "Whale OneBot 官方插件市场",
   "repository": "https://github.com/18477514055/whale-onebot",
-  "updatedAt": "2026-12-05",
+  "updatedAt": "2026-12-23",
   "note": "本索引由 Whale OneBot 独立维护，首批收录 5 款经脱敏与 sha256 校验的通用插件（不含敏感内容），支持国内镜像加速安装。",
   "plugins": [
     {

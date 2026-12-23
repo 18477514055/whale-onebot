@@ -1,23 +1,21 @@
 // 技能市场：索引只提供元数据与文件哈希，安装时逐文件下载并校验。
-// 技能不执行代码，所以这里不需要插件那套授权体系；但仍然限制体积、路径和来源，
-// 装错的技能最多是"流程写得不对"，不能变成读写宿主文件。
+// 市场与外部导入共用纯文本校验、隔离与安装事务。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getConfig } from '../core/config.js';
 import { safeFetchRequest } from '../llm/safe-fetch.js';
 import { createIndexTextFetcher } from '../plugins/index-fetch.js';
-import { getSkillRegistry, skillUserDir, validateSkillDir } from './registry.js';
+import { checkSkillText, getSkillRegistry, skillUserDir, SKILL_ID_RE, readBounded, validateSkillDir } from './registry.js';
+import { decodePackage, installPackage, safeFileName } from './exchange.js';
 
 const MAX_INDEX_BYTES = 256 * 1024;
 const MAX_FILE_BYTES = 128 * 1024;
 const MAX_TOTAL_BYTES = 512 * 1024;
 const MAX_FILES = 8;
 const CACHE_TTL_MS = 30 * 60 * 1000;
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const STALE_FALLBACK_MS = 7 * 86400000;
-const SKILL_ID_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
-const FILE_KEY_RE = /^[A-Za-z0-9_.-]{1,80}$/;
 
 const clean = (value, max = 240) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -72,7 +70,7 @@ function resolveFileUrl(indexUrl, value) {
   const raw = String(value || '').trim();
   if (!raw) throw new Error('文件缺少地址');
   const url = new URL(raw, indexUrl);
-  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('文件地址只允许 http/https');
+  if (url.username || url.password || url.search || url.hash || url.origin !== new URL(indexUrl).origin) throw new Error('只允许同源无凭据文件地址');
   return url.toString();
 }
 
@@ -88,9 +86,9 @@ function normalizeIndex(raw, indexUrl) {
     if (!SKILL_ID_RE.test(id) || seen.has(id)) continue;
     seen.add(id);
     const files = {};
-    if (isPlainObject(item.files)) {
-      for (const [name, meta] of Object.entries(item.files).slice(0, MAX_FILES)) {
-        if (!FILE_KEY_RE.test(name) || name.startsWith('.') || !/\.(json|md)$/i.test(name)) continue;
+    if (isPlainObject(item.files) && Object.keys(item.files).length <= MAX_FILES) {
+      for (const [name, meta] of Object.entries(item.files)) {
+        if (!safeFileName(name)) continue;
         if (!isPlainObject(meta)) continue;
         const sha256 = String(meta.sha256 || '').toLowerCase();
         if (!/^[0-9a-f]{64}$/.test(sha256)) continue;
@@ -101,7 +99,8 @@ function normalizeIndex(raw, indexUrl) {
         } catch { /* 单个坏文件跳过，安装时缺文件会失败 */ }
       }
     }
-    if (!files['skill.json']) continue;
+    if ((!files['skill.json'] && !files['SKILL.md']) || Object.keys(files).length !== Object.keys(item.files).length) continue;
+    try { checkSkillText(JSON.stringify(item)); } catch { continue; }
     const allowedTools = Array.isArray(item.allowedTools) ? item.allowedTools.map((t) => clean(t, 64)).filter(Boolean).slice(0, 40) : [];
     const triggers = Array.isArray(item.triggers) ? item.triggers.map((t) => clean(t, 40)).filter(Boolean).slice(0, 30) : [];
     // 主页会原样进控制台的 <a href>：只收 http(s)，否则 javascript:/data: 会变成
@@ -133,7 +132,8 @@ function normalizeIndex(raw, indexUrl) {
 
 function readFileCache(url) {
   try {
-    const text = fs.readFileSync(cacheFile(), 'utf8');
+    if (!fs.lstatSync(skillUserDir()).isDirectory()) return null;
+    const text = readBounded(cacheFile(), MAX_INDEX_BYTES * 4);
     const parsed = JSON.parse(text);
     if (parsed?.url !== url || parsed?.cacheVersion !== CACHE_VERSION || !isPlainObject(parsed.payload)) return null;
     return { at: Number(parsed.at) || 0, index: normalizeIndex(parsed.payload, url) };
@@ -144,9 +144,10 @@ function writeFileCache(url, index, at) {
   try {
     const dir = skillUserDir();
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!fs.lstatSync(dir).isDirectory()) return;
     const target = cacheFile();
     const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify({ cacheVersion: CACHE_VERSION, url, at, payload: { version: index.version, name: index.name, updatedAt: index.updatedAt, skills: index.skills } }), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ cacheVersion: CACHE_VERSION, url, at, payload: { version: index.version, name: index.name, updatedAt: index.updatedAt, skills: index.skills } }), { mode: 0o600, flag: 'wx' });
     fs.renameSync(tmp, target);
   } catch { /* 缓存写失败不影响本次结果 */ }
 }
@@ -158,7 +159,14 @@ export function resetMarketCacheForTests() {
 }
 
 export function marketIndexUrl() {
-  return String(getConfig().skills?.indexUrl || '').trim();
+  const cfg = getConfig().skills;
+  try {
+    const url = new URL(cfg?.indexUrl);
+    checkSkillText(url.href);
+    if (url.username || url.password || url.search || url.hash) return '';
+    if (url.protocol === 'https:' || (cfg.allowPrivateIndex === true && url.protocol === 'http:')) return url.href;
+  } catch { /* 不向客户端回显可能带凭据的原地址 */ }
+  return '';
 }
 
 async function fetchMarketIndex(url) {
@@ -310,13 +318,6 @@ async function downloadPackage(entry, fetchFn) {
   return files;
 }
 
-function writePackage(dir, files) {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  for (const [name, text] of Object.entries(files)) {
-    fs.writeFileSync(path.join(dir, name), text, { mode: 0o600 });
-  }
-}
-
 function removeQuietly(target) {
   try { fs.rmSync(target, { recursive: true, force: true, maxRetries: 3 }); } catch { /* 忽略 */ }
 }
@@ -344,82 +345,47 @@ export async function previewMarketSkill(id, { full = false } = {}) {
       manifest
     };
   }
-  // 只有明确点“加载完整 SKILL.md”时才下载 manifest 和说明文件，不碰其余文件。
-  const fetcher = textFetcher(MAX_FILE_BYTES);
-  const manifestText = await downloadFile(entry.files['skill.json'], fetcher);
-  const rawManifest = JSON.parse(manifestText);
-  const instructionsName = String(rawManifest.instructions || 'SKILL.md').trim();
-  if (!entry.files[instructionsName]) throw new Error('索引缺少 SKILL.md 文件条目');
-  const instructions = await downloadFile(entry.files[instructionsName], fetcher);
-  return {
-    ok: true, url, fetchedAt, stale, previewOnly: false,
-    entry: publicEntry(entry),
-    instructions: String(instructions).slice(0, 12000),
-    manifest: {
-      id: rawManifest.id, name: rawManifest.name, version: rawManifest.version,
-      description: rawManifest.description, allowedTools: rawManifest.allowedTools || [], triggers: rawManifest.triggers || []
-    }
-  };
+  const preview = decodePackage(await downloadPackage(entry, textFetcher(MAX_FILE_BYTES)), entry.id, url);
+  return { ...preview, sha256: entry.sha256, url, fetchedAt, stale, previewOnly: false, entry: publicEntry(entry) };
 }
 
-export async function installMarketSkill({ id, expectedSha256 = '', confirm = false } = {}) {
+export async function installMarketSkill({ id, expectedSha256 = '', confirm = false, resetAccess } = {}) {
   if (confirm !== true) throw new Error('安装技能需要确认');
+  if (!expectedSha256) throw new Error('请先预览并确认技能摘要');
   const { index, url } = await loadMarketIndex();
   const entry = findEntry(index, id);
-  if (expectedSha256 && String(expectedSha256) !== entry.sha256) {
+  if (expectedSha256 !== entry.sha256) {
     throw new Error('索引内容已变化，请刷新市场后重新确认');
   }
   const registry = getSkillRegistry();
   const current = registry.get(entry.id);
   if (current?.source === 'builtin') throw new Error('这是内置技能，不能从市场覆盖');
   const files = await downloadPackage(entry, textFetcher(MAX_FILE_BYTES));
-  const userDir = skillUserDir();
-  fs.mkdirSync(userDir, { recursive: true, mode: 0o700 });
-  const temp = path.join(userDir, `.tmp-${entry.id}-${process.pid}-${Date.now()}`);
-  const target = path.join(userDir, entry.id);
-  const backup = path.join(userDir, `.backup-${entry.id}-${Date.now()}`);
-  writePackage(temp, files);
-  try {
-    const validated = validateSkillDir(temp);
-    if (validated.id !== entry.id) throw new Error('manifest 的 id 与索引不一致');
-  } catch (error) {
-    removeQuietly(temp);
-    throw new Error(`技能包校验失败：${error?.message || error}`);
-  }
-  let movedOld = false;
-  try {
-    if (fs.existsSync(target)) { fs.renameSync(target, backup); movedOld = true; }
-    fs.renameSync(temp, target);
-    registry.reload();
-    const installed = registry.get(entry.id);
-    if (!installed || installed.source !== 'user') throw new Error('安装后未能加载，已回滚');
-    removeQuietly(backup);
-    return { ok: true, updated: Boolean(current), skill: registry.list().find((skill) => skill.id === entry.id), sourceUrl: url };
-  } catch (error) {
-    removeQuietly(target);
-    if (movedOld) { try { fs.renameSync(backup, target); } catch { /* 忽略 */ } }
-    registry.reload();
-    throw error;
-  } finally {
-    removeQuietly(temp);
-  }
+  if (registry.get(entry.id)?.sha256 !== current?.sha256 || marketIndexUrl() !== url) throw Error('技能或来源已变化，请重新预览');
+  return installPackage(decodePackage(files, entry.id, url), resetAccess);
 }
 
-export async function uninstallMarketSkill({ id, confirm = false } = {}) {
+export async function uninstallMarketSkill({ id, confirm = false, resetAccess } = {}) {
   if (confirm !== true) throw new Error('卸载技能需要确认');
   const registry = getSkillRegistry();
   const skill = registry.get(String(id || '').trim());
   if (!skill) throw new Error('技能不存在');
   if (skill.source !== 'user') throw new Error('内置技能不能卸载；可以停用');
   const userDir = path.resolve(skillUserDir());
-  const target = path.resolve(userDir, skill.id);
-  if (path.dirname(target) !== userDir) throw new Error('技能路径非法');
+  const target = skill.dir;
+  if (path.dirname(target) !== userDir || path.relative(fs.realpathSync(target), target) || !fs.lstatSync(target).isDirectory()) throw new Error('技能路径非法');
+  if (fs.readdirSync(target).some(f => !['skill.json', 'SKILL.md'].includes(f))) throw new Error('目录含额外文件，请先备份并手动移走');
+  if (validateSkillDir(target).sha256 !== skill.sha256) throw Error('本地技能已变化，请重新扫描');
   const removed = path.join(userDir, `.removed-${skill.id}-${Date.now()}`);
-  if (fs.existsSync(target)) fs.renameSync(target, removed);
-  registry.reload();
-  if (registry.get(skill.id)) {
-    if (fs.existsSync(removed)) { try { fs.renameSync(removed, target); } catch { /* 忽略 */ } }
-    throw new Error('卸载后技能仍在加载，已回滚');
+  fs.renameSync(target, removed);
+  try {
+    registry.reload();
+    if (registry.get(skill.id)) throw new Error('卸载后技能仍在加载，已回滚');
+    resetAccess(skill.id);
+  } catch (error) {
+    fs.renameSync(removed, target);
+    registry.reload();
+    throw error;
   }
   removeQuietly(removed);
   return { ok: true, id: skill.id };

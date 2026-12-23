@@ -10,10 +10,13 @@
 //      可控的字符串**。段头弱化（sanitizeUserText）与递归清洗（sanitizeDeep）都得上，
 //      否则"第三方插件"就是一条现成的提示注入通道。
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { parsePluginManifest, qualifiedToolName } from './manifest.js';
 import { readPluginInstallInfo, listPluginBackups } from './install.js';
 import { PluginHost } from './host.js';
+import { pluginScope, allowsChat } from './scope.js';
+import { CAP_METHODS } from './protocol.js';
 import { isolationSummary, probeIsolation } from './isolation.js';
 import { sanitizeUserText } from '../core/util.js';
 import { sanitizeDeep } from '../tools/tools-core.js';
@@ -92,15 +95,20 @@ export class PluginRegistry {
   /**
    * @param root       插件根目录（约定 $DATA_DIR/plugins）
    * @param dataDir    应用数据目录（插件状态落 dataDir/plugin-data/<id>）
+   * @param platform   由宿主注入的平台标识，缺失时不得运行插件
+   * @param getAccountId 当前已验身的机器人账号，不取管理员或消息发送者
    * @param log        宿主日志（与各 manager 同约定）
    * @param getConfig  取当前配置（测试可注入）
    */
   constructor({
-    root, dataDir, log = () => {}, getConfig = () => ({}), hostFactory = null, timeouts = {},
+    root, dataDir, platform, getAccountId = () => '', log = () => {}, getConfig = () => ({}), hostFactory = null, timeouts = {},
     probe = probeIsolation, scheduleIntervalMs = 15000, getIndexRevoked = () => [], getSender = () => null
   } = {}) {
     this.root = root;
     this.dataDir = dataDir;
+    this.platform = platform;
+    this.getAccountId = getAccountId;
+    this.hostAccounts = new WeakMap();
     this.log = log;
     this.getConfig = getConfig;
     this.hostFactory = hostFactory;
@@ -165,7 +173,10 @@ export class PluginRegistry {
   #config() {
     const cfg = this.getConfig() ?? {};
     const plugins = cfg.plugins && typeof cfg.plugins === 'object' ? cfg.plugins : {};
+    const account = this.getAccountId();
     return {
+      accountId: typeof account === 'string' ? account : '',
+      scopes: plugins.scopes,
       enabled: plugins.enabled === true,
       enabledIds: Array.isArray(plugins.enabledIds) ? plugins.enabledIds.filter((v) => typeof v === 'string') : [],
       requireIsolation: plugins.requireIsolation !== false,
@@ -256,9 +267,27 @@ export class PluginRegistry {
     return fromIndex.find(matches) || '';
   }
 
-  #shouldRun(id, cfg, version = '') {
-    if (!cfg.enabled || !cfg.enabledIds.includes(id)) return false;
-    return !this.#revokedBy(cfg, id, version);
+  #scope(manifest, cfg) {
+    return pluginScope(manifest, cfg.scopes, this.platform, cfg.accountId);
+  }
+
+  #shouldRun(manifest, cfg) {
+    return !this.stopped && cfg.enabled && cfg.enabledIds.includes(manifest.id)
+      && !this.#revokedBy(cfg, manifest.id, manifest.version) && this.#scope(manifest, cfg).hostAllowed;
+  }
+
+  #active(host, cfg) {
+    return this.hosts.get(host.id) === host && this.hostAccounts.get(host) === cfg.accountId
+      && this.#shouldRun(host.manifest, cfg);
+  }
+
+  #inChat(host, cfg, ctx) {
+    // 来自宿主的额外上下文只能收窄，不能替代当前平台和当前机器人自己的账号。
+    return this.#active(host, cfg)
+      && (ctx?.platform === undefined || ctx.platform === this.platform)
+      && (ctx?.selfId === undefined || String(ctx.selfId) === cfg.accountId)
+      && (ctx?.accountId === undefined || ctx.accountId === cfg.accountId)
+      && allowsChat(this.#scope(host.manifest, cfg), ctx?.chatKey);
   }
 
   /**
@@ -306,7 +335,7 @@ export class PluginRegistry {
         this.log(`插件 ${item.id} 要求宿主 ≥ ${item.manifest.engines?.minVersion}，本机是 ${HOST_VERSION}，不予加载`);
         continue;
       }
-      if (!this.#shouldRun(item.id, cfg, item.manifest.version)) {
+      if (!this.#shouldRun(item.manifest, cfg)) {
         const revoked = this.#revokedBy(cfg, item.id, item.manifest.version);
         if (revoked) this.log(`插件 ${item.id} 在撤回名单里（${revoked}），不予加载`);
         continue;
@@ -335,9 +364,18 @@ export class PluginRegistry {
     // 引入 manifestHash 之前签发的授权：加载时绑定到**当前**这版。
     // 之后升级换了权限面，旧通行证自然对不上（即使调用方忘了清）。
     try { backfillManifestHash(this.dataDir, item.id, hashManifest(item.manifest)); } catch { /* 授权文件坏了不挡加载 */ }
-    return this.hostFactory
-      ? this.hostFactory(item.manifest, cfg)
+    const authorize = (method, params) => {
+      const current = this.#config();
+      if (!this.#active(host, current)) return false;
+      const scope = this.#scope(item.manifest, current);
+      if (method === CAP_METHODS.sendText || method === CAP_METHODS.sendFile) return allowsChat(scope, params?.chatKey);
+      // 动态发布没有会话目标，不能继承某个群或私聊的授权。
+      return method !== CAP_METHODS.feedPublish || !scope.chatRestricted;
+    };
+    const host = this.hostFactory
+      ? this.hostFactory(item.manifest, cfg, authorize)
       : new PluginHost({
+        authorize,
         manifest: item.manifest,
         dataDir: this.dataDir,
         log: this.log,
@@ -347,14 +385,16 @@ export class PluginRegistry {
         requireNetworkIsolation: cfg.requireNetworkIsolation,
         limits: cfg.limits,
         getSender: () => this.getSender(),
-        getSettings: () => this.#config().settings[item.id] ?? {}
+        getSettings: () => authorize() ? this.#config().settings[item.id] ?? {} : {}
       });
+    this.hostAccounts.set(host, cfg.accountId);
+    return host;
   }
 
   /** 确保某个 host 真的在跑（懒启动的入口：工具调用前调一次）。 */
   async #ensureRunning(id) {
     const host = this.hosts.get(id);
-    if (!host) return null;
+    if (!host || !this.#active(host, this.#config())) return null;
     const item = this.discovered.find((entry) => entry.id === id);
     if (!item?.manifest || !this.#enginesOk(item.manifest)) {
       this.log(`插件 ${id} 的 engines.minVersion 不满足（要求 ≥ ${item?.manifest?.engines?.minVersion || '?'}），拒绝按需启动`);
@@ -375,6 +415,7 @@ export class PluginRegistry {
     }
     const task = (async () => {
       const ok = await host.start();
+      if (!this.#active(host, this.#config())) { await host.stop().catch(() => {}); return null; }
       if (!ok) {
         this.log(`插件 ${id} 按需启动失败：${host.lastError || '未知原因'}`);
         return null;
@@ -423,6 +464,8 @@ export class PluginRegistry {
       this.hosts.delete(item.id);
       await existing.stop().catch(() => {});
     }
+    const current = this.#config();
+    if (current.accountId !== cfg.accountId || !this.#shouldRun(item.manifest, current)) return false;
     if (this.#totalMemoryExceeded(cfg)) {
       const blocked = this.#makeHost(item, cfg);
       blocked.lastError = `E_TOTAL_MEMORY：插件总内存已达上限 ${cfg.limits.totalMemoryMb}MB，未启动`;
@@ -433,6 +476,7 @@ export class PluginRegistry {
     const host = this.#makeHost(item, cfg);
     this.hosts.set(item.id, host);
     const ok = await host.start();
+    if (!this.#active(host, this.#config())) { await host.stop().catch(() => {}); return false; }
     if (!ok) {
       // 启动失败**保留** host：lastError 要能通过 list() 到达控制台，否则界面上只有一个没有原因的
       // "待启动"，用户只能去翻日志（与"每个插件为什么在跑/为什么没跑都要能答上来"的自我要求不符）
@@ -513,7 +557,7 @@ export class PluginRegistry {
     // 空闲停掉懒启动的插件（顺带做，不额外起定时器）。放在算 due 之前：停掉的不该在同一拍又被叫起来
     void this.#stopIdleHosts(cfg).catch(() => {});
     const entries = [...this.hosts]
-      .filter(([id, host]) => this.#shouldRun(id, cfg, host.manifest.version))
+      .filter(([, host]) => this.#inChat(host, cfg, null))
       .map(([id, host]) => ({ id, running: host.state === 'running', schedule: host.manifest.schedule }));
     for (const item of dueSchedules(entries, this.scheduleState, now)) {
       const host = this.hosts.get(item.id);
@@ -544,11 +588,13 @@ export class PluginRegistry {
 
   async #reloadImpl(id) {
     const item = this.discover().find((v) => v.id === id);
-    if (!item?.manifest) return { ok: false, error: item?.error || '找不到这个插件' };
-    const cfg = this.#config();
     const old = this.hosts.get(id);
     if (old) { this.hosts.delete(id); await old.stop().catch(() => {}); }
-    if (!this.#shouldRun(id, cfg, item.manifest.version)) return { ok: true, running: false };
+    if (!item?.manifest) return { ok: false, error: item?.error || '找不到这个插件' };
+    const cfg = this.#config();
+    const scope = this.#scope(item.manifest, cfg);
+    if (!scope.hostAllowed) return { ok: false, running: false, error: scope.reason };
+    if (!this.#shouldRun(item.manifest, cfg)) return { ok: true, running: false };
     if (!this.#enginesOk(item.manifest)) {
       return { ok: false, error: `插件要求宿主 ≥ ${item.manifest.engines?.minVersion}，本机是 ${HOST_VERSION}` };
     }
@@ -562,8 +608,8 @@ export class PluginRegistry {
     const cfg = this.#config();
     if (!cfg.enabled) return 0;
     let delivered = 0;
-    for (const [id, host] of this.hosts) {
-      if (!this.#shouldRun(id, cfg, host.manifest.version)) continue;
+    for (const host of this.hosts.values()) {
+      if (!this.#inChat(host, cfg, event)) continue;
       if (!host.manifest.capabilities.includes('observe')) continue;
       // 声明了 observe 的插件不会被懒启动（见 #isLazy），所以这里只处理"正在跑"的；没跑就丢掉
       if (host.observe(event)) delivered += 1;
@@ -587,12 +633,12 @@ export class PluginRegistry {
     return byPlugin[action] === true;
   }
 
-  toolDefsFor() {
+  toolDefsFor(ctx = null) {
     const cfg = this.#config();
     if (!cfg.enabled) return [];
     const available = [];
     for (const [id, host] of this.hosts) {
-      if (!this.#shouldRun(id, cfg, host.manifest.version)) continue;
+      if (!this.#inChat(host, cfg, ctx)) continue;
       // 连续崩溃被停用（failed）之后不再把工具交给模型：否则模型每调一次宿主就再 spawn 一次
       //（含 --check 与最多 5s 的 init 握手），"不再空转"这句承诺就落空了。要恢复得显式重载。
       if (host.state === 'failed') continue;
@@ -640,12 +686,15 @@ export class PluginRegistry {
       meta: true,
       execute: async (ctx, args) => {
         const wanted = String(args?.tool ?? '').trim();
-        const hit = available.find(({ host, tool }) => qualifiedToolName(host.id, tool.name) === wanted);
+        const current = this.#config();
+        const visible = available.filter(({ host, tool }) => this.#inChat(host, current, ctx)
+          && (!tool.action || this.#writeSwitchOn(current, host.id, tool.action)));
+        const hit = visible.find(({ host, tool }) => qualifiedToolName(host.id, tool.name) === wanted);
         if (!hit) {
           return {
             content: JSON.stringify({
               error: `没有这个插件工具：${wanted || '(空)'}`,
-              available: available.map(({ host, tool }) => ({
+              available: visible.map(({ host, tool }) => ({
                 tool: qualifiedToolName(host.id, tool.name),
                 description: sanitizeUserText(String(tool.description || '')).slice(0, 200),
                 parameters: sanitizeSchemaDeep(tool.parameters || {})
@@ -673,6 +722,20 @@ export class PluginRegistry {
     };
   }
 
+
+  #grantScope(cfg, chatKey) {
+    return createHash('sha256').update(JSON.stringify([this.platform, cfg.accountId, chatKey || ''])).digest('hex');
+  }
+
+  pendingAllowed(item) {
+    const host = this.hosts.get(item.pluginId);
+    const cfg = this.#config();
+    const chatKey = item.retry?.chatKey ?? item.chatKey;
+    return Boolean(host && this.#inChat(host, cfg, { chatKey })
+      && this.#writeSwitchOn(cfg, host.id, item.action)
+      && item.scopeKey === this.#grantScope(cfg, chatKey)
+      && item.manifestHash === hashManifest(host.manifest));
+  }
 
   /**
    * 写操作三层门（宿主侧，插件不可绕过）：开关 → 60s 间隔 → 对象级批准（未批则登记待批并
@@ -732,7 +795,8 @@ export class PluginRegistry {
     // 批准绑定 (动作, 目标, 预览内容, 当前 manifest)：评论/弹幕换了正文就必须重新批准；
     // 插件升级后权限面变化，旧版本的批准也不能继续用。
     const manifestHash = hashManifest(host.manifest);
-    const approval = checkApproval(this.dataDir, host.id, action, { consume: true, target, preview, manifestHash });
+    const scopeKey = this.#grantScope(cfgNow, ctx?.chatKey);
+    const approval = checkApproval(this.dataDir, host.id, action, { consume: true, target, preview, manifestHash, scopeKey });
     if (!approval.approved) {
       // 待批也要限流：否则模型可以在未批准状态下连续刷待批，绕过 60 秒下限，
       // 并且每来一次都再私聊 owner。这里用独立的 lastPendingAt，不占 lastWriteAt ——
@@ -752,6 +816,7 @@ export class PluginRegistry {
         target,
         preview,
         manifestHash,
+        scopeKey,
         retry: {
           tool: tool.name,
           args: args && typeof args === 'object' ? JSON.parse(JSON.stringify(args)) : {},
@@ -824,6 +889,7 @@ export class PluginRegistry {
   /** 待批请求 → 管理员私聊（fire-and-forget：通知失败不影响待批列表与控制台批准）。 */
   /** 给 owner 发私聊：先走主进程发送队列，失败再走 OneBot HTTP（不受 allow 白名单约束）。 */
   async #sendOwnerNotice(text) {
+    if (this.platform !== 'qq') return { delivered: false, error: '非 QQ 宿主请使用当前控制台处理待批' };
     const owner = readOwnerUin(this.getConfig());
     if (!/^\d{5,15}$/.test(owner || '')) return { delivered: false, error: '未配置有效的 admin.ownerUin' };
     const errors = [];
@@ -902,6 +968,7 @@ export class PluginRegistry {
 
   /** 自动重试的结果回执（批准入口已经立刻回过一条“正在执行”）。失败回执遵循报错分流开关（Q11）。 */
   async #notifyOwnerRetry(pending, result) {
+    if (!this.pendingAllowed(pending)) return;
     const text = [
       `插件「${pending.pluginName}」已批准并自动执行：${pending.label || pending.action}`
         + `${pending.target ? ` → ${pending.target}` : ''}`,
@@ -919,8 +986,17 @@ export class PluginRegistry {
    * 但不带 chatKey（登录不发群消息），结果原样返回给网页（不经模型上下文）。
    */
   async callConsoleTool(id, toolName, args = {}) {
+    const action = args?.action;
+    if (toolName !== 'login' || !['start', 'poll', 'status', 'logout'].includes(action)
+      || (args.channel !== undefined && args.channel !== 'console')) {
+      throw Object.assign(new Error('控制台只允许登录操作'), { code: 'E_FORBIDDEN' });
+    }
     const host = this.hosts.get(id);
     if (!host?.manifest) throw Object.assign(new Error('插件没有在运行列表里（先启用它）'), { code: 'E_NOT_FOUND' });
+    const check = () => {
+      if (!this.#active(host, this.#config())) throw Object.assign(new Error('插件已停用或超出宿主范围'), { code: 'E_SCOPE' });
+    };
+    check();
     const tool = host.manifest.tools.find((t) => t.name === toolName);
     if (!tool) throw Object.assign(new Error(`插件 ${id} 没有工具 ${toolName}`), { code: 'E_NOT_FOUND' });
     // 控制台直调是登录类工具的专用通道，不是绕开写门的后门：声明了 action 的工具必须走
@@ -929,6 +1005,7 @@ export class PluginRegistry {
       throw Object.assign(new Error('这个工具声明了写动作，不能从控制台直调'), { code: 'E_FORBIDDEN' });
     }
     const ready = host.state === 'running' ? host : await this.#ensureRunning(id);
+    check();
     if (!ready || ready.state !== 'running') {
       throw Object.assign(new Error(`插件未在运行（${ready?.lastError || '按需启动失败'}）`), { code: 'E_DOWN' });
     }
@@ -936,11 +1013,9 @@ export class PluginRegistry {
     // 控制台直调只等于"管理员本人点了按钮"，不等于聊天内管理员身份；需要更强语义的插件
     // 应按 channel 判断。写动作仍由上面的 tool.action 硬拦截（issue #21）。
     /*__local_console_channel_v0913__*/
-    let consoleCallArgs = args ?? {};
-    if (tool?.parameters?.properties?.channel && consoleCallArgs.channel === undefined) {
-      consoleCallArgs = { ...consoleCallArgs, channel: 'console' };
-    }
+    const consoleCallArgs = { action, channel: 'console' };
     const result = await ready.callTool(toolName, consoleCallArgs, { timeoutMs: Number(tool.timeoutMs) || 30000, context: { channel: 'console', chatKey: '' } });
+    check();
     return result && typeof result === 'object' ? result : {};
   }
 
@@ -951,10 +1026,14 @@ export class PluginRegistry {
   async probePlugin(id) {
     const host = this.hosts.get(id);
     if (!host?.manifest) return { ok: false, error: '插件没有在运行列表里（先启用它）' };
+    const denied = { ok: false, code: 'E_SCOPE', error: '插件已停用或超出宿主范围' };
+    if (!this.#active(host, this.#config())) return denied;
     const ready = host.state === 'running' ? host : await this.#ensureRunning(id);
+    if (!this.#active(host, this.#config())) return denied;
     if (!ready || ready.state !== 'running') return { ok: false, error: `插件未在运行（${ready?.lastError || '按需启动失败'}）` };
     try {
       const info = await ready.probe();
+      if (!this.#active(host, this.#config())) return denied;
       return { ok: true, info: info && typeof info === 'object' ? info : {} };
     } catch (error) {
       // 没实现 probe 的插件（v1 / 不需要自检）如实说，不算错误
@@ -970,6 +1049,7 @@ export class PluginRegistry {
    * @returns {{handled:boolean, reply?:string}} handled=true 表示这条消息被吃掉（不进模型）
    */
   handleOwnerApprovalText(text, fromUserId) {
+    if (this.platform !== 'qq') return { handled: false };
     const owner = readOwnerUin(this.getConfig());
     if (!owner || String(fromUserId || '') !== owner) return { handled: false };
     const t = String(text || '').trim();
@@ -983,7 +1063,7 @@ export class PluginRegistry {
     };
     // 「待批」：不批准任何东西，只把编号列出来（多条时通知里只有自己那条，列表要能一次看全）
     if (/^待批(?:列表)?$/.test(t)) {
-      const list = listPendingApprovals(this.dataDir);
+      const list = listPendingApprovals(this.dataDir).filter((item) => this.pendingAllowed(item));
       if (!list.length) return { handled: true, reply: '现在没有待批准的插件操作。' };
       return {
         handled: true,
@@ -996,7 +1076,7 @@ export class PluginRegistry {
     // 而且 owner 对别的事情回一句"同意"也会误批。
     const match = /^(同意|批准|拒绝)(?:[\s,.，。!！]+(ap_[\w-]+))?(?:[\s,.，。!！]+(\d{1,2}))?[\s,.，。!！]*$/.exec(t);
     if (!match) return { handled: false };
-    const pending = listPendingApprovals(this.dataDir);
+    const pending = listPendingApprovals(this.dataDir).filter((item) => this.pendingAllowed(item));
     if (!pending.length) return { handled: true, reply: '现在没有待批准的插件操作。' };
     let hit = null;
     if (match[2]) {
@@ -1044,6 +1124,7 @@ export class PluginRegistry {
   async retryApproved(pending) {
     const retry = pending?.retry;
     if (!retry?.tool) return { ok: false, skipped: true, message: '没有可重试的原始调用' };
+    if (!this.pendingAllowed(pending)) return { ok: false, skipped: true, message: '原始授权范围或插件已变化，未重试' };
     const host = this.hosts.get(pending.pluginId);
     if (!host?.manifest) return { ok: false, message: '插件不在运行列表，未重试' };
     if (String(hashManifest(host.manifest)) !== String(pending.manifestHash || '')) {
@@ -1078,11 +1159,18 @@ export class PluginRegistry {
   async #callPlugin(host, tool, args, ctx = null) {
     // 兜底再判一次授权：工具表每轮重建，但"停用"与"撤回"随时可能发生在一轮之内
     const cfgNow = this.#config();
-    if (!cfgNow.enabled || !this.#shouldRun(host.id, cfgNow, host.manifest.version)) {
-      return { content: JSON.stringify({ error: `插件 ${host.id} 当前未启用（或被撤回）` }), isError: true };
+    const denied = { content: JSON.stringify({ error: `插件 ${host.id} 已停用、被撤回或超出授权范围` }), isError: true };
+    if (!this.#inChat(host, cfgNow, ctx)) return denied;
+    // direct / meta / 批准重放共用；先复制再等待，避免懒启动期间改写本次来源。
+    if (args != null && (typeof args !== 'object' || Array.isArray(args))) return denied;
+    args = { ...args };
+    if (args.channel !== undefined && args.channel !== 'chat') {
+      return { content: JSON.stringify({ error: '聊天工具不能指定控制台调用来源' }), isError: true };
     }
+    if (tool.parameters?.properties?.channel) args.channel = 'chat';
     // 懒启动：进程没起就先起（失败按"未在运行"如实报错，不假装成功）
     const ready = host.state === 'running' ? host : await this.#ensureRunning(host.id);
+    if (!this.#inChat(host, this.#config(), ctx)) return denied;
     if (!ready || ready.state !== 'running') {
       return { content: JSON.stringify({ error: `插件 ${host.id} 未在运行（${ready?.lastError || '按需启动失败'}）` }), isError: true };
     }
@@ -1111,14 +1199,14 @@ export class PluginRegistry {
       this.lastUsedAt.set(host.id, Date.now());
       // 只给会话 key（group:<id> / private:<id>）：插件要"把结果发回当前会话"（例如 B 站视频）
       // 必须知道目标，但群名/成员/消息都不该交给第三方代码。
-      const context = ctx?.chatKey ? { chatKey: String(ctx.chatKey) } : {};
+      const context = { channel: 'chat', ...(ctx?.chatKey ? { chatKey: String(ctx.chatKey) } : {}) };
       // 发起者是不是管理员：只传布尔值，不把 QQ 号交给插件。用于"聊天内扫码登录/退出"这类
       // 只能由 owner 发起的动作（2026-10-24 审查 P2）。
       if (ctx?.chatKey) {
         const owner = readOwnerUin(this.getConfig());
         const last = [...(ctx?.triggerEntries || [])].reverse()
           .find((message) => !message?.self && message?.senderId !== undefined && message?.senderId !== null);
-        context.senderIsOwner = Boolean(owner && last && String(last.senderId) === String(owner));
+        context.senderIsOwner = Boolean(this.platform === 'qq' && owner && last && String(last.senderId) === String(owner));
       }
       // approved：写操作已过宿主三层门，插件不必（也不应）再走自己的 cap.approval.check
       if (gate?.proceed === true) context.approved = { action: gate.action, target: gate.target };
@@ -1135,6 +1223,7 @@ export class PluginRegistry {
           this.log(`写审计落盘失败（${host.id}/${tool.action}）：${error?.message ?? error}`);
         }
       }
+      if (!this.#inChat(host, this.#config(), ctx)) return denied;
       const text = JSON.stringify(sanitizeDeep({ ok: true, ...payload }));
       return {
         content: text.length > MAX_PLUGIN_RESULT_CHARS
@@ -1176,6 +1265,8 @@ export class PluginRegistry {
     const isolation = isolationSummary();
     return {
       isolation,
+      hostPlatform: this.platform || '',
+      hostAccountId: cfg.accountId,
       enabled: cfg.enabled,
       requireIsolation: cfg.requireIsolation,
       plugins: this.discovered.map((item) => {
@@ -1184,6 +1275,7 @@ export class PluginRegistry {
         return {
           id: item.id,
           installed: Boolean(item.manifest),
+          scope: item.manifest ? this.#scope(item.manifest, cfg) : null,
           enabled: cfg.enabledIds.includes(item.id),
           // 撤回：命中名单的插件不加载也不给模型用；这里如实标出来，别让它"悄悄消失"
           revoked: this.#revokedBy(cfg, item.id, item.manifest?.version || '') || '',

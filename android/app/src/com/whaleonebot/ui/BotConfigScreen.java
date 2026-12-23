@@ -29,14 +29,14 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
  * 运行端配置面板：分组列表 → 逐项编辑 → 只把改动过的字段写回 config.json。
  *
  * <p>三层结构，<pre>
- *   列表页           14 张分组卡（每组写明有多少项）
+ *   列表页           搜索、专页快捷入口与完整目录（每组写明有多少项）
  *     └ 组页          小节 → 字段（开关 / 数字 / 单行 / 多行 / 枚举 / 字符串列表 / 键值映射）
  *          └ 保存栏  「有 N 项未保存」 放弃 + 保存
  * </pre>
  *
  * <p><b>写回策略</b>：进页面时把整份 JSON 解析成一棵保序树（{@link BotConfigJson}），
  * 用户改一项只在 {@code pending} 里记下「这条路径的新值」；点保存时深拷贝原树、把 pending
- * 逐条 set 进去、整棵重新序列化后交给宿主。<b>没改过的键、键序、没改过的数字字面量全部原样保留</b>
+ * 逐条 set 进去、合入刚重读的配置后交给宿主。<b>没改过的键、键序、没改过的数字字面量全部原样保留</b>
  * —— 不重排、不丢字段。密钥类字段既不进 schema，也有 {@link BotConfigJson#isSecret(String)}
  * 兜底过滤，双保险。
  *
@@ -48,12 +48,14 @@ public final class BotConfigScreen extends Screen {
 
     private static final int PAGE_LIST = 0;
 
-    /** L2 详细设置与高级参数展开态与实时关键词搜索词。 */
-    private boolean expertExpanded = false;
+    private static final int SEARCH_PAGE_SIZE = 20;
+    private boolean shortcuts;
+    private int resultPage;
     private String searchQuery = "";
     private final String initialGroupPrefix;
 
     private final BotConfigHost cfg;
+    private final SaveSession saves;
 
     private FrameLayout body;
     private FrameLayout saveBar;
@@ -88,6 +90,7 @@ public final class BotConfigScreen extends Screen {
         super(shell);
         if (host == null) throw new IllegalArgumentException("BotConfigHost 不能为空");
         this.cfg = host;
+        this.saves = new SaveSession(this, host);
         this.initialGroupPrefix = initialGroupPrefix;
     }
 
@@ -99,10 +102,12 @@ public final class BotConfigScreen extends Screen {
         built = true;
         content = null;
 
+        LinearLayout pageStack = Ui.column(activity);
+        root.addView(pageStack, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
         body = new FrameLayout(activity);
         body.setClipChildren(false);
         body.setClipToPadding(false);
-        root.addView(body, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
+        pageStack.addView(body, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f));
 
         saveBar = Ui.card(activity, t);
         LinearLayout inner = Ui.row(activity);
@@ -125,13 +130,14 @@ public final class BotConfigScreen extends Screen {
         discardAction.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (pending.isEmpty()) return;
+                if (pending.isEmpty()) {
+                    saves.undo(result -> { data = result; renderPage(); });
+                    return;
+                }
                 // 清空 pending + 整页重建 = 所有改动一起回滚。
                 // 键值映射也走这条路：Pending.map 被丢掉，mapBlock 重新从 config.json 取种子，
                 // 控件是重建出来的新实例，旧的行状态不会残留。
-                pending.clear();
-                cfg.toast("已放弃未保存的改动");
-                renderPage();
+                confirmReload();
             }
         });
         inner.addView(discardAction, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
@@ -147,12 +153,12 @@ public final class BotConfigScreen extends Screen {
         saveLp.leftMargin = dp(Theme.S1);
         inner.addView(saveAction, saveLp);
 
-        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        // Let the save bar reserve its measured height, including wrapped hints and undo labels.
+        LinearLayout.LayoutParams barLp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
         barLp.leftMargin = dp(Theme.S3);
         barLp.rightMargin = dp(Theme.S3);
         barLp.bottomMargin = dp(Theme.S3);
-        root.addView(saveBar, barLp);
+        pageStack.addView(saveBar, barLp);
 
         ensureLoaded();
         if (loaded && initialGroupPrefix != null && initialGroupPrefix.trim().length() > 0 && page == PAGE_LIST) {
@@ -177,6 +183,17 @@ public final class BotConfigScreen extends Screen {
     boolean handleBack() {
         if (page != PAGE_LIST) {
             goList();
+            return true;
+        }
+        if (shortcuts || !searchQuery.isEmpty()) {
+            shortcuts = false;
+            searchQuery = "";
+            resultPage = 0;
+            renderPage();
+            return true;
+        }
+        if (!pending.isEmpty()) {
+            saves.confirmDiscard(() -> { pending.clear(); shell.handleBack(); });
             return true;
         }
         return false;
@@ -240,7 +257,13 @@ public final class BotConfigScreen extends Screen {
         }
     }
 
+    private void confirmReload() {
+        if (pending.isEmpty()) reload();
+        else saves.confirmDiscard(this::reload);
+    }
+
     private void reload() {
+        Object previous = data;
         loaded = false;
         data = null;
         loadError = null;
@@ -251,6 +274,10 @@ public final class BotConfigScreen extends Screen {
             // 所以这里的 clear() 同样覆盖 map ——「重新载入」后键值映射回到文件里的样子。
             pending.clear();
             cfg.toast("已重新读取 config.json");
+        } else if (previous != null) {
+            data = previous;
+            loaded = true;
+            cfg.toast("重新读取失败，保留原草稿");
         }
         renderPage();
     }
@@ -281,7 +308,7 @@ public final class BotConfigScreen extends Screen {
     private void renderPage(int motion) {
         if (body == null) return;
         // 保存滚动位置：同页保存/放弃/开关切换后不回顶
-        if (content instanceof ScrollView) {
+        if (content instanceof ScrollView && motion != Motion.PUSH && motion != Motion.POP) {
             int curY = ((ScrollView) content).getScrollY();
             if (page == PAGE_LIST) savedListScrollY = curY;
             else savedGroupScrollY = curY;
@@ -349,124 +376,84 @@ public final class BotConfigScreen extends Screen {
     }
 
     private int bottomPad() {
-        // 底部保存栏是浮层：它露脸时给内容留出空位，否则最后一屏会被盖住。
-        boolean barVisible = page != PAGE_LIST || !pending.isEmpty();
-        return barVisible ? dp(120) : dp(Theme.S4);
+        return dp(Theme.S4);
     }
 
-    // ---------------------------------------------------------------- 列表页（上下视觉完全统一：核心配置 / 记忆与知识 / 详细与高级设置）
+    // ---------------------------------------------------------------- 列表页
     private View listPage() {
         LinearLayout col = Ui.column(activity);
 
-        col.addView(pageHeader("机器人配置", false), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        col.addView(pageHeader("全部设置", false), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
         col.addView(statusCard(), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
 
-        // ---------------- 区块 1：核心配置（单张统一分组卡） ----------------
-        col.addView(blockLabel("核心配置", true), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
-        LinearLayout coreCard = Ui.addCard(col, activity, t, Theme.S1);
-        String activePreset = BehaviorPresets.activePresetName(data);
-        addConfigRow(coreCard, IconView.WIZARD, "行为场景预设",
-                "一键切换日常群友 / 安静助手 / 活跃群宠 / 极简省流，或导入导出自定义预设",
-                activePreset, v -> showPresetSheet());
-        coreCard.addView(Ui.divider(activity, t));
-        addConfigRow(coreCard, IconView.TUNE, "模型分配与参数",
-                "聊天、记忆、看图、语音模型与思考强度（渠道与 Key 在全局设置 → 全局模型库管理）",
-                "全量", v -> shell.pushModels());
-        coreCard.addView(Ui.divider(activity, t));
-        addConfigRow(coreCard, IconView.CHECK, "白名单与黑名单",
-                "一键拉取全部已加群与好友（含群名与昵称），配置允许/禁止范围",
-                null, v -> openGroupByTitle("白名单"));
-        coreCard.addView(Ui.divider(activity, t));
-        addConfigRow(coreCard, IconView.CHAT, "全部群全局默认与按群设置",
-                "一键配置全群回复概率与冷却，进入单群可选跟随全局或独立覆盖",
-                null, v -> shell.pushPerGroup());
-        coreCard.addView(Ui.divider(activity, t));
-        addConfigRow(coreCard, IconView.DOT, "私聊设置",
-                "私聊总开关、回复冷却、主动关怀、多模态开关与私聊专属人设",
-                null, v -> shell.pushPrivateChat());
-        coreCard.addView(Ui.divider(activity, t));
-        addConfigRow(coreCard, IconView.SHIELD, "安全与防风控设置",
-                "全量保留：发信限频、间隔抖动、跨群防重、夜间作息与 48h 冷启动预热",
-                null, v -> openGroupByTitle("回复与发送"));
-        coreCard.addView(Ui.divider(activity, t));
-        addConfigRow(coreCard, IconView.PALETTE, "人设管理",
-                "9 套内置高质量人设模板与自定义角色卡",
-                null, v -> shell.pushPersonaTemplates());
-
-        // ---------------- 区块 2：记忆与知识（单张统一分组卡） ----------------
-        col.addView(blockLabel("记忆与知识", true), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
-        LinearLayout memCard = Ui.addCard(col, activity, t, Theme.S1);
-        addConfigRow(memCard, IconView.CHAT, "记忆库（含长期语义记忆）",
-                "群印象、事件记忆、长期语义记忆开关与记忆/向量模型选择（离线亦可浏览）",
-                null, v -> shell.pushMemory());
-        memCard.addView(Ui.divider(activity, t));
-        addConfigRow(memCard, IconView.BOX, "知识库",
-                "多库文档资料、检索测试、文件导入与共享语义模型",
-                null, v -> shell.pushKnowledge());
-        memCard.addView(Ui.divider(activity, t));
-        addConfigRow(memCard, IconView.CPU, "APK 全局模型库",
-                "管理全部服务商与 API Key（全 App 共享，无需按机器人重复填写）",
-                "全局", v -> shell.pushModelLibrary());
-
-        // ---------------- 区块 3：详细设置与高级参数（风格与上方完全统一） ----------------
-        col.addView(blockLabel("详细设置与高级参数", false), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
-        LinearLayout advToggleCard = Ui.addCard(col, activity, t, Theme.S1);
-        addConfigRow(advToggleCard, IconView.TUNE,
-                expertExpanded ? "收起详细设置与全部高级参数" : "展开详细设置与全部高级参数",
-                "联网搜索（默认免密免费）、管理员与报错、固定回复、日常玩法及 " + BotConfigSchema.totalFieldCount() + " 项专家参数",
-                expertExpanded ? "收起 ▴" : "展开 ▾",
-                v -> {
-                    expertExpanded = !expertExpanded;
-                    renderPage(Motion.FADE);
-                });
-
-        if (expertExpanded) {
-            // 详细功能卡（与核心配置同款视觉）
-            LinearLayout detailCard = Ui.addCard(col, activity, t, Theme.S2);
-            addConfigRow(detailCard, IconView.TUNE, "工具列表与自由开关",
-                    "独立查看并自由开关全部内置工具、MCP 单个工具与插件单个工具",
-                    "可单控", v -> shell.pushToolsManage());
-            detailCard.addView(Ui.divider(activity, t));
-            addConfigRow(detailCard, IconView.GLOBE, "联网搜索",
-                    "默认已启用免密免费搜索，可按需切换 Tavily / Brave / 秘塔等付费引擎",
-                    "免密默认", v -> shell.pushWebSearch());
-            detailCard.addView(Ui.divider(activity, t));
-            addConfigRow(detailCard, IconView.SHIELD, "管理员与报错",
-                    "管理账号登记与报错通知（默认关闭对管理员发报错）",
-                    null, v -> shell.pushAdminCanned("admin"));
-            detailCard.addView(Ui.divider(activity, t));
-            addConfigRow(detailCard, IconView.WIZARD, "固定回复",
-                    "关键词命中零模型唤醒，支持在线试跑",
-                    null, v -> shell.pushAdminCanned("canned"));
-            detailCard.addView(Ui.divider(activity, t));
-            addConfigRow(detailCard, IconView.POWER, "恢复默认行为预设（日常群友）",
-                    "仅重置行为参数，完整保留 API Key / 白名单 / 人设 / 固定回复",
-                    null, v -> confirmResetRecommendedDefaults());
-
-            // 关键词搜索栏
-            EditText searchBox = new EditText(activity);
-            searchBox.setSingleLine(true);
-            searchBox.setHint("搜索任意参数名或关键词（如：预算、冷却、搜索、记忆、拟人化）");
-            searchBox.setText(searchQuery);
-            searchBox.setSelection(searchQuery.length());
-            Ui.styleInput(searchBox, activity, t);
-            final LinearLayout expertList = Ui.column(activity);
-            searchBox.addTextChangedListener(new TextWatcher() {
-                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-                @Override
-                public void afterTextChanged(Editable s) {
-                    searchQuery = s == null ? "" : s.toString().trim();
-                    populateExpertList(expertList);
-                }
-            });
-            col.addView(searchBox, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-            populateExpertList(expertList);
-            col.addView(expertList, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-        }
-
+        LinearLayout search = Ui.row(activity);
+        EditText input = new EditText(activity);
+        input.setSingleLine(true);
+        input.setHint("搜设置、专页或平台");
+        input.setContentDescription("搜索全部设置、专页或平台");
+        input.setText(searchQuery);
+        input.setSelection(searchQuery.length());
+        Ui.styleInput(input, activity, t);
+        input.setMinimumHeight(dp(Theme.TOUCH));
+        search.addView(input, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        TextView action = Ui.button(activity, t, shortcuts ? "完整分组" : searchQuery.isEmpty() ? "常用快捷" : "清空", false);
+        LinearLayout.LayoutParams ap = Ui.llp(WRAP_CONTENT, WRAP_CONTENT);
+        ap.leftMargin = dp(Theme.S1);
+        search.addView(action, ap);
+        LinearLayout results = Ui.column(activity);
+        input.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                searchQuery = s.toString().trim();
+                resultPage = 0;
+                shortcuts = false;
+                action.setText(searchQuery.isEmpty() ? "常用快捷" : "清空");
+                populateExpertList(results);
+            }
+        });
+        action.setOnClickListener(v -> {
+            if (!searchQuery.isEmpty()) { input.setText(""); return; }
+            shortcuts = !shortcuts;
+            action.setText(shortcuts ? "完整分组" : "常用快捷");
+            resultPage = 0;
+            populateExpertList(results);
+        });
+        col.addView(search, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        populateExpertList(results);
+        col.addView(results, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
         return pageShell(col, bottomPad());
+    }
+
+    private void openDestination(BotConfigSchema.Destination d) {
+        String bot = shell.currentBotId();
+        switch (d) {
+            case PRESET: showPresetSheet(); break;
+            case MODELS: shell.pushModels(); break;
+            case ACCESS: openGroupByTitle("白名单"); break;
+            case GROUP: shell.pushPerGroup(); break;
+            case PRIVATE: shell.pushPrivateChat(); break;
+            case SAFETY: openGroupByTitle("回复与发送"); break;
+            case PERSONAS: shell.pushPersonaTemplates(); break;
+            case MEMORY: shell.pushMemory(); break;
+            case KNOWLEDGE: shell.pushKnowledge(); break;
+            case LIBRARY: shell.pushModelLibrary(); break;
+            case EXTENSIONS: shell.pushExtensionLibrary(null); break;
+            case TOOLS: shell.pushToolsManage(); break;
+            case SKILLS: shell.pushNativeManage("skills"); break;
+            case PLUGINS: shell.pushPlugins(); break;
+            case MCP: shell.pushNativeManage("mcp"); break;
+            case WEB: shell.pushWebSearch(); break;
+            case ADMIN: shell.pushAdminCanned("admin"); break;
+            case CANNED: shell.pushAdminCanned("canned"); break;
+            case PLATFORMS: shell.pushBotPlatforms(bot); break;
+            case QQ: shell.pushBotStart(bot); break;
+            case BILI: shell.pushBiliAccounts(bot, "config"); break;
+            case DOUYIN: shell.pushDouyinPlatform(bot, "config"); break;
+            case CHAT: shell.pushRobotChat(bot); break;
+            case RESET: confirmResetRecommendedDefaults(); break;
+        }
     }
 
     /** 统一风格分组卡行：36dp 图标块 + 标题/说明 + 可选胶囊 + 右箭头。 */
@@ -513,6 +500,7 @@ public final class BotConfigScreen extends Screen {
     /** 行为场景预设选择器弹窗：4 套内置预设 + 自定义预设保存/导出/导入。 */
     @SuppressWarnings("unchecked")
     private void showPresetSheet() {
+        if (!pending.isEmpty()) { cfg.toast("请先保存或放弃当前草稿，再管理预设"); return; }
         LinearLayout box = Ui.column(activity);
         final android.app.Dialog[] dlgHolder = new android.app.Dialog[1];
         String currentId = ModelsScreen.U.s(BotConfigJson.get(data, "behaviorPreset")).trim();
@@ -564,17 +552,15 @@ public final class BotConfigScreen extends Screen {
     }
 
     private void applyBehaviorPreset(BehaviorPresets.Preset p) {
+        if (!pending.isEmpty()) { cfg.toast("请先保存或放弃当前草稿，再切换预设"); return; }
         try {
             Object merged = BehaviorPresets.applyPatch(data, p.id, p.patchJson);
-            if (cfg.saveConfigJson(BotConfigJson.write(merged))) {
-                pending.clear();
-                data = merged;
-                loaded = true;
-                cfg.toast("已切换至预设「" + p.name + "」（Key/白名单/人设完整保留）");
+            BotConfigJson.syncPresetAliases(merged, BotConfigJson.parse(p.patchJson));
+            saves.save(data, merged, result -> {
+                data = result;
+                cfg.toast("已切换至预设「" + p.name + "」");
                 renderPage(Motion.FADE);
-            } else {
-                cfg.toast("保存预设失败，请重试");
-            }
+            });
         } catch (Throwable ex) {
             cfg.toast("应用预设出错：" + describe(ex));
         }
@@ -603,11 +589,11 @@ public final class BotConfigScreen extends Screen {
                         item.put("patch", BehaviorPresets.extractSafePatch(data));
                         list.add(item);
                         rootMap.put("behaviorPreset", id);
-                        if (cfg.saveConfigJson(BotConfigJson.write(rootMap))) {
-                            data = rootMap;
+                        saves.save(data, rootMap, result -> {
+                            data = result;
                             cfg.toast("已保存自定义预设「" + n + "」");
                             renderPage(Motion.FADE);
-                        }
+                        });
                     } catch (Throwable ex) {
                         cfg.toast("保存失败：" + describe(ex));
                     }
@@ -708,47 +694,41 @@ public final class BotConfigScreen extends Screen {
 
     private void populateExpertList(LinearLayout host) {
         host.removeAllViews();
-        String q = searchQuery == null ? "" : searchQuery.trim().toLowerCase(java.util.Locale.ROOT);
-        if (q.length() > 0) {
-            int hits = 0;
-            for (int gi = 0; gi < BotConfigSchema.GROUPS.length; gi++) {
-                final int groupIdx = gi;
-                BotConfigSchema.Group g = BotConfigSchema.GROUPS[gi];
-                for (int si = 0; si < g.sections.length; si++) {
-                    for (int fi = 0; fi < g.sections[si].fields.length; fi++) {
-                        BotConfigSchema.Field f = g.sections[si].fields[fi];
-                        if (f == null || BotConfigJson.isSecret(f.path)) continue;
-                        String hay = (g.title + " " + f.label + " " + (f.hint == null ? "" : f.hint) + " " + f.path)
-                                .toLowerCase(java.util.Locale.ROOT);
-                        if (hay.contains(q)) {
-                            hits++;
-                            if (hits <= 25) {
-                                FrameLayout hitCard = Ui.card(activity, t);
-                                LinearLayout inner = Ui.column(activity);
-                                inner.setPadding(dp(Theme.S3), dp(Theme.S2), dp(Theme.S3), dp(Theme.S2));
-                                hitCard.addView(inner, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
-                                LinearLayout top = Ui.row(activity);
-                                top.addView(Ui.text(activity, g.title + " · " + f.path, Theme.T_CAP, t.textTertiary),
-                                        new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-                                TextView jump = Ui.text(activity, "进所在组 →", Theme.T_CAP, t.accent);
-                                jump.setClickable(true);
-                                jump.setOnClickListener(v -> openGroup(groupIdx));
-                                top.addView(jump, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
-                                inner.addView(top, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
-                                inner.addView(fieldBlock(f), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
-                                host.addView(hitCard, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-                            }
-                        }
-                    }
+        dots.clear();
+        if (shortcuts || !searchQuery.isEmpty()) {
+            List<BotConfigSchema.Hit> hits = BotConfigSchema.search(searchQuery, shortcuts, BotConfigJson::isSecret);
+            if (hits.isEmpty()) {
+                host.addView(hintText("没有匹配项。试试分组名、配置路径或平台名。"));
+                return;
+            }
+            int pages = (hits.size() + SEARCH_PAGE_SIZE - 1) / SEARCH_PAGE_SIZE;
+            resultPage = Math.min(resultPage, pages - 1);
+            int start = resultPage * SEARCH_PAGE_SIZE;
+            host.addView(blockLabel((shortcuts ? "常用快捷" : "搜索结果") + " · " + hits.size() + " 项", true),
+                    marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+            if (pages > 1) addPager(host, pages);
+            for (int i = start; i < Math.min(start + SEARCH_PAGE_SIZE, hits.size()); i++) {
+                BotConfigSchema.Hit hit = hits.get(i);
+                LinearLayout inner = Ui.addCard(host, activity, t, Theme.S2);
+                if (hit.destination != null) {
+                    addDestination(inner, hit.destination);
+                    continue;
                 }
+                BotConfigSchema.Group group = BotConfigSchema.GROUPS[hit.group];
+                addConfigRow(inner, group.icon, group.title + " / " + hit.section.title, hit.field.path,
+                        null, v -> locate(hit));
+                inner.addView(fieldBlock(hit.field), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
             }
-            if (hits == 0) {
-                host.addView(Ui.text(activity, "未找到匹配「" + searchQuery + "」的参数，换个关键词试试。",
-                        Theme.T_CAP, t.textTertiary), marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
-            }
+            if (pages > 1) addPager(host, pages);
             return;
         }
-        LinearLayout groupsCard = Ui.addCard(host, activity, t, 0);
+        LinearLayout directory = Ui.row(activity);
+        directory.addView(blockLabel("完整分组 · " + BotConfigSchema.totalFieldCount() + " 项", true),
+                new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        TextView jump = Ui.button(activity, t, "专页与平台", false);
+        directory.addView(jump, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+        host.addView(directory, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
+        LinearLayout groupsCard = Ui.addCard(host, activity, t, Theme.S1);
         boolean first = true;
         for (int i = 0; i < BotConfigSchema.GROUPS.length; i++) {
             final int gi = i;
@@ -758,6 +738,58 @@ public final class BotConfigScreen extends Screen {
             first = false;
             addConfigRow(groupsCard, g.icon, g.title, g.desc, g.fieldCount() + " 项", v -> openGroup(gi));
         }
+        TextView title = blockLabel("专页与平台", true);
+        host.addView(title, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
+        jump.setOnClickListener(v -> { if (content instanceof ScrollView) scrollTo((ScrollView) content, title); });
+        LinearLayout destinations = Ui.addCard(host, activity, t, Theme.S1);
+        for (BotConfigSchema.Destination d : BotConfigSchema.Destination.values()) {
+            if (destinations.getChildCount() > 0) destinations.addView(Ui.divider(activity, t));
+            addDestination(destinations, d);
+        }
+    }
+
+    private void addDestination(LinearLayout host, BotConfigSchema.Destination d) {
+        String desc = d == BotConfigSchema.Destination.PRESET ? "当前：" + BehaviorPresets.activePresetName(data) : d.desc;
+        addConfigRow(host, d.icon, d.title, desc, null, v -> openDestination(d));
+    }
+
+    private void addPager(LinearLayout host, int pages) {
+        LinearLayout row = Ui.row(activity);
+        for (int step : new int[]{-1, 1}) {
+            if (step == 1) {
+                TextView counter = hintText((resultPage + 1) + " / " + pages);
+                counter.setGravity(Gravity.CENTER);
+                counter.setPadding(dp(Theme.S1), 0, dp(Theme.S1), 0);
+                row.addView(counter, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+            }
+            TextView button = Ui.button(activity, t, step < 0 ? "上一页" : "下一页", false);
+            Ui.enabled(button, resultPage + step >= 0 && resultPage + step < pages);
+            button.setOnClickListener(v -> {
+                resultPage = Math.max(0, Math.min(resultPage + step, pages - 1));
+                populateExpertList(host);
+                if (content instanceof ScrollView) ((ScrollView) content).scrollTo(0, 0);
+            });
+            row.addView(button, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        }
+        host.addView(row, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
+    }
+
+    private void locate(BotConfigSchema.Hit hit) {
+        openGroup(hit.group);
+        if (!(content instanceof ScrollView)) return;
+        ScrollView scroll = (ScrollView) content;
+        View field = scroll.findViewWithTag(hit.field.path);
+        if (field != null) scrollTo(scroll, field);
+    }
+
+    private void scrollTo(ScrollView scroll, View field) {
+        scroll.post(() -> {
+            if (scroll != content || !field.isAttachedToWindow()) return;
+            android.graphics.Rect rect = new android.graphics.Rect();
+            field.getDrawingRect(rect);
+            scroll.offsetDescendantRectToMyCoords(field, rect);
+            scroll.scrollTo(0, Math.max(0, rect.top - dp(Theme.S2)));
+        });
     }
 
     private View statusCard() {
@@ -780,14 +812,14 @@ public final class BotConfigScreen extends Screen {
         again.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                reload();
+                confirmReload();
             }
         });
         row.addView(again, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
         box.addView(row, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
         String summary = loaded
-                ? ("已载入 " + topLevelCount() + " 项顶层配置。")
+                ? ("可搜 " + BotConfigSchema.totalFieldCount() + " 个字段及专页、平台入口")
                 : "未载入配置。";
         TextView info = Ui.text(activity, summary, Theme.T_CAP, t.textSecondary);
         info.setLineSpacing(dp(3), 1f);
@@ -800,11 +832,6 @@ public final class BotConfigScreen extends Screen {
             box.addView(dirty, marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
         }
         return card;
-    }
-
-    private int topLevelCount() {
-        Map<String, Object> m = BotConfigJson.asObject(data);
-        return m == null ? 0 : m.size();
     }
 
     private String onlineText() {
@@ -1062,6 +1089,7 @@ public final class BotConfigScreen extends Screen {
                 BotConfigSchema.Field f = sec.fields[k];
                 if (f == null || BotConfigJson.isSecret(f.path)) continue; // 兜底过滤
                 View block = fieldBlock(f);
+                block.setTag(f.path);
                 inner.addView(block, shown == 0
                         ? Ui.llp(MATCH_PARENT, WRAP_CONTENT)
                         : marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S3)));
@@ -1173,6 +1201,8 @@ public final class BotConfigScreen extends Screen {
     private View editBlock(final BotConfigSchema.Field f, boolean multiline) {
         LinearLayout col = Ui.column(activity);
         col.addView(labelRow(f), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        String notice = BotConfigJson.aliasNotice(data, f.path);
+        if (!notice.isEmpty()) col.addView(hintText(notice));
 
         final EditText e = new EditText(activity);
         e.setTextSize(Theme.T_BODY);
@@ -1450,9 +1480,9 @@ public final class BotConfigScreen extends Screen {
             del.setBackground(Drawables.circle(t.ghostFill, t.ghostStroke, dp(1)));
             del.setClickable(true);
             del.setFocusable(true);
-            TextView x = Ui.text(activity, "×", Theme.T_CARD, t.textSecondary);
-            x.setGravity(Gravity.CENTER);
-            del.addView(x, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+            del.setContentDescription("删除第 " + (idx + 1) + " 行");
+            del.addView(new IconView(activity, IconView.CLOSE, t.textSecondary),
+                    new FrameLayout.LayoutParams(dp(Theme.S4), dp(Theme.S4), Gravity.CENTER));
             del.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -1463,7 +1493,7 @@ public final class BotConfigScreen extends Screen {
                 }
             });
             Ui.press(del, 0.9f);
-            LinearLayout.LayoutParams dlp = Ui.llp(dp(36), dp(36));
+            LinearLayout.LayoutParams dlp = Ui.llp(dp(Theme.TOUCH), dp(Theme.TOUCH));
             dlp.leftMargin = dp(Theme.S1);
             row.addView(del, dlp);
 
@@ -1524,7 +1554,7 @@ public final class BotConfigScreen extends Screen {
         if (obj == null) return out;
         for (Map.Entry<String, Object> en : obj.entrySet()) {
             String k = en.getKey() == null ? "" : en.getKey().trim();
-            if (k.length() == 0 || out.containsKey(k)) continue;
+            if (k.length() == 0 || !k.equals(en.getKey()) || out.containsKey(k)) continue;
             Object v = en.getValue();
             if (v == null || v == BotConfigJson.NULL) continue;
             if (v instanceof BotConfigJson.Num) {
@@ -1565,9 +1595,11 @@ public final class BotConfigScreen extends Screen {
 
         // ★ 轻量「?」按需说明按钮：行内零长灰字，点击弹出完整解释、范围与风险提示（彻底废除 10 字截断）
         if (f.hint != null && f.hint.trim().length() > 0) {
-            TextView q = Ui.strong(activity, "?", Theme.T_CAP, t.accent);
-            q.setGravity(Gravity.CENTER);
-            q.setBackground(Drawables.circle(Ui.alpha(t.accent, 0.14f), Ui.alpha(t.accent, 0.35f), dp(1)));
+            FrameLayout q = new FrameLayout(activity);
+            q.setContentDescription(f.label + "，查看说明");
+            IconView question = new IconView(activity, IconView.HELP, t.toneStrong);
+            question.setBackground(Drawables.circle(Ui.alpha(t.accent, 0.14f), Ui.alpha(t.accent, 0.35f), dp(1)));
+            q.addView(question, new FrameLayout.LayoutParams(dp(Theme.S4), dp(Theme.S4), Gravity.CENTER));
             q.setClickable(true);
             q.setFocusable(true);
             q.setOnClickListener(new View.OnClickListener() {
@@ -1586,8 +1618,7 @@ public final class BotConfigScreen extends Screen {
                     ModelsScreen.W.infoDialog(activity, t, f.label, info.toString());
                 }
             });
-            LinearLayout.LayoutParams qlp = Ui.llp(dp(22), dp(22));
-            qlp.leftMargin = dp(8);
+            LinearLayout.LayoutParams qlp = Ui.llp(dp(Theme.TOUCH), dp(Theme.TOUCH));
             row.addView(q, qlp);
         }
 
@@ -1647,8 +1678,11 @@ public final class BotConfigScreen extends Screen {
         Pending p = pending.get(f.path);
         if (p != null && p.text != null) return p.text;
 
-        Object v = BotConfigJson.get(data, f.path);
-        if (v == BotConfigJson.MISSING || v == BotConfigJson.NULL) return null;
+        Object v = BotConfigJson.displayValue(data, f.path);
+        if (v == BotConfigJson.MISSING || v == BotConfigJson.NULL) {
+            // 旧配置缺项也显示核心的默认档；只有实际点选才写回。
+            return BotConfigSchema.isExpressionLevel(f.path) ? "2" : null;
+        }
 
         if (f.type == BotConfigSchema.INT) {
             double d = BotConfigJson.numOf(v);
@@ -1726,8 +1760,9 @@ public final class BotConfigScreen extends Screen {
                     }
                 }
                 if (!ok) throw new IllegalArgumentException(f.label + " 的取值不认识：" + val);
-                // 类型跟原值走：sticker.encourage 这类是数字枚举，写回字符串会被运行端当成坏值。
-                if (BotConfigJson.get(data, f.path) instanceof BotConfigJson.Num) {
+                // 两种表达档位始终写数字（包括首次设置和旧版字符串值），其他枚举仍跟原值走。
+                if (BotConfigSchema.isExpressionLevel(f.path)
+                        || BotConfigJson.get(data, f.path) instanceof BotConfigJson.Num) {
                     try {
                         return new BotConfigJson.Num(Long.toString(Math.round(Double.parseDouble(val))));
                     } catch (NumberFormatException e) {
@@ -1755,17 +1790,15 @@ public final class BotConfigScreen extends Screen {
                 // 空表必须是*空对象*而不是 null：写回后运行端要拿到 {}，不是把整条键删掉。
                 LinkedHashMap<String, Object> out = new LinkedHashMap<String, Object>();
                 LinkedHashMap<String, String> src = p.map;
-                if (src == null) {
-                    // 兜底：没有映射改动就用配置里原样的对象，绝不因为「Pending 里没值」把这一项清空。
-                    Map<String, Object> old = BotConfigJson.asObject(BotConfigJson.get(data, f.path));
-                    if (old != null) {
-                        for (Map.Entry<String, Object> en : old.entrySet()) {
-                            out.put(en.getKey() == null ? "" : en.getKey(),
-                                    BotConfigJson.deepCopy(en.getValue()));
-                        }
-                    }
-                    return out;
+                // 只允许删除 mapSeed 实际呈现过的键，不能把隐藏的旧结构当作用户删除。
+                Map<String, Object> old = BotConfigJson.asObject(BotConfigJson.get(data, f.path));
+                if (old != null) for (Map.Entry<String, Object> en : old.entrySet()) {
+                    String k = en.getKey();
+                    Object value = en.getValue();
+                    if (src == null || k.isEmpty() || !k.equals(k.trim()) || value == BotConfigJson.NULL
+                            || value instanceof Map || value instanceof List) out.put(k, BotConfigJson.deepCopy(value));
                 }
+                if (src == null) return out;
                 for (Map.Entry<String, String> en : src.entrySet()) {
                     String k = en.getKey() == null ? "" : en.getKey().trim();
                     if (k.length() == 0) {
@@ -1783,6 +1816,10 @@ public final class BotConfigScreen extends Screen {
                     String raw = en.getValue() == null ? "" : en.getValue().trim();
                     if (raw.length() == 0) {
                         throw new IllegalArgumentException(f.label + " 里 " + k + " 的值是空的");
+                    }
+                    if (old != null && old.containsKey(k) && raw.equals(String.valueOf(old.get(k)))) {
+                        out.put(k, old.get(k));
+                        continue;
                     }
                     if (f.mapValueNum) {
                         // 数字：写原字面量，*不做 factor 换算*（groupSliderPos 存的就是 0~100 本身）。
@@ -1841,7 +1878,7 @@ public final class BotConfigScreen extends Screen {
             BotConfigSchema.Field f = fieldByPath(path);
             if (f == null) continue;
             try {
-                BotConfigJson.set(working, path, jsonOf(f, en.getValue()));
+                BotConfigJson.setEdited(working, path, jsonOf(f, en.getValue()));
             } catch (IllegalArgumentException ex) {
                 errors.add(ex.getMessage());
             }
@@ -1852,40 +1889,190 @@ public final class BotConfigScreen extends Screen {
             return;
         }
 
-        // 2) 整棵重新序列化：键序与没改过的数字字面量都保持原样。
-        String json;
-        try {
-            json = BotConfigJson.write(working);
-        } catch (Throwable th) {
-            cfg.toast("序列化失败：" + describe(th));
-            return;
+        saves.save(data, working, result -> {
+            data = result;
+            int n = pending.size();
+            pending.clear();
+            cfg.toast(cfg.botRunning()
+                    ? "已保存 " + n + " 项 · 部分配置需要重启机器人后生效"
+                    : "已保存 " + n + " 项 · 运行端离线，下次启动时生效");
+            renderPage();
+        });
+    }
+
+    /** 三个编辑页共用；保存前重新读取。远端普通读取有缓存，复用向导已绑定目标的直读写通道。 */
+    static final class SaveSession {
+        private final Screen screen;
+        private final BotConfigHost host;
+        private final String bot, peer;
+        // 不持有页面/回调；仅本次 AppShell 会话最近一次成功写入可撤销。
+        private static final Map<AppShell, Receipt> history = new java.util.WeakHashMap<>();
+        private TextView undoButton;
+
+        private static final class Receipt {
+            final String bot, peer;
+            final BotConfigJson.Undo undo;
+            Receipt(String bot, String peer, BotConfigJson.Undo undo) {
+                this.bot = bot;
+                this.peer = peer;
+                this.undo = undo;
+            }
+            boolean matches(String id, String device) {
+                return bot != null && bot.equals(id) && peer != null && peer.equals(device);
+            }
         }
 
-        // 3) 交给宿主写文件。
-        boolean ok;
-        try {
-            ok = cfg.saveConfigJson(json);
-        } catch (Throwable th) {
-            ok = false;
-        }
-        if (!ok) {
-            cfg.toast("保存失败：config.json 没有写成功，改动仍留在面板里（可以再试一次或点放弃）");
-            return;
+        private boolean targetMatches() {
+            return peer != null && peer.equals(currentPeer()) && bot != null && bot.equals(screen.shell.currentBotId());
         }
 
-        data = working;
-        int n = pending.size();
-        pending.clear();
-        cfg.toast((cfg.botRunning()
-                ? "已保存 " + n + " 项 · 部分配置需要重启机器人后生效"
-                : "已保存 " + n + " 项 · 运行端离线，下次启动时生效"));
-        renderPage();
+        boolean canUndo() {
+            Receipt last = history.get(screen.shell);
+            return last != null && last.matches(bot, peer) && targetMatches();
+        }
+
+        // 只用内置中文标签；输入正文、账号、动态映射键、预设名、地址及凭据均不进入预览。
+        static String preview(BotConfigJson.Change change) {
+            java.util.Set<String> labels = new java.util.LinkedHashSet<>();
+            for (BotConfigSchema.Group g : BotConfigSchema.GROUPS) for (BotConfigSchema.Section s : g.sections)
+                for (BotConfigSchema.Field f : s.fields)
+                    if (f != null && !BotConfigJson.isSecret(f.path) && change.touches(f.path)) labels.add(f.label);
+            String[][] extra = {
+                {"groupDefaults.replySliderPos", "群回复概率兼容值"}, {"privateChat.replyCooldownSec", "私聊冷却兼容值"},
+                {"privateChat.maxMessagesPerRun", "私聊气泡数兼容值"}, {"privateChat.allowImage", "私聊图片"},
+                {"privateChat.allowVoice", "私聊语音"}, {"privateChat.personaId", "私聊人设"},
+                {"conversation.groupPokeCooldownSec", "单群拍一拍冷却"}, {"conversation.groupMentionCooldownSec", "单群 @ 冷却"},
+                {"personaPerChat", "会话人设"}, {"memoryPerChat", "会话记忆隔离"},
+                {"behaviorPreset", "行为预设"}, {"customBehaviorPresets", "自定义预设"}
+            };
+            for (String[] row : extra) if (change.touches(row[0])) labels.add(row[1]);
+            StringBuilder text = new StringBuilder();
+            for (String label : labels) text.append("• ").append(label).append('\n');
+            return labels.isEmpty() ? "• 其他配置项\n" : text.toString();
+        }
+
+        SaveSession(Screen screen, BotConfigHost host) {
+            this.screen = screen;
+            this.host = host;
+            bot = screen.shell.currentBotId();
+            peer = currentPeer();
+        }
+
+        private static String currentPeer() {
+            return RemoteBridge.isRemote() ? RemoteBridge.mgr().activePeerId() : "";
+        }
+
+        void confirmDiscard(Runnable discard) {
+            new android.app.AlertDialog.Builder(screen.activity).setTitle("放弃未保存的改动？")
+                    .setNegativeButton("继续编辑", null).setPositiveButton("放弃", (d, w) -> discard.run()).show();
+        }
+
+        void save(Object base, Object draft, java.util.function.Consumer<Object> done) {
+            BotConfigJson.Change edit = new BotConfigJson.Change(base, draft);
+            if (edit.empty()) {
+                if (screen instanceof BotConfigScreen) {
+                    BotConfigScreen panel = (BotConfigScreen) screen;
+                    panel.pending.clear();
+                    panel.renderPage();
+                }
+                host.toast("没有需要保存的改动");
+                return;
+            }
+            String conflicts = BotConfigJson.conflictingAliases(base, draft);
+            new android.app.AlertDialog.Builder(screen.activity)
+                    .setTitle(conflicts.isEmpty() ? "保存这些改动？" : "新旧设置值冲突")
+                    .setMessage(conflicts + preview(edit) + "\n保存后可在「全部设置」撤销最近一次改动。仅本次使用期间有效。")
+                    .setNegativeButton("取消", null).setPositiveButton(conflicts.isEmpty() ? "保存" : "同步并保存",
+                            (d, w) -> commit(base, draft, null, done)).show();
+        }
+
+        void undo(java.util.function.Consumer<Object> done) {
+            if (!canUndo()) { host.toast("没有可撤销的保存"); return; }
+            if (screen.hasUnsavedChanges()) { host.toast("请先处理未保存的草稿"); return; }
+            Receipt last = history.get(screen.shell);
+            new android.app.AlertDialog.Builder(screen.activity).setTitle("撤销上次保存？")
+                    .setMessage(preview(last.undo.changes) + "\n只恢复上次改动的设置，保留其他修改。")
+                    .setNegativeButton("取消", null).setPositiveButton("撤销", (d,w) -> commit(null, null, last, done)).show();
+        }
+
+        private void completed(Object result, Receipt receipt, java.util.function.Consumer<Object> done) {
+            if (undoButton != null) screen.root.removeView(undoButton);
+            if (receipt == null) history.remove(screen.shell);
+            else history.put(screen.shell, receipt);
+            done.accept(result);
+            if (receipt == null) { host.toast("已撤销上次保存"); return; }
+            if (screen instanceof BotConfigScreen || !screen.root.isAttachedToWindow()) return;
+            // 两个专页的即时操作；离开专页后仍可从同一机器人的「全部设置」撤销。
+            TextView button = Ui.button(screen.activity, screen.t, "撤销上次保存", true);
+            undoButton = button;
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT,
+                    Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            lp.bottomMargin = screen.dp(Theme.TOUCH + Theme.S2 * 2 + Theme.S3 + Theme.S1);
+            button.setOnClickListener(v -> {
+                if (history.get(screen.shell) == receipt) undo(done);
+                else screen.root.removeView(button);
+            });
+            screen.root.addView(button, lp);
+            button.postDelayed(() -> screen.root.removeView(button), 8000);
+        }
+
+        private Runnable prepare(Object base, Object draft, Receipt previous, String latest,
+                                 java.util.function.Predicate<String> writer, java.util.function.Consumer<Object> done) {
+            BotConfigJson.Prepared save = previous == null ? new BotConfigJson.Prepared(base, draft, latest) : null;
+            Object result = previous == null ? save.result : previous.undo.apply(latest);
+            if (save != null && save.undo.changes.empty()) return () -> {
+                done.accept(result);
+                host.toast("这些设置已是最新值，未重复写入");
+            };
+            if (!writer.test(BotConfigJson.write(result))) return () -> host.toast("未确认写入，请重新核对配置");
+            Receipt receipt = save == null ? null : new Receipt(bot, peer, save.undo);
+            return () -> completed(result, receipt, done);
+        }
+
+        private void commit(Object base, Object draft, Receipt previous, java.util.function.Consumer<Object> done) {
+            if (!targetMatches()) {
+                host.toast("目标设备或机器人已切换，未保存");
+                return;
+            }
+            if (previous != null && (history.get(screen.shell) != previous || screen.hasUnsavedChanges())) {
+                host.toast("改动已更新，请重新核对");
+                return;
+            }
+            if (peer.isEmpty()) {
+                try {
+                    prepare(base, draft, previous, host.loadConfigJson(),
+                            json -> targetMatches() && host.saveConfigJson(json), done).run();
+                } catch (IllegalArgumentException e) { host.toast(describe(e)); }
+                catch (Exception e) { host.toast("写入失败，请核对配置后重试"); }
+                return;
+            }
+            Activity activity = screen.activity;
+            if (!(activity instanceof com.whaleonebot.MainActivity)) { host.toast("未连接远端，草稿保留"); return; }
+            com.whaleonebot.MainActivity main = (com.whaleonebot.MainActivity) activity;
+            android.app.AlertDialog busy = new android.app.AlertDialog.Builder(activity)
+                    .setMessage("正在核对远端配置…").setCancelable(false).show();
+            new Thread(() -> {
+                Runnable finish;
+                try {
+                    finish = prepare(base, draft, previous, main.loadWizardConfig(bot, peer),
+                            json -> main.saveWizardConfig(bot, peer, json), done);
+                } catch (IllegalArgumentException e) { finish = () -> host.toast(describe(e)); }
+                catch (Exception e) { finish = () -> host.toast("远端写入失败，请核对配置后重试"); }
+                Runnable action = finish;
+                activity.runOnUiThread(() -> {
+                    if (activity.isDestroyed() || activity.isFinishing()) return;
+                    busy.dismiss();
+                    if (peer.equals(currentPeer()) && bot.equals(screen.shell.currentBotId())) action.run();
+                });
+            }, "bot-settings-save").start();
+        }
     }
 
     private void refreshSaveBar() {
         if (saveBar == null) return;
         int n = pending.size();
-        boolean show = page != PAGE_LIST || n > 0;
+        boolean undo = n == 0 && saves.canUndo();
+        boolean show = page != PAGE_LIST || n > 0 || undo;
         saveBar.setVisibility(show ? View.VISIBLE : View.GONE);
         if (!show) return;
 
@@ -1899,7 +2086,9 @@ public final class BotConfigScreen extends Screen {
         }
         boolean canSave = loaded && n > 0;
         Ui.enabled(saveAction, canSave);
-        Ui.enabled(discardAction, n > 0);
+        discardAction.setText(undo ? "撤销上次保存" : "放弃");
+        saveAction.setVisibility(undo ? View.GONE : View.VISIBLE);
+        Ui.enabled(discardAction, n > 0 || undo);
     }
 
     // ================================================================ 错误页

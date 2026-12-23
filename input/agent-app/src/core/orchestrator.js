@@ -9,6 +9,7 @@
 // 同一会话（群/私聊）同时最多一个运行；运行期间新消息只写 JSON（未读），不叠加触发。
 // 不同会话之间并行，受 maxConcurrentRuns 全局限流。
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   DATA_DIR,
@@ -50,6 +51,10 @@ import { isBotSleepingNow } from '../features/mood-engine.js';
 // 主动开话题的"上次判定时间"要落盘：否则服务一重启，15 秒后的第一个 tick 就又能开一次话题，
 // 表现就是"重启一下群里就多一次开话题"，跟"约 5 小时概率一次"的设定不符。
 const PROACTIVE_STATE_FILE = path.join(DATA_DIR, 'proactive-state.json');
+// 群名持久化缓存：避免重启失忆后逐群调 get_group_info 撞 1502/1006507（2026-12-18 P0-1）。
+const GROUP_NAMES_CACHE_FILE = path.join(DATA_DIR, 'group-names-cache.json');
+const GROUP_LIST_GRACE_MS = 30 * 1000;
+const GROUP_LIST_COOLDOWN_MS = 30 * 60 * 1000;
 // 一次 tick 里合并多条到点提醒时，note 正文的总长度上限。note 进提示词时会被
 // safeSlice(…, 600) 截一次，超过它的条目内容会被整段切掉、却已经在下面标记 fired。
 // 400 给"【定时提醒】"前缀、迟到提示与尾句留足余量；放不下的条目继续留在 pending，
@@ -137,7 +142,7 @@ import { readFollowUpAt, readProactiveAttempts, readProactiveState, writeFollowU
 import { pickCommitmentFollowup, pickInterestShare, markProactiveV2Sent } from './proactive-v2.js';
 import { createKnowledgeHub } from '../features/bili-behavior/knowledge-hub.mjs';
 import { getChatRankingFused } from '../features/intimacy-fused.js';
-import { buildSystemPrompt, buildUserPrompt, isAtMe, resolveContextTier } from '../llm/prompt.js';
+import { buildSystemPrompt, buildUserPrompt, groupAddress, groupDialogue, groupReplyFocus, resolveContextTier } from '../llm/prompt.js';
 import { chatCompletion, chatCompletionWithRetry, addUsage, emptyUsage, isRetryableError } from '../llm/llm.js';
 import { buildToolDefs, toOpenAiTools, executeTool, platformToolAllowed } from '../tools/tools.js';
 import { isToolDisabled } from '../tools/tool-catalog.js';
@@ -156,6 +161,9 @@ import { normalizeCannedReplies } from '../features/canned-replies.js';
 import { createLocalBridge } from './local-overlay-bridge.js';
 
 const log = createLogger('orchestrator');
+// [layer: core] 生命周期会携带前几轮提示；跨轮不能把“成员1”重新分给另一个人。仅本进程、同群稳定，不保存映射表。
+const speakerSalt = crypto.randomBytes(32);
+const speakerLabel = (chatKey,id) => crypto.createHmac('sha256',speakerSalt).update(chatKey).update('\0').update(id).digest('hex').slice(0,10);
 
 function handoffParticipantIds(triggerEntries) {
   return [...new Set((triggerEntries || [])
@@ -168,7 +176,7 @@ function continuationParticipantIds(session, triggerEntries, store, chatKey) {
   const ids = [];
   for (const item of session?.messages || []) {
     const call = item?.toolCall;
-    if (!call || !['send_message', 'send_sticker', 'send_poke'].includes(call.name)) continue;
+    if (!call || call.isError || !['send_message', 'send_sticker', 'send_face', 'send_poke'].includes(call.name)) continue;
     // 与 tools 层的校验/发送同口径归一化：模型会把 '#42' 这种形态传进来，
     // 直接存进 participantIds 的话后续 `participants.has(senderId)` 永远不命中
     // （该人再发言就不会触发确定性续接；2026-09-29 审查）。
@@ -176,14 +184,14 @@ function continuationParticipantIds(session, triggerEntries, store, chatKey) {
     if (atUserId) ids.push(atUserId);
     const replyId = call.args?.replyToMessageId;
     if (replyId !== undefined && replyId !== null && String(replyId).trim()) {
-      const replied = store.findByMid?.(chatKey, replyId);
+      const replied = store.findByMid?.(chatKey, normalizeMid(replyId));
       if (replied?.senderId && !replied.self) ids.push(String(replied.senderId));
     }
   }
   if (!ids.length) {
-    const last = [...(triggerEntries || [])].reverse()
-      .find((m) => !m?.self && String(m?.senderId || '').trim());
-    if (last) ids.push(String(last.senderId));
+    // [layer: core] 没有明确目标时，只推断唯一发言者，不把最后插话者或整批人写成刚聊过。
+    const people = handoffParticipantIds(triggerEntries);
+    if (people.length === 1) ids.push(people[0]);
   }
   return [...new Set(ids)].slice(0, 8);
 }
@@ -458,26 +466,6 @@ export function consolidationRejectionReason({ isNew = false, existing = [], nex
   return `结果变多（${prev.length}→${list.length} 条、${prevChars}→${nextChars} 字），疑似幻觉`;
 }
 
-/**
- * 裸名字要独立成词：左边不能紧贴名字字符，否则「小鲸」会吃掉「小鲸鱼」。
- * 右边分两档：中文没有空格，3 字及以上的名字允许直接接正文（「小鲸鱼在吗」）；
- * 2 字以内的短名仍要求右边界，否则「小鲸」会在「小鲸鱼」里误命中。
- * 紧跟在 @ 后面的出现交给 isAtMe（它要求名字右侧有边界）。
- */
-function containsStandaloneName(text, name) {
-  const isNameChar = (char) => Boolean(char) && /[\w\u3400-\u9fff]/.test(char);
-  let index = text.indexOf(name);
-  while (index !== -1) {
-    const before = text[index - 1];
-    if (before !== '@' && !isNameChar(before)) {
-      const after = text[index + name.length];
-      if (!isNameChar(after) || name.length >= 3) return true;
-    }
-    index = text.indexOf(name, index + 1);
-  }
-  return false;
-}
-
 /** 拍一拍命中的是机器人自己（群拍 target_id / 私聊拍自己都会落到 targetUserId）；60s 节流内的重复拍不触发 @。 */
 function isPokeAtBot(message, selfId) {
   if (getConfig().conversation?.pokeReplyEnabled === false) return false;
@@ -489,7 +477,8 @@ function isPokeAtBot(message, selfId) {
 /** 引用机器人自己的发言：和 @/拍一拍 一样属于直接互动。 */
 function isReplyToBot(message, selfId) {
   const reply = message?.reply;
-  return Boolean(reply && selfId && String(reply.senderId || '') === String(selfId));
+  return Boolean(reply && !message.mentionsOther && (selfId && reply.senderId
+    ? String(reply.senderId) === String(selfId) : reply.self === true));
 }
 
 /** 拍一拍/引用也算"被直接点名"：档位、自主节奏、降级闸门与回复纠正共用这一口径。 */
@@ -498,39 +487,12 @@ function mentionsOrPokesBot(message, selfId) {
 }
 
 
-/**
- * 这条消息是不是"明确在问机器人"：私聊、被 @、引用/回复它、文本里提到它在该群的名字。
- * 只用于"该回却没发"的补救判定 —— 不参与是否唤醒（档位那边有自己的判定）。
- */
+/** [layer: core] 直接互动可跳过意图调度并进入未发送纠正；被讨论和同名引用不能升级。 */
 export function isDirectedAtBot({ kind, triggerEntries = [], persona = {}, selfId = '', accountNickname = '' } = {}) {
   if (kind === 'private') return true;
-  if (triggerEntries.some((message) => isPokeAtBot(message, selfId))) return true;
-  const names = [persona.selfNickname, persona.botName, accountNickname]
-    .map((value) => String(value || '').trim())
-    .filter(Boolean);
-  const lowered = names.map((name) => name.toLowerCase());
-  const nameSet = new Set(lowered);
-  return (Array.isArray(triggerEntries) ? triggerEntries : []).some((message) => {
-    if (message?.mentionsSelf === true) return true;
-    const reply = message?.reply;
-    if (reply) {
-      if (selfId && String(reply.senderId || '') === String(selfId)) return true;
-      const repliedName = String(reply.sender || '').trim().toLowerCase();
-      if (repliedName && nameSet.has(repliedName)) return true;
-    }
-    // 引用的原文、展开的合并转发、卡片聊天记录都是"转述"，里面出现名字不等于在叫它
-    //（2026-10-18 审查：B 引用 A 的话、而 A 的话里有机器人名字时曾被误判为"在问它"）
-    const raw = String(message?.text || '');
-    if (/^\[(?:合并转发|卡片聊天记录)/.test(raw)) return false;
-    const body = raw.replace(/^\[引用[^\]]*\]/, '');
-    // @昵称 / @QQ号 / CQ:at 与提示词同口径。字符串上报时 mentionsSelf 恒为 false，
-    // 只能靠这里兜住（2026-10-19 发版前审查：此前会漏掉 CQ 码形态的 @）。
-    if (isAtMe(body, { selfNickname: persona.selfNickname, botName: persona.botName, selfId })) {
-      return true;
-    }
-    const lowerBody = body.toLowerCase();
-    return lowered.some((name) => containsStandaloneName(lowerBody, name));
-  });
+  return groupReplyFocus(Array.isArray(triggerEntries) ? triggerEntries : [], {
+    selfNickname:persona.selfNickname || accountNickname, botName:persona.botName, selfId
+  }).choices.length > 0;
 }
 
 export class Orchestrator {
@@ -542,6 +504,7 @@ export class Orchestrator {
     sender,
     sessions,
     onebot,
+    flow = null,
     reminders = null,
     effects = null,
     getGames = null,
@@ -551,7 +514,8 @@ export class Orchestrator {
     getIncidentPilot = null,
     getPlugins = null,
     getMcp = null,
-    getLifeFeed = null
+    getLifeFeed = null,
+    ensureChatHistoryOnCycleStart = null
   }) {
     this.store = store;
     this.memory = memory;
@@ -560,6 +524,7 @@ export class Orchestrator {
     this.sender = sender;
     this.sessions = sessions;
     this.onebot = onebot;
+    this.flow = flow;
     this.reminders = reminders;
     // 出站副作用账本（可选）：日报/提醒/游戏终局用它做幂等与 unknown 留痕
     this.effects = effects;
@@ -567,6 +532,9 @@ export class Orchestrator {
     this.getMcp = typeof getMcp === 'function' ? getMcp : null;
     this.getLifeFeed = typeof getLifeFeed === 'function' ? getLifeFeed : null;
     this.getGames = typeof getGames === 'function' ? getGames : null;
+    this.ensureChatHistoryOnCycleStart = typeof ensureChatHistoryOnCycleStart === 'function'
+      ? ensureChatHistoryOnCycleStart
+      : null;
     this.random = random;
     this.getIdentityPilot = typeof getIdentityPilot === 'function' ? getIdentityPilot : (() => null);
     this.getIncidentPilot = typeof getIncidentPilot === 'function'
@@ -576,15 +544,14 @@ export class Orchestrator {
     this.toolDefs = buildToolDefs();
     this.__local = createLocalBridge(this);
 
-    this.chatNameCache = new Map();    // groupId -> name
-    // ★ 2026-11-20（P6 深度改造折叠）：群名负缓存 —— 失败的群名查找 6 小时内不重试。
-    //   背景：账号闸（account-guard）把所有 OneBot 调用串行化（每个调用先探身份），
-    //   而我们的协议端 get_group_info 恒 1502「Native query did not complete」（已知死路，
-    //   2026-11-20 再次实测确认）⇒ 每次面板 /api/chats 都把 38 个群的「探针+调用」塞进
-    //   串行队列 ≈ 41 秒，这正是「看板加载慢」复发的形态。
-    //   负缓存不掩盖任何根因：闸的串行化是安全设计、协议端拿不到群名是已知能力边界，
-    //   这里只是不再对已知死路每 3 秒面板轮询重试一遍。实测：首呼 41s 填充负缓存，
-    //   之后 94-120ms。6 小时到期重试一次仍拿不到就再续 6 小时；真拿到名字会进正缓存（永久）。
+    this.chatNameCache = new Map();    // groupId(string) -> name
+    this._chatNamePersistTimer = null;
+    this._groupListInFlight = null;
+    this._groupListNextAt = 0;
+    this._onebotReadyAt = Date.now();
+    this.#loadChatNameCache();
+    // 2026-12-18（P0-1）：保留 chatNameNegCache 字段兼容既有逻辑，但 #chatName 已彻底移除逐群 get_group_info，
+    // 改为磁盘持久化 + 入站消息流自学习 + 延迟单次轻量 get_group_list 批量补齐。
     this.chatNameNegCache = new Map();  // groupId -> expiry ms
     this.wakeTimers = new Map();       // chatKey -> timer
     this.pendingWake = new Set();      // 防抖中等待聚批的 chatKey
@@ -953,7 +920,7 @@ export class Orchestrator {
         return;
       }
     }
-    // 累计在线作息周期联动：休眠期普通群聊不插话；被 @ 或私聊走「半梦半醒 15-45s 滞后简短回复」
+    // 休息时段只管参与和延迟，困意由当轮精力决定。
     const sleepState = getConfig().moodEngine?.enabled !== false ? isBotSleepingNow(DATA_DIR, Date.now(), getConfig()) : null;
     if (sleepState?.sleeping === true) {
       if (!direct) return;
@@ -989,6 +956,21 @@ export class Orchestrator {
   // （2026-10-08 审查）。两处取同一个值，别再各算一份。
   #unreadScanLimit() {
     return Math.min(100, Math.max(1, Number(getConfig().store?.batchLimit) || 100));
+  }
+
+  // [layer: core] 同群 @ 冷却仍只允许一次唤醒；另一位提问者只能并入尚未领取且有空位的同一批。
+  joinPendingMention(chatKey, message) {
+    if (!message?.mentionsSelf || !message.senderId || message.self || !chatKey.startsWith('group:')
+        || !this.pendingWake.has(chatKey) || !this.directPending.has(chatKey) || this.runningChats.has(chatKey)
+        || this.paused || this.aborted || !canRun(chatKey)) return false;
+    const limit = this.#unreadScanLimit();
+    const pending = this.store.peekUnread(chatKey, limit);
+    if (pending.length >= limit || !pending.some(m => m.mentionsSelf)
+        || pending.some(m => m.mentionsSelf && String(m.senderId) === String(message.senderId))) return false;
+    // 与 ChatStore.claimUnread 的字符窗口一致，不能把本应冷却的输入挤成另一批。
+    const chars = [...pending,message].reduce((sum,m) => sum + safeSlice(m.text,2000).length + 100, 0);
+    if (chars > (getConfig().store?.batchMaxChars ?? 32000) || this.store.hasLeasedRun(chatKey)) return false;
+    return this.store.finalizeDeferred(chatKey, message.id, {state:'pending'}) === 'pending';
   }
 
   /** 确保该会话有一次自主节奏唤醒安排；已有且在合理范围内则不动。 */
@@ -1096,7 +1078,7 @@ export class Orchestrator {
         conversationMode: conversation.mode
       };
     }
-    if (result.shouldRespond) return { ...result, conversationMode: conversation.mode };
+    if (result.shouldRespond || result.asideOnly) return { ...result, conversationMode: conversation.mode };
     if (conversation.mode === 'lifecycle') {
       return this.#lifecycleTier(chatKey, entries, result, conversation);
     }
@@ -1110,15 +1092,8 @@ export class Orchestrator {
     const cfg = getConfig();
     const persona = resolvePersona(cfg, chatKey);
     const selfId = String(cfg.onebot?.selfId || this.onebot.selfId || '');
-    const names = new Set([
-      persona.selfNickname,
-      this.onebot.selfNickname,
-      persona.botName
-    ].map((v) => String(v || '').trim()).filter(Boolean));
-    return entries.some((m) => {
-      if (selfId && String(m.reply?.senderId || '') === selfId) return true;
-      return names.has(String(m.reply?.sender || '').trim());
-    });
+    return entries.some(m => groupAddress(m,{selfId,botName:persona.botName,
+      selfNickname:persona.selfNickname || this.onebot.selfNickname}).kind === 'reply');
   }
 
   /**
@@ -1155,7 +1130,8 @@ export class Orchestrator {
       return { ...fallback, conversationMode: 'threaded' };
     }
     const participants = new Set((thread.participantIds || []).map(String));
-    const sameParticipant = entries.some((m) => participants.has(String(m.senderId || '')));
+    const sameParticipant = entries.some((m) => participants.has(String(m.senderId || ''))
+      && !groupAddress(m,{selfId:this.onebot.selfId}).aside);
     if (!sameParticipant) return { ...fallback, conversationMode: 'threaded' };
     return {
       tier: 5,
@@ -1579,8 +1555,9 @@ export class Orchestrator {
 
   async #wake(chatKey, { proactive = false, manual = false, waitingSessionId = null, wakeNote = '', paced = false } = {}) {
     try {
-      if (!this.#wakePreflight(chatKey, waitingSessionId)) return;
+      if (!this.#wakePreflight(chatKey, waitingSessionId)) { this.flow?.mark('wakeSkipped'); return; }
     } catch (error) {
+      this.flow?.mark('runError');
       log.error(`[orchestrator] 唤醒前置判定失败（${chatKey}）：`, error);
       if (waitingSessionId) this.#finishWaiting(waitingSessionId, 'aborted', '前置判定失败');
       return;
@@ -1618,6 +1595,7 @@ export class Orchestrator {
     if (budget.enabled && budget.exceeded) {
       if (budget.notify) this.#maybeNotifyBudgetExceeded(budget);
       if (budget.onExceed === 'block' && !budgetExempt) {
+        this.flow?.mark('budgetSkipped');
         const activeMode = String(getConfig().runtime?.mode || 'active') !== 'observe';
         // 只在"有新消息"这一路回话：主动唤醒没有人在等，插一句只会变成刷屏
         if (activeMode && !proactive) await this.#maybeSayBudgetExhausted(chatKey);
@@ -1644,6 +1622,7 @@ export class Orchestrator {
           ? this.store.findPending(chatKey, mentionMatcher)
           : (inWindow ? { id: 0 } : null);
         if (!hit && !inWindow) {
+          this.flow?.mark('budgetSkipped');
           if (waitingSessionId) this.#discardWaiting(waitingSessionId);
           return;   // 保留未读：被 @ 时（或跨日重置后）自然会再进这里
         }
@@ -1698,7 +1677,7 @@ export class Orchestrator {
         const stickyCheck = gdCfg.enabled !== false
           ? this.groupDynamics.evaluateStickiness(chatKey, pendingEntries, { selfId: selfIdNow })
           : { sticky: false, score: 0 };
-        if (stickyCheck.sticky && (this.random() <= stickyCheck.score)) {
+        if (!tierResult0.asideOnly && stickyCheck.sticky && (this.random() <= stickyCheck.score)) {
           tierResult = {
             ...tierResult0,
             tier: Math.max(2, Number(tierResult0.tier) || 2),
@@ -1711,13 +1690,14 @@ export class Orchestrator {
         // 防抖窗口内后续到达的消息同样是"未读"状态，会在下一次唤醒时
         // 被一起判定 —— 若期间有人艾特机器人，它们会作为已读上下文带上。
         const marked = this.store.markRead(chatKey, pendingEntries.map((m) => m.id));
+        this.flow?.mark('notTriggered', { n: marked });
         // 关键：让等待会话**干净消失**，而不是标成"中止"留在列表里
         if (waitingSessionId) this.#discardWaiting(waitingSessionId);
         const decision = {
           at: Date.now(),
           tier: Number(tierResult0.tier) || 0,
-          reason: String(tierResult0.reason || '未触发'),
-          percent: Number(storeConfigForChat(chatKey).randomPercent) || 0
+          reason: tierResult0.asideOnly ? '其他人的对话，旁听' : String(tierResult0.reason || '未触发'),
+          percent: tierResult0.probability ?? (Number(storeConfigForChat(chatKey).randomPercent) || 0)
         };
         this.lastDecisions.set(chatKey, decision);
         if (this.lastDecisions.size > 500) this.lastDecisions.delete(this.lastDecisions.keys().next().value);
@@ -1809,6 +1789,19 @@ export class Orchestrator {
     const gdSelfId = cfgNow.onebot?.selfId || this.onebot.selfId || '';
     const gdPersona = resolvePersona(cfgNow, chatKey);
     const gdIsPrivate = gdKind === 'private';
+    // [layer: core] 两次读群聊用同一份关系图。只看这批之前、本群已读可见的行，绝不把跨群历史或当前批次当成前一轮。
+    const addressCtx = {chatKey, selfId:gdSelfId, selfNickname:gdPersona.selfNickname || this.onebot.selfNickname,
+      botName:gdPersona.botName, linkWindowMs:this.groupDynamics.stickyWindowMs, speakerLabel:id=>speakerLabel(chatKey,id)};
+    let recentForTom = [];
+    if (gdKind === 'group' && triggerEntries.length && tierResult.count > 0) {
+      try {
+        const firstId = Number(triggerEntries[0].id);
+        const prior = this.store.recent(chatKey,{limit:Math.min(8,tierResult.count), readOnly:true, beforeId:firstId});
+        recentForTom = filterBlockedHistory(prior.filter(m => (!m.chatKey || m.chatKey === chatKey)
+          && m.eventKind !== 'game-secret' && Number(m.id) < firstId), chatKey);
+      } catch { /* 缺少历史时只保留本批明确关系 */ }
+    }
+    const dialogue = gdKind === 'group' ? groupDialogue(triggerEntries,recentForTom,addressCtx) : null;
     const gdIsDirect = gdIsPrivate || isDirectedAtBot({
       kind: gdKind, triggerEntries, persona: gdPersona,
       selfId: gdSelfId, accountNickname: this.onebot.selfNickname || ''
@@ -1816,19 +1809,24 @@ export class Orchestrator {
     const gdStickyInfo = gdCfgNow.enabled !== false
       ? this.groupDynamics.evaluateStickiness(chatKey, triggerEntries, { selfId: gdSelfId })
       : { sticky: false, score: 0 };
+    // 其他人之间的求助/纠错不应让本轮绕开意图识别、抢着解题或跑工具。
+    const relevant = gdIsPrivate ? triggerEntries : triggerEntries.filter(m => !groupAddress(m,addressCtx).aside);
+    const ownWords = gdIsPrivate ? relevant : relevant.map(m => ({...m,text:groupAddress(m,addressCtx).body}));
     const gdSeriousInfo = gdCfgNow.enabled !== false && gdCfgNow.seriousCircuitBreaker !== false
-      ? detectSeriousContext(triggerEntries)
+      ? detectSeriousContext(ownWords)
       : { serious: false, reason: '' };
-    const gdCorrectionInfo = detectCorrectionOrLookupCue(triggerEntries);
+    const gdCorrectionInfo = detectCorrectionOrLookupCue(ownWords);
     let gdTomResult = null;
     if (!proactive && !manual && !gdIsPrivate && !gdIsDirect && !gdCorrectionInfo.detected
       && gdCfgNow.enabled !== false && gdCfgNow.liteTomEnabled !== false && triggerEntries.length > 0) {
-      const recentForTom = (() => { try { return this.store.recent(chatKey, { limit: 10, readOnly: true }) || []; } catch { return []; } })();
       gdTomResult = await evaluateLiteToM({
         chatFn: (m) => this.#memoryChat(m),
         chatKey,
         triggerEntries,
         recentEntries: recentForTom,
+        dialogue,
+        asideOnly: relevant.length === 0,
+        selfId: gdSelfId,
         botName: gdPersona.selfNickname || gdPersona.botName || '',
         sticky: gdStickyInfo.sticky,
         isDirect: gdIsDirect,
@@ -1843,6 +1841,7 @@ export class Orchestrator {
         backchannelCooldownSec: gdCfgNow.backchannelCooldownSec ?? 180
       });
       if (gdTomResult.action === 'SILENT_ABSORB') {
+        this.flow?.mark('notTriggered', { n: triggerEntries.length });
         if (lease?.id) try { this.store.ackLease(lease.id); } catch {}
         if (waitingSessionId) this.#discardWaiting(waitingSessionId);
         log.info(`[group-dynamics] ${chatKey} Lite-ToM=SILENT_ABSORB (${gdTomResult.speakerIntent}/${gdTomResult.source})，静默旁听`);
@@ -1850,7 +1849,8 @@ export class Orchestrator {
         return;
       }
       if (gdTomResult.action === 'REACTION_ONLY') {
-        const lastHuman = [...triggerEntries].reverse().find((m) => m && !m.self && m.mid);
+        const lastHuman = gdTomResult.focusMid ? triggerEntries.find(m => !m.self && String(m.mid) === gdTomResult.focusMid)
+          : triggerEntries.length === 1 && !triggerEntries[0].self && triggerEntries[0].mid ? triggerEntries[0] : null;
         if (lastHuman && typeof this.onebot?.call === 'function') {
           const faceId = resolveReactionFaceId(gdTomResult.reactionEmoji);
           try {
@@ -1955,12 +1955,17 @@ export class Orchestrator {
       }
       this.activeRuns.set(chatKey, session.id);
       session.leaseId = lease?.id || session.id;
+      this.flow?.mark('processing', { runId: session.leaseId, n: triggerEntries.length });
+      for (const entry of triggerEntries) {
+        this.flow?.link(session.leaseId, chatKey, entry.mid);
+      }
       controller = new AbortController();
       this.controllers.set(chatKey, controller);
       runTimer = setTimeout(() => controller.abort(new Error('Run deadline exceeded')), runTimeoutMs);
       releaseTimeGuard = watchTimeWindow((error) => controller.abort(error), chatKey);
       this.emit('chat-update', chatKey);
     } catch (setupError) {
+      this.flow?.mark('runError', { runId: session?.leaseId });
       if (runTimer !== null) clearTimeout(runTimer);
       releaseTimeGuard?.();
       if (controller) this.controllers.delete(chatKey);
@@ -1984,6 +1989,7 @@ export class Orchestrator {
       const runResult = await this.#runAgent(session, { kind, chatId, chatKey, triggerEntries, proactive, wakeNote, paced, seq,
         manual, contextLimit: tierResult.count, tierInfo: tierResult, conversation,
         groupDynamicsMeta: {
+          dialogue,
           isDirect: gdIsDirect,
           sticky: gdStickyInfo.sticky,
           serious: gdSeriousInfo.serious,
@@ -1994,7 +2000,7 @@ export class Orchestrator {
         },
         signal: controller.signal });
       if (Array.isArray(session.sent) && session.sent.length > 0 && kind === 'group') {
-        const repliedUsers = (triggerEntries || []).filter((m) => m && !m.self && m.senderId).map((m) => m.senderId);
+        const repliedUsers = continuationParticipantIds(session, relevant, this.store, chatKey);
         this.groupDynamics.recordBotReply(chatKey, repliedUsers);
       }
       controller.signal.throwIfAborted();
@@ -2084,6 +2090,7 @@ export class Orchestrator {
         });
       }
     } catch (error) {
+      this.flow?.mark('runError', { runId: session.leaseId });
       session.error = String(error?.message ?? error);
       const timeClosed = error?.code === 'TIME_CONTROL_INACTIVE' || !isTimeActive(chatKey);
       if (!/Delivery uncertain; batch held/.test(session.error)) {
@@ -2157,7 +2164,7 @@ export class Orchestrator {
       // 自主节奏：本次处理完，确保还留着下一次"自己醒来"的安排
       if (pacedNow) this.#ensurePacedWake(chatKey);
       // 说了话但没人接：给一次"要不要补一句"的机会（真人也常补一句"？""人呢"）
-      if (!pacedNow && unread === 0) this.#maybeScheduleFollowUp(chatKey, session);
+      if (!pacedNow && unread === 0 && (gdIsPrivate || relevant.length > 0)) this.#maybeScheduleFollowUp(chatKey, session);
     }
 
     // 记忆自动整理（后台静默，绝不阻塞/影响聊天主流程）
@@ -2355,7 +2362,7 @@ export class Orchestrator {
       return;
     }
     if (proactive || manual) return;
-    if (session.sent.length > 0 || session.visibleReply === true) return;
+    if (session.sent.length > 0 || session.visibleReply === true || session.reselectTarget) return;
     if (!Array.isArray(triggerEntries) || !triggerEntries.length) {
       // 触发条目被另一轮 claim 走等场景会走到这里；此前静默 return，会话里
       // replyCorrection=null 与"没走到 guard"分不清（issue #64 附带的私聊现象）
@@ -2368,7 +2375,8 @@ export class Orchestrator {
       selfId: this.onebot.selfId,
       accountNickname: this.onebot.selfNickname
     });
-    if (!directed && session.triggerKind === 'keyword') {
+    if (!directed && session.triggerKind === 'keyword' && !ctx.replyFocus?.asideOnly
+        && !triggerEntries.some(m => groupAddress(m,{...persona,selfId:this.onebot.selfId}).kind === 'mention')) {
       // 关键词命中是"必回"档（prompt.js 的 tier 2），名字边界判不出"在叫它"不代表不用回
       // （issue #64：两字昵称/名字前接汉字时名字判定失败，模型写好的正文被静默丢弃）。
       // 只在模型确实写出了正文草稿时纠正；「（这条不用接）」类自注和空内容仍保持沉默。
@@ -2396,7 +2404,7 @@ export class Orchestrator {
 
     if (sendTool && budgetLeft) {
       try {
-        const response = await chatCompletionWithRetry({
+        const response = await this.#observedChat(session, {
           messages: [...messages, {
             role: 'user',
             content: '你上一轮把回答写成了正文，没有调用 send_message —— 用户在 QQ 里收不到这段文字。'
@@ -2499,6 +2507,21 @@ export class Orchestrator {
     }
   }
 
+  // 只统计对话及其纠正轮次。内部重试和兜底由 llmRuntimeStats 提供，不把轮次伪装成 HTTP 次数。
+  async #observedChat(session, options) {
+    const runId = session.leaseId;
+    const started = Date.now();
+    this.flow?.mark('modelStart', { runId });
+    try {
+      const response = await chatCompletionWithRetry(options);
+      this.flow?.mark('modelReturn', { runId, durationMs: Date.now() - started });
+      return response;
+    } catch (error) {
+      this.flow?.mark('modelError', { runId, durationMs: Date.now() - started });
+      throw error;
+    }
+  }
+
   async #runAgent(session, {
     kind,
     chatId,
@@ -2538,6 +2561,17 @@ export class Orchestrator {
       ? this.store.getConversationThread?.(chatKey)
       : null;
     if (thread && thread.mode !== conversationCfg.mode) thread = null;
+
+    // 2026-12-18（P0-1 / Q1）：取消登录 0 秒扫 12 群历史，改为「进入新活跃生命周期开头」时
+    // 仅针对当前这一个即将回复的会话按需轻量补拉最近历史（内置单会话冷却 + 遇 1 次报错熔断）。
+    const isFreshLifecycle = !thread || (Number(thread.engagedUntil) || 0) <= Date.now();
+    if (isFreshLifecycle && !manual && this.ensureChatHistoryOnCycleStart && this.onebot?.connected) {
+      try {
+        await this.ensureChatHistoryOnCycleStart(kind, chatId, chatKey);
+      } catch (error) {
+        log.warn(`[lifecycle-catchup] ${chatKey} 生命周期开头按需补历史跳过：${error?.message ?? error}`);
+      }
+    }
 
     // 上下文统计
     const tenMinAgo = Date.now() - 600000;
@@ -2662,7 +2696,7 @@ export class Orchestrator {
     // 授权由注册表自己收口（总开关 / enabledIds / 进程状态 / manifest 声明，默认拒）——
     // 内置工具的默认是"放行"（platformToolAllowed 对未登记工具返回 true），插件绝不能沿用那个默认。
     toolDefs.push(...await adapter.toolDefs(this.onebot, { kind, proactive, signal }));
-    const pluginToolDefs = (this.getPlugins?.()?.toolDefsFor?.() ?? []).filter((d) => !isToolDisabled(cfg, d.name));
+    const pluginToolDefs = (this.getPlugins?.()?.toolDefsFor?.({chatKey}) ?? []).filter((d) => !isToolDisabled(cfg, d.name));
     const mcpToolDefs = (this.getMcp?.()?.toolDefsFor?.() ?? []).filter((d) => !isToolDisabled(cfg, d.name));
     // 内置工具按 config.tools.disabled 过滤（finish/send_message 受保护不误关）
     const filteredBuiltins = toolDefs.filter((d) => !isToolDisabled(cfg, d.name));
@@ -2671,6 +2705,21 @@ export class Orchestrator {
     const builtinToolDefs = [...toolDefs];   // 前缀哈希用它（见下），插件/MCP 工具只按名字参与
     if (pluginToolDefs.length) toolDefs.push(...pluginToolDefs);
     if (mcpToolDefs.length) toolDefs.push(...mcpToolDefs);
+    const dialogue = groupDynamicsMeta?.dialogue;
+    const replyFocus = kind === 'group' ? groupReplyFocus(triggerEntries, {
+      dialogue, selfNickname, botName:persona.botName, selfId:cfg.onebot?.selfId || this.onebot.selfId || ''
+    }) : null;
+    const tom = groupDynamicsMeta?.tomResult;
+    // 模型的指向推断只用于本批的回复定位，不作为新唤醒、管理员权限或强制补答的依据。
+    const inferred = tom?.addressedTo === 'self' && tom.focusMid && !replyFocus?.asideOnly
+      ? triggerEntries.find(m => !m.self && String(m.mid) === tom.focusMid && !groupAddress(m,{selfNickname,botName:persona.botName,selfId:this.onebot.selfId}).aside) : null;
+    // [layer: core] 旁观可以接梗或表达自己的看法，不把别人对另一机器人的指令交给插件或任务工具。
+    const spectator = replyFocus?.asideOnly && !manual && !proactive;
+    if (spectator) {
+      const social = new Set(['send_message','send_sticker','send_face','list_stickers','get_sticker_image','finish']);
+      const allowed = toolDefs.filter(d => social.has(d.name) && builtinToolDefs.includes(d));
+      toolDefs.splice(0,toolDefs.length,...allowed);
+    }
     const openAiTools = toOpenAiTools(toolDefs);
     const baseSystemPrompt = buildSystemPrompt({
       // 按群生效的人设（缺省 = 全局）
@@ -2697,13 +2746,8 @@ export class Orchestrator {
     }
     const triggerText = (triggerEntries || []).map((entry) => String(entry?.text || '')).join('\n');
     const chatMemeLevel = String(cfg?.personaPerChat?.[chatKey]?.memeUseLevel || '').trim() || cfg?.humanize?.memeUse?.level;
-    const sleepNow = cfg?.moodEngine?.enabled !== false ? isBotSleepingNow(DATA_DIR, Date.now(), cfg) : null;
-    const drowsyHint = sleepNow?.sleeping === true
-      ? '【作息状态】你正处于休息/犯困时段，被叫醒了才迷迷糊糊回一下；回复简短一点、带点困意，说完可以自然去接着睡。'
-      : '';
     const humanLines = [
       personaStateLine,
-      drowsyHint,
       livingRecall.text,
       memeDensityPrompt(cfg, chatMemeLevel),
       memesForPrompt(chatKey, triggerText, { level: chatMemeLevel }),
@@ -2722,7 +2766,7 @@ export class Orchestrator {
       // 前缀哈希：内置工具算完整 schema；插件工具**只算名字**（排序后）。
       // 插件跑起来/崩掉重启会让"当前有哪些插件工具"抖动，但工具集其实没变 ——
       // 那种抖动不该被当成"前缀变了"去关掉在途的对话线程（2026-10-15 复审 P3-3）。
-      .update(JSON.stringify(toOpenAiTools(builtinToolDefs)))
+      .update(JSON.stringify(spectator ? openAiTools : toOpenAiTools(builtinToolDefs)))
       .update('\0')
       .update(pluginToolDefs.map((def) => def.name).sort().join(','))
       .update('\0')
@@ -2772,7 +2816,7 @@ export class Orchestrator {
     }
     const userPrompt = buildUserPrompt({
       chatKey, kind, chatId, chatName,
-      triggerEntries,
+      triggerEntries, dialogue,
       store: this.store,
       memory: this.memory,
       stickerEntries,
@@ -2896,12 +2940,16 @@ export class Orchestrator {
     const exemptLowBattery = gdMeta.serious === true || gdMeta.correctionCue === true;
     const padMod = curMoodNow?.pad
       ? computePadModulation(curMoodNow.pad, {
+          energy: curMoodNow.energy,
           moodCfg: cfg.moodEngine,
           serious: exemptLowBattery,
           isPrivate: kind === 'private'
         })
       : null;
-    if (gdMeta.serious) {
+    if (inferred) gdExtraLines.push(`本批 #${tom.focusMid} 可能在接你的话，先核对提问内容和上文。若是，直接回应这句${replyFocus.mixed ? '并引用该行' : ''}；若不是，不必认领。`);
+    if (replyFocus?.asideOnly || (tom?.addressedTo === 'specific_other' && !gdMeta.isDirect)) {
+      gdExtraLines.push('以参与讨论的群友身份发言。可以接梗、补充自己的观点或解释涉及自己的部分；不要把别人给其他机器人的指令当成你的任务。');
+    } else if (gdMeta.serious) {
       gdExtraLines.push('【严肃/技术场景熔断】当前属于技术/排错/正事求助场景：暂停犯困敷衍、刷梗与延迟追补，直接给出准确、清晰、可靠的解答。');
     } else if (gdMeta.correctionCue) {
       gdExtraLines.push('【事实核查与学习优先】检测到群友纠正、反驳事实或解释梗词义：不受低社交电量“省电少步”限制，请先用 kb_search / web_search 核查，确认有误时先用 send_message 坦诚改口并调 lesson_remember 长期记住（梗/黑话解释可调 meme_remember）。');
@@ -2965,6 +3013,8 @@ export class Orchestrator {
       reminders: this.reminders,
       // 出站副作用账本：直连协议端的写工具用它登记（只记录，不拦截正常调用）
       effects: this.effects,
+      // [layer: core] 按本轮实际领取的消息绑定对象，不用最近一条历史或模型自行填写的昵称。
+      replyFocus,
       // 本轮触发消息（remind 的 from 兜底要判断"是否只有一个发送者"；只带最小字段）
       triggerEntries: (triggerEntries || []).map((m) => ({
         senderId: m?.senderId || '', senderName: m?.senderName || '', self: Boolean(m?.self),
@@ -3045,7 +3095,7 @@ export class Orchestrator {
       markActivity('正在思考…');
       const callStartedAt = Date.now();
       // 网络抖动/5xx/429 会自动重试（同一轮请求，messages 不变，幂等不重复发言）
-      const response = await chatCompletionWithRetry({
+      const response = await this.#observedChat(session, {
         messages,
         tools: openAiTools,
         temperature: effectiveTemperature,
@@ -3209,7 +3259,7 @@ export class Orchestrator {
         let placeholderTimer = null;
         if (!blocked && isSlowLookup && placeholderMs > 0
           && cfg.groupDynamics?.enabled !== false
-          && (privateChat || gdMeta.isDirect === true)
+          && (privateChat || (gdMeta.isDirect === true && !replyFocus?.mixed && replyFocus?.choices.length === 1))
           && !session.sent.length && !session._placeholderSent) {
           placeholderTimer = setTimeout(() => {
             if (signal.aborted || session.sent.length > 0 || session._placeholderSent) return;
@@ -3245,6 +3295,7 @@ export class Orchestrator {
           // 排查时容易漏）。同一判定口径：reportIncident:false 的工具照旧不刷。
           // 脱敏走 incident-pilot 同款规则——错误串里可能带上 URL 查询串里的 access_token。
           log.warn(`[tool] ${name} 出错：${redactText(String(result.content || '工具执行失败').replace(/\s+/g, ' '), 160)}`);
+          this.flow?.mark('toolError', { runId: session.leaseId });
           this.getIncidentPilot()?.capture(new Error(String(result.content || '工具执行失败')), {
             source: `tool:${name}`,
             category: 'tool',
@@ -3371,9 +3422,92 @@ export class Orchestrator {
     };
   }
 
+  #loadChatNameCache() {
+    try {
+      if (!fs.existsSync(GROUP_NAMES_CACHE_FILE)) return;
+      const raw = JSON.parse(fs.readFileSync(GROUP_NAMES_CACHE_FILE, 'utf8'));
+      const entries = raw && typeof raw === 'object' ? (raw.names && typeof raw.names === 'object' ? raw.names : raw) : null;
+      if (!entries) return;
+      for (const [k, v] of Object.entries(entries)) {
+        const gid = String(k || '').trim();
+        const name = String(v || '').trim();
+        if (/^\d{4,16}$/.test(gid) && name) this.chatNameCache.set(gid, name);
+      }
+    } catch { /* 损坏缓存忽略，按空缓存重建 */ }
+  }
+
+  #schedulePersistChatNames() {
+    if (this._chatNamePersistTimer) return;
+    this._chatNamePersistTimer = setTimeout(() => {
+      this._chatNamePersistTimer = null;
+      try {
+        const obj = {};
+        for (const [k, v] of this.chatNameCache.entries()) obj[k] = v;
+        const dir = path.dirname(GROUP_NAMES_CACHE_FILE);
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const tmp = `${GROUP_NAMES_CACHE_FILE}.tmp.${process.pid}`;
+        fs.writeFileSync(tmp, JSON.stringify({ updatedAt: Date.now(), names: obj }, null, 2), { mode: 0o600 });
+        fs.renameSync(tmp, GROUP_NAMES_CACHE_FILE);
+      } catch { /* 缓存落盘失败不影响主流程 */ }
+    }, 1500);
+    this._chatNamePersistTimer.unref?.();
+  }
+
+  /** 记录从入站消息或批量群列表看到的群名，自动持久化到磁盘。 */
+  recordChatName(groupId, name) {
+    const gid = String(groupId ?? '').trim();
+    const cleaned = String(name ?? '').trim();
+    if (!gid || !cleaned || cleaned === gid) return false;
+    if (this.chatNameCache.get(gid) === cleaned) return false;
+    this.chatNameCache.set(gid, cleaned);
+    this.chatNameNegCache.delete(gid);
+    this.#schedulePersistChatNames();
+    return true;
+  }
+
+  /** 记录 OneBot 建连时间戳，给上线前 30 秒留安静宽限期。 */
+  noteOnebotConnected(at = Date.now()) {
+    this._onebotReadyAt = Number(at) || Date.now();
+  }
+
   /**
-   * 取群名（公开版）。复用 #chatName 的缓存，供 HTTP 接口给 UI 显示用。
-   * 与私有版的区别：这个不会因异常抛错，拿不到就返回空串（UI 自行退回显示群号）。
+   * 通过单次轻量的 get_group_list 批量补齐群名并落盘（SingleFlight + 30s 上线宽限 + 30m 冷却）。
+   * 绝不再逐群调容易触发 1502/1006507 的 get_group_info。
+   */
+  async warmGroupNamesFromList({ force = false } = {}) {
+    if (!this.onebot?.connected) return 0;
+    const now = Date.now();
+    if (!force) {
+      if (now - this._onebotReadyAt < GROUP_LIST_GRACE_MS) return 0;
+      if (now < this._groupListNextAt) return 0;
+    }
+    if (this._groupListInFlight) return this._groupListInFlight;
+    this._groupListInFlight = (async () => {
+      try {
+        const list = await this.onebot.call('get_group_list', {}, 15000);
+        const rows = Array.isArray(list) ? list : (Array.isArray(list?.data) ? list.data : []);
+        let updated = 0;
+        for (const item of rows) {
+          const gid = String(item?.group_id ?? '').trim();
+          const gname = String(item?.group_name ?? '').trim();
+          if (gid && gname && this.recordChatName(gid, gname)) updated += 1;
+        }
+        this._groupListNextAt = Date.now() + GROUP_LIST_COOLDOWN_MS;
+        return updated;
+      } catch {
+        // 失败即进 30 分钟冷却，绝不重试风暴
+        this._groupListNextAt = Date.now() + GROUP_LIST_COOLDOWN_MS;
+        return 0;
+      } finally {
+        this._groupListInFlight = null;
+      }
+    })();
+    return this._groupListInFlight;
+  }
+
+  /**
+   * 取群名（公开版）。复用 #chatName 的持久化缓存，供 HTTP 接口给 UI 显示用。
+   * 拿不到就返回空串（UI 自行退回显示群号），绝不逐群调用 get_group_info。
    */
   async getChatName(groupId) {
     try {
@@ -3384,18 +3518,15 @@ export class Orchestrator {
   }
 
   async #chatName(groupId) {
-    if (this.chatNameCache.has(groupId)) return this.chatNameCache.get(groupId);
-    // 负缓存命中：10 分钟内已知拿不到的群名直接返回空串（见构造器注释）。
-    const negUntil = this.chatNameNegCache.get(groupId) || 0;
+    const gid = String(groupId ?? '').trim();
+    if (!gid) return '';
+    if (this.chatNameCache.has(gid)) return this.chatNameCache.get(gid);
+    const negUntil = this.chatNameNegCache.get(gid) || 0;
     if (Date.now() < negUntil) return '';
-    try {
-      const info = await this.onebot.getGroupInfo(groupId);
-      if (info?.group_name) {
-        this.chatNameCache.set(groupId, String(info.group_name));
-        return String(info.group_name);
-      }
-    } catch { /* 拿不到就用群号 */ }
-    this.chatNameNegCache.set(groupId, Date.now() + 6 * 60 * 60 * 1000);
+    // 仅在过 30 秒宽限且不在冷却期内时，尝试一次轻量 get_group_list 批量补全全部群名
+    await this.warmGroupNamesFromList({ force: false });
+    if (this.chatNameCache.has(gid)) return this.chatNameCache.get(gid);
+    this.chatNameNegCache.set(gid, Date.now() + 6 * 60 * 60 * 1000);
     return '';
   }
 

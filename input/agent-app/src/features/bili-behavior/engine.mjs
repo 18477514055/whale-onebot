@@ -35,6 +35,9 @@ export const DEFAULT_CONFIG = Object.freeze({
 
   'dm.enabled': false,
   'dm.maxPerDay': 20,
+  'dm.pollSeconds': 15,
+  'dm.allowUids': [],
+  'dm.denyUids': [],
 
   'live.enabled': false,
   'live.rooms': [],
@@ -195,11 +198,21 @@ export function createEngine({
   let consecutiveFailures = 0;
   let haltedByVerify = false;
   let running = false;
+  let stopped = false;
   let timerHandle = null;
+  let hourlyUntil = 0;
+  let queued = Promise.resolve();
+  // 定时器、手动巡看、审核命令共用一份配额与文件，不允许并发读改写。
+  function serial(fn) {
+    const task = queued.then(fn);
+    queued = task.catch(() => {});
+    return task;
+  }
 
   function logEvent(event) {
     const entry = { ts: clock.now(), ...event };
     events.push(entry);
+    if(events.length>1024)events.shift();
     return entry;
   }
 
@@ -221,7 +234,7 @@ export function createEngine({
       ts: clock.now(),
       action,
       bvid: bvid || null,
-      code: err?.code ?? null,
+      code: err?.retcode ?? err?.code ?? null,
       message: err?.message ?? String(err),
       verify: verifyHit,
     };
@@ -257,7 +270,24 @@ export function createEngine({
     return { stopRun: false };
   }
 
-  async function safeCall(action, params, { kind = 'action', dailyLimit = null, bvid = null, result }) {
+  function unknownWrite(error) {
+    const code = String(error?.retcode ?? error?.code ?? '');
+    if (error?.outcome === 'unknown' || code === '1504' || /\b1504\b/.test(error?.message ?? '')) return true;
+    return !['failed','not_sent'].includes(error?.outcome) && !/^(14\d\d|1500|1503)$/.test(code);
+  }
+
+  async function blocked(check, result) {
+    if (check.reason === 'risk_max_per_hour') {
+      hourlyUntil = await quota.resumeAt?.(config['risk.maxPerHour'], clock.now()) || clock.now() + 60_000;
+    }
+    result.blocked.push(check.blockedEntry);
+    logEvent({ type: 'blocked', ...check.blockedEntry });
+    return { ok: false, blocked: true, reason: check.reason, stopRun: check.reason === 'risk_max_per_hour' };
+  }
+
+  async function safeCall(action, params, { kind = 'action', dailyLimit = null, bvid = null, result, beforeSend }) {
+    if (stopped || haltedByVerify || result.disconnected) return { ok:false, stopRun:true, reason:'inactive' };
+    if (clock.now() < hourlyUntil) return { ok:false, blocked:true, stopRun:true, reason:'risk_max_per_hour' };
     // 读动作刚失败过 ⇒ 本轮先别撞它（避免 15 秒一轮的私信轮询把一次抖动放大成连续失败）。
     const cool = readCooldownUntil.get(action) || 0;
     if (kind === 'read' && clock.now() < cool) return { ok: false, reason: 'read_cooldown' };
@@ -269,23 +299,28 @@ export function createEngine({
       hourlyLimit,
       now: clock.now(),
     });
-    if (!check.ok) {
-      result.blocked.push(check.blockedEntry);
-      logEvent({ type: 'blocked', ...check.blockedEntry });
-      return { ok: false, blocked: true, reason: check.reason };
-    }
-
+    if (!check.ok) return blocked(check, result);
+    if (beforeSend) await beforeSend();
+    if (stopped) return { ok:false, stopRun:true, reason:'inactive' };
+    let data;
     try {
-      const data = await call(action, params);
-      await quota.recordAction({ kind, action, countHourly: true, now: clock.now() });
-      consecutiveFailures = 0;
-      return { ok: true, data };
+      data = await call(action, params);
+      if (data?.ok === false || data?.status === 'failed' || Number(data?.retcode) ||
+          (kind === 'comment' && !String(data?.rpid || '').trim()) || (kind === 'dm' && !String(data?.msg_key || '').trim())) {
+        throw Object.assign(new Error('Unconfirmed action receipt'), { retcode:data?.retcode, outcome:data?.outcome });
+      }
     } catch (err) {
-      // 动作已尝试发起，计入每小时风控计数防止高频重试打爆风控
-      await quota.recordAction({ kind: 'action', action, countHourly: true, now: clock.now() });
+      if (err?.blockedEntry) return blocked({reason:err.blockedEntry.reason, blockedEntry:err.blockedEntry}, result);
+      const unknown = kind !== 'read' && unknownWrite(err);
+      if (!call.metered || unknown) await quota.recordAction({ kind: unknown ? kind : 'action', action, countHourly: !call.metered, now: clock.now() });
+      if (err?.outcome === 'unknown' || ['1503','ECONNREFUSED','ECONNRESET','ETIMEDOUT','ONEBOT_AUTH_FAILED'].includes(String(err?.retcode ?? err?.code)) || err?.name === 'TimeoutError') result.disconnected = true;
       const { stopRun } = handleCallFailure(err, action, bvid, result, kind);
-      return { ok: false, error: err, stopRun };
+      return { ok: false, error: err, stopRun:stopRun || result.disconnected, unknown };
     }
+    // 适配器可能翻页或额外查 aid；宿主按真实协议请求计时限，不重复计抽象动作。
+    if (!call.metered || kind !== 'read') await quota.recordAction({ kind, action, countHourly: !call.metered, now: clock.now() });
+    consecutiveFailures = 0;
+    return { ok: true, data };
   }
 
   async function fetchCandidates(limit, result) {
@@ -379,7 +414,12 @@ export function createEngine({
     return { ok: true, trimmed };
   }
 
-  let lastDmPollAt = 0;
+  let nextDmAt = 0;
+  const dmGapMs = Math.max(5, Number(config['dm.pollSeconds']) || 15) * 1000;
+  const allow = new Set(Array.isArray(config['dm.allowUids']) ? config['dm.allowUids'].map(String) : []);
+  const deny = new Set(Array.isArray(config['dm.denyUids']) ? config['dm.denyUids'].map(String) : []);
+  const dmDone = new Set();
+  const dmToken = (talker, key) => JSON.stringify([talker, key]);
   // 读动作的短冷却（见 handleCallFailure）：只压住这一个动作，不冻结整个行为层。
   const readCooldownUntil = new Map();
   // 私信发送被限频后的冷却截止时间（见 maybeReplyDm 里的 1429）。
@@ -421,21 +461,24 @@ export function createEngine({
     if (dmStateLoading) return dmStateLoading;
     dmStateLoading = (async () => {
       try {
-        const rows = await library.readDm(400);
+        const rows = await library.readDm(Infinity);
         for (const r of rows) {
+          if (r.accountId && r.accountId !== quota.accountId) continue;
           const talker = String(r?.talker || '');
           if (!talker) continue;
           const cur = dmState.get(talker) || { seenKey: '', repliedKey: '', sessionTs: 0 };
           const key = dmKeyOf(r?.msgKey, r?.ts);
           if (Number(r?.sessionTs) > cur.sessionTs) cur.sessionTs = Number(r.sessionTs);
-          if (r?.kind === 'reply') { if (key) cur.repliedKey = key; }
+          if (['reply','unknown'].includes(r?.kind)) {
+            if (key) { cur.repliedKey = key; dmDone.add(dmToken(talker, key)); }
+          }
           else if (key) { cur.seenKey = key; }
           dmState.set(talker, cur);
         }
-      } catch { /* 库读不出就当没有水位：宁可多看一眼，也不能因此不工作 */ }
+      } catch (error) { logEvent({type:'dm_state_error', reason:'unreadable'}); throw error; }
       dmStateLoaded = true;
     })();
-    return dmStateLoading;
+    try { await dmStateLoading; } finally { dmStateLoading = null; }
   }
 
   /**
@@ -450,53 +493,69 @@ export function createEngine({
    *   按它去重会变成「每回一次就又回一次」。
    */
   async function pollDm(result) {
-    if (config['dm.enabled'] === false) return;
-    const every = Math.max(5, Number(config['dm.pollSeconds']) || 15) * 1000;
-    if (clock.now() - lastDmPollAt < every) return;
-    lastDmPollAt = clock.now();
+    if (config['dm.enabled'] !== true || clock.now() < nextDmAt) return;
+    nextDmAt = clock.now() + dmGapMs;
+    if (!Array.isArray(config['dm.allowUids']) || !Array.isArray(config['dm.denyUids'])) return;
     await ensureDmState();
     const selfId = String(quota.accountId || '');
     // 先用「收件箱」（不过滤对端）：对端没配置时也能知道谁发了消息。
-    let res = await safeCall('bili_dm_inbox', { size: 10 }, { kind: 'read', result: { errors: [], blocked: [], stoppedByVerify: false } });
-    if (!res.ok) {
-      res = await safeCall('bili_dm_sessions', { size: 10 }, { kind: 'read', result: { errors: [], blocked: [], stoppedByVerify: false } });
+    let res = await safeCall('bili_dm_inbox', { size: 50 }, { kind: 'read', result });
+    // 仅兼容明确的旧接口失败，失联、冷却、额度、验证、未知结果不再探测备用接口。
+    if (!res.ok && !res.stopRun && !res.error?.fatal && !isVerifyError(res.error) && ['1404','1500'].includes(String(res.error?.retcode ?? res.error?.code))) {
+      res = await safeCall('bili_dm_sessions', { size: 50 }, { kind: 'read', result });
     }
     if (!res.ok) return;
     const sessions = res.data?.session_list || res.data?.data?.session_list
       || res.data?.sessions || res.data?.data?.sessions || res.data?.list || [];
     const admin = String(config['admin.uid'] || '').trim();
-    for (const s of sessions.slice(0, 10)) {
+    const dmStarted = Number(res.data?.dm_started_at) || 0;
+    const fixedPeer = dmStarted ? '' : String(res.data?.onebot_peer_id ?? config['dm.onebotPeerId'] ?? '');
+    for (const s of sessions.slice(0, 50)) {
+      // 真实协议会把五秒内的第二次写入判为 1429；下轮从未读继续，别把预算耗在必失败的发送上。
+      if (stopped || result.stoppedByVerify || result.disconnected || clock.now() < hourlyUntil || (call.metered && result.dmReplies)) break;
       const talker = String(s?.talker_id ?? s?.talkerId ?? s?.peer ?? '');
-      if (!talker) continue;
+      if (!/^[1-9]\d*$/.test(talker) || talker === selfId || talker === fixedPeer || deny.has(talker) || (allow.size && !allow.has(talker))) continue;
       const unread = Number(s?.unread_count ?? s?.unread ?? 0) || 0;
-      // session_ts 是毫秒；>1e12 才当毫秒处理，避免把已经是秒的字段再除一次。
+      // 兼容秒、毫秒和微秒；原始精度另保留用于判定同一秒内的不同来信。
       const rawSessionTs = Number(s?.session_ts ?? s?.sessionTs ?? s?.timestamp ?? 0) || 0;
-      const sessionTs = rawSessionTs > 1e12 ? Math.floor(rawSessionTs / 1000) : rawSessionTs;
+      const sessionTs = Math.floor(rawSessionTs / (rawSessionTs >= 1e15 ? 1e6 : rawSessionTs >= 1e12 ? 1000 : 1));
       const state = dmState.get(talker) || { seenKey: '', repliedKey: '', sessionTs: 0 };
       // 没未读、会话时间也没动过 ⇒ 这轮不用管它（也就不会每个 tick 把每条会话都读一遍）。
-      if (!unread && sessionTs && sessionTs <= state.sessionTs) continue;
+      if (!(unread > 0) || (dmStarted && sessionTs && sessionTs <= dmStarted)) {
+        state.sessionTs = Math.max(state.sessionTs, sessionTs);
+        dmState.set(talker, state);
+        continue;
+      }
+      if (rawSessionTs && rawSessionTs === state.rawSessionTs && state.unread === unread && state.repliedKey && state.repliedKey === state.seenKey) continue;
       // 读这段会话最近的正文，取「别人发的、最新的那条文本消息」当这次要处理的消息。
       let newest = null;
-      try {
-        const hist = await safeCall('bili_dm_peer_history', { talker_id: talker, size: 10 },
-          { kind: 'read', result: { errors: [], blocked: [], stoppedByVerify: false } });
-        const msgs = hist.ok ? (hist.data?.messages || []) : [];
-        // ★ 协议端返回是**新 → 旧**（真机实测：取数组末尾拿到的是最旧那条）。
-        //   这里按时间戳取最大，不依赖上游顺序。
-        for (const m of msgs) {
-          if (String(m?.sender_uid) === selfId) continue;
-          const body = dmTextOf(m?.content);
-          if (!body) continue; // 卡片/通知/图片不当聊天内容
-          const mts = Number(m?.timestamp ?? 0) || 0;
-          if (!newest || mts > newest.ts) newest = { ts: mts, text: body, msgKey: String(m?.msg_key ?? '') };
-        }
-      } catch { /* 读不到正文就这轮跳过；下一轮会话时间还会再变 */ }
-      if (!newest) { if (sessionTs > state.sessionTs) { state.sessionTs = sessionTs; dmState.set(talker, state); } continue; }
-      const text = newest.text.slice(0, 200);
+      const hist = await safeCall('bili_dm_peer_history', { talker_id: talker, size: 10 }, { kind:'read', result });
+      if (!hist.ok) break;
+      // 最新条目若是自己的回答或通知，不能翻到更早的来信补回。
+      for (const m of hist.data?.messages || []) {
+        const mts = Number(m?.timestamp ?? 0) || 0;
+        if (!newest || mts > newest.ts) newest = { ts:mts, msgKey:String(m?.msg_key ?? ''), message:m };
+      }
+      const m = newest?.message;
+      const body = dmTextOf(m?.content);
+      if (!body || (dmStarted && newest.ts <= dmStarted) || String(m.sender_uid) !== talker || (m.receiver_id != null && selfId && selfId !== 'default' && String(m.receiver_id) !== selfId)
+        || Number(m.msg_type ?? 1) !== 1 || Number(m.msg_status ?? 0) !== 0 || Number(m.msg_source) === 8) {
+        state.sessionTs = Math.max(state.sessionTs, sessionTs);
+        dmState.set(talker, state);
+        continue;
+      }
+      const text = body.slice(0, 200);
       const ts = newest.ts || sessionTs;
       const key = dmKeyOf(newest.msgKey, ts);
       if (!key) continue;
       state.sessionTs = Math.max(state.sessionTs, sessionTs);
+      state.unread = unread;
+      state.rawSessionTs = rawSessionTs;
+      if (dmDone.has(dmToken(talker, key))) {
+        state.seenKey = state.repliedKey = key;
+        dmState.set(talker, state);
+        continue;
+      }
       if (state.seenKey === key) {
         dmState.set(talker, state);
         // ★ 「已经记过」≠「已经回过」（2026-11-23 真机踩到）：第一次回的时候如果模型/发送失败，
@@ -505,7 +564,7 @@ export function createEngine({
         if (state.repliedKey !== key) await maybeReplyDm(talker, text, key, state, isAdminOf(admin, talker), result);
         continue;
       }
-      const row = await library.appendDm({ talker, ts, sessionTs, msgKey: key, preview: text, unread, isAdmin: Boolean(admin) && talker === admin });
+      const row = await library.appendDm({ accountId:quota.accountId, talker, ts, sessionTs, msgKey: key, preview: text, unread, isAdmin: Boolean(admin) && talker === admin });
       state.seenKey = key;
       dmState.set(talker, state);
       result.dmCount = (result.dmCount || 0) + 1;
@@ -538,26 +597,42 @@ export function createEngine({
       logEvent({ type: 'dm_reply_skipped', talker, reason: 'cooldown' });
       return;
     }
-    const reply = await generateDmReply({ talker, text: body, isAdmin }).catch(() => null);
+    const dailyLimit = Math.max(0, Math.floor(Number(config['dm.maxPerDay']) || 0));
+    if (!dailyLimit || clock.now() < hourlyUntil || stopped) {
+      logEvent({type:'dm_reply_skipped', talker, reason: !dailyLimit ? 'daily_dm_limit' : 'inactive'});
+      return;
+    }
+    const check = await quota.checkAction({kind:'dm', action:'bili_dm_send_text', dailyLimit, hourlyLimit:config['risk.maxPerHour'], now:clock.now()});
+    if (!check.ok) return blocked(check, result);
+    const reply = await Promise.resolve().then(()=>generateDmReply({ talker, text: body, isAdmin })).catch(() => null);
     const out = String(reply?.text ?? reply ?? '').trim();
     if (!out) {
       logEvent({ type: 'dm_reply_skipped', talker, reason: 'empty-draft' });
       return;
     }
-    const res = await safeCall('bili_dm_send_text', { talker_id: talker, content: out }, {
-      kind: 'dm',
-      dailyLimit: Number(config['dm.maxPerDay']) || 20,
-      result,
-    });
+    if (stopped) return;
+    const release = library.claimDmReply ? await library.claimDmReply(quota.accountId, talker, key) : () => {};
+    if (!release) {
+      dmDone.add(dmToken(talker, key));
+      logEvent({type:'dm_reply_unknown', talker, reason:'held'});
+      return;
+    }
+    const res = await safeCall('bili_dm_send_text', { talker_id: talker, content: out }, {kind:'dm', dailyLimit, result});
+    if (res.ok || res.unknown) {
+      dmDone.add(dmToken(talker, key));
+      state.repliedKey = key;
+      await library.appendDm({ accountId:quota.accountId, talker, kind:res.ok ? 'reply' : 'unknown', sessionTs:state.sessionTs, msgKey:key, preview:out, isAdmin });
+    }
+    if (!res.unknown) await release();
     if (res.ok) {
       // ★ 把「已经回过这一条」也落盘：worker 会随 App 重启/换端口反复重建，
       //   只记在内存里的话，每次重启都会把同一句再回一遍。
-      if (state) state.repliedKey = key;
-      try { await library.appendDm({ talker, kind: 'reply', msgKey: key, preview: out.slice(0, 200), isAdmin: Boolean(isAdmin) }); } catch { /* 落盘失败也照样算已回，宁可少回不可重复回 */ }
       logEvent({ type: 'dm_replied', talker, isAdmin: Boolean(isAdmin), text: out.slice(0, 60), msgKey: String(res.data?.msg_key ?? '') });
       result.dmReplies = (result.dmReplies || 0) + 1;
+    } else if (res.unknown) {
+      logEvent({ type:'dm_reply_unknown', talker, reason:'待核对，不自动重发' });
     } else {
-      const code = String(res.error?.code ?? res.code ?? '');
+      const code = String(res.error?.retcode ?? res.error?.code ?? res.code ?? '');
       const rate = code === '1429' || /1429|too frequent|频繁/i.test(String(res.reason ?? res.error?.message ?? ''));
       if (rate) {
         const mins = Math.max(1, Number(config['risk.backoffMinutes']) || 15);
@@ -597,6 +672,11 @@ export function createEngine({
       browseOff = true;
     }
 
+    if (stopped || startedAt < hourlyUntil) {
+      result.status = 'skipped';
+      result.reason = stopped ? 'stopped' : 'risk_max_per_hour';
+      return result;
+    }
     if (haltedByVerify) {
       result.status = 'stopped_verify';
       result.reason = 'halted_by_verify';
@@ -609,6 +689,10 @@ export function createEngine({
     //   别人**私聊你**是有人主动找你，半夜收到消息装睡不理，用户感受就是"机器人坏了"。
     //   这里只受 dm.enabled / dm.maxPerDay / 读冷却 约束；真要退避时由 maybeReplyDm 单独挡。
     await pollDm(result);
+    if (stopped || result.stoppedByVerify || result.disconnected || startedAt < hourlyUntil) {
+      result.finishedAt = clock.now();
+      return result;
+    }
 
     if (!isInWindows(startedAt, config['browse.windows'], tzOff)) {
       result.status = result.dmCount ? 'ok' : 'skipped';
@@ -617,6 +701,12 @@ export function createEngine({
       return result;
     }
 
+    if (browseOff || (nextRunAt !== null && startedAt < nextRunAt)) {
+      result.status = result.dmCount || result.dmReplies ? 'ok' : 'skipped';
+      result.reason = result.status === 'ok' ? null : browseOff ? 'browse-disabled' : 'not-due';
+      result.finishedAt = clock.now();
+      return result;
+    }
     if (startedAt < backoffUntil) {
       const blockedEntry = await quota.recordBlocked({
         kind: 'browse',
@@ -628,21 +718,6 @@ export function createEngine({
       result.blocked.push(blockedEntry);
       result.status = 'backoff';
       result.reason = 'backoff';
-      result.finishedAt = clock.now();
-      return result;
-    }
-
-    // 私信已经在本轮开头轮询过（不受作息窗限制）；这里不再重复调用。
-    if (browseOff) {
-      result.status = result.dmCount ? 'ok' : 'skipped';
-      result.reason = result.dmCount ? null : 'browse-disabled';
-      result.finishedAt = clock.now();
-      return result;
-    }
-
-    if (nextRunAt !== null && startedAt < nextRunAt) {
-      result.status = 'skipped';
-      result.reason = 'not-due';
       result.finishedAt = clock.now();
       return result;
     }
@@ -686,7 +761,7 @@ export function createEngine({
     const maxWatchSec = Math.max(0, Number(config['browse.maxMinutesPerVideo']) || 0) * 60;
 
     for (const video of candidates) {
-      if (result.stoppedByVerify) break;
+      if (stopped || result.stoppedByVerify || result.disconnected || clock.now() < hourlyUntil) break;
 
       const watchStart = clock.now();
       const durationSec = Number(video.durationSec ?? 0);
@@ -695,6 +770,7 @@ export function createEngine({
       // 通过假时钟推进模拟观看时长，严禁真实 sleep
       advanceClock(watchedSec * 1000);
       await quota.recordAction({ kind: 'browse', action: 'watch', countHourly: false, now: clock.now() });
+      logEvent({type:'browse_recorded',bvid:video.bvid});
 
       const skipComment = Number(random()) * 100 < Number(config['browse.skipPercent'] ?? 0);
       let comments = [];
@@ -749,7 +825,7 @@ export function createEngine({
       }
 
       // 写评论
-      if (config['write.enabled'] && !skipComment && Number(config['write.commentPerVideo'] ?? 1) > 0) {
+      if (config['write.enabled'] === true && !skipComment && Number(config['write.commentPerVideo'] ?? 1) > 0) {
         if (clock.now() < backoffUntil) {
           const blockedEntry = await quota.recordBlocked({
             kind: 'comment',
@@ -774,7 +850,7 @@ export function createEngine({
                 { kind: 'read', bvid: video.bvid, result }
               );
               if (rRes.ok && Array.isArray(rRes.data?.replies)) {
-                replies = rRes.data.replies;
+                replies = rRes.data.replies.map(r => ({ ...r, rootRpid: String(topComment.rpid) }));
                 if (config['read.storeToLibrary']) {
                   for (const r of replies) {
                     await library.appendReply({
@@ -798,7 +874,7 @@ export function createEngine({
             }
           }
 
-          if (!result.stoppedByVerify) {
+          if (!stopped && !result.stoppedByVerify && !result.disconnected && clock.now() >= hourlyUntil) {
             // 预先检查配额（若超限不发送且记 blocked）
             const quotaCheck = await quota.checkAction({
               kind: 'comment',
@@ -809,8 +885,7 @@ export function createEngine({
             });
 
             if (!quotaCheck.ok) {
-              result.blocked.push(quotaCheck.blockedEntry);
-              logEvent({ type: 'blocked', ...quotaCheck.blockedEntry });
+              await blocked(quotaCheck, result);
             } else {
               const draftRaw = await generateComment(video, comments, {
                 replies,
@@ -857,9 +932,10 @@ export function createEngine({
                     };
                     result.skippedComments.push(skipEntry);
                     logEvent({ type: 'comment_skipped', ...skipEntry });
-                  } else if (config['write.reviewBeforeSend']) {
+                  } else if (config['write.reviewBeforeSend'] !== false) {
                     const pendingItem = {
                       id: `pend_${randomUUID()}`,
+                      accountId: quota.accountId,
                       bvid: video.bvid,
                       title: video.title ?? '',
                       text: lenCheck.trimmed,
@@ -885,6 +961,7 @@ export function createEngine({
                       result,
                     });
                     if (sRes.ok) {
+                      logEvent({type:'comment_sent', bvid:video.bvid});
                       myCommentRpid = sRes.data?.rpid != null ? String(sRes.data.rpid) : '';
                       result.sentComments.push({
                         bvid: video.bvid,
@@ -908,6 +985,8 @@ export function createEngine({
                         isMine: true,
                         repliedByMe: Boolean(parentRpid),
                       });
+                    } else if (sRes.unknown) {
+                      logEvent({type:'comment_unknown',bvid:video.bvid,reason:'待核对，不自动重发'});
                     }
                   }
                 }
@@ -947,27 +1026,22 @@ export function createEngine({
   }
 
   async function approve(id) {
+    if (stopped || config['write.enabled'] !== true || haltedByVerify || clock.now() < backoffUntil || !(Number(config['write.commentPerVideo']) > 0)) {
+      return {ok:false, blocked:true, reason:'write_disabled_or_paused', id};
+    }
     const rows = await library.readPending();
     const idx = rows.findIndex((r) => r.id === id && r.status === 'pending');
     if (idx === -1) {
       throw new Error(`Pending comment not found: ${id}`);
     }
     const item = rows[idx];
+    if ((item.accountId && item.accountId !== quota.accountId) || (config['write.replyOnly'] && !(item.rootRpid && item.parentRpid))) {
+      return {ok:false, blocked:true, reason:'target_not_allowed', id};
+    }
 
     const lenCheck = validateCommentLength(item.text);
     if (!lenCheck.ok) {
       throw new Error(`Comment length out of range (${lenCheck.minChars}..${lenCheck.maxChars})`);
-    }
-
-    const check = await quota.checkAction({
-      kind: 'comment',
-      action: 'bili_comment_send',
-      dailyLimit: config['write.commentPerDay'],
-      hourlyLimit: config['risk.maxPerHour'],
-      now: clock.now(),
-    });
-    if (!check.ok) {
-      return { ok: false, blocked: true, reason: check.reason, id };
     }
 
     const sendParams = {
@@ -977,10 +1051,19 @@ export function createEngine({
       ...(item.parentRpid ? { parentRpid: item.parentRpid } : {}),
     };
 
-    const res = await call('bili_comment_send', sendParams);
-    await quota.recordAction({ kind: 'comment', action: 'bili_comment_send', countHourly: true, now: clock.now() });
-
-    const rpid = res?.rpid != null ? String(res.rpid) : '';
+    const res = await safeCall('bili_comment_send', sendParams, {
+      kind:'comment', dailyLimit:config['write.commentPerDay'], bvid:item.bvid,
+      result:{errors:[],blocked:[]},
+      beforeSend:async()=>{
+        rows[idx] = {...item, status:'unknown', attemptedAt:clock.now()};
+        await library.writePending(rows);
+      },
+    });
+    if (!res.ok) {
+      if (!res.unknown && rows[idx] !== item) { rows[idx] = item; await library.writePending(rows); }
+      return {ok:false, id, blocked:!!res.blocked, unknown:!!res.unknown, reason:res.reason ?? res.error?.retcode ?? 'not_confirmed'};
+    }
+    const rpid = String(res.data.rpid);
     rows[idx] = {
       ...item,
       status: 'approved',
@@ -1032,25 +1115,33 @@ export function createEngine({
       timerHandle = null;
       if (!running) return;
       try {
-        await tick();
+        await serial(tick);
+        if (quota.resumeAt) hourlyUntil = await quota.resumeAt(config['risk.maxPerHour'], clock.now());
+        if (config['dm.enabled'] === true && call.metered && quota.nextInboxAt) {
+          nextDmAt = Math.max(nextDmAt, await quota.nextInboxAt(config['risk.maxPerHour'], clock.now()));
+        }
       } catch (err) {
         logEvent({ type: 'loop_error', message: err?.message ?? String(err) });
       }
       if (!running || haltedByVerify) return;
       const now = clock.now();
-      const target = nextRunAt !== null ? nextRunAt : now + Math.max(1000, Number(config['browse.gapMinutes'] || 1) * 60_000);
-      const nextDelay = Math.max(0, target - now);
-      scheduleLoop(nextDelay);
+      const dmTarget = config['dm.enabled'] === true ? Math.max(nextDmAt, readCooldownUntil.get('bili_dm_inbox') || 0) : Infinity;
+      const browseTarget = !config['browse.enabled'] ? Infinity : Math.max(backoffUntil,
+        nextRunAt > now ? nextRunAt : now + Math.max(1000, Number(config['browse.gapMinutes'] || 1) * 60_000));
+      const target = Math.max(hourlyUntil, Math.min(dmTarget, browseTarget));
+      if (Number.isFinite(target)) scheduleLoop(Math.max(1000, target - now));
     }, Math.max(0, delayMs));
   }
 
   function start(initialDelayMs = 0) {
     if (running) return;
+    stopped = false;
     running = true;
     scheduleLoop(initialDelayMs);
   }
 
   function stop() {
+    stopped = true;
     running = false;
     if (timerHandle !== null) {
       timer.clearTimeout(timerHandle);
@@ -1066,6 +1157,8 @@ export function createEngine({
     return {
       running,
       nextRunAt,
+      nextDmAt,
+      hourlyUntil,
       backoffUntil,
       consecutiveFailures,
       haltedByVerify,
@@ -1078,15 +1171,16 @@ export function createEngine({
 
   return {
     config,
-    tick,
-    runOnce: tick,
+    tick: () => serial(tick),
+    runOnce: () => serial(tick),
     start,
     stop,
     listPending,
-    approve,
-    reject,
+    approve: id => serial(() => approve(id)),
+    reject: (id, reason) => serial(() => reject(id, reason)),
     resetVerifyStop,
     getState,
     getEvents,
+    drainEvents:()=>events.splice(0),
   };
 }

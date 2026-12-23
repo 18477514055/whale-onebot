@@ -116,15 +116,31 @@ public final class BiliRefreshStore {
         }
     }
 
-    public void save(String bot, String binding, String self, JSONObject meta) {
-        if (meta == null) return;
+    // [layer: shell-android] Bind new metadata to its exact session, inside the encrypted
+    // envelope only. A torn two-file replacement must not reuse another generation's token.
+    private static String sessionTag(String cookie) throws Exception {
+        if (!BiliSessionStore.validCookie(cookie)) throw new IOException();
+        return android.util.Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(
+                cookie.getBytes(StandardCharsets.US_ASCII)), android.util.Base64.NO_WRAP);
+    }
+    JSONObject forSession(String bot, String binding, String self, String cookie) throws Exception {
+        if (cookie == null) return null;
+        JSONObject meta = load(bot,binding,self);
+        if (meta == null) return null;
+        if (meta.has("_sessionTag") && !sessionTag(cookie).equals(meta.optString("_sessionTag"))) return null;
+        meta.remove("_sessionTag");
+        return meta;
+    }
+    void saveForSession(String bot, String binding, String self, String cookie, JSONObject update) throws IOException {
         try {
+            JSONObject meta = update == null ? new JSONObject() : new JSONObject(update.toString());
+            meta.put("_sessionTag",sessionTag(cookie));
             byte[] auth = aad(bot, binding, self);
             String name = alias(bot, binding);
             byte[] plain = meta.toString().getBytes(StandardCharsets.UTF_8);
             if (plain.length > MAX_META) {
                 Arrays.fill(plain, (byte) 0);
-                return;
+                throw new IOException();
             }
             Files.createDirectories(directory.toPath());
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
@@ -150,7 +166,8 @@ public final class BiliRefreshStore {
             } finally {
                 Files.deleteIfExists(tmp.toPath());
             }
-        } catch (Throwable ignored) {
+        } catch (Exception failure) {
+            throw new IOException("B 站续期信息未能安全保存");
         }
     }
 
@@ -169,7 +186,9 @@ public final class BiliRefreshStore {
 
     public static String shortStatus(Context c, String bot, String binding, String self) {
         if (c == null || self == null || self.isEmpty()) return "";
-        JSONObject o = of(c).load(bot, binding, self);
+        JSONObject o;
+        try { o = of(c).forSession(bot,binding,self,BiliSessionStore.of(c).load(bot,binding,self)); }
+        catch (Exception ignored) { return "续期状态未核实"; }
         if (o == null) return "未配置续期票据";
         boolean hasRef = !o.optString("refreshToken", "").isEmpty();
         boolean hasBuvid = !o.optString("buvid3", "").isEmpty();

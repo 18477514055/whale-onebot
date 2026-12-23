@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -307,7 +308,7 @@ function fileSegment(file) {
 
 function qqMediaUrl(value) {
   if (typeof value !== 'string' || value.length > 8192 ||
-      !/^https:\/\/(?:gchat\.qpic\.cn|multimedia\.nt\.qq\.com\.cn)(?=\/)/i.test(value) ||
+      !/^https:\/\/(?:(?:gchat|c2cpicdw)\.qpic\.cn\/|multimedia\.nt\.qq\.com\.cn\/|p\.qpic\.cn\/qq_expression\/)/i.test(value) ||
       /[\\\x00-\x20\x7f#]/.test(value)) return undefined;
   return value;
 }
@@ -360,6 +361,27 @@ const PICTURE_DOWNLOAD_INTERVAL_MS = 300;
 const PICTURE_INLINE_MAX_BYTES = 2 * 1024 * 1024;
 const PICTURE_INLINE_SUPPORTED = true;
 const PICTURE_INLINE_TOTAL_BYTES = 4 * 1024 * 1024;
+// [layer: protocol] Cache paths and completion callbacks can refer to unfinished
+// files. Do not expose non-image data or allocate an unbounded buffer for a path.
+async function readPictureCache(file) {
+  let handle;
+  try {
+    handle = await fs.promises.open(file, 'r');
+    const st = await handle.stat();
+    if (!st.isFile() || st.size < 8 || st.size > 64 * 1024 * 1024) return null;
+    const bytes = Buffer.alloc(Math.min(st.size, PICTURE_INLINE_MAX_BYTES + 1));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes,offset,bytes.length-offset,offset);
+      if (!bytesRead) return null;
+      offset += bytesRead;
+    }
+    const head = bytes.toString('hex',0,12);
+    if (!/^(?:89504e470d0a1a0a|ffd8ff|47494638(?:37|39)61|52494646.{8}57454250)/.test(head)) return null;
+    return bytes;
+  } catch { return null; }
+  finally { if (handle) await handle.close().catch(()=>{}); }
+}
 // get_record：语音落地。
 // 回溯窗口按索引条数算（索引默认上限 10000 条，扫全表会拖住事件循环）。
 const RECORD_FILE_SCAN_LIMIT = 400;
@@ -449,6 +471,11 @@ function mediaSegment(element) {
     // delivered the bytes; it needs no network and cannot expire, so it wins.
     const inline = typeof element.inlineUrl === 'string' && element.inlineUrl.startsWith('base64://') ? element.inlineUrl : undefined;
     url = inline ?? viaRkey ?? viaPic ?? viaOrigin ?? viaMd5;
+    // [layer: protocol] Only explicit reads expose another validated native locator.
+    if (element.__explicitImage && !inline && !element.__localPath) {
+      const alt = [viaOrigin, viaPic].find(candidate => candidate && candidate !== url);
+      if (alt) data.alternate_url = alt;
+    }
     // Diagnostics: record what the native element actually carried.
     if (typeof source.picUrl === 'string' && source.picUrl) mediaDiagnostics.withPicUrl++;
     if (typeof source.originImageUrl === 'string' && source.originImageUrl) {
@@ -474,6 +501,40 @@ function mediaSegment(element) {
 }
 
 const forwardInvalid = () => new BridgeError('INVALID_NATIVE_RESPONSE', 'Native message response is malformed or exceeds bounds', { retcode: 1502 });
+
+function checkForwardStatus(response, code) {
+  if (!Number.isSafeInteger(response?.result)) throw forwardInvalid();
+  if (response.result !== 0) throw new BridgeError(code,'Forward query was rejected',
+    {retcode:1500,outcome:'rejected',nativeResult:response.result});
+}
+
+// No page, a rejected page and a valid empty page must have distinct outcomes.
+// Only consume an explicit list; do not log the caller's raw response when inspecting a status.
+function checkedReadList(page, fields, { allowArray=false, nested=false, requireStatus=false }={}) {
+  boundForwardResponse(page);
+  const invalidPage = () => new BridgeError('INVALID_NATIVE_RESPONSE','Native list response was not recognized',{retcode:1502});
+  const validList = list => {
+    if (!Array.isArray(list) || list.some(v=>!v || typeof v!=='object' || Array.isArray(v))) throw invalidPage();
+    return list;
+  };
+  if (allowArray && Array.isArray(page)) return validList(page);
+  if (!page || typeof page!=='object' || Array.isArray(page)) throw invalidPage();
+  const containers=[page];
+  if (nested && page.result && typeof page.result==='object' && !Array.isArray(page.result)) containers.push(page.result);
+  let status=false;
+  for (const row of containers) {
+    for (const field of ['result','errCode','retCode','retcode']) {
+      if (!Object.hasOwn(row,field) || (field==='result' && row===page && containers.length===2)) continue;
+      if (!Number.isSafeInteger(row[field])) throw invalidPage();
+      status=true;
+      if (row[field]!==0) throw new BridgeError('NATIVE_REJECTED','Native list query was rejected',
+        {retcode:1500,outcome:'rejected',nativeResult:row[field]});
+    }
+  }
+  if (requireStatus && !status) throw invalidPage();
+  for (const row of containers) for (const key of fields) if (Object.hasOwn(row,key)) return validList(row[key]);
+  throw invalidPage();
+}
 // Inspect the entire native response before translating it. No JSON.stringify of
 // an unbounded graph, no getters, cycles, arbitrary prototypes or coercion.
 function boundForwardResponse(value) {
@@ -666,6 +727,7 @@ export class MessageIndex {
  * This module has no login, filesystem, network, process launch, or retry facility.
  */
 export class NativeBridge extends EventEmitter {
+  #experimentalNudge;
   #acceptProtectedChallenge;
   #authorizationPolicy;
   #conversationPolicy;
@@ -678,8 +740,11 @@ export class NativeBridge extends EventEmitter {
 
   constructor({ session, identityProbe, timeoutMs = 10000, maxMessages = 10000,
     maxSendCorrelations = 100000, acceptProtectedChallenge, authorizationPolicy = 'online-proof', conversationPolicy = 'protected',
-    imagePlacement, noticeExtras = false, clientVer = '', stateDir = '', getProxyUrl = null, readCacheTtlMs } = {}) {
+    imagePlacement, noticeExtras = false, experimentalNudge = false, clientVer = '', stateDir = '', getProxyUrl = null, readCacheTtlMs } = {}) {
     super();
+    // A sendNudge symbol and inbound gray tips do not establish a working outbound channel.
+    // Only a host explicitly testing the native contract may opt in; never read this from action params.
+    this.#experimentalNudge = experimentalNudge === true;
     if (!['online-proof', 'native-session'].includes(authorizationPolicy)) throw invalid('Invalid authorization policy');
     // 高频、低信息的扩展 notice（正在输入 / 对方在线状态）。默认关：
     // 实测开着时 3 分钟就刷了 97 条，把真正的 notice 淹没（2026-11-17 真机观测）。
@@ -992,6 +1057,7 @@ export class NativeBridge extends EventEmitter {
     this.#pskey = null;
     this.webCgi.clear();
     this.groupRequests.clear();
+    this.richMediaCompletions.clear();
     this.memberRefreshes.clear();
     for (const { controller } of this.#voiceTranscriptions.values()) controller.abort();
     this.#voiceTranscriptions.clear();
@@ -1017,6 +1083,11 @@ export class NativeBridge extends EventEmitter {
       try { callback.call(this, structuredClone(event)); } catch { this.stats.subscriberErrors++; }
     }
   }
+  supportsMediaSend(kind) {
+    if (!this.attached || typeof this.msg?.sendMsg !== 'function' || typeof this.msg?.generateMsgUniqueId !== 'function') return false;
+    // PTT uses the local builder, not the incoming download service. No network probe here.
+    return kind === 'record' || (kind === 'image' && typeof this.imagePlacement?.buildImageElement === 'function');
+  }
   capabilities() {
     if (!this.attached) return [];
     const available = ['get_login_info'];
@@ -1034,7 +1105,7 @@ export class NativeBridge extends EventEmitter {
       if (has(this.group, 'getUidByUins')) available.push('send_private_forward_msg');
     }
     if (has(this.msg, 'getMsgsByMsgId')) available.push('get_msg');
-    if (has(this.msg, 'getMsgsByMsgId', 'translatePtt2Text')) available.push('fetch_ptt_text');
+    if (has(this.msg, 'getMsgsByMsgId', 'translatePtt2Text')) available.push('fetch_ptt_text', 'get_ptt_text', 'get_record_text');
     if (has(this.richMedia, 'getGroupFileList') || this.webCgi.hasAuthProvider()) available.push('get_group_root_files', 'get_group_files_by_folder');
     if (has(this.richMedia, 'createGroupFolder')) available.push('create_group_file_folder');
     if (has(this.richMedia, 'deleteGroupFolder')) available.push('delete_group_folder');
@@ -1046,7 +1117,9 @@ export class NativeBridge extends EventEmitter {
     if (has(this.recentContact, 'getRecentContactListSnapShot') && has(this.msg, 'getMsgsByMsgId') && has(this.group, 'getUidByUins'))
       available.push('get_recent_contact');
     if (has(this.msg, 'fetchFavEmojiList')) available.push('fetch_custom_face', 'fetch_custom_face_detail');
-    if (has(this.msg, 'sendNudge')) available.push('friend_poke', 'group_poke');
+    if (this.#experimentalNudge && has(this.msg, 'sendNudge') && has(this.group, 'getUidByUins') &&
+        typeof this.identity?.uid === 'string' && /^u_[A-Za-z0-9_-]{1,125}$/.test(this.identity.uid))
+      available.push('friend_poke', 'group_poke', 'send_poke');
     if (has(this.msg, 'setStatus')) available.push('set_online_status');
     if (has(this.group, 'getGroupHonorList')) available.push('get_group_honor_info');
     if (has(this.profile, 'setHeader')) available.push('set_qq_avatar');
@@ -1065,7 +1138,7 @@ export class NativeBridge extends EventEmitter {
     if (has(this.msg, 'getMsgsByMsgId', 'getMultiMsg')) available.push('get_forward_msg');
     if (has(this.msg, 'recallMsg')) available.push('delete_msg');
     if (has(this.msg, 'setMsgRead')) available.push('mark_msg_as_read', 'mark_group_msg_as_read', 'mark_private_msg_as_read');
-    if (has(this.msg, 'getMsgsByMsgId', 'setMsgEmojiLikes')) available.push('set_msg_emoji_like');
+    if (has(this.msg, 'getMsgsByMsgId', 'setMsgEmojiLikes')) available.push('set_msg_emoji_like', 'set_group_reaction');
     if (has(this.msg, 'getMsgsByMsgId')) available.push('get_msg_emoji_likes', 'get_image', 'get_file', 'get_message_images', 'get_message_audio');
     // 语音落地需要「读得回那条消息」+「原生能传字节」两件事同时成立，
     // 少一样就不要把它列进能力表（宁可不报，也不报一个必失败的动作）。
@@ -1095,8 +1168,8 @@ export class NativeBridge extends EventEmitter {
       available.push('get_chat_names');
     // 第二批：群公告（读/删，本机 group service 有 getGroupBulletin/deleteGroupBulletin）、
     // 群系统消息（getSingleScreenNotifies）、陌生人申请（buddy.getDoubtBuddyReq）。
-    if (has(this.group, 'getGroupBulletin', 'getGroupBulletinList')) available.push('get_group_notice');
-    if (has(this.group, 'deleteGroupBulletin')) available.push('del_group_notice');
+    if (has(this.group, 'getGroupBulletinList')) available.push('get_group_notice', '_get_group_notice');
+    if (has(this.group, 'deleteGroupBulletin') && this.webCgi.hasAuthProvider()) available.push('del_group_notice');
     // 群公告写要多一条 pskey 通道：内核 publishGroupBulletin 的第二个参数就是它。
     // 取不到 pskey 就不要把动作列出来（列出来必失败，比不报更难查）。
     if (has(this.group, 'publishGroupBulletin') && (has(this.tipOff, 'getPskey') || has(this.ticket, 'forceFetchClientKey')))
@@ -1236,6 +1309,17 @@ export class NativeBridge extends EventEmitter {
       peer = rawPeer(known);
       if ((action === 'mark_group_msg_as_read' && peer.chatType !== 2) ||
           (action === 'mark_private_msg_as_read' && peer.chatType !== 1)) throw invalid('Message conversation type mismatch');
+      // A supplied session only verifies the indexed peer. Never replace the peer or
+      // compare a private UIN to the sender (outgoing messages have the bot as sender).
+      const hint = params.target_id ?? params.group_id ?? params.user_id;
+      if (hint !== undefined) {
+        if (peer.chatType === 2) {
+          if (peer.peerUid !== String(hint)) throw invalid('Message group mismatch');
+        } else if (peer.chatType === 1) {
+          if ((known.peerUin != null && String(known.peerUin) !== String(hint)) ||
+              await this.uid(hint, options, true) !== peer.peerUid) throw invalid('Message private peer mismatch');
+        } else throw invalid('Unknown message conversation type');
+      }
     } else if (params.group_id !== undefined) {
       peer = await this.peer(params, 'group', options);
     } else {
@@ -1496,16 +1580,13 @@ export class NativeBridge extends EventEmitter {
     await this.probe();
     if (!this.attached || generation !== this.generation || options?.signal?.aborted)
       throw new BridgeError('STALE_SESSION', 'Bulletin read crossed a session change', { retcode: 1503 });
-    const read = async (fn) => this.wait(null, fn, { ...options });
-    let page;
-    try { page = await read(() => this.group.getGroupBulletinList({ groupCode: code, page: 0, pageSize: 20 })); } catch { page = undefined; }
-    if (page === undefined) {
-      try { page = await read(() => this.group.getGroupBulletinList(code)); } catch { page = undefined; }
+    const page = await this.wait(null, () => this.group.getGroupBulletinList({ groupCode: code, page: 0, pageSize: 20 }), options);
+    if (!this.attached || generation !== this.generation || options?.signal?.aborted) throw new BridgeError('STALE_SESSION','Bulletin read cancelled',{retcode:1503});
+    const list = checkedReadList(page,['feet','notices'],{allowArray:true,nested:true});
+    for (const item of list) {
+      if (item.groupCode != null && String(item.groupCode)!==code) throw forwardInvalid();
+      if (item.noticeId == null && item.feedId == null && typeof item.content!=='string' && typeof item.msg?.content!=='string') throw forwardInvalid();
     }
-    const list = Array.isArray(page?.feet) ? page.feet
-      : Array.isArray(page?.notices) ? page.notices
-      : Array.isArray(page?.result?.feet) ? page.result.feet
-      : Array.isArray(page) ? page : [];
     return { notices: list.slice(0, 50).map(item => ({
       notice_id: String(item?.noticeId ?? item?.feedId ?? ''),
       sender_id: Number(item?.senderId ?? item?.uin ?? 0),
@@ -1609,21 +1690,21 @@ export class NativeBridge extends EventEmitter {
 
   /**
    * 群系统消息 / 入群申请（P0，只读）。内核：getSingleScreenNotifies(doubt, startSeq, count)。
-   * ★ 本机实测签名存在但参数个数在不同的 QQ build 上不一致，所以先按三参调用，失败再退回两参。
+   * 仅按声明的双参数或现有三参数契约调用一次，不将超时或断线当作换签名重打的依据。
    */
   async groupSystemMessages(params, options) {
     const generation = this.generation;
-    const count = integer(params.count ?? 20, 1, 200, 20);
+    let count;
+    try { ({count}=validateParams('get_group_system_msg',params)); } catch { throw invalid('Invalid notification count'); }
     await this.probe();
     if (!this.attached || generation !== this.generation || options?.signal?.aborted)
       throw new BridgeError('STALE_SESSION', 'Notify read crossed a session change', { retcode: 1503 });
-    let page;
-    try { page = await this.wait(null, () => this.group.getSingleScreenNotifies(false, '', count), { ...options }); }
-    catch { page = await this.wait(null, () => this.group.getSingleScreenNotifies(false, String(count)), { ...options }); }
-    const list = Array.isArray(page?.notifies) ? page.notifies
-      : Array.isArray(page?.result?.notifies) ? page.result.notifies
-      : Array.isArray(page) ? page : [];
-    const notifies = list.slice(0, 200).map((item) => {
+    const page = await this.wait(null, () => this.group.getSingleScreenNotifies.length === 2
+      ? this.group.getSingleScreenNotifies(false,String(count))
+      : this.group.getSingleScreenNotifies(false,'',count), options);
+    if (!this.attached || generation!==this.generation || options?.signal?.aborted) throw new BridgeError('STALE_SESSION','Notification read cancelled',{retcode:1503});
+    const list = checkedReadList(page,['notifies'],{allowArray:true,nested:true});
+    const notifies = list.slice(0, count).map((item) => {
       const req = this.rememberGroupRequest(item);
       return req ? { ...item, flag: req.flag } : item;
     });
@@ -1895,6 +1976,7 @@ export class NativeBridge extends EventEmitter {
   }
 
   async ocrImageAction(imageRef, options) {
+    const generation = this.generation;
     let tempFile = '';
     let targetPath = imageRef;
     try {
@@ -1911,11 +1993,13 @@ export class NativeBridge extends EventEmitter {
         const st = await stat(imageRef).catch(() => null);
         if (!st || !st.isFile()) throw invalid('OCR image path must be an existing local file or base64:// image');
       }
+      if (!this.attached || this.generation!==generation || options.signal?.aborted) throw new BridgeError('STALE_SESSION','OCR cancelled',{retcode:1503});
       const res = await this.wait(null, () => this.richMedia.getScreenOCR(targetPath), { ...options, timeoutMs: 15000 });
-      checkResult(res);
-      const rawLines = Array.isArray(res?.ocrResult?.textInfos)
-        ? res.ocrResult.textInfos
-        : Array.isArray(res?.textInfos) ? res.textInfos : [];
+      if (!this.attached || this.generation!==generation || options.signal?.aborted) throw new BridgeError('STALE_SESSION','OCR cancelled',{retcode:1503});
+      boundForwardResponse(res);
+      checkResult({result:res?.result});
+      const rawLines = checkedReadList(res?.ocrResult?.textInfos !== undefined ? res.ocrResult : res,['textInfos']);
+      if (rawLines.some(line=>typeof line.text!=='string' || (line.confidence!=null && !Number.isFinite(Number(line.confidence))))) throw forwardInvalid();
       return {
         texts: rawLines.map((line) => ({
           text: String(line?.text ?? ''),
@@ -1929,45 +2013,93 @@ export class NativeBridge extends EventEmitter {
     }
   }
 
-  async searchLocalMsgs(params, options) {
-    const keyword = typeof params.keyword === 'string' ? params.keyword.trim() : '';
-    if (!keyword || keyword.length > 200) throw invalid('keyword must be 1 to 200 characters');
-    const count = integer(params.count ?? 20, 1, 100, 20);
-    const generation = this.generation;
-    await this.probe();
-    if (!this.attached || generation !== this.generation || options?.signal?.aborted)
-      throw new BridgeError('STALE_SESSION', 'Local search crossed a session change', { retcode: 1503 });
-    if (typeof this.msg?.queryMsgsWithFilterEx === 'function' && (params.group_id !== undefined || params.user_id !== undefined)) {
-      const peer = await this.peer(params, params.group_id !== undefined ? 'group' : 'private', options);
-      const res = await this.wait(null, () => this.msg.queryMsgsWithFilterEx('0', '0', '0', {
-        chatInfo: peer,
-        filterMsgType: [],
-        filterSendersUid: [],
-        filterMsgFromTime: '0',
-        filterMsgToTime: '0',
-        pageLimit: count,
-        isReverseOrder: true,
-        isIncludeCurrent: true,
-      }), options);
-      checkResult(res);
-      const msgs = Array.isArray(res?.msgList) ? res.msgList : [];
-      const lower = keyword.toLowerCase();
-      const matched = [];
-      for (const m of msgs) {
-        try {
-          const translated = this.translate(m);
-          if (String(translated.raw_message || '').toLowerCase().includes(lower)) {
-            matched.push(translated);
-          }
-        } catch { /* skip malformed historical item */ }
+  async searchLocalMsgs(params, options = {}) {
+    try { params = validateParams('search_local_msgs', params); } catch (error) { throw invalid(error.message); }
+    const { keyword, count, group_id, user_id } = params;
+    const generation = this.generation, sessionId = this.identity?.sessionId;
+    const current = () => {
+      if (!sessionId || !this.attached || generation !== this.generation || this.identity?.sessionId !== sessionId || options.signal?.aborted)
+        throw new BridgeError('STALE_SESSION', 'Local search crossed a session change', { retcode: 1503 });
+    };
+    current();
+    // Only an explicitly unscoped request may use the global service. Never retry on another service.
+    if (group_id === undefined && user_id === undefined) {
+      if (typeof this.search?.searchMsgWithKeywords !== 'function') throw unsupported();
+      const page = await this.wait(null, () => this.search.searchMsgWithKeywords(keyword, count), options);
+      current();
+      const rows = checkedReadList(page, ['msgList', 'results'], { requireStatus: true });
+      if (rows.length > count || rows.some(row => !Object.keys(row).length) ||
+          (Object.hasOwn(page, 'msgList') && Object.hasOwn(page, 'results'))) throw forwardInvalid();
+      const field = Object.hasOwn(page, 'msgList') ? 'msgList' : 'results';
+      const results = { [field]: structuredClone(rows) };
+      for (const key of ['result', 'errCode', 'retCode', 'retcode']) if (Object.hasOwn(page, key)) results[key] = page[key];
+      await this.probe(); current();
+      return { results };
+    }
+    if (typeof this.msg?.queryMsgsWithFilterEx !== 'function') throw unsupported();
+    const peer = await this.peer(params, group_id !== undefined ? 'group' : 'private', options);
+    current();
+    const page = await this.wait(null, () => this.msg.queryMsgsWithFilterEx('0', '0', '0', {
+      chatInfo: { ...peer }, filterMsgType: [], filterSendersUid: [],
+      filterMsgFromTime: '0', filterMsgToTime: '0', pageLimit: count,
+      isReverseOrder: true, isIncludeCurrent: true,
+    }), options);
+    current();
+    const rows = checkedReadList(page, ['msgList'], { requireStatus: true });
+    if (page.result !== 0 || rows.length > count) throw forwardInvalid();
+    // count bounds the one native page, not the number of pages to fetch. Match text
+    // before translate() can allocate message IDs or forward handles for unrelated rows.
+    const lower = keyword.toLowerCase(), seen = new Set(), hits = [];
+    for (const raw of rows) {
+      if (!peerEqual(raw, peer) || (raw.peerUin != null && (!['string', 'number'].includes(typeof raw.peerUin) ||
+          String(raw.peerUin) !== String(group_id ?? user_id))) ||
+          !isNativeMessageId(raw.msgId) || seen.has(raw.msgId) || !['string', 'number'].includes(typeof raw.senderUin) ||
+          !Array.isArray(raw.elements) || !raw.elements.length || raw.elements.length > 1000) throw forwardInvalid();
+      seen.add(raw.msgId);
+      const sender = String(raw.senderUin);
+      if (sender === '0' && raw.elements.every(el => el?.elementType === 8)) continue;
+      if (!/^[1-9]\d{0,15}$/.test(sender) || !Number.isSafeInteger(Number(sender)) ||
+          !['string', 'number'].includes(typeof raw.msgTime) || !/^\d{1,16}$/.test(String(raw.msgTime)) ||
+          !Number.isSafeInteger(Number(raw.msgTime))) throw forwardInvalid();
+      if (peer.chatType === 1) {
+        if (![BOT, String(user_id)].includes(sender)) throw forwardInvalid();
+        const expectedUid = sender === BOT ? this.identity.uid : peer.peerUid;
+        if (raw.senderUid && expectedUid && raw.senderUid !== expectedUid) throw forwardInvalid();
       }
-      return { messages: matched.slice(0, count), total: matched.length };
+      if (sender === MAIN && this.#conversationPolicy !== 'original') continue;
+      const parts = [];
+      for (const el of raw.elements) {
+        if (!Number.isSafeInteger(el?.elementType) || el.elementType < 0) throw forwardInvalid();
+        if (el.elementType !== 1) continue;
+        if (typeof el.textElement?.content !== 'string') throw forwardInvalid();
+        parts.push(el.textElement.content);
+      }
+      if (parts.join('').toLowerCase().includes(lower)) hits.push(structuredClone(raw));
     }
-    if (typeof this.search?.searchMsgWithKeywords === 'function') {
-      const res = await this.wait(null, () => this.search.searchMsgWithKeywords(keyword, count), options);
-      return { results: res ?? null };
-    }
-    throw unsupported();
+    if (hits.length > this.messages.limit) throw forwardInvalid();
+    await this.probe(); current();
+    if (!hits.length) return { messages: [], total: 0 };
+    return this.publishMessageBatch(staged => {
+      for (const raw of hits) {
+        const known = staged.messages.find(peer, raw.msgId);
+        if (known === undefined) continue;
+        const previous = staged.messages.byId.get(known).raw;
+        if (String(previous.senderUin) !== String(raw.senderUin) || (previous.senderUid && previous.senderUid !== raw.senderUid))
+          throw forwardInvalid();
+        staged.messages.put(raw, true);
+      }
+      for (const raw of hits) staged.messages.put(raw, true);
+      let messages;
+      try { messages = hits.map(raw => this.translate(raw, staged)); }
+      catch (error) {
+        if (error instanceof BridgeError && error.retcode === 1503) throw error;
+        throw forwardInvalid();
+      }
+      const result = { messages, total: messages.length };
+      if (Buffer.byteLength(JSON.stringify(result)) > 1024 * 1024) throw forwardInvalid();
+      current();
+      return result;
+    });
   }
 
   async getQqAvatar(params) {
@@ -2001,9 +2133,10 @@ export class NativeBridge extends EventEmitter {
   }
 
   async getAiCharacters(code, params, options) {
+    const generation = this.generation;
     const res = await this.wait(null, () => this.group.listAllAIVoice(BigInt(code)), options);
-    checkResult(res);
-    return { characters: Array.isArray(res?.aiVoiceList) ? res.aiVoiceList : (res?.characters ?? []) };
+    if (!this.attached || generation!==this.generation || options.signal?.aborted) throw new BridgeError('STALE_SESSION','Voice list cancelled',{retcode:1503});
+    return { characters: checkedReadList(res,['aiVoiceList','characters'],{requireStatus:true}) };
   }
 
   /** 陌生人/可疑好友申请（P1，只读）。内核：buddy.getDoubtBuddyReq()。 */
@@ -2039,6 +2172,7 @@ export class NativeBridge extends EventEmitter {
   }
 
   async sendForward(action, params, options) {
+    try { params = validateParams(action, params); } catch (error) { throw invalid(error.message); }
     const group = Object.hasOwn(params, 'group_id');
     const direct = Object.hasOwn(params, 'user_id');
     const type = group ? 'group' : 'private';
@@ -2048,7 +2182,7 @@ export class NativeBridge extends EventEmitter {
     }
     if (direct) this.#conversationUser(params.user_id);
     else id(params.group_id, 'group_id');
-    const nodes = normalizeMessage(params.messages);
+    const nodes = params.messages;
     if (!nodes.length || nodes.length > 100) throw invalid('Forwarding requires 1 to 100 source messages');
     const sources = nodes.map(node => {
       if (node.type !== 'node' || Object.keys(node.data).length !== 1 || !Object.hasOwn(node.data, 'id'))
@@ -2196,6 +2330,7 @@ export class NativeBridge extends EventEmitter {
     const generation = this.generation;
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw invalid('params must be an object');
     if (options.signal?.aborted) throw new BridgeError('CANCELLED', 'Request cancelled');
+    options.onNudgePreparing?.(true);
     await this.probe();
     if (!this.attached || generation !== this.generation || options.signal?.aborted)
       throw new BridgeError('STALE_SESSION', 'Action crossed a session change before submission', { retcode: 1503 });
@@ -2210,7 +2345,7 @@ export class NativeBridge extends EventEmitter {
       case 'send_forward_msg': case 'send_group_forward_msg': case 'send_private_forward_msg': return this.sendForward(action, params, options);
       case 'set_input_status': return this.setInputStatus(params, options);
       case 'set_online_status': return this.setOnlineStatus(params, options);
-      case 'friend_poke': case 'group_poke': return this.sendNudge(action, params, options);
+      case 'friend_poke': case 'group_poke': case 'send_poke': return this.sendNudge(action, params, options);
       case 'get_group_honor_info': return this.getGroupHonor(groupCode(), options);
       case 'set_qq_avatar': return this.setAvatar(params, options);
       case 'add_custom_face': return this.addCustomFace(params, options);
@@ -2254,6 +2389,8 @@ export class NativeBridge extends EventEmitter {
       }
       case 'get_group_msg_history': return this.getHistory(params, 'group', options);
       case 'get_friend_msg_history': return this.getHistory(params, 'private', options);
+      case 'get_ptt_text':
+      case 'get_record_text':
       case 'fetch_ptt_text': return this.fetchPttText(params.message_id, options, generation);
       case 'get_recent_contact': {
         let request;
@@ -2276,8 +2413,8 @@ export class NativeBridge extends EventEmitter {
         const indexed = this.messages.byId.get(Number(messageId));
         if (!indexed) throw new BridgeError('MESSAGE_NOT_FOUND', 'Message ID expired or belongs to another session', { retcode: 1404 });
         const type = action === 'get_message_images' ? 2 : 4;
-        const elements = await this.readIndexedMediaElements(indexed, type, options);
-        return elements.map(mediaSegment).filter(Boolean);
+        const elements = await this.readIndexedMediaElements(indexed, type, options, { recoverPicture: type === 2 });
+        return elements.map(el => mediaSegment(type === 2 ? {...el, __explicitImage:true} : el)).filter(Boolean);
       }
       case 'get_msg':
       case 'fetch_emoji_like':
@@ -2341,7 +2478,9 @@ export class NativeBridge extends EventEmitter {
         // Reading one message is the App's "let me actually look at this picture"
         // path, so paying a bounded native download here is affordable; the inbound
         // event path stays untouched and fast.
-        const inline = await this.inlinePictureData(message, peer, options);
+        const inline = await this.inlinePictureData(message, peer, options, false, indexed);
+        if (!this.attached || this.generation !== generation || options.signal?.aborted || this.messages.byId.get(indexId) !== indexed)
+          throw new BridgeError('STALE_SESSION', 'Message changed during picture transfer', { retcode: 1503 });
         if (inline.size || inline.paths?.size) message.elements.forEach((element, index) => {
           if (!element) return;
           const data = inline.get(index);
@@ -2349,7 +2488,10 @@ export class NativeBridge extends EventEmitter {
           const localPath = inline.paths?.get(index);
           if (localPath !== undefined) element.__localPath = localPath;
         });
-        if (!inline.size && !inline.paths?.size) await this.resolveRkeyUrls(message.elements, options);
+        const unresolved = message.elements.filter((el, i) => el?.elementType === 2 && !inline.has(i) && !inline.paths?.has(i));
+        if (unresolved.length) await this.resolveRkeyUrls(unresolved, options);
+        if (!this.attached || this.generation !== generation || options.signal?.aborted || this.messages.byId.get(indexId) !== indexed)
+          throw new BridgeError('STALE_SESSION', 'Message changed during media lookup', { retcode: 1503 });
         const translated = this.translate(message);
         if (typeof message.msgSeq === 'string' && /^[1-9]\d{0,18}$/.test(message.msgSeq) && BigInt(message.msgSeq) <= 9223372036854775807n) translated.message_seq = message.msgSeq;
         return translated;
@@ -2362,11 +2504,14 @@ export class NativeBridge extends EventEmitter {
       case 'mark_msg_as_read':
       case 'mark_group_msg_as_read':
       case 'mark_private_msg_as_read': return this.markRead(action, params, options);
+      case 'set_group_reaction':
       case 'set_msg_emoji_like': {
         let request;
         try { request = validateParams(action, params); } catch (error) { throw invalid(error.message); }
         const known = this.messages.get(request.message_id);
         if (known.chatType !== 2) throw invalid('Reactions are only available for group messages');
+        if (request.group_id !== undefined && String(request.group_id) !== String(known.peerUid))
+          throw invalid('Reaction group does not match indexed message');
         const sender = this.#conversationUser(known.senderUin);
         const indexed = this.messages.byId.get(request.message_id);
         const peer = rawPeer(known);
@@ -2382,7 +2527,8 @@ export class NativeBridge extends EventEmitter {
         if (!current()) throw new BridgeError('STALE_SESSION', 'Reaction target crossed a session change', { retcode: 1503 });
         const unchanged = () => this.messages.byId.get(request.message_id) === indexed;
         if (!unchanged()) throw new BridgeError('MESSAGE_NOT_FOUND', 'Indexed message changed during query', { retcode: 1404 });
-        const { emoji_id: emoji, set } = request;
+        const emoji = request.emoji_id ?? request.code;
+        const set = request.set ?? request.is_set;
         const result = await this.wait(null, () => this.msg.setMsgEmojiLikes(peer, sequence, emoji, emoji.length > 3 ? '2' : '1', set),
           { ...options, sideEffect: true, shouldSubmit: () => current() && unchanged() });
         checkResult({ result: Object.getOwnPropertyDescriptor(result ?? {}, 'result')?.value }, true);
@@ -2676,6 +2822,16 @@ export class NativeBridge extends EventEmitter {
         return this.confirmMute(() => this.group.setMemberShutUp(code, [{ uid, timeStamp: duration }]), options, generation);
       }
       case 'get_group_notice': return this.groupNotices(params, options);
+      case '_get_group_notice': {
+        const { notices } = await this.groupNotices(params, options);
+        // Text-only compatibility projection. Never pass the native raw record to a tool.
+        return notices.map(({ notice_id, sender_id, publish_time, content }) => ({
+          ...(notice_id ? { notice_id } : {}),
+          ...(Number.isSafeInteger(sender_id) && sender_id > 0 ? { sender_id } : {}),
+          ...(Number.isSafeInteger(publish_time) && publish_time > 0 ? { publish_time } : {}),
+          message: { text: content },
+        }));
+      }
       case 'send_group_notice': {
         let request;
         try { request = validateParams(action, params); } catch (error) { throw invalid(error.message); }
@@ -2951,8 +3107,8 @@ export class NativeBridge extends EventEmitter {
           throw new BridgeError('STALE_SESSION', 'Group name query crossed a session change', { retcode: 1503 });
         return result;
       }
-      case 'can_send_image': return { yes: true };
-      case 'can_send_record': return { yes: typeof this.richMedia?.downloadRichMedia === 'function' || !!this.richMedia };
+      case 'can_send_image': return { yes: this.supportsMediaSend('image') };
+      case 'can_send_record': return { yes: this.supportsMediaSend('record') };
       case 'set_essence_msg': return this.groupEssence(params, options, true);
       case 'del_essence_msg': return this.groupEssence(params, options, false);
       case 'forward_friend_single_msg': case 'forward_group_single_msg':
@@ -3137,6 +3293,7 @@ export class NativeBridge extends EventEmitter {
   }
 
   async readIndexedFile({ message_id: messageId, file_id: fileId }, options) {
+    const generation = this.generation;
     if (!isOneBotMessageId(messageId) || typeof fileId !== 'string' || !fileId ||
         fileId.length > 1024 || /[\x00-\x20\x7f]/.test(fileId))
       throw invalid('Expected a current-session message ID and a file ID from its file segment');
@@ -3167,7 +3324,8 @@ export class NativeBridge extends EventEmitter {
       const key = `${known.msgId}:${String(elementId)}`;
       const completions = this.richMediaCompletions;
       for (const dlType of [1, 2]) {
-        if (resolvedPath || options?.signal?.aborted) break;
+        this.#checkMediaRead(indexed, generation, options);
+        if (resolvedPath || (!elementId && known.elements.length !== 1)) break;
         completions.delete(key);
         try {
           await this.msg.downloadRichMedia({
@@ -3178,14 +3336,12 @@ export class NativeBridge extends EventEmitter {
         } catch { continue; }
         const stepDeadline = Date.now() + Math.min(20_000, Math.max(this.timeoutMs, 10_000));
         while (Date.now() < stepDeadline) {
-          if (options?.signal?.aborted) break;
+          this.#checkMediaRead(indexed, generation, options);
           let matchKey = key;
           let done = completions.get(key);
-          if (!done) {
-            const prefix = `${known.msgId}:`;
-            for (const [k, v] of completions.entries()) {
-              if (k.startsWith(prefix)) { matchKey = k; done = v; break; }
-            }
+          if (!done && known.elements.length === 1 && elements.length === 1 && elementId !== '') {
+            matchKey = `${known.msgId}:`;
+            done = completions.get(matchKey);
           }
           if (!done) { await delay(RECORD_DOWNLOAD_POLL_MS, undefined, { signal: options?.signal }).catch(() => {}); continue; }
           completions.delete(matchKey);
@@ -3197,6 +3353,7 @@ export class NativeBridge extends EventEmitter {
         }
       }
     }
+    this.#checkMediaRead(indexed, generation, options);
     return { file_name, file_size, file_id: fileId, ...(resolvedPath ? { path: resolvedPath } : {}) };
   }
 
@@ -3226,7 +3383,24 @@ export class NativeBridge extends EventEmitter {
   // elementId: a received element may carry an empty elementId, and matching on it
   // silently dropped every picture before. An empty map means "fall back to the
   // md5 address", never a fabricated success.
-  async inlinePictureData(message, peer, options) {
+  // Read-only media can survive a fresh projection of the exact same message.
+  // Leave all mutation guards identity-based. Never accept just an equal message ID.
+  #sameMediaEntry(indexed) {
+    const now = this.messages.byId.get(indexed.id);
+    return now === indexed || (now?.id === indexed.id && now?.key === indexed.key && isDeepStrictEqual(now.raw, indexed.raw));
+  }
+
+  #checkMediaRead(indexed, generation, options) {
+    if (!this.attached || generation !== this.generation || options?.signal?.aborted)
+      throw new BridgeError('STALE_SESSION', 'Media read cancelled or session changed', {retcode:1503});
+    if (!this.#sameMediaEntry(indexed))
+      throw new BridgeError('MEDIA_INDEX_CHANGED', 'Media index changed during read', {retcode:1503});
+  }
+
+  async inlinePictureData(message, peer, options, recoverPicture = false, indexed = null) {
+    const generation = this.generation;
+    const current = () => this.attached && generation === this.generation && !options?.signal?.aborted &&
+      (!indexed || this.#sameMediaEntry(indexed));
     const result = new Map();
     const paths = new Map();
     result.paths = paths;
@@ -3236,11 +3410,15 @@ export class NativeBridge extends EventEmitter {
     const isAbsPath = (p) => typeof p === 'string' && p.length > 0 && p.length <= 4096 && /^([/\\]|[A-Za-z]:[\\/])/.test(p);
 
     for (let index = 0; index < elements.length && targets.length + paths.size < 8; index++) {
+      if (!current()) return result;
       const element = elements[index];
       if (!element || element.elementType !== 2 || !element.picElement) continue;
       const { picUrl, originImageUrl, sourcePath, thumbPath } = element.picElement;
-      if (qqMediaUrl(picUrl) !== undefined) continue;
-      if (qqImageOrigin(originImageUrl) !== undefined) continue;
+      // get_msg 仍只返回现成链接。显式取图常因旧 URL 已 404 才来到这里，
+      // 此时不能仅凭 URL 格式正确就跳过内核资源下载，再交回同一个地址。
+      const hasUrl = qqMediaUrl(picUrl) !== undefined || qqImageOrigin(originImageUrl) !== undefined;
+      if (hasUrl && !recoverPicture) continue;
+      const ambiguous = (element.elementId == null || element.elementId === '') && elements.length > 1;
       // 优先读取本地已落盘的缓存文件（sourcePath / thumbPath / 已到达的下载完成回调），0ms 命中避免走下载竞态
       const localCandidates = [];
       if (isAbsPath(sourcePath)) localCandidates.push(sourcePath);
@@ -3249,13 +3427,13 @@ export class NativeBridge extends EventEmitter {
         for (const p of vals) if (isAbsPath(p) && !localCandidates.includes(p)) localCandidates.push(p);
       }
       const preKey = `${message.msgId}:${String(element.elementId ?? '')}`;
-      const preDone = this.richMediaCompletions.get(preKey);
+      const preDone = !ambiguous && this.richMediaCompletions.get(preKey);
       if (isAbsPath(preDone?.filePath) && !localCandidates.includes(preDone.filePath)) {
-        localCandidates.push(preDone.filePath);
+        localCandidates.unshift(preDone.filePath);
       }
       let hitLocal = false;
       for (const p of localCandidates) {
-        const bytes = await readFile(p).catch(() => null);
+        const bytes = await readPictureCache(p);
         if (bytes?.length) {
           paths.set(index, p);
           if (bytes.length <= PICTURE_INLINE_MAX_BYTES && total + bytes.length <= PICTURE_INLINE_TOTAL_BYTES) {
@@ -3268,7 +3446,7 @@ export class NativeBridge extends EventEmitter {
           break;
         }
       }
-      if (!hitLocal) targets.push({ index, element });
+      if (!hitLocal && !ambiguous) targets.push({ index, element });
     }
     if (!targets.length) {
       if (result.size || paths.size) { mediaDiagnostics.inlineAttempts++; mediaDiagnostics.inlineSucceeded++; }
@@ -3285,6 +3463,7 @@ export class NativeBridge extends EventEmitter {
     const completions = this.richMediaCompletions;
     const triggerDownload = async (dlType, thumbSize) => {
       for (const { index, element } of targets) {
+        if (!current()) return;
         if (paths.has(index)) continue;
         const elementId = element.elementId ?? '';
         const key = `${message.msgId}:${String(elementId)}`;
@@ -3308,7 +3487,7 @@ export class NativeBridge extends EventEmitter {
     };
     const pollUntil = async (deadline) => {
       while (targets.some(t => !paths.has(t.index)) && Date.now() < deadline) {
-        if (options?.signal?.aborted) break;
+        if (!current()) break;
         for (const { index, element } of targets) {
           if (paths.has(index)) continue;
           const elementId = element.elementId ?? '';
@@ -3316,18 +3495,18 @@ export class NativeBridge extends EventEmitter {
           let matchKey = key;
           let done = completions.get(key);
           // 兜底匹配：部分内核版本回调里的 msgElementId 与读取时不一致（如空串 vs 数字串）
-          const remaining = targets.filter(t => !paths.has(t.index)).length;
-          if (!done && remaining === 1) {
+          if (!done && elements.length === 1) {
             const prefix = `${message.msgId}:`;
             for (const [k, v] of completions.entries()) {
-              if (k.startsWith(prefix)) { matchKey = k; done = v; break; }
+              if (k === prefix || (elementId === '' && k.startsWith(prefix))) { matchKey = k; done = v; break; }
             }
           }
           if (!done || typeof done.filePath !== 'string') continue;
           const filePath = done.filePath;
           if (!isAbsPath(filePath)) continue;
-          const bytes = await readFile(filePath).catch(() => { mediaDiagnostics.inlineReadError++; return null; });
+          const bytes = await readPictureCache(filePath);
           if (!bytes?.length) {
+            mediaDiagnostics.inlineReadError++;
             // [layer: protocol] 坏路径或空文件立即移除已完成记录，避免 15s 轮询窗口高频重复读取
             completions.delete(matchKey);
             continue;
@@ -3351,7 +3530,7 @@ export class NativeBridge extends EventEmitter {
       : Math.max(120, Math.floor(this.timeoutMs * 0.75));
     await triggerDownload(PICTURE_DOWNLOAD_TYPE, 0);
     await pollUntil(Date.now() + Math.floor(totalWaitMs * 0.65));
-    if (targets.some(t => !paths.has(t.index)) && !options?.signal?.aborted && totalWaitMs >= 1500) {
+    if (targets.some(t => !paths.has(t.index)) && current() && totalWaitMs >= 1500) {
       await triggerDownload(2, 720);
       await pollUntil(Date.now() + Math.floor(totalWaitMs * 0.35));
     }
@@ -3455,17 +3634,16 @@ export class NativeBridge extends EventEmitter {
    * 文件系统**里，直接读路径即可，不需要把几十 MB 塞进 OneBot 消息体。
    */
   async getMessageVideos(params, options) {
+    const generation = this.generation;
     const messageId = params.message_id;
     if (!isOneBotMessageId(messageId)) throw invalid('Expected a current-session OneBot message ID');
     const indexed = this.messages.byId.get(Number(messageId));
     if (!indexed) throw new BridgeError('MESSAGE_NOT_FOUND', 'Message ID expired or belongs to another session', { retcode: 1404 });
-    let elements = await this.readIndexedMediaElements(indexed, 5, options);
-    // 兼容以群/私聊文件形式发送的视频（elementType=3 且扩展名为常见视频格式）
-    if (!elements.length) {
-      const fileEls = await this.readIndexedMediaElements(indexed, 3, options);
-      elements = fileEls.filter((el) => /\.(?:mp4|mov|mkv|webm|avi|m4v)$/i.test(String(el?.fileElement?.fileName || '')));
-    }
-    if (!elements.length) throw new BridgeError('MEDIA_MESSAGE_NOT_FOUND', 'Message carries no video', { retcode: 1404 });
+    const ensureCurrent = () => this.#checkMediaRead(indexed, generation, options);
+    // 从同一次已核验的原生回读选择视频或视频文件，不能再查一次不同的快照。
+    const { elements, singleElement } = await this.readIndexedMediaElements(indexed, 5, options, { videoFiles: true });
+    ensureCurrent();
+    if (!elements.length) throw new BridgeError('MEDIA_NO_VIDEO', 'Message carries no video', { retcode: 1404 });
     if (typeof this.msg?.downloadRichMedia !== 'function')
       throw new BridgeError('UNSUPPORTED', 'This native profile cannot transfer videos', { retcode: 1404 });
     const known = indexed.raw;
@@ -3476,11 +3654,14 @@ export class NativeBridge extends EventEmitter {
     const isAbsPath = (p) => typeof p === 'string' && p.length > 0 && p.length <= 4096 && /^([/\\]|[A-Za-z]:[\\/])/.test(p);
     // 视频体积远大于图片，放宽下载等待窗口到 40s（与运行端 60s RPC 超时匹配）
     const videoTimeoutMs = Math.max(this.timeoutMs, 40_000);
+    const deadline = Date.now() + videoTimeoutMs;
+    const isCoverImagePath = (p) => /\.(?:jpe?g|png|webp|gif|bmp)$/i.test(String(p || ''));
     for (const element of elements.slice(0, VIDEO_PAGE_LIMIT)) {
+      ensureCurrent();
       const mediaObj = element.videoElement || element.fileElement;
       const name = mediaObj?.fileName;
       const existingPath = mediaObj?.filePath;
-      if (isAbsPath(existingPath)) {
+      if (isAbsPath(existingPath) && !isCoverImagePath(existingPath)) {
         const st = await stat(existingPath).catch(() => null);
         if (st?.isFile() && st.size > 0) {
           videos.push({ file: typeof name === 'string' && name ? name : '', path: existingPath });
@@ -3490,7 +3671,7 @@ export class NativeBridge extends EventEmitter {
       const elementId = element.elementId ?? '';
       const key = `${msgId}:${String(elementId)}`;
       let resolvedPath = null;
-      const isCoverImagePath = (p) => /\.(?:jpe?g|png|webp|gif|bmp)$/i.test(String(p || ''));
+      if (!singleElement && elementId === '') continue;
       // 先复用内核可能已经提前落盘完成的回调，避免白等一轮
       const preDone = completions.get(key);
       if (isAbsPath(preDone?.filePath) && !isCoverImagePath(preDone.filePath)) {
@@ -3502,7 +3683,8 @@ export class NativeBridge extends EventEmitter {
       }
       // NTQQ 原生视频优先 downloadType=1（原文件，60% 预算），若无响应再退 downloadType=2（40% 预算）
       for (const dlType of [PICTURE_DOWNLOAD_TYPE, 2]) {
-        if (resolvedPath || options?.signal?.aborted) break;
+        ensureCurrent();
+        if (resolvedPath || Date.now() >= deadline) break;
         completions.delete(key);
         try {
           await this.msg.downloadRichMedia({
@@ -3511,16 +3693,15 @@ export class NativeBridge extends EventEmitter {
             elementId, thumbSize: 0, downloadType: dlType, filePath: '',
           });
         } catch { continue; }
-        const stepDeadline = Date.now() + (dlType === PICTURE_DOWNLOAD_TYPE ? Math.floor(videoTimeoutMs * 0.6) : Math.floor(videoTimeoutMs * 0.4));
+        const stepDeadline = Math.min(deadline, Date.now() + (dlType === PICTURE_DOWNLOAD_TYPE ? Math.floor(videoTimeoutMs * 0.6) : Math.floor(videoTimeoutMs * 0.4)));
         while (Date.now() < stepDeadline) {
-          if (options?.signal?.aborted) break;
+          ensureCurrent();
           let matchKey = key;
           let done = completions.get(key);
-          if (!done && elements.length === 1) {
-            const prefix = `${msgId}:`;
-            for (const [k, v] of completions.entries()) {
-              if (k.startsWith(prefix)) { matchKey = k; done = v; break; }
-            }
+          if (!done && singleElement && elementId !== '') {
+            // A missing callback ID is unambiguous only in the full, unfiltered single-element message.
+            matchKey = `${msgId}:`;
+            done = completions.get(matchKey);
           }
           if (!done) { await delay(RECORD_DOWNLOAD_POLL_MS, undefined, { signal: options?.signal }).catch(() => {}); continue; }
           completions.delete(matchKey);
@@ -3548,6 +3729,8 @@ export class NativeBridge extends EventEmitter {
         videos.push({ file: typeof name === 'string' && name ? name : '', path: resolvedPath });
       }
     }
+    ensureCurrent();
+    if (!videos.length) throw new BridgeError('VIDEO_TRANSFER_FAILED', 'Video did not reach local storage', { retcode: 1502 });
     return { videos, total: videos.length };
   }
 
@@ -3555,7 +3738,8 @@ export class NativeBridge extends EventEmitter {
     if (!done || typeof done !== 'object') return;
     // 明确携带失败状态码（如 result !== 0）的回调绝不覆盖正常路径
     if (typeof done.result === 'number' && done.result !== 0) return;
-    const msgId = done.msgId;
+    if (typeof done.result === 'string' && done.result !== '0') return;
+    const msgId = typeof done.msgId === 'bigint' || Number.isSafeInteger(done.msgId) ? String(done.msgId) : done.msgId;
     const rawElementId = done.msgElementId ?? done.elementId ?? '';
     const filePath = done.filePath;
     if (typeof msgId !== 'string' || typeof filePath !== 'string' || !filePath) return;
@@ -3569,6 +3753,7 @@ export class NativeBridge extends EventEmitter {
     const isVid = (p) => /\.(?:mp4|mov|mkv|webm|avi|m4v)$/i.test(String(p || ''));
     if (prev?.filePath && isVid(prev.filePath) && isImg(filePath)) return;
     this.richMediaCompletions.set(key, { filePath, downloadType: done.downloadType, fileSize: done.fileSize });
+    if (this.richMediaCompletions.size > 512) this.richMediaCompletions.delete(this.richMediaCompletions.keys().next().value);
   }
 
 
@@ -3600,7 +3785,7 @@ export class NativeBridge extends EventEmitter {
     }
   }
 
-  async readIndexedMediaElements(indexed, elementType, options) {
+  async readIndexedMediaElements(indexed, elementType, options, { recoverPicture = false, videoFiles = false } = {}) {
     const generation = this.generation;
     const notFound = () => new BridgeError('MEDIA_MESSAGE_NOT_FOUND', 'Indexed media message could not be verified', { retcode: 1404 });
     const known = indexed.raw;
@@ -3614,7 +3799,7 @@ export class NativeBridge extends EventEmitter {
       message = findMessageReadback(raw, peer, known.msgId);
     } catch (err) {
       // Android proot 下 getMsgsByMsgId 偶发 1502/TIMEOUT：若内存中已保存当次会话收到的完整元素，安全回退继续原生落盘下载
-      const isTimeout = err?.code === 'TIMEOUT' || err?.retcode === 1502;
+      const isTimeout = err?.code === 'TIMEOUT';
       if (isTimeout && Array.isArray(known?.elements) && known.elements.length > 0
           && this.attached && this.generation === generation && !options?.signal?.aborted) {
         message = known;
@@ -3624,12 +3809,14 @@ export class NativeBridge extends EventEmitter {
     }
     if (!message || String(readOwnMessageField(message, 'senderUin')) !== sender ||
         (known.senderUid && known.senderUid !== readOwnMessageField(message, 'senderUid'))) throw notFound();
-    const inline = elementType === 2 ? await this.inlinePictureData(message, peer, options) : null;
-    const elements = projectMediaReadback(message, elementType);
-    // 仅当既未拿到 base64 内联也未拿到本地落盘路径时才补查 rkey URL
-    if (elementType === 2 && !inline?.size && !inline?.paths?.size) {
-      await this.resolveRkeyUrls(elements, options);
+    let elements = projectMediaReadback(message, elementType);
+    if (videoFiles && elementType === 5 && !elements.length) {
+      elements = projectMediaReadback(message, 3).filter(el => /\.(?:mp4|mov|mkv|webm|avi|m4v)$/i.test(el.fileElement.fileName || ''));
     }
+    this.#checkMediaRead(indexed, generation, options);
+    const singleElement = readOwnMessageField(message, 'elements').length === 1;
+    const inline = elementType === 2 ? await this.inlinePictureData(message, peer, options, recoverPicture, indexed) : null;
+    this.#checkMediaRead(indexed, generation, options);
     if (inline?.size || inline?.paths?.size) {
       const positions = [];
       for (let index = 0; index < message.elements.length; index++) {
@@ -3644,11 +3831,13 @@ export class NativeBridge extends EventEmitter {
         if (localPath !== undefined) element.__localPath = localPath;
       });
     }
+    if (elementType === 2) {
+      const unresolved = elements.filter(el => !el.inlineUrl && !el.__localPath);
+      if (unresolved.length) await this.resolveRkeyUrls(unresolved, options);
+    }
     await this.probe();
-    if (!this.attached || this.generation !== generation || options.signal?.aborted)
-      throw new BridgeError('STALE_SESSION', 'Media query crossed a session change', { retcode: 1503 });
-    if (this.messages.byId.get(indexed.id) !== indexed) throw notFound();
-    return elements;
+    this.#checkMediaRead(indexed, generation, options);
+    return videoFiles ? { elements, singleElement } : elements;
   }
 
   reactionRequest(params, indexId, nativeId) {
@@ -4890,14 +5079,7 @@ export class NativeBridge extends EventEmitter {
     const result = await this.wait(null, () => this.msg.setStatus({ status, extStatus, batteryStatus }),
       { ...options, sideEffect: true });
     checkResult(result, true);
-    // 夜间作息/离开态联动原生前后台切换，提升拟真度（静默容错，不影响 setStatus 成功语义）
-    try {
-      if (status === 30 || status === 40 || status === 70) {
-        if (typeof this.session?.switchToBackGround === 'function') this.session.switchToBackGround();
-      } else if (status === 10) {
-        if (typeof this.session?.switchToFront === 'function') this.session.switchToFront();
-      }
-    } catch {}
+    // [layer: protocol] 设置在线状态不代表宿主切换前后台；不额外改变原生会话生命周期。
     try {
       await this.probe();
       if (this.generation !== generation || options.signal?.aborted) throw new Error('stale');
@@ -4908,38 +5090,29 @@ export class NativeBridge extends EventEmitter {
     return null;
   }
 
-  // OneBot friend_poke / group_poke. sendNudge({receiverUid, callerUid, confId})
+  // OneBot friend_poke / group_poke / send_poke. sendNudge({receiverUid, callerUid, confId})
   // where confId is the group peerUid for groups and absent for private. The
   // caller is the bot itself; the receiver is the resolved UID of the target.
   async sendNudge(action, params, options) {
-    const group = action === 'group_poke';
+    if (!this.#experimentalNudge) throw unsupported();
+    try { params = validateParams(action, params); } catch (error) { throw invalid(error.message); }
     const generation = this.generation;
-    const receiverUin = group ? params.user_id : params.user_id;
     const callerUid = this.identity?.uid;
     if (!callerUid || !/^u_[A-Za-z0-9_-]{1,125}$/.test(callerUid))
       throw new BridgeError('IDENTITY_UNAVAILABLE', 'Nudge requires the verified bot UID', { retcode: 1503 });
-    const receiverUid = await this.uid(receiverUin, options, true);
+    const receiverUid = await this.uid(params.user_id, options, true);
     await this.probe();
     if (!this.attached || this.generation !== generation || options.signal?.aborted)
       throw new BridgeError('STALE_SESSION', 'Nudge crossed a session change before submission', { retcode: 1503 });
     const nudgeParam = { receiverUid, callerUid };
-    if (group) nudgeParam.confId = id(params.group_id, 'group_id');
-    let result;
-    try {
-      result = await this.wait(null, () => this.msg.sendNudge(nudgeParam),
-        { ...options, sideEffect: true, timeoutMs: SEND_ACCEPT_WAIT_MS });
-    } catch (error) {
-      // 戳一戳同样是 side effect：等满窗口 → 运行端把它记成 unknown → 该会话进 held 闸门。
-      // 实测私聊 <OWNER_UIN> 就挂着 5 条 `friend_poke HTTP 504` 把整个私聊挡住了。
-      // 原生 `sendNudge` 已提交、只是没有回执时，按「已接受」返回（OneBot 侧该动作本就没有回执语义）。
-      if (error instanceof BridgeError && (error.code === 'TIMEOUT' || error.outcome === 'unknown')) {
-        this.stats.nudgeProvisionalAcks++;
-        console.warn('[poke] 回执未在 ' + SEND_ACCEPT_WAIT_MS + 'ms 内返回，按已接受处理（不重试）');
-        return null;
-      }
-      throw error;
-    }
-    if (result !== undefined) checkResult(result, true);
+    if (params.group_id !== undefined) nudgeParam.confId = id(params.group_id, 'group_id');
+    const result = await this.wait(null, () => {
+      options.onNudgePreparing?.(false);
+      return this.msg.sendNudge(nudgeParam);
+    }, { ...options, sideEffect: true, timeoutMs: SEND_ACCEPT_WAIT_MS,
+      shouldSubmit: () => typeof this.msg?.sendNudge === 'function' && (options.shouldSubmit?.() ?? true) });
+    // A resolved void and a missing reply are both unconfirmed, not successful delivery.
+    checkResult({result:Object.getOwnPropertyDescriptor(result ?? {}, 'result')?.value}, true);
     try {
       await this.probe();
       if (this.generation !== generation || options.signal?.aborted) throw new Error('stale');
@@ -5141,7 +5314,18 @@ export class NativeBridge extends EventEmitter {
       return BigInt(value);
     };
     let anchor;
-    if (params.message_seq !== undefined) {
+    if (params.message_id !== undefined) {
+      // The public ID identifies a single entry even when two messages share their sequence.
+      anchor = this.messages.byId.get(params.message_id);
+      if (!anchor || !peerEqual(rawPeer(anchor.raw), peer) ||
+          (type === 'private' && ((anchor.raw.peerUin != null && String(anchor.raw.peerUin) !== String(params.user_id)) ||
+            ![BOT, String(params.user_id)].includes(String(anchor.raw.senderUin)))))
+        throw new BridgeError('HISTORY_CURSOR_UNAVAILABLE', 'History anchor not in this conversation', { retcode: 1404 });
+      nativeInteger(anchor.raw.msgId);
+      nativeInteger(anchor.raw.msgSeq);
+      this.#conversationUser(anchor.raw.senderUin);
+      params.message_seq = anchor.raw.msgSeq;
+    } else if (params.message_seq !== undefined) {
       const matches = [...this.messages.byId.values()].filter(entry => peerEqual(rawPeer(entry.raw), peer) && entry.raw.msgSeq === params.message_seq);
       if (matches.length !== 1) throw new BridgeError('HISTORY_CURSOR_UNAVAILABLE', 'History sequence has no unique current-session message in this conversation', { retcode: 1404 });
       anchor = matches[0]; nativeInteger(anchor.raw.msgId); this.#conversationUser(anchor.raw.senderUin);
@@ -5151,7 +5335,8 @@ export class NativeBridge extends EventEmitter {
       if (!this.attached || this.generation !== generation || this.identity?.sessionId !== sessionId) throw new BridgeError('STALE_SESSION', 'History query crossed a session change', { retcode: 1503 });
       if (anchor) {
         const current = this.messages.byId.get(anchor.id);
-        if (!current || current.key !== anchor.key || current.raw.msgSeq !== params.message_seq) throw new BridgeError('HISTORY_CURSOR_UNAVAILABLE', 'History cursor expired during query', { retcode: 1404 });
+        if (!current || current.key !== anchor.key || current.raw.msgSeq !== params.message_seq ||
+            (params.message_id !== undefined && current !== anchor)) throw new BridgeError('HISTORY_CURSOR_UNAVAILABLE', 'History cursor expired during query', { retcode: 1404 });
       }
     };
     ensureCurrent();
@@ -5304,7 +5489,7 @@ export class NativeBridge extends EventEmitter {
     const outerResult = await this.wait(null, () => { ensureCurrent(); return this.msg.getMsgsByMsgId({ ...context.peer }, [context.msgId]); }, options);
     ensureCurrent();
     boundForwardResponse(outerResult);
-    checkResult(outerResult, false, 'result', 'getForward.outer.getMsgsByMsgId');
+    checkForwardStatus(outerResult, 'FORWARD_OUTER_REJECTED');
     if (!Array.isArray(outerResult.msgList) || outerResult.msgList.length !== 1) throw new BridgeError('FORWARD_NOT_FOUND', 'Outer forward message was not found uniquely', { retcode: 1404 });
     const outer = outerResult.msgList[0];
     if (!outer || outer.msgId !== context.msgId || outer.chatType !== context.peer.chatType || outer.peerUid !== context.peer.peerUid || this.#conversationUser(outer.senderUin) !== context.senderUin ||
@@ -5315,7 +5500,7 @@ export class NativeBridge extends EventEmitter {
     const raw = await this.wait(null, () => { ensureCurrent(); return this.msg.getMultiMsg({ ...context.peer }, context.msgId, context.resId); }, options);
     ensureCurrent();
     boundForwardResponse(raw);
-    checkResult(raw, false, 'result', 'getForward.inner.getMultiMsg');
+    checkForwardStatus(raw, 'FORWARD_INNER_REJECTED');
     if (!Array.isArray(raw.msgList) || raw.msgList.length > 200) throw forwardInvalid();
     let segments = 0;
     const message = raw.msgList.map(node => {

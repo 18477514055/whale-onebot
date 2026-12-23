@@ -69,14 +69,14 @@ test('confirmed send clears crash latch; an unconfirmed send is accepted and lea
 });
 
 test('an unconfirmable poke never leaves the crash latch or freezes later sends',async t=>{
-  // 戳一戳同样属于「发送类 side effect」：没有确认就按已接受放行，绝不冻结后续消息。
+  // 未确认返回未知，既不伪造成功，也不冻结后续消息。
   const store=new OutcomeStore(root(t));const bridge=new EventEmitter();
   bridge.capabilities=()=>['friend_poke','send_group_msg'];
   bridge.probe=async()=>({user_id:Number(BOT_UIN),online:true,sessionId:'synthetic'});
   bridge.call=async()=>new Promise(()=>{});
   const core=new OneBotCore({bridge,outcomeStore:store,minimumWriteIntervalMs:0,timeoutMs:20});
   const poke={action:'friend_poke',params:{user_id:10001}};
-  assert.equal((await core.dispatch(poke)).retcode,0);
+  assert.equal((await core.dispatch(poke)).retcode,1504);
   assert.equal(store.pending,false);
   bridge.call=async()=>({message_id:1});
   assert.equal((await core.dispatch({action:'send_group_msg',params:{group_id:900001,message:'x'}})).retcode,0);

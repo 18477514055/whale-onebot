@@ -9,7 +9,7 @@ export const FALLBACK_BUILTIN_TOOLS = [
   { id: 'send_sticker', source: 'builtin', group: '聊天表达', zhName: '发表情包', summary: '从收藏中挑选并单独发送一张表情包图片', when: '斗图、被逗笑、无语或需要调节气氛时' },
   { id: 'send_face', source: 'builtin', group: '聊天表达', zhName: '发 QQ 系统表情', summary: '发送 QQ 内置小黄脸系统表情', when: '想轻度附和或表达情绪时' },
   { id: 'react_to_message', source: 'builtin', group: '聊天表达', zhName: '给消息贴表情回应', summary: '给群友某条消息点一个 Emoji / QQ 表情回应', when: '不想刷屏但想表示看到了、赞同或觉得好笑时' },
-  { id: 'send_poke', source: 'builtin', group: '聊天表达', zhName: '拍一拍群友', summary: '戳一戳 / 拍一拍指定群友或好友', when: '被拍后回拍、或偶尔轻戳熟人打招呼时' },
+  { id: 'send_poke', source: 'builtin', group: '聊天表达', zhName: '拍一拍', summary: '内置 QQ 仅接收拍一拍通知，发送不可用。', available: false, enabled: false },
   { id: 'send_voice', source: 'builtin', group: '聊天表达', zhName: '发语音消息（TTS）', summary: '把文字合成为语音条发送出去', when: '群友点名想听语音或特定撒娇/播报场景' },
   { id: 'send_qq_voice', source: 'builtin', group: '聊天表达', zhName: '发 QQ 原生 AI 声色语音', summary: '调用 QQ 原生 AI 声色下发语音消息', when: '需要用 QQ 内置音色发语音时' },
   { id: 'recall_message', source: 'builtin', group: '聊天表达', zhName: '撤回自己发的消息', summary: '撤回机器人刚刚发出的一条消息', when: '发现发错内容或群友要求撤回时' },
@@ -102,11 +102,22 @@ export const FALLBACK_BUILTIN_TOOLS = [
 
 /** 高频常用工具 ID（收起态一行快捷按钮优先展示）。 */
 export const QUICK_TOOL_IDS = [
-  'send_message', 'send_sticker', 'react_to_message', 'send_poke',
+  'send_message', 'send_sticker', 'react_to_message',
   'get_message_images', 'read_forward', 'get_recent_messages',
   'memory_append', 'memory_query', 'meme_remember',
   'web_search', 'web_fetch', 'kb_search', 'generate_image', 'remind'
 ];
+
+// 旧目录没有 available 时，不把「未禁用」误当作支持发送拍一拍。
+function available(item) {
+  return item.id === 'send_poke' ? item.available === true : item.available !== false;
+}
+
+function fallbackCatalog(config) {
+  const disabled = new Set(Array.isArray(config?.tools?.disabled) ? config.tools.disabled : []);
+  return { disabled: [...disabled], mcp: [], plugins: [],
+    builtin: FALLBACK_BUILTIN_TOOLS.map(t => ({ ...t, enabled: available(t) && !disabled.has(t.id) })) };
+}
 
 /**
  * 纯光标处插入工具名（纯英文名，如 web_search）：
@@ -159,14 +170,7 @@ export function ToolQuickInsertBar({
 
   useEffect(() => {
     let alive = true;
-    const buildFallback = () => {
-      const dis = new Set(Array.isArray(config?.tools?.disabled) ? config.tools.disabled : []);
-      return {
-        builtin: FALLBACK_BUILTIN_TOOLS.map((t) => ({ ...t, enabled: !dis.has(t.id) })),
-        mcp: [],
-        plugins: []
-      };
-    };
+    const buildFallback = () => fallbackCatalog(config);
     if (!peerId) {
       setCatalog(buildFallback());
       return () => { alive = false; };
@@ -189,7 +193,7 @@ export function ToolQuickInsertBar({
       ...(cat.builtin || []),
       ...(cat.mcp || []),
       ...(cat.plugins || [])
-    ].filter((t) => t && t.id && t.enabled !== false);
+    ].filter((t) => t && t.id && available(t) && t.enabled !== false);
   }, [catalog]);
 
   const categories = useMemo(() => {
@@ -356,14 +360,7 @@ export default function ToolsManagePanel({
       }
       throw new Error('empty');
     } catch {
-      const dis = new Set(Array.isArray(config?.tools?.disabled) ? config.tools.disabled : []);
-      setCatalog({
-        ok: true,
-        disabled: [...dis],
-        builtin: FALLBACK_BUILTIN_TOOLS.map((t) => ({ ...t, enabled: !dis.has(t.id) })),
-        mcp: [],
-        plugins: []
-      });
+      setCatalog(fallbackCatalog(config));
       setOffline(true);
     } finally {
       setLoading(false);
@@ -403,7 +400,7 @@ export default function ToolsManagePanel({
   }, [allItems]);
 
   const toggleTool = async (item) => {
-    if (item.protected) return;
+    if (item.protected || !available(item)) return;
     const nextEnabled = !item.enabled;
     setSavingId(item.id);
     try {
@@ -414,7 +411,7 @@ export default function ToolsManagePanel({
         });
         if (res?.catalog) setCatalog(res.catalog);
         if (typeof onSaveDisabled === 'function' && Array.isArray(res?.disabled)) {
-          onSaveDisabled(res.disabled);
+          await onSaveDisabled(res.disabled, { persisted: true });
         }
         notify(`已${nextEnabled ? '开启' : '关闭'}工具「${item.zhName}」`);
       } else if (typeof onSaveDisabled === 'function') {
@@ -454,7 +451,7 @@ export default function ToolsManagePanel({
         <div>
           <h2 className="f-card-title">🧰 工具列表与自由开关</h2>
           <div className="caption">
-            独立于 MCP / 插件服务器配置，可在此按单个工具粒度自由开启或关闭任意内置工具、MCP 工具与插件工具（即时生效）。
+            按当前运行端的能力管理内置、MCP 和插件工具。仅接收或不可用的工具不计入可开启数量。
             {offline ? '（当前核心离线，显示本地内置工具清单）' : ''}
           </div>
         </div>
@@ -499,7 +496,7 @@ export default function ToolsManagePanel({
         <div key={g.key} className="col" style={{ gap: 6 }}>
           <div className="row-between">
             <strong style={{ fontSize: 13 }}>{g.title}</strong>
-            <span className="caption">{g.items.filter((x) => x.enabled).length} / {g.items.length} 已开启</span>
+            <span className="caption">{g.items.filter((x) => available(x) && x.enabled).length} / {g.items.filter(available).length} 已开启</span>
           </div>
           <div className="col" style={{ gap: 6 }}>
             {g.items.map((item) => (
@@ -510,15 +507,16 @@ export default function ToolsManagePanel({
                     <code className="caption">{item.id}</code>
                     {item.protected && <span className="f-pill ok">核心必开</span>}
                   </div>
-                  <div className="caption">{item.summary}{item.when ? ` · ${item.when}` : ''}</div>
+                  <div className="caption">{available(item) ? `${item.summary || ''}${item.when ? ` · ${item.when}` : ''}`
+                    : item.reason || (item.id === 'send_poke' ? '内置 QQ 仅接收拍一拍通知，发送不可用。' : '当前运行端不支持此工具。')}</div>
                 </div>
-                <button
+                {!available(item) ? <span className="f-pill">{item.id === 'send_poke' ? '仅接收' : '不可用'}</span> : <button
                   className={`f-btn sm ${item.enabled ? 'primary' : 'subtle'}`}
-                  disabled={item.protected || savingId === item.id}
+                  disabled={item.protected || Boolean(savingId)}
                   onClick={() => toggleTool(item)}
                 >
                   {item.protected ? '已锁定开启' : (savingId === item.id ? '保存中…' : (item.enabled ? '已开启' : '已关闭'))}
-                </button>
+                </button>}
               </div>
             ))}
           </div>

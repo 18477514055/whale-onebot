@@ -37,7 +37,7 @@ export const qqOneBot11Profile = Object.freeze({
     if (['send_private_msg', 'send_group_msg', 'send_msg', 'send_message',
       'send_private_forward_msg', 'send_group_forward_msg', 'send_forward_msg',
       'mark_msg_as_read', 'mark_private_msg_as_read', 'mark_group_msg_as_read', 'set_input_status',
-      'friend_poke', 'group_poke'].includes(action)) return false;
+      'friend_poke', 'group_poke', 'send_poke'].includes(action)) return false;
     return qqOneBot11Profile.blocksAction(action, params);
   },
   quickOperations: Object.freeze({

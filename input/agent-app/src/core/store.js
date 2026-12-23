@@ -470,17 +470,21 @@ export class ChatStore {
       MIN(CASE WHEN state='deferred' AND deferred_at>0 THEN deferred_at ELSE ts END) AS oldest
       FROM messages WHERE state IN ('pending','leased','held','deferred') GROUP BY state`).all();
     const byState = { pending: 0, leased: 0, held: 0, deferred: 0 };
+    const ageByState = { pendingAgeMs: 0, leasedAgeMs: 0, heldAgeMs: 0, deferredAgeMs: 0 };
+    const now = Date.now();
     let oldestAt = 0;
     for (const row of rows) {
       const state = String(row?.state || '');
       if (Object.hasOwn(byState, state)) byState[state] = Number(row.n) || 0;
       const oldest = Number(row?.oldest) || 0;
+      if (oldest && Object.hasOwn(byState, state)) ageByState[`${state}AgeMs`] = Math.max(0, now - oldest);
       if (oldest && (!oldestAt || oldest < oldestAt)) oldestAt = oldest;
     }
     return {
       byState,
       oldestAt,
-      oldestAgeMs: oldestAt ? Math.max(0, Date.now() - oldestAt) : 0
+      ageByState,
+      oldestAgeMs: oldestAt ? Math.max(0, now - oldestAt) : 0
     };
   }
   close() { this.db.close(); }
@@ -1530,9 +1534,13 @@ export class ChatStore {
     const m = this.findByMid(chatKey, mid);
     if (!m) return false;
     const media = [...m.media];
-    const seen = new Set(media.map((v) => v.url));
+    // [layer: core] 视频的音轨、画面可共用地址。文件段也可能只有 fileId 或内联 file。
+    const key = v => JSON.stringify([v.kind, v.source || '', v.url || '', v.fileId || '', v.path || '', v.url ? '' : v.file || '']);
+    const seen = new Set(media.filter(Boolean).map(key));
     for (const v of appendMedia) {
-      if (v?.url && !seen.has(v.url)) { media.push(v); seen.add(v.url); }
+      if (!v?.kind || !(v.url || v.path || v.fileId || v.file)) continue;
+      const id = key(v);
+      if (!seen.has(id)) { media.push(v); seen.add(id); }
     }
     // 查找用的是归一化后的 mid，更新也必须用同一个值，
     // 否则传 "#123" 时会"找到条目、更新 0 行、却返回 true"。
@@ -1564,6 +1572,22 @@ export class ChatStore {
       ORDER BY length(m.sender_name) DESC, m.ts DESC LIMIT ?`)
       .all(chatKey, Math.max(1, Math.min(10000, Number(limit) || 5000)))
       .map((row) => ({ userId: String(row.userId || ''), name: String(row.name || ''), lastTs: Number(row.lastTs) || 0, count: Number(row.count) || 0 }));
+  }
+
+  /**
+   * 按 chatKey + userId 毫秒级直查最近一次已知群昵称（走 messages_member_latest 索引，0 网络请求）。
+   * 跨群兜底：若本群没见过但其它群/私聊见过，亦可由调用方决定是否跨群复用。
+   */
+  findMemberName(chatKey, userId) {
+    const uid = String(userId ?? '').trim();
+    if (!uid) return null;
+    if (chatKey) {
+      const row = this.db.prepare(`SELECT sender_name AS name FROM messages
+        WHERE chat_key=? AND sender_id=? AND self=0 AND sender_name<>''
+        ORDER BY id DESC LIMIT 1`).get(chatKey, uid);
+      if (row?.name && String(row.name) !== uid) return String(row.name);
+    }
+    return null;
   }
 
   /**

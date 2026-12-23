@@ -130,6 +130,7 @@ app.start().then(() => {
   try {
     biliBehavior = startBiliBehavior({
       app,
+      managed: true,
       dataDir: process.env.QQ_AGENT_DATA_DIR || DATA_DIR,
       log
     });

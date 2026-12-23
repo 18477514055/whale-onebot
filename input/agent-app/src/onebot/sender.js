@@ -3,6 +3,7 @@
 // - 分钟/小时限频（超限直接拒绝，工具会把错误告诉模型）
 // - Markdown → 纯文本、QQ 硬长度切分、CQ 转义
 // - 发出的每一条记进 ChatStore（self=true，供下一次运行当"自己的发言"）
+import { createHash } from 'node:crypto';
 import { getConfig, DEFAULT_CONFIG } from '../core/config.js';
 import { isAppChatKey, defaultChannelTransport } from '../core/channel-transport.js';
 import { sleep, sleepAbortable, randInt, createSendChain, formatClockTime, todayKey, evaluateNightMode } from '../core/util.js';
@@ -107,6 +108,23 @@ function directoryMembersFrom(list) {
 const DEFAULT_MAX_PER_MINUTE = DEFAULT_CONFIG.send.maxPerMinute;
 const DEFAULT_MAX_PER_HOUR = DEFAULT_CONFIG.send.maxPerHour;
 
+function connectionSnapshot(client) {
+  return { socket: client?.socket, account: client?.selfId, epoch: client?.connectionEpoch };
+}
+
+function sameConnection(client, snapshot) {
+  return client?.socket === snapshot.socket && client?.selfId === snapshot.account
+    && client?.connectionEpoch === snapshot.epoch;
+}
+
+function readyForDelayedAction(client, snapshot) {
+  return client?.connected !== false && client?.dualVerified !== false && sameConnection(client, snapshot);
+}
+
+function readReceiptsEnabled(ar) {
+  return ar?.enabled !== false && ar?.autoReadReceipt?.enabled !== false;
+}
+
 /**
  * 按证据给一次发送失败定性（重试判定与 outbox 记账必须同一口径）。
  *   definite  —— 能证明请求没被对方收到（连不上/解析不了/网络不可达），可以安全重试、按 failed 记账；
@@ -115,20 +133,19 @@ const DEFAULT_MAX_PER_HOUR = DEFAULT_CONFIG.send.maxPerHour;
  * 拿外层 message 当依据会把"连接被拒"误判成"结果未知"，于是该重试的永远不重试、
  * 还会被记成 critical 未知写入挂在"待处理"里（人工只能 resolveHeld 丢掉它）。
  */
+const PRE_CONNECT = new Set(['ECONNREFUSED','ENOTFOUND','EAI_AGAIN','EHOSTUNREACH','ENETUNREACH']);
 export function classifyTransportFailure(error) {
-  const message = String(error?.message ?? error);
-  const causeText = String(error?.cause?.code || error?.cause?.message || '');
-  const evidence = causeText || message;
-  // WS 帧级证据也是"确定未投递"：ws 的 send 回调报错（readyState 非 OPEN → 帧没写进 socket，
-  // 文案 "WebSocket is not open: readyState …"）与发送途中连接被关（帧没写完/压缩中被打断 ——
-  // 接收端只拿到残帧会被整帧丢弃；ws 8.x 的真实文案是 "The socket was closed while data was
-  // being compressed" / "…blob was being read"）都意味着对方不可能收到完整帧。加进来之前
-  // 这些错误既不匹配 definite 也不匹配 uncertain，结果"确定没送达"的消息既不重试、
-  // 还落 unknown 挂人工核对（2026-10-07 复审）。
-  const definite = /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|WebSocket is not open|WS 发送失败|socket was closed while data was being (compressed|read)/i.test(evidence);
-  const uncertain = !definite
-    && /timeout|timed out|ETIMEDOUT|ECONNRESET|EPIPE|socket hang up|fetch failed|network|HTTP 5\d\d|Unexpected status code: 5\d\d/i.test(evidence);
-  return { evidence, definite, uncertain };
+  // 远端 wording、嵌套异常和聚合消息都可能提及连接错误，不能按字符串授权重复写入。
+  const code = error?.cause?.code ?? error?.code;
+  const status = Number(error?.httpStatus ?? error?.status);
+  const uncertain = error?.outcome === 'unknown' || Number(error?.retcode) === 1504
+    || (status >= 500 && status < 600) || error?.name === 'TimeoutError'
+    || [error?.code,code].some(v => ['EPIPE','ECONNRESET','ETIMEDOUT','UND_ERR_SOCKET'].includes(v));
+  const definite = !uncertain && error?.retcode == null && error?.httpStatus == null && error?.status == null
+    && error?.name !== 'AbortError' && error?.code !== 'LOCAL_ACCOUNT_GUARD' && !error?.authFailure
+    && PRE_CONNECT.has(code) && (error?.code == null || error.code === code);
+  const outcome = uncertain ? 'unknown' : definite || error?.outcome === 'failed' || error?.beforeWrite === true ? 'failed' : 'unknown';
+  return { evidence: String(code ?? ''), definite, uncertain, outcome };
 }
 
 /** 被禁言时报给模型的错误文案（模型当轮可见，可直接决定"先不发言"）。 */
@@ -242,7 +259,9 @@ export class SendQueue {
     return at;
   }
 
-  constructor({ onebot, store, onSent = null, onIncident = null }) {
+  constructor({ onebot, store, onSent = null, onIncident = null, flow = null, platform = 'qq' }) {
+    this.flow = flow;
+    this.platform = platform;
     this.onebot = onebot;
     this.store = store;
     this.onSent = onSent;
@@ -258,8 +277,9 @@ export class SendQueue {
     this.globalHourTimes = [];
     this.crossChatDedup = new Map(); // normalizedText -> Map<chatKey, ts>
     this.cooldown1504Until = new Map(); // chatKey -> ts（1504 回执超时后单会话冷静退避 60s）
-    this._readQueue = new Map(); // chatKey -> { messageId, silentAbsorb, enqueuedAt }（全局串行逐群已读 FIFO）
+    this._readQueue = new Map(); // chatKey -> { messageId, connection }（全局串行逐群已读 FIFO）
     this._readQueueRunning = false;
+    this.rejectedGroupTexts = new Map(); // 仅存同轮同目标被明确拒绝的文本摘要，不存正文
     this._lastSleepPresence = null;
     this.mentionCache = new Map(); // chatKey -> { at, members }（协议端成员名单，10 分钟缓存）
     this.mentionDirectoryPending = new Map(); // chatKey -> Promise
@@ -342,6 +362,7 @@ export class SendQueue {
     if (!cached || !cached.muted) return;
     const now = Date.now();
     if (cached.untilTs === 0 || cached.untilTs > now) {
+      this.flow?.mark('sendBlocked');
       throw mutedError(cached.untilTs);
     }
     // 已到解禁时间：自动清除旧缓存，放行下一次正常发言
@@ -349,6 +370,14 @@ export class SendQueue {
   }
 
   #checkRate(chatKey, textForDedup = '') {
+    try { return this.#reserveRate(chatKey, textForDedup); }
+    catch (error) {
+      this.flow?.mark('sendBlocked');
+      throw error;
+    }
+  }
+
+  #reserveRate(chatKey, textForDedup) {
     const now = Date.now();
     const fullCfg = getConfig();
     const cfg = fullCfg.send || {};
@@ -358,7 +387,7 @@ export class SendQueue {
     if (cd1504 > now) {
       const waitSec = Math.max(1, Math.ceil((cd1504 - now) / 1000));
       const msg = `该会话刚出现发送回执超时（1504），冷静保护中（还剩 ${waitSec}s），暂不连发`;
-      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'cooldown1504', snapshot: { chatKey }, detail: msg });
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', platform: this.platform, ruleId: 'cooldown1504', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
     }
     const minute = (this.minuteTimes.get(chatKey) || []).filter((t) => now - t < 60000);
@@ -370,12 +399,12 @@ export class SendQueue {
       const msg = night.active
         ? `夜间模式安全线保护（每分钟最多 ${maxPerMinute} 条），请稍后再发`
         : `发送频率超限（单会话每分钟最多 ${maxPerMinute} 条），请等一会再发`;
-      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: night.active ? 'nightSendRateMinute' : 'sendRateMinute', snapshot: { chatKey }, detail: msg });
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', platform: this.platform, ruleId: night.active ? 'nightSendRateMinute' : 'sendRateMinute', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
     }
     if (hour.length >= maxPerHour) {
       const msg = `发送频率超限（单会话每小时最多 ${maxPerHour} 条）`;
-      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'sendRateHour', snapshot: { chatKey }, detail: msg });
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', platform: this.platform, ruleId: 'sendRateHour', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
     }
     // P1 全局跨会话安全速率桶 + 夜间模式隐藏安全线（每分钟 <=3 条，全局 <=10 条）
@@ -393,14 +422,14 @@ export class SendQueue {
       const msg = night.active
         ? `夜间模式安全线保护（全局每分钟最多 ${gMinCap} 条），请稍后再发`
         : `全账号发信频次触顶（跨群每分钟最多 ${gMinCap} 条，防风控保护），请稍后再发`;
-      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: night.active ? 'nightGlobalRateMinute' : 'globalSendRateMinute', snapshot: { chatKey }, detail: msg });
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', platform: this.platform, ruleId: night.active ? 'nightGlobalRateMinute' : 'globalSendRateMinute', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
     }
     if (Number.isFinite(gHrCap) && gHrCap > 0 && this.globalHourTimes.length >= gHrCap) {
       const msg = night.active
         ? `夜间模式安全线保护（夜间全局最多 ${gHrCap} 条），已压低频次`
         : `全账号发信频次触顶（跨群每小时最多 ${gHrCap} 条，防风控保护）`;
-      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: night.active ? 'nightGlobalRateHour' : 'globalSendRateHour', snapshot: { chatKey }, detail: msg });
+      reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', platform: this.platform, ruleId: night.active ? 'nightGlobalRateHour' : 'globalSendRateHour', snapshot: { chatKey }, detail: msg });
       throw new Error(msg);
     }
     // P1 跨群 10 分钟相似文案去重闸门（防止群发营销特征触发风控）
@@ -417,7 +446,7 @@ export class SendQueue {
       }
       if (seenChats && !seenChats.has(chatKey) && seenChats.size >= dedupTargets - 1) {
         const msg = `触发跨群防群发去重保护（10 分钟内相同内容已发送至 ${seenChats.size} 个不同会话），本次自动跳过`;
-        reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', ruleId: 'crossChatDedup', snapshot: { chatKey }, detail: msg });
+        reportAgentHealthError({ code: 'AGENT_SEND_BLOCKED', platform: this.platform, ruleId: 'crossChatDedup', snapshot: { chatKey }, detail: msg });
         throw new Error(msg);
       }
       if (!seenChats) {
@@ -448,7 +477,11 @@ export class SendQueue {
     if (!messageId || typeof this.onebot?.markMessageRead !== 'function') return false;
     const fullCfg = getConfig();
     const ar = fullCfg.antiRisk || {};
-    if (ar.enabled === false || ar.autoReadReceipt?.enabled === false) return false;
+    if (!readReceiptsEnabled(ar)) {
+      this._readQueue.clear();
+      return false;
+    }
+    if (this.onebot.connected === false || this.onebot.dualVerified === false) return false;
     const isPrivate = String(chatKey || '').startsWith('private:');
     const night = evaluateNightMode(fullCfg);
     const baseProb = silentAbsorb
@@ -457,12 +490,7 @@ export class SendQueue {
     const prob = night.active ? baseProb * night.probScale : baseProb;
     if (Math.random() > Math.max(0, Math.min(1, prob))) return false;
     const key = String(chatKey || messageId);
-    const prev = this._readQueue.get(key);
-    this._readQueue.set(key, {
-      messageId,
-      silentAbsorb,
-      enqueuedAt: prev ? prev.enqueuedAt : Date.now()
-    });
+    this._readQueue.set(key, { messageId, connection: connectionSnapshot(this.onebot) });
     if (this._readQueue.size > 128) {
       this._readQueue.delete(this._readQueue.keys().next().value);
     }
@@ -484,7 +512,8 @@ export class SendQueue {
         this._readQueue.delete(chatKey);
         const fullCfg = getConfig();
         const ar = fullCfg.antiRisk || {};
-        if (ar.enabled === false || ar.autoReadReceipt?.enabled === false) break;
+        if (!readReceiptsEnabled(ar)) { this._readQueue.clear(); break; }
+        if (!readyForDelayedAction(this.onebot, item.connection)) continue;
         const night = evaluateNightMode(fullCfg);
         const minMs = Math.max(300, Number(ar.autoReadReceipt?.minDelayMs) || 1200);
         const maxMs = Math.max(minMs, Number(ar.autoReadReceipt?.maxDelayMs) || 3800);
@@ -496,12 +525,12 @@ export class SendQueue {
           const t = setTimeout(resolve, waitMs);
           t.unref?.();
         });
-        // 断线状态下不硬撞协议端，避免触发无意义 CANCELLED
-        if (this.onebot?.connected === false) continue;
-        // 排队等待期间如果同一群又更新了更新的消息 ID，一并顺带读最新那条
+        // 旧计时器不能取走新连接的同群项。新项留在队里，按自己的延迟出队。
+        if (!readReceiptsEnabled(getConfig().antiRisk)) { this._readQueue.clear(); break; }
+        if (!readyForDelayedAction(this.onebot, item.connection)) continue;
         const newer = this._readQueue.get(chatKey);
         let midToRead = item.messageId;
-        if (newer) {
+        if (newer && sameConnection(this.onebot, newer.connection)) {
           midToRead = newer.messageId;
           this._readQueue.delete(chatKey);
         }
@@ -602,7 +631,7 @@ export class SendQueue {
     }
   }
 
-  async #deliver(chatKey, options, payload, send) {
+  async #deliver(chatKey, options, payload, send, onUnknown, queuedConnection) {
     // 路线 A 虚拟本地渠道（app:* / local:*）：直接投递至 ChannelTransportRegistry，不依赖 OneBot
     if (isAppChatKey(chatKey)) {
       const id = this.store.beginSend(chatKey, options.runId, payload);
@@ -617,27 +646,41 @@ export class SendQueue {
       }
     }
     await this.#assertNotMuted(chatKey);
+    if (queuedConnection && !sameConnection(this.onebot, queuedConnection)) {
+      this.flow?.mark('sendBlocked', { runId: options.runId });
+      throw Object.assign(new Error('排队期间连接或身份已变化，未提交'), { beforeWrite: true });
+    }
     // gameScoped：只由群游戏管理器对"本局在册玩家"设置（access.assertCanSend 里放宽 allow.private）
     assertCanSend(chatKey, options.signal, { gameScoped: options.gameScoped === true });
     const id = this.store.beginSend(chatKey, options.runId, payload);
+    const trace = { chat: chatKey, opId: id, runId: options.runId };
+    const connection = connectionSnapshot(this.onebot);
     try {
       let data = null;
       for (let attempt = 1; ; attempt += 1) {
+        const started = Date.now();
         try {
+          // submit 仅表明调用适配器，并非对端已接收。重试沿用同一匿名操作序号。
+          this.flow?.mark('submit', { ...trace, attempt });
           data = await send();
+          this.flow?.mark('protocolReturn', { ...trace, attempt, durationMs: Date.now() - started });
+          this.flow?.receipt(trace, data);
           break;
         } catch (error) {
-          const message = String(error?.message ?? error);
+          if (error?.retcode != null) this.flow?.mark('protocolReject', { ...trace, attempt, durationMs: Date.now() - started });
           // 只有"能证明请求没被对方收到"的错误才自动重试（definite）；
           // 超时、连接被重置、socket hang up、协议端 5xx 都可能发生在"对方已经收下并发出去了"之后——
           // 重发会让群里出现两条一样的消息，而 outbox 只记一条，人工核对也看不到重复。
           const { definite, uncertain } = classifyTransportFailure(error);
           if (attempt >= 2 || !definite || uncertain || options.signal?.aborted) throw error;
-          log.info(`[sender] 发送失败（可确认未送达），1.5 秒后重试一次（${message.slice(0, 80)}）`);
+          log.info('[sender] 请求未建连，1.5 秒后复核发送条件，最多重试一次');
           // 等待要可中止；中止后必须抛**第一次的 definite 错误**，不能抛 AbortError ——
           // 后者会被归类为 unknown，把一个可安全重试的"确定未送达"变成人工核对阻塞。
           try {
             await sleepAbortable(1500, options.signal);
+            await this.#assertNotMuted(chatKey);
+            assertCanSend(chatKey, options.signal, { gameScoped: options.gameScoped === true });
+            if (!readyForDelayedAction(this.onebot, connection)) throw error;
           } catch {
             throw error;
           }
@@ -647,6 +690,7 @@ export class SendQueue {
       try {
         this.store.finishSend(id, { messageId: data?.message_id });
       } catch (accountingError) {
+        this.flow?.mark('accountingError', trace);
         // 消息**已经送达**（上面拿到 data 就是证据）。记账失败绝不能改判成"发送失败"再抛出去 ——
         // 那会让模型以为没发出去而重发，群里就多一条一模一样的内容（2026-10-04 全面复审 P3）。
         // 该行留在 sending，控制台"未知写入"里能人工核对 —— 这本来就是 sending 状态的用途。
@@ -669,16 +713,17 @@ export class SendQueue {
       // 记账口径与重试判定一致：能证明没送达的算 failed（可被"重试失败批次"捞回来），
       // 其余算 unknown（持有待人工核对）。以前只看 error.outcome —— 那只在 OneBotActionError 上有，
       // 裸 fetch 失败永远落进 unknown：一次"连接被拒"会被记成 critical 未知写入、回复静默丢失。
-      const { definite, uncertain } = classifyTransportFailure(error);
-      const outcome = error?.outcome === 'failed' || error?.outcome === 'unknown'
-        ? error.outcome
-        : (definite && !uncertain ? 'failed' : 'unknown');
+      const { outcome } = classifyTransportFailure(error);
+      if (outcome === 'unknown') onUnknown?.();
+      this.flow?.mark('sendError', trace);
+      if (outcome === 'unknown') this.flow?.mark('sendUnknown', trace);
       try {
         this.store.finishSend(id, {
-          error: error?.message ?? error,
+          error: String(error?.message ?? error ?? '') || 'Send failed without detail',
           outcome
         });
       } catch (accountingError) {
+        this.flow?.mark('accountingError', trace);
         // 与成功路径同口径（2026-10-04 复审修的是成功路径，失败路径是漏网之鱼，2026-10-06 复审 P3）：
         // 记账失败只记日志、原错误照抛 —— 否则真实错误被 sqlite 错误顶掉、incident 整段跳过、
         // 本该记 failed 自动重试的 definite 失败被升级成"未知写入"人工核对。
@@ -688,6 +733,7 @@ export class SendQueue {
       try {
         const incident = this.onIncident(error, {
           source: 'sender',
+          platform: this.platform,
           category: 'external_write',
           severity: outcome === 'unknown' ? 'critical' : 'error',
           outcome,
@@ -702,6 +748,7 @@ export class SendQueue {
       if (!error?.incidentCaptured) {
         reportAgentHealthError({
           code: 'AGENT_SEND_FAIL',
+          platform: this.platform,
           ruleId: 'senderFinalFail',
           snapshot: { chatKey, outcome, type: String(payload?.type || 'unknown') },
           detail: `发送失败(${outcome})：${String(error?.message ?? error).slice(0, 180)}`
@@ -717,6 +764,7 @@ export class SendQueue {
    * 返回 { sent: [{text, messageId}], failed: [{text, error}] }；全部失败时抛错。
    */
   async sendTextBatch(chatKey, messages, options = {}) {
+    const connection = connectionSnapshot(this.onebot);
     const [kind, id] = String(chatKey).split(':');
     if (kind !== 'group' && kind !== 'private') throw new Error(`非法会话 key：${chatKey}`);
     const list = Array.isArray(messages) ? messages : [messages];
@@ -758,11 +806,13 @@ export class SendQueue {
     }
     if (!parts.length) throw new Error('消息内容为空');
     // 显式 atUserId 优先；只有正文里真的出现 @ 才查成员表并展开成 at 段。
-    const mentionMembers = kind === 'group' && !options.atUserId && parts.some((text) => text.includes('@'))
+    // [layer: core] 已绑定回复对象后，不再把正文里提到的其他机器人转成第二个真实 @。
+    const mentionMembers = kind === 'group' && !options.atUserId && !options.replyToMessageId && !options.literalMentions && parts.some((text) => text.includes('@'))
       ? await this.#mentionMembersFor(chatKey) : [];
 
     const chain = this.#chain(chatKey);
     const promises = [];
+    let batchUncertain = false;
     const gdCfg = getConfig().groupDynamics || {};
     const useChronemics = humanizeCfg?.enabled === true
       && humanizeCfg?.replyDelay?.enabled !== false
@@ -773,6 +823,9 @@ export class SendQueue {
 
     for (let i = 0; i < parts.length; i++) {
       const text = parts[i];
+      const rejectKey = this.platform === 'qq' && kind === 'group' && options.runId
+        ? createHash('sha256').update(JSON.stringify([String(options.runId), chatKey, text,
+          i === 0 ? String(options.replyToMessageId ?? '') : '', i === 0 ? String(options.atUserId ?? '') : ''])).digest('hex') : '';
       let preTypingMs = 0;
       let typingMs = 0;
       if (useChronemics) {
@@ -803,8 +856,13 @@ export class SendQueue {
       const mentionParts = mentionMembers.length && text.includes('@')
         ? buildMentionParts(text, mentionMembers) : null;
       promises.push(chain(async () => {
+        if (batchUncertain) throw Object.assign(new Error('上一段投递结果未知，本批剩余内容未提交'), {outcome:'unknown'});
         assertCanSend(chatKey, options.signal, { gameScoped: options.gameScoped === true });
         if (options.runId && this.store.hasUncertainEffects(options.runId)) throw new Error('Previous send delivery is uncertain');
+        if (rejectKey && this.rejectedGroupTexts.get(rejectKey) > Date.now()) {
+          this.flow?.mark('sendBlocked', { runId: options.runId });
+          throw Object.assign(new Error('本轮相同群消息已被拒绝，本次未重复提交'), {code:'REPEAT_REJECTED_TEXT', beforeWrite:true});
+        }
         this.#checkRate(chatKey, text);
         // ★ 三段式拟人时序：先走完阅读/发现延迟（此时不亮「正在输入…」），进入打字阶段才亮「正在输入…」
         if (preTypingMs > 0) await sleepAbortable(preTypingMs, options.signal);
@@ -813,11 +871,12 @@ export class SendQueue {
             sinceTs: options.sinceTs, isPrivate, isDirect: options.isDirect === true
           });
           if (check1.abort) {
+            this.flow?.mark('sendBlocked', { runId: options.runId });
             log.info(`[sender] ${chatKey} 发前中止（阅读期过时）：${check1.reason}`);
             return { text, messageId: null, abortedStale: true, at: formatClockTime(Date.now()) };
           }
         }
-        await this.#signalTyping(kind, id, options);
+        if (sameConnection(this.onebot, connection)) await this.#signalTyping(kind, id, options);
         if (typingMs > 0) await sleepAbortable(typingMs, options.signal);
         // 发前最后 100ms 二次过时检查（仅群聊未直呼场景）
         if (i === 0 && gdCfg.enabled !== false && gdCfg.preSendAbortEnabled !== false && options.persona === true && options.sinceTs) {
@@ -825,6 +884,7 @@ export class SendQueue {
             sinceTs: options.sinceTs, isPrivate, isDirect: options.isDirect === true
           });
           if (check2.abort) {
+            this.flow?.mark('sendBlocked', { runId: options.runId });
             log.info(`[sender] ${chatKey} 发前 100ms 中止（打字期过时）：${check2.reason}`);
             return { text, messageId: null, abortedStale: true, at: formatClockTime(Date.now()) };
           }
@@ -840,7 +900,14 @@ export class SendQueue {
               atUserId: i === 0 ? options.atUserId : null,
               signal: options.signal
             })
-        ));
+        ), () => { batchUncertain = true; }, connection).catch(error => {
+          if (rejectKey && Number(error?.retcode) === 1500 && classifyTransportFailure(error).outcome === 'failed') {
+            this.rejectedGroupTexts.delete(rejectKey);
+            this.rejectedGroupTexts.set(rejectKey, Date.now() + 5 * 60_000);
+            if (this.rejectedGroupTexts.size > 256) this.rejectedGroupTexts.delete(this.rejectedGroupTexts.keys().next().value);
+          }
+          throw error;
+        });
         const ts = Date.now();
         let targetUserId = this.#replyTarget(chatKey, options);
         if (!targetUserId && kind === 'private') targetUserId = String(id);
@@ -874,12 +941,16 @@ export class SendQueue {
     }
     // ★ 同轮零额外调用延迟追补（Afterthought）：闲聊非严肃场景、主回复成功发出后 6~15s 补发一条短句
     const afterthought = String(options.afterthought || '').trim();
-    if (afterthought && sent.length > 0 && !sent.every((s) => s.abortedStale)
+    if (!failed.length && afterthought && sent.length > 0 && !sent.every((s) => s.abortedStale)
       && options.persona === true && options.serious !== true && !options.isAfterthought
       && gdCfg.enabled !== false && gdCfg.afterthoughtEnabled !== false) {
       const delayMs = randInt(6000, 15000);
       const timer = setTimeout(() => {
+        if (options.signal?.aborted || !readyForDelayedAction(this.onebot, connection)) return;
+        const current = getConfig().groupDynamics;
+        if (current?.enabled === false || current?.afterthoughtEnabled === false) return;
         this.sendTextBatch(chatKey, [afterthought], {
+          signal: options.signal,
           persona: true,
           isAfterthought: true,
           isDirect: options.isDirect === true,
@@ -902,6 +973,7 @@ export class SendQueue {
           .filter((r) => r.status === 'rejected' && r.reason?.code)
           .map((r) => r.reason.code));
         const error = new Error(detail);
+        if (batchUncertain) error.outcome = 'unknown';
         if (codes.size === 1) error.code = [...codes][0];
         throw error;
       }
@@ -1079,9 +1151,7 @@ export class SendQueue {
         } catch (error) {
           // 协议端可能回显 file/正文，不能把原错误存进台账或 incident。
           // 私聊文件保守地不自动重试；仅保留原有 failed/unknown 定性供人工核对。
-          const { definite, uncertain } = classifyTransportFailure(error);
-          const outcome = error?.outcome === 'failed' || error?.outcome === 'unknown'
-            ? error.outcome : (definite && !uncertain ? 'failed' : 'unknown');
+          const { outcome } = classifyTransportFailure(error);
           throw privateTextFileError(outcome === 'failed' ? 'PRIVATE_FILE_REJECTED' : 'PRIVATE_FILE_UNCONFIRMED');
         }
       });
@@ -1184,29 +1254,18 @@ export class SendQueue {
     });
   }
 
-  /** 拍一拍。发送成功后留档（self 记录），否则下一次运行不知道自己拍过。 */
+  /** 兼容旧客户端。协议请求返回不构成可见消息，不能伪造 self 记录或触发 onSent。 */
   poke(chatKey, targetUserId, options = {}) {
     const [kind, id] = String(chatKey).split(':');
+    const queuedConnection = connectionSnapshot(this.onebot);
     const chain = this.#chain(chatKey);
     return chain(async () => {
       // 与 sendTextBatch 同一道防线：上次发送结果 unknown 时停止后续发送。
       if (options.runId && this.store.hasUncertainEffects(options.runId)) throw new Error('Previous send delivery is uncertain');
       this.#checkRate(chatKey);
       await sleep(randInt(300, 900));
-      const data = await this.#deliver(chatKey, options, { type: 'poke', targetUserId },
-        () => this.onebot.sendPoke(kind, id, targetUserId, options.signal));
-      const ts = Date.now();
-      const target = kind === 'group' && targetUserId != null ? ` ${targetUserId}` : '对方';
-      this.#afterSent(() => {
-        this.store.appendSelf(chatKey, {
-        text: `[拍一拍] 你拍了拍${target}`,
-        ts,
-        mid: data?.message_id ?? null,
-        targetUserId: String(targetUserId || (kind === 'private' ? id : '')),
-        eventKind: 'poke'
-        });
-      this.onSent?.({ chatKey, text: `[拍一拍]${target}`, messageId: null });
-      });      return data;
+      return this.#deliver(chatKey, options, { type: 'poke', targetUserId },
+        () => this.onebot.sendPoke(kind, id, targetUserId, options.signal), undefined, queuedConnection);
     });
   }
 

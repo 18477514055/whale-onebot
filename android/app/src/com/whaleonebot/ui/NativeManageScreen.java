@@ -1,6 +1,12 @@
 package com.whaleonebot.ui;
 
 import android.text.InputType;
+import android.provider.DocumentsContract;
+import android.provider.DocumentsContract.Document;
+import android.net.Uri;
+import android.content.ContentResolver;
+import java.io.IOException;
+import org.json.JSONObject;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.EditText;
@@ -20,7 +26,7 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 /**
  * 原生高级运营与自有生态管理工作台（彻底移除上游 Web 控制台后的 4 合 1 原生闭环）：
  * <ul>
- *   <li>{@code skills}：Whale OneBot 自有技能市场（安装/卸载/总开关/重载）</li>
+ *   <li>{@code skills}：机器人技能中心（来源预览、安装、会话覆盖与逐项授权）</li>
  *   <li>{@code mcp}：手机适配 MCP 管理器（自有精选目录导入 / 远程 HTTP/SSE 与本机 Node 添加 / 一键测通 / 重载）</li>
  *   <li>{@code content-ops}：群梗库增删 / 表情包 AI 批量分析与清理 / 每日动态与日报草稿试跑</li>
  *   <li>{@code living-memory}：长期语义记忆（LivingMemory）固化启停 / 语义召回测试 / 手动录入与归档恢复</li>
@@ -30,6 +36,9 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 final class NativeManageScreen extends Screen {
 
     private final String mode;
+    private final String skillBot;
+    private final boolean localExtensions;
+    private boolean skillPending;
     private LinearLayout content;
     private int contentTab = 0; // content-ops 子页签：0 群梗 / 1 表情包 / 2 动态与日报
     private boolean showHistoricalMemories = false; // P1：是否显示双时间轴中已过时（superseded）的历史记忆
@@ -44,6 +53,8 @@ final class NativeManageScreen extends Screen {
     NativeManageScreen(AppShell shell, String mode) {
         super(shell);
         this.mode = mode == null ? "skills" : mode;
+        this.skillBot = ("skills".equals(this.mode) || "mcp".equals(this.mode)) ? shell.currentBotId() : "";
+        this.localExtensions = SkillLibraryScreen.local();
     }
 
     @Override
@@ -65,10 +76,17 @@ final class NativeManageScreen extends Screen {
     }
 
     private String titleOf() {
-        if ("mcp".equals(mode)) return "MCP 管理器（手机适配）";
+        if ("mcp".equals(mode)) return "机器人 MCP";
         if ("content-ops".equals(mode)) return "群梗 · 表情包 · 动态草稿";
         if ("living-memory".equals(mode)) return "长期语义记忆";
-        return "自有技能市场";
+        return "机器人技能";
+    }
+
+    private DashApi.Result extensionRequest(String path, String body, int timeout) {
+        if (skillBot.isEmpty() || !skillBot.equals(DashApi.activeBotId()) || localExtensions != SkillLibraryScreen.local())
+            return new DashApi.Result(false, null, "设备或机器人已切换，请重新进入", 409);
+        if (localExtensions) return DashApi.extensionLocal(activity, skillBot, path, body, timeout);
+        return body == null ? DashApi.get(activity,path,timeout) : DashApi.post(activity,path,body,timeout);
     }
 
     private void reload() {
@@ -81,17 +99,16 @@ final class NativeManageScreen extends Screen {
             String err = null;
             try {
                 if ("skills".equals(mode)) {
-                    DashApi.Result r1 = DashApi.get(activity, "/api/skills", 10000);
-                    DashApi.Result r2 = DashApi.get(activity, "/api/skills/market", 15000);
+                    // 不依赖在线市场加载；每次重新取状态，避免远控 SWR 缓存误用旧授权范围。
+                    DashApi.Result r1 = extensionRequest("/api/skills?state=" + System.nanoTime(), null, 10000);
                     p1 = r1.data;
-                    p2 = r2.data;
-                    if (!r1.ok && !r2.ok) err = r1.error;
-                } else if ("mcp".equals(mode)) {
-                    DashApi.Result r1 = DashApi.get(activity, "/api/mcp", 10000);
-                    DashApi.Result r2 = DashApi.get(activity, "/api/mcp/market", 15000);
-                    p1 = r1.data;
-                    p2 = r2.data;
                     if (!r1.ok) err = r1.error;
+                    else if (!matchesSkillBot(BotConfigJson.asObject(p1))) err = "目标实例不匹配，请检查当前机器人和运行端版本";
+                } else if ("mcp".equals(mode)) {
+                    DashApi.Result r1 = extensionRequest("/api/mcp", null, 10000);
+                    p1 = r1.data;
+                    if (!r1.ok) err = r1.error;
+                    else if (!matchesSkillBot(BotConfigJson.asObject(p1))) err = "目标实例不匹配，请检查当前机器人和运行端版本";
                 } else if ("content-ops".equals(mode)) {
                     if (contentTab == 0) {
                         DashApi.Result r1 = DashApi.get(activity, "/api/memes", 10000);
@@ -144,6 +161,8 @@ final class NativeManageScreen extends Screen {
             TextView retry = Ui.button(activity, t, "重新读取", true);
             retry.setOnClickListener(v -> reload());
             errCard.addView(retry, mt(dp(Theme.S2)));
+            if (("skills".equals(mode) || "mcp".equals(mode)) && SkillLibraryScreen.local())
+                skillButton(errCard, "管理本机扩展库", false, () -> shell.pushExtensionLibrary(mode));
             return;
         }
 
@@ -153,90 +172,504 @@ final class NativeManageScreen extends Screen {
         else renderLivingMemory();
     }
 
-    // ================================================================ 1. 自有技能市场
+    // ================================================================ 1. 技能中心
+
+    private boolean matchesSkillBot(Map<String, Object> state) {
+        String actual = DashApi.str(state, "botId", "");
+        if (skillBot.isEmpty() || DashApi.str(state, "scopeId", "").isEmpty()) return false;
+        BotRegistry.Bot primary = BotRegistry.primary();
+        if (!"default".equals(actual)) return skillBot.equals(actual);
+        return "whale-1".equals(skillBot) && primary != null && skillBot.equals(primary.id) && Boolean.FALSE.equals(state.get("managed"));
+    }
+
+    private static Map<String, Object> fields(Object... pairs) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (int i = 0; i < pairs.length; i += 2) result.put((String)pairs[i], pairs[i+1]);
+        return result;
+    }
+
+    private interface SkillResult { void accept(Map<String, Object> data); }
+
+    private void skillRequest(String path, Map<String, Object> body, String message, SkillResult callback) {
+        Map<String, Object> state = BotConfigJson.asObject(primaryData);
+        if (busy || skillPending) { host().toast("正在处理，请稍候"); return; }
+        if (!matchesSkillBot(state) || !skillBot.equals(shell.currentBotId())) { host().toast("机器人已切换，请重新进入技能中心"); return; }
+        String scope = DashApi.str(state, "scopeId", "");
+        if (body != null) {
+            body.put("scopeId", scope);
+            body.put("revision", state.get("revision"));
+        }
+        skillPending = true;
+        host().toast(callback == null ? "正在保存…" : "正在读取…");
+        new Thread(() -> {
+            DashApi.Result r = extensionRequest(path, body == null ? null : BotConfigJson.write(body), 60000);
+            Map<String, Object> data = BotConfigJson.asObject(r.data);
+            activity.runOnUiThread(() -> {
+                skillPending = false;
+                if (!root.isAttachedToWindow() || !skillBot.equals(shell.currentBotId())) return;
+                if (!r.ok || data == null || !Boolean.TRUE.equals(data.get("ok"))) {
+                    host().toast("操作失败：" + (r.error == null ? "请刷新重试" : r.error));
+                    reload();
+                } else if (callback == null) {
+                    host().toast(message); reload();
+                } else if (!scope.equals(DashApi.str(data, "scopeId", ""))) {
+                    host().toast("实例已变化，请重新读取"); reload();
+                } else callback.accept(data);
+            });
+        }, "skills-request").start();
+    }
+
+    private void skillButton(LinearLayout parent, String label, boolean primary, Runnable action) {
+        TextView b = Ui.button(activity, t, label, primary);
+        b.setOnClickListener(v -> action.run());
+        parent.addView(b, mt(dp(Theme.S2)));
+    }
+
+    private boolean sameLocalBot() {
+        return SkillLibraryScreen.local() && !skillBot.isEmpty() && skillBot.equals(shell.currentBotId())
+                && skillBot.equals(DashApi.activeBotId()) && root.isAttachedToWindow();
+    }
+
+    private void libraryButtons(LinearLayout top) {
+        if (!SkillLibraryScreen.local()) return;
+        boolean skills = "skills".equals(mode);
+        skillButton(top, skills ? "从技能库选用" : "从 MCP 库选用", true, this::chooseFromLibrary);
+        skillButton(top, skills ? "管理本机技能库" : "管理本机 MCP 库", false, () -> shell.pushExtensionLibrary(mode));
+    }
+
+    private interface LibraryOperation { Runnable run() throws Exception; }
+
+    private void libraryAction(LibraryOperation operation) {
+        if (busy || skillPending) { host().toast("正在处理，请稍候"); return; }
+        if (!sameLocalBot()) { host().toast("请在本机重新进入目标机器人"); return; }
+        skillPending = true;
+        host().toast("正在核对本机扩展库…");
+        new Thread(() -> {
+            Runnable result;
+            try { result = operation.run(); }
+            catch (Exception e) { result = () -> host().toast("条目或实例已变化，请刷新并检查运行端版本"); }
+            Runnable done = result;
+            activity.runOnUiThread(() -> { skillPending = false; if (sameLocalBot()) done.run(); });
+        }, "robot-extension-library").start();
+    }
+
+    private void chooseFromLibrary() {
+        libraryAction(() -> {
+            List<JSONObject> rows = ExtensionLibrary.list(activity, mode);
+            if (rows.isEmpty()) return () -> PromptSheet.confirm(activity, t, "本机库还没有条目", "可在设置的扩展库中配置，再回到当前机器人选用。",
+                    "前往配置", false, () -> shell.pushExtensionLibrary(mode));
+            String[] labels = new String[rows.size()];
+            for (int i = 0; i < labels.length; i++) labels[i] = rows.get(i).getString("name") + " · " + rows.get(i).getString("id");
+            return () -> PromptSheet.choose(activity, t, "为 " + skillBot + " 选用", labels, i -> selectLibraryRow(rows.get(i)), null, null);
+        });
+    }
+
+    private JSONObject currentRow(JSONObject selected) throws Exception {
+        for (JSONObject row : ExtensionLibrary.list(activity, mode)) {
+            if (row.getString("id").equals(selected.getString("id")) && row.getString("digest").equals(selected.getString("digest"))) return row;
+        }
+        throw new IOException();
+    }
+
+    private void selectLibraryRow(JSONObject row) {
+        Map<String, Object> state = BotConfigJson.asObject(primaryData);
+        if (state == null || !matchesSkillBot(state)) { host().toast("请刷新当前机器人"); return; }
+        boolean skills = "skills".equals(mode);
+        List<Object> installed = BotConfigJson.asArray(state.get(skills ? "skills" : "status"));
+        String id = row.optString("id");
+        if (installed != null) for (Object item : installed) {
+            if (id.equalsIgnoreCase(DashApi.str(BotConfigJson.asObject(item), "id", ""))) {
+                host().toast("当前机器人已有同名条目，未覆盖配置或授权"); return;
+            }
+        }
+        libraryAction(() -> {
+            JSONObject checked = currentRow(row);
+            if (skills) {
+                SkillLibraryEntry entry = SkillLibraryEntry.selected(checked);
+                Map<String, Object> preview = postSelection(state, "/api/skills/import/preview", fields("files", entry.files, "id", entry.id));
+                if (!state.get("scopeId").equals(preview.get("scopeId")) || !entry.id.equals(DashApi.str(BotConfigJson.asObject(preview.get("manifest")), "id", ""))) throw new IOException();
+                if (Boolean.TRUE.equals(preview.get("updated"))) return () -> host().toast("已有同名技能，请刷新后管理，未覆盖");
+                String hash = DashApi.str(preview, "sha256", "");
+                if (!hash.matches("[0-9a-f]{64}")) throw new IOException();
+                return () -> skillSheet("选用技能 · " + id, "机器人：" + skillBot + "\n安装后默认关闭，需单独启用及授权。\nSHA-256：" + hash
+                        + "\n\n" + entry.files.getOrDefault("skill.json", "单文件技能") + "\n\n" + preview.get("instructions"), "确认安装", () -> libraryAction(() -> {
+                    currentRow(row);
+                    Map<String,Object> installedResult = postSelection(state, "/api/skills/import/install", fields("id", id, "expectedSha256", hash, "confirm", true, "createOnly", true));
+                    if (!id.equals(BotConfigJson.get(installedResult,"skill.id")) || Boolean.TRUE.equals(installedResult.get("updated"))) throw new IOException();
+                    return () -> { host().toast("已安装到当前机器人，默认关闭"); reload(); };
+                }));
+            }
+            Map<String, Object> template = McpTemplate.selected(checked);
+            if (!id.equals(template.get("id")) || !Boolean.FALSE.equals(template.get("enabled"))) throw new IOException();
+            return () -> PromptSheet.confirm(activity, t, "选用 MCP · " + id, "机器人：" + skillBot + "\n" + template.get("transport") + " · " + template.get("url")
+                    + "\n仅添加停用的无凭据副本，不改变总开关。请在机器人内单独配置和启用。", "确认添加", false, () -> libraryAction(() -> {
+                Map<String, Object> server = McpTemplate.selected(currentRow(row));
+                Map<String, Object> saved = postSelection(state, "/api/mcp/select", fields("botId", state.get("botId"), "server", server, "confirm", true));
+                if (!state.get("scopeId").equals(saved.get("scopeId")) || !state.get("botId").equals(saved.get("botId"))
+                        || !id.equals(saved.get("id")) || !Boolean.FALSE.equals(saved.get("enabled"))) throw new IOException();
+                return () -> { host().toast("已添加到当前机器人，服务未启用"); reload(); };
+            }));
+        });
+    }
+
+    // 库内容不通过远程代理；端口与运行实例都要匹配。失败不回退整份配置，避免旧副本覆盖或清空密钥。
+    private Map<String, Object> postSelection(Map<String, Object> state, String path, Map<String, Object> body) throws Exception {
+        if (!SkillLibraryScreen.local() || !skillBot.equals(DashApi.activeBotId()) || !matchesSkillBot(state)) throw new IOException();
+        if (!localExtensions || !Boolean.FALSE.equals(state.get("managed"))) throw new IOException();
+        body.put("scopeId", state.get("scopeId"));
+        if (state.containsKey("revision")) body.put("revision", state.get("revision"));
+        DashApi.Result response = DashApi.extensionLocal(activity, skillBot, path, BotConfigJson.write(body), 20000);
+        if (!response.ok) throw new IOException();
+        Map<String, Object> result = BotConfigJson.asObject(response.data);
+        if (result == null || !Boolean.TRUE.equals(result.get("ok"))) throw new IOException();
+        return result;
+    }
 
     private void renderSkills() {
         Map<String, Object> st = BotConfigJson.asObject(primaryData);
-        boolean enabled = st != null && Boolean.TRUE.equals(st.get("enabled"));
-        List<Object> installed = st == null ? null : BotConfigJson.asArray(st.get("skills"));
-
         LinearLayout top = Ui.addCard(content, activity, t, Theme.S3);
-        top.addView(Ui.strong(activity, "Whale OneBot 自有技能市场", Theme.T_CARD, t.textPrimary));
-        top.addView(Ui.text(activity, "只读 Markdown 流程指南，不执行第三方代码；索引托管在本项目仓库并走国内镜像免 VPN。",
-                Theme.T_CAP, t.textSecondary), mt(dp(4)));
-        top.addView(ModelsScreen.W.switchRow(activity, t, "启用技能包", enabled ? "已开启" : "已关闭", enabled,
-                on -> postJsonAndReload("/api/skills/state", "{\"enabled\":" + on + "}", on ? "已启用技能包" : "已关闭技能包")),
-                mt(dp(Theme.S2)));
+        if (busy || st == null) {
+            top.addView(Ui.text(activity, "正在读取机器人技能…", Theme.T_BODY, t.textPrimary)); return;
+        }
+        boolean enabled = Boolean.TRUE.equals(st.get("enabled"));
+        List<Object> installed = BotConfigJson.asArray(st.get("skills"));
+        List<Object> ids = BotConfigJson.asArray(st.get("enabledIds"));
+        Map<String, Object> perChat = BotConfigJson.asObject(st.get("perChat"));
+        if (installed == null || ids == null || perChat == null) { host().toast("技能状态不完整，请升级运行端"); return; }
+        top.addView(Ui.strong(activity, "当前机器人：" + skillBot, Theme.T_BODY, t.textPrimary));
+        top.addView(ModelsScreen.W.switchRow(activity, t, "启用技能包", "关闭只暂停使用，保留默认名单和会话覆盖。", enabled,
+                on -> skillRequest("/api/skills/state", fields("enabled", on), on ? "已启用技能包" : "已暂停技能包", null)));
+        libraryButtons(top);
+        skillButton(top, "会话覆盖（" + perChat.size() + "）", false, () -> chooseChat(st, perChat));
+        skillButton(top, "其他来源 · 仅导入当前机器人", false, this::chooseSkillSource);
+        skillButton(top, "重新扫描本地", false, () -> skillRequest("/api/skills/reload", fields(), "已扫描技能目录", null));
+        LinearLayout list = Ui.addCard(content, activity, t, Theme.S2);
+        list.addView(Ui.strong(activity, "默认名单  " + ids.size() + " / " + installed.size(), Theme.T_CARD, t.textPrimary));
+        if (installed.isEmpty()) list.addView(Ui.text(activity, "暂无技能，请从库中选用或为当前机器人单独导入。", Theme.T_BODY, t.textSecondary));
+        for (Object item : installed) {
+            Map<String, Object> sk = BotConfigJson.asObject(item);
+            if (sk == null) continue;
+            String id = DashApi.str(sk, "id", "");
+            boolean builtin = "builtin".equals(sk.get("source"));
+            boolean locked = Boolean.TRUE.equals(sk.get("quarantined"));
+            String name = DashApi.str(sk, "name", id) + (builtin ? "（内置）" : "");
+            list.addView(Ui.divider(activity, t), mt(dp(Theme.S2)));
+            if (locked) list.addView(Ui.strong(activity, name + "：待隔离授权，已阻止启用", Theme.T_BODY, t.textPrimary));
+            else list.addView(ModelsScreen.W.switchRow(activity, t, name, DashApi.str(sk, "description", id), ids.contains(id), on -> {
+                List<Object> next = new ArrayList<>(ids);
+                next.remove(id);
+                if (on) next.add(id);
+                skillRequest("/api/skills/state", fields("enabledIds", next), enabled ? "已更新默认名单" : "已保存名单，总开关仍关闭", null);
+            }));
+            skillButton(list, id + " · 管理", false, () -> manageSkill(sk, id, builtin, locked));
+        }
+        List<Object> errors = BotConfigJson.asArray(st.get("errors"));
+        if (errors != null && !errors.isEmpty()) list.addView(Ui.text(activity, "有 " + errors.size() + " 项未加载，请检查技能目录和格式。", Theme.T_BODY, t.textSecondary));
+    }
 
-        LinearLayout row = Ui.row(activity);
-        TextView refreshBtn = Ui.button(activity, t, busy ? "刷新中…" : "刷新市场", false);
-        refreshBtn.setOnClickListener(v -> reload());
-        TextView reloadBtn = Ui.button(activity, t, "重新扫描本地", false);
-        reloadBtn.setOnClickListener(v -> postJsonAndReload("/api/skills/reload", "{}", "已重新扫描技能目录"));
-        row.addView(refreshBtn, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
-        lp2.leftMargin = dp(Theme.S1);
-        row.addView(reloadBtn, lp2);
-        top.addView(row, mt(dp(Theme.S2)));
+    private void chooseChat(Map<String, Object> state, Map<String, Object> overrides) {
+        List<String> keys = new ArrayList<>(overrides.keySet());
+        keys.add("新增会话覆盖");
+        PromptSheet.choose(activity, t, "会话名单优先于默认名单", keys.toArray(new String[0]), index -> {
+            if (index == keys.size() - 1) {
+                ModelsScreen.W.textDialog(activity, t, "指定会话", "例如 group:123456 或 private:123456", "", InputType.TYPE_CLASS_TEXT, false,
+                        s -> s.matches("(group|private):\\d+") ? null : "请输入完整的会话编号", key -> editChat(state, overrides, key));
+            } else {
+                String key = keys.get(index);
+                PromptSheet.choose(activity, t, key, new String[]{"修改名单", "恢复跟随默认名单"}, choice -> {
+                    if (choice == 0) editChat(state, overrides, key);
+                    else {
+                        Map<String, Object> next = new LinkedHashMap<>(overrides);
+                        next.remove(key);
+                        skillRequest("/api/skills/state", fields("perChat", next), "已恢复默认名单", null);
+                    }
+                }, null, null);
+            }
+        }, null, null);
+    }
 
-        // 已安装技能
-        LinearLayout instCard = Ui.addCard(content, activity, t, Theme.S2);
-        instCard.addView(Ui.strong(activity, "已安装技能（" + (installed == null ? 0 : installed.size()) + "）", Theme.T_BODY, t.textPrimary));
-        if (installed == null || installed.isEmpty()) {
-            instCard.addView(Ui.text(activity, "还没有安装技能，可以从下方自有市场一键安装。", Theme.T_CAP, t.textTertiary), mt(dp(Theme.S1)));
-        } else {
-            for (int i = 0; i < installed.size(); i++) {
-                Map<String, Object> sk = BotConfigJson.asObject(installed.get(i));
-                if (sk == null) continue;
-                instCard.addView(Ui.divider(activity, t));
-                final String sid = DashApi.str(sk, "id", "");
-                String sname = DashApi.str(sk, "name", sid);
-                String sdesc = DashApi.str(sk, "description", "");
-                boolean builtin = Boolean.TRUE.equals(sk.get("builtin"));
-                LinearLayout r = Ui.row(activity);
-                LinearLayout col = Ui.column(activity);
-                col.addView(Ui.strong(activity, sname + (builtin ? "（内置）" : ""), Theme.T_BODY, t.textPrimary));
-                if (!sdesc.isEmpty()) col.addView(Ui.text(activity, sdesc, Theme.T_CAP, t.textSecondary), mt(dp(2)));
-                r.addView(col, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-                if (!builtin && !sid.isEmpty()) {
-                    TextView del = Ui.button(activity, t, "卸载", false);
-                    del.setOnClickListener(v -> PromptSheet.confirm(activity, t, "卸载技能「" + sname + "」？",
-                            "卸载后可随时从市场重新安装。", "卸载", true,
-                            () -> postJsonAndReload("/api/skills/market/uninstall",
-                                    "{\"id\":" + jsonStr(sid) + "}", "已卸载 " + sname)));
-                    r.addView(del, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
+    private void editChat(Map<String, Object> state, Map<String, Object> overrides, String key) {
+        List<Object> ids = new ArrayList<>();
+        for (Object item : BotConfigJson.asArray(state.get("skills"))) {
+            Map<String, Object> sk = BotConfigJson.asObject(item);
+            if (sk != null && !Boolean.TRUE.equals(sk.get("quarantined"))) ids.add(sk.get("id"));
+        }
+        List<Object> selected = BotConfigJson.asArray(overrides.containsKey(key) ? overrides.get(key) : state.get("enabledIds"));
+        selectSkills(key + "（不选即全部停用）", ids, selected, result -> {
+            Map<String, Object> next = new LinkedHashMap<>(overrides);
+            next.put(key, result);
+            skillRequest("/api/skills/state", fields("perChat", next), "已保存会话名单", null);
+        });
+    }
+
+    private interface Selection { void save(List<Object> values); }
+
+    private void selectSkills(String title, List<Object> ids, List<Object> selected, Selection onSave) {
+        boolean[] checked = new boolean[ids.size()];
+        for (int i = 0; i < ids.size(); i++) checked[i] = selected != null && selected.contains(ids.get(i));
+        PromptSheet.multiChoice(activity, t, title, ids.toArray(new String[0]), checked, values -> {
+            List<Object> next = new ArrayList<>();
+            for (int i = 0; i < values.length; i++) if (values[i]) next.add(ids.get(i));
+            onSave.save(next);
+        });
+    }
+
+    private void manageSkill(Map<String, Object> sk, String id, boolean builtin, boolean locked) {
+        List<String> options = new ArrayList<>();
+        if (!locked) {
+            options.add("查看并导出");
+            options.add("导出 ZIP");
+            if (!builtin) options.add("工具授权");
+            options.add("发布到设备资源池");
+        }
+        if (!builtin) options.add("卸载");
+        PromptSheet.choose(activity, t, id, options.toArray(new String[0]), i -> {
+            String action = options.get(i);
+            String hash = DashApi.str(sk, "sha256", "");
+            if ("卸载".equals(action)) PromptSheet.confirm(activity, t, "卸载「" + id + "」？", "将同时清除当前机器人的名单和授权。", "卸载", true,
+                    () -> skillRequest("/api/skills/market/uninstall", fields("id", id, "confirm", true), "已卸载 " + id, null));
+            else if ("工具授权".equals(action)) {
+                List<Object> tools = new ArrayList<>(BotConfigJson.asArray(sk.get("requestedTools")));
+                tools.remove("plugin_call");
+                if (tools.isEmpty()) { host().toast("没有可单独授权的工具"); return; }
+                selectSkills("仅限 " + skillBot + " · 不选即撤销", tools, BotConfigJson.asArray(sk.get("allowedTools")), result ->
+                        skillRequest("/api/skills/grants", fields("id", id, "tools", result, "expectedSha256", hash, "confirm", true), "已保存工具范围，仍受宿主限制", null));
+            } else skillRequest("/api/skills/export?id=" + android.net.Uri.encode(id), null, "", data -> {
+                String text = BotConfigJson.write(fields("files", data.get("files")));
+                boolean publish = "发布到设备资源池".equals(action);
+                boolean zip = "导出 ZIP".equals(action);
+                skillSheet(publish ? "同设备机器人可读取以下正文，确认无隐私后共享" : "导出技能包", text, publish ? "确认共享" : (zip ? "保存 ZIP 文件" : "保存 JSON 文件"), () -> {
+                    if (publish) skillRequest("/api/skills/pool/publish", fields("id", id, "expectedSha256", hash, "confirm", true), "已共享文本，未共享授权", null);
+                    else if (zip) {
+                        try { pickSkillDocument(this, id + ".zip", SkillArchive.zip(BotConfigJson.asObject(data.get("files"))), false); }
+                        catch (IOException e) { host().toast("技能不符合纯文本包规范，未导出"); }
+                    } else pickSkillDocument(this, id + ".json", text.getBytes(java.nio.charset.StandardCharsets.UTF_8), false);
+                });
+            });
+        }, null, null);
+    }
+
+    private void chooseSkillSource() {
+        PromptSheet.choose(activity, t, "添加技能 · 安装后默认关闭", new String[]{"技能市场", "设备资源池", "粘贴 Markdown 或 JSON", "GitHub SKILL.md", "自定义 HTTPS 索引", "本地文件或 ZIP", "本地技能目录"}, i -> {
+            if (i >= 5) { pickSkillDocument(this, null, null, i == 6); return; }
+            if (i <= 1) {
+                boolean market = i == 0;
+                skillRequest(market ? "/api/skills/market?refresh=1" : "/api/skills/pool", null, "", data -> {
+                    List<Map<String, Object>> rows = new ArrayList<>();
+                    List<String> labels = new ArrayList<>();
+                    for (Object item : BotConfigJson.asArray(data.get("skills"))) {
+                        Map<String, Object> sk = BotConfigJson.asObject(item);
+                        if (sk == null || Boolean.TRUE.equals(sk.get("builtin")) || Boolean.TRUE.equals(sk.get("localOnly"))) continue;
+                        rows.add(sk);
+                        labels.add(DashApi.str(sk, "name", "") + " · " + sk.get("id") + " · " + sk.get("version"));
+                    }
+                    if (rows.isEmpty()) { host().toast(market ? "暂无可安装项" : "资源池为空，请先从已安装技能发布"); return; }
+                    PromptSheet.choose(activity, t, "选择技能预览", labels.toArray(new String[0]), j -> {
+                        Map<String, Object> row = rows.get(j);
+                        if (market) skillRequest("/api/skills/market/preview?full=1&id=" + android.net.Uri.encode((String)row.get("id")), null, "", p -> previewSkill(p, true));
+                        else previewImport(fields("poolId", row.get("poolId")));
+                    }, null, null);
+                });
+            } else if (i == 2) {
+                PromptSheet.showInput(activity, "本地导入", "粘贴 SKILL.md 或导出的 JSON。不要包含凭据。", "技能正文或 JSON 包", "", true, "预览", this::importSkillText);
+            } else ModelsScreen.W.textDialog(activity, t, i == 3 ? "GitHub 文件或目录地址" : "自定义索引地址", "只接受公开 HTTPS 地址，不带参数或凭据。", "https://",
+                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, false, null, url -> {
+                        if (i == 3) previewImport(fields("url", url));
+                        else ModelsScreen.W.textDialog(activity, t, "索引中的技能 id", "输入要预览的技能标识", "", InputType.TYPE_CLASS_TEXT, false, null,
+                                id -> previewImport(fields("indexUrl", url, "id", id)));
+                    });
+        }, null, null);
+    }
+
+    private void importSkillText(String raw) {
+        String text = raw.replaceFirst("^\uFEFF", "").trim();
+        if (!text.startsWith("{")) { previewImport(fields("markdown", text)); return; }
+        try {
+            Map<String, Object> parsed = BotConfigJson.asObject(BotConfigJson.parse(text));
+            if (parsed == null) throw new IllegalArgumentException();
+            previewImport(fields("files", parsed.containsKey("files") ? parsed.get("files") : parsed));
+        } catch (Exception e) { host().toast("请检查技能包 JSON 格式"); }
+    }
+
+    // 通过系统文件选择器授予一次性读写权限，不申请存储权限，不走会忽略脚本附件的归档导入器。
+    @SuppressWarnings("deprecation")
+    static void pickSkillDocument(Screen source, String filename, byte[] output, boolean tree) {
+        android.app.Activity activity = source.activity;
+        if (source instanceof SkillLibraryScreen && !SkillLibraryScreen.local()) return;
+        SkillDocument fragment = new SkillDocument();
+        fragment.owner = source;
+        fragment.output = output;
+        fragment.tree = tree;
+        android.content.Intent intent = new android.content.Intent(tree ? android.content.Intent.ACTION_OPEN_DOCUMENT_TREE
+                : (output == null ? android.content.Intent.ACTION_OPEN_DOCUMENT : android.content.Intent.ACTION_CREATE_DOCUMENT));
+        intent.putExtra(android.content.Intent.EXTRA_LOCAL_ONLY, true);
+        if (!tree) intent.addCategory(android.content.Intent.CATEGORY_OPENABLE).setType(output == null ? "*/*" : filename.endsWith(".zip") ? "application/zip" : "application/json");
+        if (tree) source.host().toast("请选本机技能目录，只含 SKILL.md 和可选的 skill.json");
+        else if (output == null) {
+            intent.putExtra(android.content.Intent.EXTRA_MIME_TYPES, new String[]{"text/*", "application/json", "application/octet-stream", "application/zip", "application/x-zip-compressed"});
+            intent.putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true);
+            source.host().toast("选择 SKILL.md 与可选清单，或一个 ZIP、JSON 包");
+        } else intent.putExtra(android.content.Intent.EXTRA_TITLE, filename);
+        try {
+            activity.getFragmentManager().beginTransaction().add(fragment, "skill-document").commitNow();
+            fragment.startActivityForResult(intent, 1);
+        } catch (RuntimeException e) {
+            fragment.detachOwner();
+            source.host().toast("系统文件选择器不可用");
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public static final class SkillDocument extends android.app.Fragment {
+        private Screen owner;
+        private byte[] output;
+        private boolean tree;
+
+        // SAF 通用提供者不能证明底层是否为链接。目录只接受本机外部存储，核对实际打开的 FD 与所选路径。
+        private static Map<String, Object> readTree(ContentResolver resolver, Uri uri) throws Exception {
+            if (uri == null || !"content".equals(uri.getScheme()) || !"com.android.externalstorage.documents".equals(uri.getAuthority())
+                    || !DocumentsContract.isTreeUri(uri)) throw new IOException();
+            String parent = DocumentsContract.getTreeDocumentId(uri);
+            String[] parts = parent.split(":", 2);
+            if (parts.length != 2 || parts[1].isEmpty() || parts[1].contains("\\")) throw new IOException();
+            for (String segment : parts[1].split("/", -1)) if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) throw new IOException();
+            String root;
+            if ("primary".equals(parts[0])) root = android.os.Environment.getExternalStorageDirectory().getAbsolutePath();
+            else if (parts[0].matches("[0-9a-fA-F]{4}-[0-9a-fA-F]{4}")) root = "/storage/" + parts[0];
+            else throw new IOException();
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(uri, parent);
+            String[] columns = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE};
+            SkillArchive archive = new SkillArchive();
+            try (android.database.Cursor c = resolver.query(children, columns, null, null, null)) {
+                if (c == null || c.getExtras().getBoolean(DocumentsContract.EXTRA_LOADING) || c.getExtras().containsKey(DocumentsContract.EXTRA_ERROR)) throw new IOException();
+                int count = 0;
+                while (c.moveToNext()) {
+                    String id = c.getString(0), name = c.getString(1);
+                    if (++count > 2 || !(parent + "/" + name).equals(id) || c.isNull(2) || Document.MIME_TYPE_DIR.equals(c.getString(2))
+                            || c.isNull(3) || (c.getInt(3) & (Document.FLAG_VIRTUAL_DOCUMENT | Document.FLAG_PARTIAL)) != 0
+                            || c.isNull(4) || c.getLong(4) <= 0 || c.getLong(4) > SkillArchive.limit(name)) throw new IOException();
+                    Uri child = DocumentsContract.buildDocumentUriUsingTree(uri, id);
+                    try (android.os.ParcelFileDescriptor fd = resolver.openFileDescriptor(child, "r")) {
+                        if (fd == null) throw new IOException();
+                        android.system.StructStat stat = android.system.Os.fstat(fd.getFileDescriptor());
+                        String actual = android.system.Os.readlink("/proc/self/fd/" + fd.getFd());
+                        if (!android.system.OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink != 1 || stat.st_size != c.getLong(4)
+                                || !actual.equals(root + "/" + parts[1] + "/" + name)) throw new IOException();
+                        try (java.io.InputStream in = new android.os.ParcelFileDescriptor.AutoCloseInputStream(fd)) {
+                            byte[] bytes = SkillArchive.bounded(in, SkillArchive.limit(name));
+                            if (bytes.length != stat.st_size) throw new IOException();
+                            archive.add(name, bytes);
+                        }
+                    }
                 }
-                instCard.addView(r, mt(dp(Theme.S1)));
             }
+            return archive.finish();
         }
 
-        // 自有市场目录
-        Map<String, Object> mkt = BotConfigJson.asObject(secondaryData);
-        List<Object> mktList = mkt == null ? null : BotConfigJson.asArray(mkt.get("skills"));
-        LinearLayout mktCard = Ui.addCard(content, activity, t, Theme.S2);
-        mktCard.addView(Ui.strong(activity, "自有市场可装技能", Theme.T_BODY, t.textPrimary));
-        if (mktList == null || mktList.isEmpty()) {
-            mktCard.addView(Ui.text(activity, "暂未拉取到远端技能列表（请检查网络或点上方「刷新市场」）。", Theme.T_CAP, t.textTertiary), mt(dp(Theme.S1)));
-        } else {
-            for (int i = 0; i < mktList.size(); i++) {
-                Map<String, Object> sk = BotConfigJson.asObject(mktList.get(i));
-                if (sk == null) continue;
-                mktCard.addView(Ui.divider(activity, t));
-                final String sid = DashApi.str(sk, "id", "");
-                String sname = DashApi.str(sk, "name", sid);
-                String sdesc = DashApi.str(sk, "description", "");
-                LinearLayout r = Ui.row(activity);
-                LinearLayout col = Ui.column(activity);
-                col.addView(Ui.strong(activity, sname, Theme.T_BODY, t.textPrimary));
-                if (!sdesc.isEmpty()) col.addView(Ui.text(activity, sdesc, Theme.T_CAP, t.textSecondary), mt(dp(2)));
-                r.addView(col, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-                TextView ins = Ui.button(activity, t, "安装", true);
-                ins.setOnClickListener(v -> postJsonAndReload("/api/skills/market/install",
-                        "{\"id\":" + jsonStr(sid) + "}", "已安装技能 " + sname));
-                r.addView(ins, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
-                mktCard.addView(r, mt(dp(Theme.S1)));
-            }
+        private void detachOwner() {
+            owner = null;
+            output = null;
+            if (isAdded()) getFragmentManager().beginTransaction().remove(this).commitAllowingStateLoss();
         }
+
+        @Override public void onActivityResult(int request, int result, android.content.Intent data) {
+            Screen screen = owner;
+            byte[] bytes = output;
+            detachOwner();
+            if (screen == null || result != android.app.Activity.RESULT_OK || data == null || !screen.root.isAttachedToWindow()) return;
+            if (!stillCurrent(screen)) { screen.host().toast("操作目标已切换，请重新选择"); return; }
+            android.content.ContentResolver resolver = screen.activity.getContentResolver();
+            new Thread(() -> {
+                try {
+                    android.content.ClipData clip = data.getClipData();
+                    int count = clip == null ? 1 : clip.getItemCount();
+                    if (count < 1 || count > 2 || (bytes != null && count != 1)) throw new IOException();
+                    if (tree) {
+                        if (clip != null) throw new IOException();
+                        preview(screen, readTree(resolver, data.getData()));
+                        return;
+                    }
+                    SkillArchive archive = new SkillArchive();
+                    for (int i = 0; i < count; i++) {
+                        android.net.Uri uri = clip == null ? data.getData() : clip.getItemAt(i).getUri();
+                        if (uri == null || !"content".equals(uri.getScheme())) throw new java.io.IOException();
+                        if (bytes != null) {
+                            try (java.io.OutputStream out = resolver.openOutputStream(uri, "wt")) { out.write(bytes); }
+                            screen.activity.runOnUiThread(() -> screen.host().toast("技能包已导出"));
+                            return;
+                        }
+                        String name = "";
+                        try (android.database.Cursor c = resolver.query(uri, new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                            if (c != null && c.moveToFirst()) { name = c.getString(0); if (c.moveToNext()) throw new IOException(); }
+                        }
+                        if (name == null || !name.matches("(?i)[^/\\\\]+\\.(md|json|zip)")) throw new IOException();
+                        try (java.io.InputStream in = resolver.openInputStream(uri)) {
+                            if (count == 1 && name.toLowerCase(java.util.Locale.ROOT).endsWith(".zip")) {
+                                preview(screen, SkillArchive.unzip(in)); return;
+                            }
+                            if (count == 1 && name.toLowerCase(java.util.Locale.ROOT).endsWith(".json")) {
+                                String json = SkillArchive.text(SkillArchive.bounded(in, 512 * 1024));
+                                if (!json.trim().startsWith("{")) throw new IOException();
+                                screen.activity.runOnUiThread(() -> {
+                                    if (!stillCurrent(screen)) return;
+                                    if (screen instanceof SkillLibraryScreen) ((SkillLibraryScreen)screen).importSkillText(json);
+                                    else ((NativeManageScreen)screen).importSkillText(json);
+                                });
+                                return;
+                            }
+                            archive.add(name, SkillArchive.bounded(in, SkillArchive.limit(name)));
+                        }
+                    }
+                    preview(screen, archive.finish());
+                } catch (Exception e) {
+                    screen.activity.runOnUiThread(() -> screen.host().toast(bytes == null ? "请选择本机平铺目录或 ZIP：仅 SKILL.md（64 KB）和可选 skill.json（32 KB），UTF-8，无链接" : "导出失败，请检查文件权限"));
+                }
+            }, "skill-document").start();
+        }
+
+        private boolean stillCurrent(Screen source) {
+            if (!source.root.isAttachedToWindow()) return false;
+            if (source instanceof SkillLibraryScreen) return SkillLibraryScreen.local();
+            return source instanceof NativeManageScreen && ((NativeManageScreen)source).skillBot.equals(source.shell.currentBotId());
+        }
+
+        private void preview(Screen source, Map<String, Object> files) {
+            source.activity.runOnUiThread(() -> {
+                if (!stillCurrent(source)) return;
+                if (source instanceof SkillLibraryScreen) ((SkillLibraryScreen)source).previewFiles(files);
+                else {
+                    NativeManageScreen screen = (NativeManageScreen)source;
+                    screen.previewImport(fields("files", files));
+                }
+            });
+        }
+    }
+
+    private void previewImport(Map<String, Object> body) {
+        skillRequest("/api/skills/import/preview", body, "", data -> previewSkill(data, false));
+    }
+
+    private void previewSkill(Map<String, Object> data, boolean market) {
+        Map<String, Object> manifest = BotConfigJson.asObject(data.get("manifest"));
+        String hash = DashApi.str(data, "sha256", "");
+        if (manifest == null || hash.isEmpty()) { host().toast("缺少预览或摘要"); return; }
+        String id = DashApi.str(manifest, "id", "");
+        boolean locked = Boolean.TRUE.equals(data.get("quarantined"));
+        String text = (locked ? "含脚本声明或附件，仅保留说明并标为待隔离授权，不可启用。" : "只保存说明与清单，安装后需单独启用和授权。")
+                + "同名更新会重置原授权和名单。\n来源：" + data.get("source") + "\nSHA-256：" + hash + "\n文件：" + data.get("fileNames")
+                + "\n技能：" + manifest.get("name") + " · " + manifest.get("version") + "\n声明工具：" + manifest.get("allowedTools") + "\n\n" + data.get("instructions");
+        skillSheet("预览 · " + id, text, locked ? "确认隔离保存" : "确认安装", () -> skillRequest(
+                market ? "/api/skills/market/install" : "/api/skills/import/install",
+                fields("id", id, "expectedSha256", hash, "confirm", true), locked ? "已隔离，未执行脚本" : "已安装，默认关闭", null));
+    }
+
+    private void skillSheet(String title, String text, String action, Runnable confirm) {
+        ScrollView scroll = new ScrollView(activity);
+        TextView value = Ui.text(activity, text, Theme.T_BODY, t.textPrimary);
+        value.setTextIsSelectable(true);
+        scroll.addView(value);
+        PromptSheet.custom(activity, t, title, scroll, action, (dialog, button) -> { dialog.dismiss(); confirm.run(); },
+                null, null, "取消", null, true, true, null, null);
     }
 
     // ================================================================ 2. MCP 管理器（手机适配）
@@ -253,15 +686,17 @@ final class NativeManageScreen extends Screen {
         }
 
         LinearLayout top = Ui.addCard(content, activity, t, Theme.S3);
-        top.addView(Ui.strong(activity, "手机端适配 MCP 管理器", Theme.T_CARD, t.textPrimary));
-        top.addView(Ui.text(activity, "推荐接入远程 HTTP/SSE MCP（免下载即连）；本机 stdio（npx/uvx/node/python）已恢复完整容器 PATH，首次运行需联网下载依赖。",
+        if (busy || st == null) { top.addView(Ui.text(activity, "正在读取机器人 MCP…", Theme.T_BODY, t.textPrimary)); return; }
+        top.addView(Ui.strong(activity, "当前机器人：" + skillBot, Theme.T_CARD, t.textPrimary));
+        top.addView(Ui.text(activity, "从本机库选用时只添加停用副本。认证信息和启用状态仅在当前机器人配置。",
                 Theme.T_CAP, t.textSecondary), mt(dp(4)));
         top.addView(ModelsScreen.W.switchRow(activity, t, "启用 MCP 外部工具", globalEnabled ? "已开启" : "已关闭", globalEnabled,
                 on -> updateMcpConfig(cfg -> cfg.put("enabled", on), on ? "已启用 MCP" : "已关闭 MCP")),
                 mt(dp(Theme.S2)));
 
+        libraryButtons(top);
         LinearLayout btns = Ui.row(activity);
-        TextView addHttp = Ui.button(activity, t, "＋ 接入远程 HTTP MCP", true);
+        TextView addHttp = Ui.button(activity, t, "单独添加 HTTP", false);
         addHttp.setOnClickListener(v -> showAddRemoteMcpDialog());
         TextView reloadBtn = Ui.button(activity, t, "热重载", false);
         reloadBtn.setOnClickListener(v -> postJsonAndReload("/api/mcp/reload", "{}", "MCP 已热重载"));
@@ -271,7 +706,7 @@ final class NativeManageScreen extends Screen {
         btns.addView(reloadBtn, rlp);
         top.addView(btns, mt(dp(Theme.S2)));
 
-        TextView regBtn = Ui.button(activity, t, "🌐 搜索官方 MCP Registry（支持远程 HTTP/SSE）", false);
+        TextView regBtn = Ui.button(activity, t, "搜索官方 MCP Registry", false);
         regBtn.setOnClickListener(v -> showSearchMcpRegistryDialog());
         top.addView(regBtn, mt(dp(Theme.S1)));
 
@@ -279,7 +714,7 @@ final class NativeManageScreen extends Screen {
         LinearLayout curCard = Ui.addCard(content, activity, t, Theme.S2);
         curCard.addView(Ui.strong(activity, "已配置 MCP 服务（" + (statusRows == null ? 0 : statusRows.size()) + "）", Theme.T_BODY, t.textPrimary));
         if (statusRows == null || statusRows.isEmpty()) {
-            curCard.addView(Ui.text(activity, "暂未接入任何 MCP 服务；可点上方按钮添加远程地址，或从下方精选目录一键导入。",
+            curCard.addView(Ui.text(activity, "暂无服务，请从库中选用或为当前机器人单独添加。",
                     Theme.T_CAP, t.textTertiary), mt(dp(Theme.S1)));
         } else {
             for (int i = 0; i < statusRows.size(); i++) {
@@ -343,7 +778,17 @@ final class NativeManageScreen extends Screen {
         LinearLayout mktCard = Ui.addCard(content, activity, t, Theme.S2);
         mktCard.addView(Ui.strong(activity, "Whale OneBot 精选 MCP 目录", Theme.T_BODY, t.textPrimary));
         if (mktList == null || mktList.isEmpty()) {
-            mktCard.addView(Ui.text(activity, "暂无精选目录，可点上方「接入远程 HTTP MCP」手动添加。", Theme.T_CAP, t.textTertiary), mt(dp(Theme.S1)));
+            skillButton(mktCard, "读取在线精选目录", false, () -> {
+                host().toast("正在读取精选目录…");
+                new Thread(() -> {
+                    DashApi.Result result = extensionRequest("/api/mcp/market", null, 15000);
+                    activity.runOnUiThread(() -> {
+                        if (!root.isAttachedToWindow() || !skillBot.equals(shell.currentBotId())) return;
+                        if (!result.ok) { host().toast("目录读取失败，请检查网络"); return; }
+                        secondaryData = result.data; render();
+                    });
+                }, "mcp-market").start();
+            });
         } else {
             for (int i = 0; i < mktList.size(); i++) {
                 Map<String, Object> s = BotConfigJson.asObject(mktList.get(i));
@@ -375,7 +820,7 @@ final class NativeManageScreen extends Screen {
                     host().toast("正在查询官方 MCP Registry…");
                     new Thread(() -> {
                         String path = "/api/mcp/registry?q=" + android.net.Uri.encode(q) + "&limit=15";
-                        DashApi.Result r = DashApi.get(activity, path, 15000);
+                        DashApi.Result r = extensionRequest(path, null, 15000);
                         Map<String, Object> obj = BotConfigJson.asObject(r.data);
                         List<Object> list = obj == null ? null : BotConfigJson.asArray(obj.get("results"));
                         activity.runOnUiThread(() -> {
@@ -445,7 +890,7 @@ final class NativeManageScreen extends Screen {
         host().toast("正在测试远程 MCP 连通性…");
         new Thread(() -> {
             String body = "{\"server\":" + BotConfigJson.write(srv) + "}";
-            DashApi.Result r = DashApi.post(activity, "/api/mcp/test", body, 15000);
+            DashApi.Result r = extensionRequest("/api/mcp/test", body, 15000);
             Map<String, Object> resObj = BotConfigJson.asObject(r.data);
             final boolean ok = r.ok && resObj != null && Boolean.TRUE.equals(resObj.get("ok"));
             List<Object> tools = resObj == null ? null : BotConfigJson.asArray(resObj.get("tools"));
@@ -466,22 +911,20 @@ final class NativeManageScreen extends Screen {
     @SuppressWarnings("unchecked")
     private void importMcpServer(final Map<String, Object> srv, final String label) {
         updateMcpConfig(mcpObj -> {
-            mcpObj.put("enabled", Boolean.TRUE);
             List<Object> list = BotConfigJson.asArray(mcpObj.get("servers"));
             if (list == null) {
                 list = new ArrayList<Object>();
                 mcpObj.put("servers", list);
             }
             Map<String, Object> copy = new LinkedHashMap<String, Object>(srv);
-            // 无论来源是官方 Registry 还是精选目录，用户点击导入即默认启用
-            copy.put("enabled", Boolean.TRUE);
+            copy.put("enabled", Boolean.FALSE);
             String id = String.valueOf(copy.get("id"));
             for (int i = list.size() - 1; i >= 0; i--) {
                 Map<String, Object> old = BotConfigJson.asObject(list.get(i));
-                if (old != null && id.equals(String.valueOf(old.get("id")))) list.remove(i);
+                if (old != null && id.equalsIgnoreCase(String.valueOf(old.get("id")))) throw new IllegalArgumentException("已有同名 MCP 服务，未覆盖配置");
             }
             list.add(copy);
-        }, "已启用并保存 " + label);
+        }, "已添加停用的服务：" + label);
     }
 
     private void toggleMcpServer(final String id, final boolean enable) {
@@ -500,7 +943,7 @@ final class NativeManageScreen extends Screen {
 
     private void showEditMcpServerDialog(final String id, final boolean isRemote) {
         new Thread(() -> {
-            DashApi.Result cfgRes = DashApi.get(activity, "/api/config", 10000);
+            DashApi.Result cfgRes = extensionRequest("/api/config", null, 10000);
             Map<String, Object> cfg = BotConfigJson.asObject(cfgRes.data);
             Map<String, Object> mcpObj = cfg == null ? null : BotConfigJson.asObject(cfg.get("mcp"));
             List<Object> servers = mcpObj == null ? null : BotConfigJson.asArray(mcpObj.get("servers"));
@@ -578,7 +1021,7 @@ final class NativeManageScreen extends Screen {
     private void testExistingMcpServer(final String id) {
         host().toast("正在测试 MCP「" + id + "」连通性…");
         new Thread(() -> {
-            DashApi.Result cfgRes = DashApi.get(activity, "/api/config", 10000);
+            DashApi.Result cfgRes = extensionRequest("/api/config", null, 10000);
             Map<String, Object> cfg = BotConfigJson.asObject(cfgRes.data);
             Map<String, Object> mcpObj = cfg == null ? null : BotConfigJson.asObject(cfg.get("mcp"));
             List<Object> servers = mcpObj == null ? null : BotConfigJson.asArray(mcpObj.get("servers"));
@@ -593,7 +1036,7 @@ final class NativeManageScreen extends Screen {
                 activity.runOnUiThread(() -> host().toast("未找到该 MCP 配置"));
                 return;
             }
-            DashApi.Result r = DashApi.post(activity, "/api/mcp/test", "{\"server\":" + BotConfigJson.write(found) + "}", 20000);
+            DashApi.Result r = extensionRequest("/api/mcp/test", "{\"server\":" + BotConfigJson.write(found) + "}", 20000);
             Map<String, Object> resObj = BotConfigJson.asObject(r.data);
             boolean ok = r.ok && resObj != null && Boolean.TRUE.equals(resObj.get("ok"));
             List<Object> tools = resObj == null ? null : BotConfigJson.asArray(resObj.get("tools"));
@@ -620,20 +1063,21 @@ final class NativeManageScreen extends Screen {
 
     @SuppressWarnings("unchecked")
     private void updateMcpConfig(final MapMutator mutator, final String okMsg) {
-        // 优先走在线机器人控制台 /api/config 原子写入（单次请求内同步落盘 + 重载配置 + 重载 MCP，
-        // 彻底消除写文件后立刻并发打 /api/mcp/reload 抢读旧内存的竞态，且对非 legacy 机器人同样生效）；
-        // 仅在控制台离线时回退本地文件写入。
+        if (!skillBot.equals(shell.currentBotId()) || !skillBot.equals(DashApi.activeBotId())) { host().toast("机器人已切换，请重新进入"); return; }
+        // 只由运行端恢复掩码并写入。超时、冲突或鉴权失败都不再重放到本地配置文件。
         new Thread(() -> {
             try {
-                DashApi.Result getRes = DashApi.get(activity, "/api/config", 10000);
+                DashApi.Result getRes = extensionRequest("/api/config", null, 10000);
                 if (getRes.ok && getRes.data != null) {
                     Map<String, Object> cfg = BotConfigJson.asObject(getRes.data);
                     Map<String, Object> mcpObj = cfg == null ? null : BotConfigJson.asObject(cfg.get("mcp"));
-                    if (mcpObj == null) mcpObj = new LinkedHashMap<String, Object>();
+                    if (mcpObj == null) throw new IllegalArgumentException();
+                    String before = BotConfigJson.write(mcpObj);
                     mutator.apply(mcpObj);
                     Map<String, Object> patch = new LinkedHashMap<String, Object>();
                     patch.put("mcp", mcpObj);
-                    DashApi.Result postRes = DashApi.post(activity, "/api/config", BotConfigJson.write(patch), 25000);
+                    if (localExtensions) patch.put("__expectedMcp", BotConfigJson.parse(before));
+                    DashApi.Result postRes = extensionRequest("/api/config", BotConfigJson.write(patch), 25000);
                     if (postRes.ok) {
                         activity.runOnUiThread(() -> {
                             host().toast(okMsg);
@@ -642,27 +1086,13 @@ final class NativeManageScreen extends Screen {
                         return;
                     }
                 }
+            } catch (IllegalArgumentException conflict) {
+                activity.runOnUiThread(() -> host().toast("MCP 配置无效或已有同名服务，未覆盖")); return;
             } catch (Throwable ignore) {}
             activity.runOnUiThread(() -> {
-                try {
-                    BotConfigHost cfgHost = (activity instanceof BotConfigHost) ? (BotConfigHost) activity : null;
-                    if (cfgHost == null) { host().toast("当前无法写入 MCP 配置"); return; }
-                    String raw = cfgHost.loadConfigJson();
-                    Object doc = (raw != null && !raw.trim().isEmpty()) ? BotConfigJson.parse(raw) : new LinkedHashMap<String, Object>();
-                    Map<String, Object> mcpObj = BotConfigJson.asObject(BotConfigJson.get(doc, "mcp"));
-                    if (mcpObj == null) {
-                        mcpObj = new LinkedHashMap<String, Object>();
-                        BotConfigJson.set(doc, "mcp", mcpObj);
-                    }
-                    mutator.apply(mcpObj);
-                    if (cfgHost.saveConfigJson(BotConfigJson.write(doc))) {
-                        postJsonAndReload("/api/mcp/reload", "{}", okMsg);
-                    } else {
-                        host().toast("写入 config.json 失败");
-                    }
-                } catch (Throwable ex) {
-                    host().toast("更新 MCP 失败：" + ex.getMessage());
-                }
+                if (!root.isAttachedToWindow() || !skillBot.equals(shell.currentBotId())) return;
+                host().toast("未确认保存，正在刷新 MCP 配置，请核对后再操作");
+                reload();
             });
         }, "mcp-update").start();
     }
@@ -1073,7 +1503,7 @@ final class NativeManageScreen extends Screen {
 
     private void postJsonAndReload(final String path, final String jsonBody, final String okMsg) {
         new Thread(() -> {
-            DashApi.Result r = DashApi.post(activity, path, jsonBody, 15000);
+            DashApi.Result r = "mcp".equals(mode) ? extensionRequest(path, jsonBody, 15000) : DashApi.post(activity, path, jsonBody, 15000);
             activity.runOnUiThread(() -> {
                 host().toast(r.ok ? okMsg : ("操作失败：" + (r.error == null ? "未知错误" : r.error)));
                 reload();

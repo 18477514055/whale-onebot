@@ -1,20 +1,52 @@
 /**
- * [layer: shell-linux] 双轨全栈健康档案引擎（与 Android HealthArchiveEngine 同口径同语义）。
+ * [layer: shell-linux] 双轨全栈健康档案与事故分型引擎（与 Android 1.3.32 HealthArchiveEngine / SessionSignals / LoginShortcutPolicy 100% 同口径）。
  *
- * 功能对齐需求报告 L7：
- * - 双语故障翻译字典（-10004 / -10003 票据风暴 / 401 / 429 / ECONNREFUSED / TIMEOUT / MANUAL_LOGOUT 等）；
- * - 双口径在线分段统计（协议端在线时长 vs AI 完整响应在线时长）；
- * - 4 类人工归因标注（manual_logout / network_drop / platform_risk / other）；
- * - 一键导出脱敏全栈诊断包（绝不输出密钥/Cookie/Token）。
+ * 核心能力：
+ * - 双语故障翻译字典（覆盖 local.ticket_rule / native.lifecycle / 140022015 / -10004 / -10003 / 1006501 / B站重授权 / 抖音失效等）；
+ * - 统一读取各 Bot `<stateDir>/health/` 下的真实 events-*.jsonl、traffic-*.jsonl、flow-*.jsonl、forensics-latest.json、annotations.jsonl；
+ * - 复用 scripts/verify-login-run.mjs 的 `verifyTracks` 口径：登录段关联、终止路径分离（本地票据规则 vs 原生下线通知）、清理期回调剔除；
+ * - 分钟双轨（TRAFFIC_MINUTE + FLOW_MINUTE）汇总 + 被动资源告警（FD / memfd / 循环 P95 / 磁盘 / 写入异常 / 队列积压）；
+ * - 快登六时点（T0~T5）与 140022015 拒绝证据 + 掉线前 5 分钟行为回放（PRE_OFFLINE_FORENSICS）；
+ * - 全平台登录状态机（与 Android LoginShortcutPolicy.java 同口径），输出各平台是否需异常直达登录页；
+ * - 一键导出脱敏全栈诊断包（绝不输出密钥/Cookie/Token/真实账号）。
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { verifyTracks } from '../../scripts/verify-login-run.mjs';
 
 export const FAULT_DICTIONARY = Object.freeze({
+  LOCAL_TICKET_STOP: {
+    code: 'LOCAL_TICKET_STOP',
+    title: '本地票据规则保护停止（不等于注销凭据）',
+    en: 'Stopped by local ticket rule (local.ticket_rule)',
+    severity: 'critical',
+    advice: '本地检测到连续票据错误后已主动保护停止并退出 42；保留免扫码快登入口，建议先核对快登资格或手动重新扫码。'
+  },
+  NATIVE_KICKED_OFFLINE: {
+    code: 'NATIVE_KICKED_OFFLINE',
+    title: '收到 QQ 原生明确下线通知（native.lifecycle）',
+    en: 'QQ native offline notice (native.lifecycle)',
+    severity: 'critical',
+    advice: '属于原生回调下线通知（非本地票据规则触发）；避免并发登录或高频重试，先留证再手动登录。'
+  },
+  QUICK_LOGIN_REJECTED_140022015: {
+    code: 'QUICK_LOGIN_REJECTED_140022015',
+    title: '手动快登已被原生拒绝（140022015）',
+    en: 'Manual quick login rejected by native (140022015)',
+    severity: 'warn',
+    advice: '当前凭据已被拒绝，不再重复点击快登，请改用手动扫码重新登录。'
+  },
+  QUICK_LOGIN_NOT_ELIGIBLE: {
+    code: 'QUICK_LOGIN_NOT_ELIGIBLE',
+    title: '本机快登列表未确认可快登',
+    en: 'Quick login entry not eligible',
+    severity: 'warn',
+    advice: '列表缺少可快登标志或未匹配机器人账号，请直接扫码登录。'
+  },
   '-10004': {
     code: '-10004',
-    title: 'QQ 服务器强制登出 / 异地或风控踢线',
+    title: 'QQ 服务器强制登出 / 异地或风控踢线（-10004）',
     en: 'Kicked offline by server (-10004)',
     severity: 'critical',
     advice: '请勿高频重试，检查是否在其他设备登录或触发代理 IP 异地风控，等待后重新扫码。'
@@ -84,10 +116,38 @@ export const FAULT_DICTIONARY = Object.freeze({
   },
   '-10003': {
     code: '-10003',
-    title: 'SSO 票据连续失效（假在线盲区）',
+    title: 'SSO 票据连续失效（-10003）',
     en: 'Continuous SSO ticket invalid (-10003)',
     severity: 'critical',
-    advice: '虽底层通道可能仍显示绿灯，但业务收发已中断；需要手动重新扫码刷新登录态。'
+    advice: '虽底层通道可能仍显示绿灯，但业务收发已中断；需核对是否已转入本地保护并手动登录。'
+  },
+  WRITER_DEGRADED: {
+    code: 'WRITER_DEGRADED',
+    title: '监测落盘队列发生降级或写错',
+    en: 'Health event writer degraded',
+    severity: 'warn',
+    advice: '检查宿主机磁盘余量与目录权限，避免监测证据缺失。'
+  },
+  BILI_REAUTH_REQUIRED: {
+    code: 'BILI_REAUTH_REQUIRED',
+    title: 'B 站账号需要重新授权',
+    en: 'Bilibili account requires reauthorization',
+    severity: 'error',
+    advice: '跳转至对应 B 站绑定页重新扫码授权，切勿误删其他槽位登录态。'
+  },
+  BILI_CHALLENGE_EXPIRED: {
+    code: 'BILI_CHALLENGE_EXPIRED',
+    title: 'B 站本次扫码二维码已过期',
+    en: 'Bilibili login QR expired',
+    severity: 'warn',
+    advice: '仅本次扫码超时，不代表已保存登录失效；可按需重新发起一次扫码。'
+  },
+  DOUYIN_SESSION_EXPIRED: {
+    code: 'DOUYIN_SESSION_EXPIRED',
+    title: '抖音登录态已失效或需重新核验',
+    en: 'Douyin session expired',
+    severity: 'error',
+    advice: '前往抖音平台页重新导入或核验会话。'
   },
   MANUAL_LOGOUT: {
     code: 'MANUAL_LOGOUT',
@@ -140,14 +200,206 @@ export const ANNOTATION_LABELS = Object.freeze([
   { id: 'other', label: '其他原因' }
 ]);
 
+export const DELIVERY_ANNOTATION_LABELS = Object.freeze([
+  { id: 'delivery_observed', label: '人证确认：群/私聊已看到消息' },
+  { id: 'delivery_not_seen', label: '人证确认：对端未见到消息' }
+]);
+
+// 与 Android LoginShortcutPolicy.java 1:1 对应的平台登录状态机
+const SHORTCUT_STATES = Object.freeze({
+  OFF: { id: 'OFF', label: '未启', action: false },
+  STOPPED: { id: 'STOPPED', label: '未启动', action: false },
+  UNKNOWN: { id: 'UNKNOWN', label: '待核验', action: false },
+  PENDING: { id: 'PENDING', label: '待登录', action: false },
+  SAVED: { id: 'SAVED', label: '已保存', action: false },
+  RECORD: { id: 'RECORD', label: '核验记录', action: false },
+  ONLINE: { id: 'ONLINE', label: '在线', action: false },
+  MANUAL: { id: 'MANUAL', label: '待人工登录', action: true },
+  VERIFY: { id: 'VERIFY', label: '待验证', action: true },
+  QUICK: { id: 'QUICK', label: '快登未完成', action: true },
+  PROTECTED: { id: 'PROTECTED', label: '本地保护停止', action: true },
+  NATIVE: { id: 'NATIVE', label: '收到下线通知', action: true },
+  ENDED: { id: 'ENDED', label: '下线记录', action: true },
+  MISSING: { id: 'MISSING', label: '进程待核', action: true },
+  EXPIRED: { id: 'EXPIRED', label: '登录已失效', action: true },
+  REAUTH: { id: 'REAUTH', label: '需重新授权', action: true },
+  CHALLENGE: { id: 'CHALLENGE', label: '授权码过期', action: true },
+  MISMATCH: { id: 'MISMATCH', label: '账号不符', action: true },
+  DISCONNECTED: { id: 'DISCONNECTED', label: '连接断开', action: true },
+  NETWORK: { id: 'NETWORK', label: '网络待核', action: true },
+  CHECK: { id: 'CHECK', label: '状态待核', action: true },
+  TRAFFIC: { id: 'TRAFFIC', label: '收发待核', action: true },
+  TICKET: { id: 'TICKET', label: '票据异常', action: true },
+  FAILED: { id: 'FAILED', label: '运行异常', action: true },
+  AUTH_FAILED: { id: 'AUTH_FAILED', label: '授权未完成', action: true }
+});
+
+function connectionState(state) {
+  switch (String(state || '').trim()) {
+    case 'offline':
+    case 'disconnected':
+      return SHORTCUT_STATES.DISCONNECTED;
+    case 'network_error':
+    case 'network_unavailable':
+      return SHORTCUT_STATES.NETWORK;
+    case 'error':
+    case 'failed':
+      return SHORTCUT_STATES.FAILED;
+    case 'session_unconfirmed':
+    case 'degraded':
+    case 'stale':
+      return SHORTCUT_STATES.CHECK;
+    default:
+      return SHORTCUT_STATES.UNKNOWN;
+  }
+}
+
+export function evaluateQqLoginShortcut(qq = {}, live = false) {
+  if (!qq || typeof qq !== 'object') return SHORTCUT_STATES.UNKNOWN;
+  const raw = qq.raw || qq;
+  const phase = String(qq.phase || raw.phase || qq.state || '').trim();
+  const uin = String(qq.uin || raw.uin || '').trim();
+  const needsManual = Boolean(qq.needsManualLogin ?? raw.needsManualLogin);
+  const offlineReason = String(qq.offlineReason || raw.offlineReason || '').trim();
+  const termSource = String(raw.terminalEvidence?.source || '').trim();
+  const termAt = Number(raw.terminalEvidence?.observedAt || 0);
+  const localTicketStop = Boolean(
+    qq.localTicketStop
+    || (phase === 'token-expired' && termSource === 'local.ticket_rule' && termAt > 0)
+    || (needsManual && (phase === 'token-expired' || phase === 'recovering')
+      && (offlineReason === 'sso_ticket_revoked_-10003' || offlineReason === 'sso_ticket_revoked_-10004'))
+  );
+  const nativeOfflineNotice = Boolean(
+    qq.nativeOfflineNotice
+    || (phase === 'kicked-offline' && termSource === 'native.lifecycle' && termAt > 0)
+  );
+  const quickStage = String(qq.quickStage || raw.quickStage || '').trim();
+  const quickCode = raw.quickLoginResultCode != null ? String(raw.quickLoginResultCode).trim() : '';
+  const hasQuickOutcome = Boolean(
+    (needsManual && (phase === 'token-expired' || phase === 'waiting-manual-login') && /^-?[0-9]{1,9}$/.test(quickCode))
+    || (needsManual && phase === 'waiting-manual-login'
+      && /^(not_submitted|cancelled|unavailable|channel_timeout|identity_rejected|exception|verification|rejected)$/.test(quickStage))
+  );
+  const hasConfirmedEnd = localTicketStop || (!hasQuickOutcome && (phase === 'token-expired' || phase === 'kicked-offline'));
+  const fatalPhases = new Set([
+    'bot-start-failed', 'uncaught', 'unhandled-rejection', 'connect-failed',
+    'session-init-threw', 'getMsgService-threw', 'invalid-session-id',
+    'machine-guid-unavailable', 'machine-guid-invalid', 'agent-failed', 'failed', 'error'
+  ]);
+  const onlinePhases = new Set(['onebot-ready', 'agent-started', 'agent-running']);
+  const initPhases = new Set(['starting', 'connecting', 'authenticating', 'authenticated', 'initializing', 'recovering']);
+
+  if (localTicketStop) return SHORTCUT_STATES.PROTECTED;
+  if (nativeOfflineNotice) return SHORTCUT_STATES.NATIVE;
+  if (hasQuickOutcome) return SHORTCUT_STATES.QUICK;
+  if (hasConfirmedEnd) return phase === 'kicked-offline' ? SHORTCUT_STATES.ENDED : SHORTCUT_STATES.EXPIRED;
+  if (fatalPhases.has(phase)) return SHORTCUT_STATES.FAILED;
+  if (qq.snapshotStale) return live || uin ? SHORTCUT_STATES.CHECK : SHORTCUT_STATES.STOPPED;
+  if (qq.ssoTicketInvalid) return SHORTCUT_STATES.TICKET;
+  const msfLow = String(qq.msfStatus || raw.msfStatus || '').trim().toLowerCase();
+  if (['2', 'disconnected', 'kdisconnected', 'login-disconnected'].includes(msfLow) || phase === 'disconnected' || phase === 'offline') {
+    return SHORTCUT_STATES.DISCONNECTED;
+  }
+  if (!live) return (onlinePhases.has(phase) || initPhases.has(phase)) ? SHORTCUT_STATES.MISSING : SHORTCUT_STATES.STOPPED;
+  if (phase === 'verify-required') return SHORTCUT_STATES.VERIFY;
+  if (phase === 'qr-ready' || phase === 'scanned') return SHORTCUT_STATES.PENDING;
+  if (needsManual || phase === 'waiting-manual-login') return SHORTCUT_STATES.MANUAL;
+  if (qq.anomalyDegraded || Number(raw.unconfirmedSinceTraffic || 0) >= 2) return SHORTCUT_STATES.TRAFFIC;
+  if (phase === 'degraded' || Number(raw.health?.sso?.ticketErrorCount || 0) > 0) return SHORTCUT_STATES.CHECK;
+  if (onlinePhases.has(phase) && uin) return SHORTCUT_STATES.ONLINE;
+  return (!phase || initPhases.has(phase)) ? SHORTCUT_STATES.UNKNOWN : SHORTCUT_STATES.PENDING;
+}
+
+export function evaluateBiliLoginShortcut(bili = {}) {
+  const state = String(bili?.state || bili?.raw?.state || '').trim();
+  const expected = String(bili?.expectedMid || bili?.raw?.expectedMid || bili?.mid || bili?.raw?.mid || '').trim();
+  const actual = String(bili?.actualMid || bili?.raw?.actualMid || bili?.mid || bili?.raw?.mid || '').trim();
+  if (!expected) return SHORTCUT_STATES.PENDING;
+  if (state === 'verified' && actual && expected === actual) return SHORTCUT_STATES.ONLINE;
+  switch (state) {
+    case 'verified':
+      return !actual ? SHORTCUT_STATES.CHECK : SHORTCUT_STATES.MISMATCH;
+    case 'identity_mismatch':
+      return SHORTCUT_STATES.MISMATCH;
+    case 'reauth_required':
+    case 'authorization_required':
+      return SHORTCUT_STATES.REAUTH;
+    case 'session_expired':
+      return SHORTCUT_STATES.EXPIRED;
+    case 'expired':
+      return SHORTCUT_STATES.CHALLENGE;
+    case 'authorization_failed':
+      return SHORTCUT_STATES.AUTH_FAILED;
+    case 'stopped':
+    case 'cancelled':
+      return SHORTCUT_STATES.STOPPED;
+    default:
+      return connectionState(state);
+  }
+}
+
+export function evaluateDouyinLoginShortcut(douyin = {}) {
+  const saved = Boolean(douyin?.saved || douyin?.hasSession || douyin?.accountId || douyin?.cookieCount > 0);
+  const state = String(douyin?.state || '').trim();
+  if (!saved) return SHORTCUT_STATES.PENDING;
+  switch (state) {
+    case 'expired':
+    case 'session_expired':
+      return SHORTCUT_STATES.EXPIRED;
+    case 'reauth_required':
+      return SHORTCUT_STATES.REAUTH;
+    case 'verified':
+      return SHORTCUT_STATES.RECORD;
+    case 'saved_unconfirmed':
+    case 'unverified':
+      return SHORTCUT_STATES.CHECK;
+    default: {
+      const issue = connectionState(state);
+      return issue.action ? issue : SHORTCUT_STATES.SAVED;
+    }
+  }
+}
+
+export function quickRecordLabel(quickRecord, quickFlag = '', quickStage = '', quickCode = '') {
+  switch (String(quickRecord || '').trim()) {
+    case 'eligible':
+      return quickStage === 'rejected' && String(quickCode) === '140022015'
+        ? '有记录，本次快登已被拒绝'
+        : '已匹配，可尝试';
+    case 'missing':
+      return '列表为空';
+    case 'not_eligible':
+      switch (String(quickFlag || '').trim()) {
+        case 'disabled': return '有记录，快登标志为否';
+        case 'absent': return '有记录，未返回快登标志';
+        case 'non_boolean': return '有记录，快登标志格式未知';
+        case 'mixed': return '多条记录的快登标志不一致';
+        default: return '有记录，未确认可快登';
+      }
+    case 'mismatch': return '未匹配机器人';
+    case 'ambiguous': return '无法唯一确认账号';
+    case 'read_error': return '读取异常';
+    case 'read_timeout': return '读取超时';
+    case 'unavailable': return '列表接口不可用';
+    default: return '未核验';
+  }
+}
+
 export function translateFault(codeOrMessage) {
   const s = String(codeOrMessage || '').trim();
   if (!s) return null;
   if (FAULT_DICTIONARY[s]) return FAULT_DICTIONARY[s];
   const low = s.toLowerCase();
+  if (low.includes('local.ticket_rule') || low.includes('local_ticket_stop')) return FAULT_DICTIONARY.LOCAL_TICKET_STOP;
+  if (low.includes('native.lifecycle') || low.includes('native_kicked')) return FAULT_DICTIONARY.NATIVE_KICKED_OFFLINE;
+  if (low.includes('140022015')) return FAULT_DICTIONARY.QUICK_LOGIN_REJECTED_140022015;
+  if (low.includes('not_eligible')) return FAULT_DICTIONARY.QUICK_LOGIN_NOT_ELIGIBLE;
   if (low.includes('1006501')) return FAULT_DICTIONARY['1006501'];
   if (low.includes('-10004')) return FAULT_DICTIONARY['-10004'];
   if (low.includes('-10003') || low.includes('sso')) return FAULT_DICTIONARY['-10003'];
+  if (low.includes('writer_degraded')) return FAULT_DICTIONARY.WRITER_DEGRADED;
+  if (low.includes('reauth_required') || low.includes('bili_session_expired')) return FAULT_DICTIONARY.BILI_REAUTH_REQUIRED;
+  if (low.includes('douyin_session_expired')) return FAULT_DICTIONARY.DOUYIN_SESSION_EXPIRED;
   if (low.includes('1429') || low.includes('rate_limit')) return FAULT_DICTIONARY.SEND_RATE_BLOCKED;
   if (low.includes('result=120') || low.includes('muted')) return FAULT_DICTIONARY.GROUP_MUTED_120;
   if (low.includes('1401') || low.includes('1403')) return FAULT_DICTIONARY.ONEBOT_AUTH_FAILED;
@@ -168,6 +420,144 @@ export function desensitizeText(text) {
     .replace(/(sk-[A-Za-z0-9_-]{8,})/g, 'sk-***REDACTED***')
     .replace(/(Bearer\s+[A-Za-z0-9._~+/=-]{8,})/gi, 'Bearer ***REDACTED***')
     .replace(/((?:SESSDATA|bili_jct|DedeUserID|ac_time_value|cookie|password|token|apiKey|api_key)["']?\s*[:=]\s*["']?)([^"'\s,;}{]+)/gi, '$1***REDACTED***');
+}
+
+function safeReadJsonlTail(filePath, maxBytes = 2 * 1024 * 1024) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.size === 0) return { rows: [], badLines: 0, limited: false };
+    const readLen = Math.min(st.size, maxBytes);
+    const startPos = Math.max(0, st.size - readLen);
+    const buf = Buffer.allocUnsafe(readLen);
+    const fd = fs.openSync(filePath, 'r');
+    try { fs.readSync(fd, buf, 0, readLen, startPos); } finally { fs.closeSync(fd); }
+    let text = buf.toString('utf8');
+    if (startPos > 0) {
+      const nl = text.indexOf('\n');
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    const rows = [];
+    let badLines = 0;
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === 'object') rows.push(parsed);
+        else badLines += 1;
+      } catch {
+        badLines += 1;
+      }
+    }
+    return { rows, badLines, limited: startPos > 0 };
+  } catch {
+    return { rows: [], badLines: 0, limited: false };
+  }
+}
+
+function collectHealthFilesMap(healthDir, rangeDays = 7) {
+  const files = new Map();
+  if (!healthDir || !fs.existsSync(healthDir)) return files;
+  const cutoff = Date.now() - Math.max(1, Number(rangeDays) || 7) * 86_400_000;
+  const minDay = new Date(cutoff - 86_400_000).toISOString().slice(0, 10).replace(/-/g, '');
+  let names = [];
+  try { names = fs.readdirSync(healthDir).sort(); } catch { return files; }
+  for (const name of names) {
+    const m = /^(events|traffic|flow)-(\d{8})\.jsonl$/.exec(name);
+    const isAnnot = name === 'annotations.jsonl';
+    if (!m && !isAnnot) continue;
+    if (m && m[2] < minDay) continue;
+    const full = path.join(healthDir, name);
+    try {
+      const st = fs.lstatSync(full);
+      if (!st.isFile() || st.size > 32 * 1024 * 1024) continue;
+      files.set(`health/${name}`, () => fs.readFileSync(full));
+    } catch {}
+  }
+  return files;
+}
+
+function buildPassiveResourceAlerts(business = {}, botId = 'local') {
+  const alerts = [];
+  const MiB = 1024 * 1024;
+  for (const group of business.protocol || []) {
+    const m = group.metrics || {};
+    const fdMax = m.fdCount?.max;
+    const fdSoft = m.fdSoftLimit?.min;
+    if (Number.isFinite(fdMax) && Number.isFinite(fdSoft) && fdSoft > 0 && fdMax / fdSoft >= 0.7) {
+      alerts.push({
+        botId,
+        track: 'protocol',
+        severity: fdMax / fdSoft >= 0.85 ? 'critical' : 'warn',
+        code: 'FD_HIGH',
+        title: `协议进程 FD 占比偏高 (${fdMax}/${fdSoft})`,
+        detail: `首→末 ${m.fdCount?.first ?? '—'}→${m.fdCount?.last ?? '—'}，峰值 ${fdMax}，软限最低 ${fdSoft}`
+      });
+    }
+    if (Number.isFinite(m.memfdCount?.first) && Number.isFinite(m.memfdCount?.last) && m.memfdCount.last - m.memfdCount.first >= 30) {
+      alerts.push({
+        botId,
+        track: 'protocol',
+        severity: 'warn',
+        code: 'MEMFD_GROWTH',
+        title: `memfd 持续增长 (${m.memfdCount.first}→${m.memfdCount.last})`,
+        detail: `峰值 ${m.memfdCount.max}，需关注长期运行容量风险`
+      });
+    }
+    if (Number.isFinite(m.loopP95Ms?.max) && m.loopP95Ms.max >= 250) {
+      alerts.push({
+        botId,
+        track: 'protocol',
+        severity: m.loopP95Ms.max >= 800 ? 'critical' : 'warn',
+        code: 'LOOP_LAG_HIGH',
+        title: `协议事件循环 P95 延迟高 (${m.loopP95Ms.max} ms)`,
+        detail: `样本行数 ${m.loopP95Ms.n}`
+      });
+    }
+    if (Number.isFinite(m.availableBytes?.min) && m.availableBytes.min < 512 * MiB) {
+      alerts.push({
+        botId,
+        track: 'protocol',
+        severity: m.availableBytes.min < 128 * MiB ? 'critical' : 'warn',
+        code: 'DISK_LOW',
+        title: `磁盘可用空间偏低 (${Math.round(m.availableBytes.min / MiB)} MiB)`,
+        detail: '可能影响健康事件落盘与媒体缓存'
+      });
+    }
+    if ((m.writeErrors?.max || 0) > 0 || (m.pendingBatches?.max || 0) >= 8) {
+      alerts.push({
+        botId,
+        track: 'protocol',
+        severity: 'warn',
+        code: 'WRITER_BACKLOG',
+        title: `健康落盘存在积压或写错 (错 ${m.writeErrors?.max || 0} / 待写批 ${m.pendingBatches?.max || 0})`,
+        detail: '请检查磁盘与权限，避免监测证据缺口'
+      });
+    }
+  }
+  for (const group of business.core || []) {
+    const m = group.metrics || {};
+    if ((m.pending?.max || 0) >= 20 || (m.oldestAgeMs?.max || 0) >= 60_000) {
+      alerts.push({
+        botId,
+        track: 'core',
+        severity: 'warn',
+        code: 'CORE_QUEUE_BACKLOG',
+        title: `核心队列峰值偏高 (待处理 ${m.pending?.max ?? 0} / 最老 ${Math.round((m.oldestAgeMs?.max || 0) / 1000)}s)`,
+        detail: `入口积压峰 ${m.ingressPending?.max ?? 0}，循环延迟峰 ${m.lagMs?.max ?? 0} ms`
+      });
+    }
+    if ((m.writeErrors?.max || 0) > 0 || (m.dropped?.max || 0) > 0) {
+      alerts.push({
+        botId,
+        track: 'core',
+        severity: 'warn',
+        code: 'CORE_FLOW_LOSS',
+        title: `核心监控写入异常 (丢弃 ${m.dropped?.max || 0} / 写错 ${m.writeErrors?.max || 0})`,
+        detail: '部分核心分钟桶可能不完整'
+      });
+    }
+  }
+  return alerts;
 }
 
 export class HealthArchiveEngine {
@@ -236,14 +626,38 @@ export class HealthArchiveEngine {
     this._save();
   }
 
-  annotateEvent(eventId, labelId, note = '') {
-    const valid = ANNOTATION_LABELS.some((l) => l.id === labelId);
+  annotateEvent(eventId, labelId, note = '', { healthDir = '', loginSegmentId = '', platform = 'qq', code = '' } = {}) {
+    const valid = ANNOTATION_LABELS.some((l) => l.id === labelId) || DELIVERY_ANNOTATION_LABELS.some((l) => l.id === labelId);
     if (!valid) throw new Error(`Invalid annotation label: ${labelId}`);
+    const cleanNote = desensitizeText(note).slice(0, 200);
+    const now = Date.now();
+    // 若同时提供了 healthDir，按 Android HealthArchiveEngine 口径同步追加到 health/annotations.jsonl
+    if (healthDir) {
+      try {
+        fs.mkdirSync(healthDir, { recursive: true });
+        const row = {
+          at: now,
+          incidentKey: String(eventId || '').slice(0, 120),
+          code: String(code || '').slice(0, 64),
+          label: labelId,
+          note: cleanNote,
+          source: 'desktop',
+          platform,
+          ...(loginSegmentId ? { loginSegmentId } : {})
+        };
+        fs.appendFileSync(path.join(healthDir, 'annotations.jsonl'), `${JSON.stringify(row)}\n`, 'utf8');
+      } catch {}
+    }
     const ev = this._state.events.find((e) => e.id === eventId);
-    if (!ev) throw new Error(`Event not found: ${eventId}`);
-    ev.annotation = { labelId, note: desensitizeText(note).slice(0, 200), at: Date.now() };
-    this._save();
-    return ev;
+    if (ev) {
+      ev.annotation = { labelId, note: cleanNote, at: now };
+      this._save();
+      return ev;
+    }
+    if (healthDir) {
+      return { id: eventId, annotation: { labelId, note: cleanNote, at: now } };
+    }
+    throw new Error(`Event not found: ${eventId}`);
   }
 
   summary({ botId, limit = 80 } = {}) {
@@ -268,12 +682,221 @@ export class HealthArchiveEngine {
         protocolUptimePct: totalMs > 0 ? Number(((protocolOnlineMs / totalMs) * 100).toFixed(2)) : 100,
         aiUptimePct: totalMs > 0 ? Number(((aiResponsiveMs / totalMs) * 100).toFixed(2)) : 100
       },
-      annotationLabels: ANNOTATION_LABELS
+      annotationLabels: ANNOTATION_LABELS,
+      deliveryAnnotationLabels: DELIVERY_ANNOTATION_LABELS
     };
   }
 
-  exportDesensitizedBundle({ doctor, bots, logs = {}, agentSnapshots = {} } = {}) {
-    const SECRET_KEY_RE = /(?:token|secret|apikey|api_key|password|passwd|cookie|sessdata|bili_jct|authorization|providerkeys|privatekey|refresh_token)/i;
+  /**
+   * 统一读取真实容器健康轨（events-*.jsonl / traffic-*.jsonl / flow-*.jsonl / forensics-latest.json）
+   * 与本机守护事件档案，输出与 Android 1.3.32 监测中心完全对齐的分型视图。
+   */
+  loadUnifiedReport({ botStatuses = [], rangeDays = 7, botId = '', hours = 24 } = {}) {
+    const base = this.summary({ botId: botId || undefined, limit: 120 });
+    const targetBots = botId
+      ? botStatuses.filter((b) => b.id === botId)
+      : botStatuses;
+
+    const loginRuns = [];
+    const incidentBreakdown = {
+      localTicketRule: 0,
+      nativeLifecycle: 0,
+      localLifecycle: 0,
+      unclosed: 0,
+      other: 0
+    };
+    const quickLoginHistory = [];
+    const passiveResourceAlerts = [];
+    const preOfflineForensics = [];
+    const platformShortcuts = [];
+    const botTrackSummaries = [];
+    const qualityTotals = { eventLoss: 0, businessLoss: 0, badLines: 0, unmatchedSamples: 0 };
+
+    for (const bot of targetBots) {
+      const stateDir = bot?.paths?.stateDir || '';
+      const healthDir = stateDir ? path.join(stateDir, 'health') : '';
+      const qqRt = bot?.runtime?.qq || {};
+      const biliRt = bot?.runtime?.bili || {};
+      const douyinRt = bot?.runtime?.douyin || {};
+
+      // 1. 平台登录直达策略（与 Android LoginShortcutPolicy.java 同口径）
+      const plats = Array.isArray(bot.platforms) ? bot.platforms : ['qq'];
+      if (plats.includes('qq')) {
+        const st = evaluateQqLoginShortcut(qqRt, Boolean(qqRt.running));
+        platformShortcuts.push({
+          botId: bot.id,
+          botName: bot.name || bot.id,
+          platform: 'qq',
+          bindingId: 'initial-qq',
+          state: st.id,
+          label: st.label,
+          action: st.action,
+          canQuickLogin: Boolean(qqRt.canQuickLogin),
+          quickRecord: qqRt.quickRecord || 'unknown',
+          quickRecordLabel: quickRecordLabel(qqRt.quickRecord, qqRt.quickFlag, qqRt.quickStage, qqRt.quickLoginResultCode),
+          quickStage: qqRt.quickStage || 'idle',
+          quickLoginResultCode: qqRt.quickLoginResultCode ?? null,
+          detail: qqRt.offlineMessage || qqRt.offlineReason || qqRt.phase || ''
+        });
+      }
+      if (plats.includes('bili') || plats.includes('bilibili')) {
+        const st = evaluateBiliLoginShortcut(biliRt);
+        platformShortcuts.push({
+          botId: bot.id,
+          botName: bot.name || bot.id,
+          platform: 'bili',
+          bindingId: 'initial-bilibili',
+          state: st.id,
+          label: st.label,
+          action: st.action,
+          detail: biliRt.raw?.lastError || biliRt.raw?.stage || biliRt.state || ''
+        });
+      }
+      if (plats.includes('douyin')) {
+        const st = evaluateDouyinLoginShortcut(douyinRt);
+        platformShortcuts.push({
+          botId: bot.id,
+          botName: bot.name || bot.id,
+          platform: 'douyin',
+          bindingId: 'initial-douyin',
+          state: st.id,
+          label: st.label,
+          action: st.action,
+          detail: douyinRt.detail || douyinRt.state || ''
+        });
+      }
+
+      if (!healthDir || !fs.existsSync(healthDir)) continue;
+
+      // 2. 复用 scripts/verify-login-run.mjs 的实盘分钟轨与登录段复算
+      const filesMap = collectHealthFilesMap(healthDir, rangeDays);
+      if ([...filesMap.keys()].some((k) => k.startsWith('health/events-'))) {
+        try {
+          const verified = verifyTracks(filesMap, { hours: hours === 168 ? 168 : 24 });
+          qualityTotals.eventLoss += verified.quality?.eventLoss || 0;
+          qualityTotals.businessLoss += verified.quality?.businessLoss || 0;
+          qualityTotals.unmatchedSamples += verified.quality?.unmatchedSamples || 0;
+          const badCount = Object.values(verified.quality?.invalidRows || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+          qualityTotals.badLines += badCount;
+
+          for (const r of verified.runs || []) {
+            const pathType = r.stop === 'unclosed'
+              ? 'unclosed'
+              : r.endSource === 'local.ticket_rule'
+                ? 'local_ticket_rule'
+                : r.endSource === 'native.lifecycle'
+                  ? 'native_lifecycle'
+                  : r.endSource === 'local.lifecycle'
+                    ? 'local_lifecycle'
+                    : 'other';
+            if (pathType === 'local_ticket_rule') incidentBreakdown.localTicketRule += 1;
+            else if (pathType === 'native_lifecycle') incidentBreakdown.nativeLifecycle += 1;
+            else if (pathType === 'local_lifecycle') incidentBreakdown.localLifecycle += 1;
+            else if (pathType === 'unclosed') incidentBreakdown.unclosed += 1;
+            else incidentBreakdown.other += 1;
+
+            loginRuns.push({
+              botId: bot.id,
+              botName: bot.name || bot.id,
+              pathType,
+              ...r
+            });
+          }
+
+          const alerts = buildPassiveResourceAlerts(verified.business, bot.id);
+          passiveResourceAlerts.push(...alerts);
+          botTrackSummaries.push({
+            botId: bot.id,
+            botName: bot.name || bot.id,
+            covered: verified.covered,
+            selectedRun: verified.selected,
+            completeWindows: verified.business?.completeWindows || 0,
+            totalWindows: verified.business?.windows?.length || 0,
+            totals: verified.business?.totals || {},
+            protocolResources: verified.business?.protocol || [],
+            coreResources: verified.business?.core || [],
+            annotations: verified.business?.annotations || { delivery_observed: 0, delivery_not_seen: 0, unlinked: 0 }
+          });
+        } catch {}
+      }
+
+      // 3. 快登六时点（T0~T5）与阶段证据 + 掉线前 5 分钟回放
+      const eventFileNames = [...filesMap.keys()]
+        .filter((k) => k.startsWith('health/events-'))
+        .sort()
+        .slice(-3);
+      for (const rel of eventFileNames) {
+        const full = path.join(healthDir, rel.slice('health/'.length));
+        const { rows, badLines } = safeReadJsonlTail(full, 1024 * 1024);
+        qualityTotals.badLines += badLines;
+        for (const ev of rows) {
+          if (ev.code === 'QUICK_LOGIN_OBSERVATION' || ev.code === 'QUICK_LOGIN_STAGE' || ev.code === 'QUICK_LOGIN_FAILED') {
+            quickLoginHistory.push({
+              botId: bot.id,
+              botName: bot.name || bot.id,
+              at: ev.tsWall || ev.observedAt || 0,
+              code: ev.code,
+              source: ev.source || '',
+              sourceCode: ev.sourceCode || null,
+              loginSegmentId: ev.loginSegmentId || '',
+              operationId: ev.operationId || '',
+              point: ev.snapshot?.point || '',
+              stage: ev.snapshot?.quickStage || ev.snapshot?.stage || '',
+              record: ev.snapshot?.quickRecord || ev.snapshot?.record || '',
+              flag: ev.snapshot?.quickFlag || ev.snapshot?.flag || '',
+              listCount: ev.snapshot?.listCount ?? null,
+              elapsedMs: ev.snapshot?.elapsedMs ?? null,
+              detail: desensitizeText(ev.detail || '').slice(0, 200)
+            });
+          } else if (ev.code === 'PRE_OFFLINE_FORENSICS') {
+            preOfflineForensics.push({
+              botId: bot.id,
+              botName: bot.name || bot.id,
+              at: ev.tsWall || 0,
+              reason: ev.snapshot?.reason || ev.detail || '',
+              summary: ev.snapshot || {}
+            });
+          }
+        }
+      }
+
+      // 4. 读取最新的 forensics-latest.json（掉线前 5 分钟动作回放快照）
+      const forensicsFile = path.join(healthDir, 'forensics-latest.json');
+      if (fs.existsSync(forensicsFile)) {
+        try {
+          const doc = JSON.parse(fs.readFileSync(forensicsFile, 'utf8'));
+          preOfflineForensics.push({
+            botId: bot.id,
+            botName: bot.name || bot.id,
+            at: doc.capturedAt || doc.at || fs.statSync(forensicsFile).mtimeMs,
+            reason: doc.reason || 'latest-forensics',
+            summary: doc
+          });
+        } catch {}
+      }
+    }
+
+    loginRuns.sort((a, b) => (b.startAt || 0) - (a.startAt || 0));
+    quickLoginHistory.sort((a, b) => (b.at || 0) - (a.at || 0));
+    preOfflineForensics.sort((a, b) => (b.at || 0) - (a.at || 0));
+
+    return {
+      ...base,
+      schemaVersion: 3,
+      rangeDays,
+      incidentBreakdown,
+      loginRuns: loginRuns.slice(0, 60),
+      quickLoginHistory: quickLoginHistory.slice(0, 80),
+      passiveResourceAlerts: passiveResourceAlerts.slice(0, 40),
+      preOfflineForensics: preOfflineForensics.slice(0, 12),
+      platformShortcuts,
+      botTrackSummaries,
+      dataQuality: qualityTotals
+    };
+  }
+
+  exportDesensitizedBundle({ doctor, bots, logs = {}, agentSnapshots = {}, unifiedReport = null } = {}) {
+    const SECRET_KEY_RE = /(?:token|secret|apikey|api_key|password|passwd|cookie|sessdata|bili_jct|authorization|providerkeys|privatekey|refresh_token|ac_time_value|dedeuserid)/i;
     const sanitizeNode = (val, depth = 0) => {
       if (depth > 10 || val === null || val === undefined) return val;
       if (typeof val === 'string') return desensitizeText(val);
@@ -297,11 +920,11 @@ export class HealthArchiveEngine {
     };
     const bundle = {
       exportedAt: new Date().toISOString(),
-      schema: 'whale-health-diag-v2',
+      schema: 'whale-health-diag-v3',
       doctor: sanitizeNode(doctor),
       bots: sanitizeNode(bots),
       agentSnapshots: sanitizeNode(agentSnapshots),
-      archive: sanitizeNode(this.summary({ limit: 200 })),
+      archive: sanitizeNode(unifiedReport || this.summary({ limit: 200 })),
       logs: Object.fromEntries(
         Object.entries(logs).map(([k, arr]) => [k, (Array.isArray(arr) ? arr : []).map(desensitizeText)])
       )

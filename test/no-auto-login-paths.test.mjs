@@ -80,7 +80,11 @@ test('启动与登录通道就绪都不会发起登录', () => {
 test('宿主侧：无人工意图时不得自动拉起 QQ（异常退出只通知）', () => {
   const svc = fs.readFileSync(new URL('../android/app/src/com/whaleonebot/ContainerService.java', import.meta.url), 'utf8');
   // 容器就绪只执行用户显式请求
-  assert.match(svc, /boolean autoPullQq = userRequestedQq;/);
+  assert.match(svc, /boolean userRequestedQq = pendingUserStartQq && !botStopRequested;/);
+  const ready = svc.slice(svc.indexOf('final boolean userRequestedQq ='), svc.indexOf('int rc = bootProcess.waitFor()'));
+  assert.match(ready, /if \(!autoBotStarted && line\.contains\("--- container ready ---"\) && userRequestedQq\) \{[^}]*pendingUserStartQq = false;[^}]*startBot\(this, false\);/);
+  assert.equal((ready.match(/startBot\(/g)||[]).length,1);
+  assert.doesNotMatch(ready.slice(ready.indexOf('else if')), /startBot\(/);
   assert.match(svc, /容器就绪 → 不自动拉起 QQ（登录仅由用户显式触发）/);
   // 异常退出不得重拉
   assert.match(svc, /BOT: 异常退出后不自动重拉/);

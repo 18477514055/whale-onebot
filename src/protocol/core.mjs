@@ -28,8 +28,7 @@ const READ_FAILURES = new Map([
 //   报错信息仍然记账（`metrics.unknownOutcomes` / `lastUnknownAction`），运行端需要时查得到。
 //   **非发送类写动作（踢人/改名等）不套用这条**：它们不进 outbox、不会产生 held，
 //   对它们谎报成功才是真的危险。
-//   只覆盖**真正会产生 outbox 行**的动作（消息/转发/戳一戳）；像 `send_like`、`set_group_kick`
-//   这类不进 outbox 的写不套用——对它们谎报成功才是真的危险。
+//   实验拍一拍共用出站观测与非闩锁保护，但不走消息临时接受分支，未确认时单独返回 1504。
 const ACCEPT_WITHOUT_RECEIPT = action => typeof action === 'string' &&
   (['send_msg', 'send_private_msg', 'send_group_msg', 'send_forward_msg',
     'send_group_forward_msg', 'send_private_forward_msg'].includes(action) || action.endsWith('_poke'));
@@ -43,10 +42,51 @@ const HIGH_RISK_WRITE_ACTIONS = new Set([
 // 轻状态同步类写动作：不计入全局发信配额，不刷新发信抖动间隔锁，单独走轻量限频（防止自动标已读/贴表情饿死正常发信）
 const LIGHT_STATE_ACTIONS = new Set([
   'mark_msg_as_read', 'mark_group_msg_as_read', 'mark_private_msg_as_read',
-  'set_online_status', 'set_input_status', 'set_msg_emoji_like'
+  'set_online_status', 'set_input_status', 'set_msg_emoji_like', 'set_group_reaction'
 ]);
 // 读侧媒体下载/重取动作：需要触发 NTQQ 原生 downloadRichMedia 落盘，默认 10s 超时容易把稍大图/视频直接截杀
 const MEDIA_VIDEO_READ_ACTIONS = new Set(['get_message_videos']);
+function forwardResultStage(data,retcode,fault) {
+  if (retcode === 0) {
+    const list = data?.message ?? data?.messages;
+    return !Array.isArray(list) ? 'forwardMalformed' : list.length ? 'forwardNodes' : 'forwardEmpty';
+  }
+  switch (fault) {
+    case 'FORWARD_OUTER_REJECTED': return 'forwardOuterRejected';
+    case 'FORWARD_INNER_REJECTED': return 'forwardInnerRejected';
+    case 'FORWARD_NOT_FOUND': case 'MESSAGE_NOT_FOUND': return 'forwardMissing';
+    case 'UNSUPPORTED_NESTED_FORWARD': return 'forwardNested';
+    case 'UNSUPPORTED_FORWARD_CONTENT': return 'forwardUnsupported';
+    case 'INVALID_NATIVE_RESPONSE': return 'forwardMalformed';
+    case 'TIMEOUT': return 'forwardTimeout';
+    default: return 'forwardUnavailable';
+  }
+}
+// Describe only what the protocol returned. A URL is not proof of a successful download.
+function mediaResultStage(action, data, retcode, fault) {
+  if (retcode !== 0) {
+    switch (fault) {
+      case 'MESSAGE_NOT_FOUND': return 'indexMiss';
+      case 'MEDIA_MESSAGE_NOT_FOUND': return 'readbackUnverified';
+      case 'MEDIA_NO_VIDEO': return 'noVideo';
+      case 'VIDEO_TRANSFER_FAILED': return 'transferFailed';
+      case 'TIMEOUT': return 'mediaTimeout';
+      case 'MEDIA_INDEX_CHANGED': return 'mediaIndexChanged';
+      case 'CANCELLED': case 'STALE_SESSION': return 'mediaCancelled';
+      default: return 'mediaRejected';
+    }
+  }
+  const rows = action === 'get_message_videos' ? data?.videos : data;
+  if (!Array.isArray(rows) || !rows.length) return 'mediaEmpty';
+  const shapes = new Set(rows.slice(0, 16).map(row => {
+    const item = row?.data ?? row;
+    if ([item?.url, item?.file].some(s => typeof s === 'string' && s.startsWith('base64://'))) return 'mediaInline';
+    if (item?.path) return 'mediaPath';
+    if (typeof item?.url === 'string' && /^https?:\/\//i.test(item.url)) return 'mediaLink';
+    return 'mediaNoLocator';
+  }));
+  return shapes.size === 1 ? [...shapes][0] : 'mediaMixed';
+}
 const MEDIA_READ_ACTIONS = new Set(['get_message_images', 'get_msg', 'get_image', 'get_record', 'get_file']);
 // 高成本原生只读查询：防重登/群友批量查询瞬间扫爆 MSF 长连接（温和节流，不影响正常聊天）
 const HEAVY_NATIVE_READ_ACTIONS = new Set([
@@ -123,6 +163,7 @@ export class OneBotCore extends EventEmitter {
   #onOutbound;
   #refreshPending = 0;
   #probeSequence = 0;
+  #observationSeq = 0;
   #acceptedProbe = 0;
   // P1/P3 防风控：全局出站速率桶、轻状态同步独立速率桶、跨会话 10 分钟相似内容去重闸门、高危写动作限流、三级自动降级状态机与冷启动速率倍率
   #globalWriteMinute = [];
@@ -643,7 +684,26 @@ export class OneBotCore extends EventEmitter {
   dispatch = async request => { this.metrics.calls++; return this.#dispatch(request); };
   #dispatch = async (request,quickGuard) => {
     let echo;
-    const result = (retcode,data=null,wording='') => ({status:retcode===0?'ok':'failed',retcode,data,...(wording ? {message:wording,wording}:{}),...(echo!==undefined?{echo}:{})});
+    let sendObservation, mediaAction, mediaFault, forwardCode;
+    const result = (retcode,data=null,wording='') => {
+      if (mediaAction) {
+        try {
+          if (mediaAction === 'get_forward_msg') {
+            this.#healthOutbound('FORWARD_READ_RESULT',{action:mediaAction,retcode,
+              stage:forwardResultStage(data,retcode,mediaFault),nativeResult:forwardCode});
+          } else this.#healthOutbound('MEDIA_READ_RESULT', { action:mediaAction, retcode,
+            stage:mediaResultStage(mediaAction, data, retcode, mediaFault) });
+        } catch { /* diagnostics never change the response */ }
+      }
+      // Record the actual public return separately from bridge errors. Never forward params, IDs or echo.
+      if (sendObservation) {
+        try {
+          this.#healthOutbound('OUTBOUND_RESULT', { ...sendObservation, retcode,
+            hasMessageId: data?.message_id != null, acceptedWithoutReceipt: data?.accepted_without_receipt === true });
+        } catch { /* instrumentation cannot change the result */ }
+      }
+      return {status:retcode===0?'ok':'failed',retcode,data,...(wording ? {message:wording,wording}:{}),...(echo!==undefined?{echo}:{})};
+    };
     const unavailableAction = () => this.#bridge.isReattaching?.()
       ? result(1503, null, 'Bridge reattachment awaiting identity verification; action not submitted')
       : result(1404, null, 'Bridge capability unavailable');
@@ -656,6 +716,10 @@ export class OneBotCore extends EventEmitter {
     const { actions: ACTIONS, aliases: ALIASES = {}, localActions = {}, validateParams } = this.#profile;
     const action = Object.hasOwn(ALIASES,requestedAction) ? ALIASES[requestedAction] : requestedAction;
     if (typeof action !== 'string' || !Object.hasOwn(ACTIONS,action)) return result(1404,null,'Unsupported action');
+    if (!asynchronous && !rateLimited && ['get_message_images','get_message_videos','get_forward_msg'].includes(action)) mediaAction = action;
+    if (ACCEPT_WITHOUT_RECEIPT(action) && !asynchronous && !rateLimited) {
+      sendObservation = {action, operationId:`out-${this.#epoch}-${++this.#observationSeq}`, bridgeCalled:false};
+    }
     if (this.#closed) return result(1503,null,'Service closed');
     const mutation = ACTIONS[action].mutates;
     const nonLatching = this.#profile.nonLatchingActions?.has?.(action) === true;
@@ -700,7 +764,18 @@ export class OneBotCore extends EventEmitter {
         this.#profile.allowsAction?.(name) !== false &&
         (!ACTIONS[name].mutates || (!this.#readOnly && (!this.#freezeOnUnknown || !this.#uncertain)))));
     }
-    if (action==='can_send_image'||action==='can_send_record') return result(0,{yes:this.#serviceReady()});
+    if (action==='can_send_image'||action==='can_send_record') {
+      const writable=this.status().online && !this.#readOnly && this.#riskDefenseLevel!=='red' &&
+        (!this.#freezeOnUnknown || !this.#uncertain);
+      let yes=false;
+      if (writable) try {
+        const supported = this.#bridge.capabilities();
+        const canMessage = ['send_group_msg','send_private_msg','send_msg'].some(name => supported.includes(name) &&
+          Object.hasOwn(ACTIONS,name) && this.#profile.allowsAction?.(name)!==false);
+        yes=canMessage && this.#bridge.supportsMediaSend?.(action==='can_send_image'?'image':'record')===true;
+      } catch { /* unknown is not affirmative */ }
+      return result(0,{yes});
+    }
     let params;
     try { params=validateParams(action,request.params); } catch { return result(1400,null,'Invalid action parameters'); }
     if (outsideScope(params)) return result(1403, null, 'Action is outside the read-only test group');
@@ -787,6 +862,9 @@ export class OneBotCore extends EventEmitter {
     quickGuard?.signal?.addEventListener('abort',abortQuick,{once:true});
     const capabilityWithdrawn = Symbol('capability-withdrawn');
     let timer, submitted=false, timedOut=false, reading=false, persistenceFailed=false, operationPromise;
+    // Only a local bridge can positively identify the pre-nudge window. IPC or
+    // other bridges that report no phase retain their unknown-outcome semantics.
+    let nudgePreparing = false;
     const epoch=this.#epoch;
     const probeSequence=++this.#probeSequence;
     let verifying=true;
@@ -832,8 +910,10 @@ export class OneBotCore extends EventEmitter {
         else reading=true;
         // ★ D290：提交前打点 OUTBOUND_ATTEMPT；「发送类」判定复用 ACCEPT_WITHOUT_RECEIPT 集合语义。
         //   只打点：不新增 await、不改超时、不改重试。
-        if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_ATTEMPT', { action, mutation, latching, submitted, epoch });
+        if (sendObservation) sendObservation.bridgeCalled = true;
+        if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_ATTEMPT', { action, mutation, latching, submitted, epoch, operationId:sendObservation?.operationId });
         const data=await this.#bridge.call(action,params,{signal:controller.signal,
+          ...(action.endsWith('_poke') ? { onNudgePreparing: active => { nudgePreparing = active; } } : {}),
           ...(hasMediaSegment?{onBeforeSubmit:()=>{mediaSubmittedToNative=true;commitWriteAccounting();}}:{}),
           ...(quickGuard?{shouldSubmit:()=>this.#quickValid(quickGuard)}:{})});
         if(hasMediaSegment) commitWriteAccounting();
@@ -852,15 +932,19 @@ export class OneBotCore extends EventEmitter {
       if (data === capabilityWithdrawn) return unavailableAction();
       if(submitted && latching)this.outcomeStore?.confirmed();
       // ★ D290：发送成功（native 已接受）记 OUTBOUND_OK；全量 action 同步上报 ACTION_OBSERVED 供长期行为监测。
-      if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_OK', { action, mutation, latching, epoch });
+      if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_OK', { action, mutation, latching, epoch, operationId:sendObservation?.operationId });
       this.#healthOutbound('ACTION_OBSERVED', { action, ok: true, retcode: 0, mutation, reading });
       return result(0,data??null);
     } catch (error) {
       this.metrics.failures++;
+      if (mediaAction) mediaFault = timedOut ? 'TIMEOUT' : error?.code;
+      if (mediaAction==='get_forward_msg' && error instanceof BridgeError && Number.isSafeInteger(error.nativeResult) &&
+          Math.abs(error.nativeResult)<1e9) forwardCode=error.nativeResult;
       // ★ D290：发送类失败记 OUTBOUND_FAIL。上报的是**失败现场可得的错误码**：优先 native retcode，
       //   其次按「是否已提交」退到 1504（结果未知）/1503（未提交）。最终给运行端的 OneBot retcode
       //   仍由下面各分支决定 —— 打点不参与、不改任何返回码与控制流。
       if (ACCEPT_WITHOUT_RECEIPT(action)) this.#healthOutbound('OUTBOUND_FAIL', {
+        operationId:sendObservation?.operationId, bridgeRetcode:error?.retcode ?? null,
         action, mutation, latching, submitted, reading, timedOut,
         aborted: controller.signal.aborted === true,
         epoch,
@@ -879,7 +963,8 @@ export class OneBotCore extends EventEmitter {
       this.#healthOutbound('ACTION_OBSERVED', {
         action,
         ok: false,
-        retcode: Number(error?.retcode ?? (timedOut ? 1502 : 1500)),
+        operationId:sendObservation?.operationId,
+        retcode: Number(error?.retcode ?? (sendObservation ? (submitted ? 1504 : 1503) : (timedOut ? 1502 : 1500))),
         nativeResult: error?.nativeResult ?? null,
         nativeCode: String(error?.code ?? error?.name ?? ''),
         mutation,
@@ -912,6 +997,13 @@ export class OneBotCore extends EventEmitter {
         }
         const code=[1400,1403,1404,1500,1502,1503].includes(error.retcode)?error.retcode:1500;
         return result(code,null,error.outcome==='rejected'?'Native operation rejected':'Action was not submitted');
+      }
+      // Unconfirmed nudge is not an accepted outgoing message. It is also non-latching:
+      // an absent acknowledgment must not freeze the entire conversation or invalidate the session.
+      if (nudgePreparing) return result(timedOut ? 1502 : 1503, null, 'Nudge not submitted');
+      if (submitted && action.endsWith('_poke')) {
+        this.metrics.unknownOutcomes++; this.metrics.lastUnknownAction=action; this.metrics.lastUnknownLatching=false;
+        return result(1504,null,'Nudge outcome unknown; do not retry automatically');
       }
       if (submitted && !timedOut && !controller.signal.aborted && epoch === this.#epoch &&
           error instanceof BridgeError && error.outcome === 'unknown') {

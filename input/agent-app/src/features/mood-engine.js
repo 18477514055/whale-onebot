@@ -62,6 +62,7 @@ import {
   readCurrentPad,
   updatePadState,
   computePadModulation,
+  classifyPadQuadrant, lowEnergy,
   mapLegacyDeltaToPad
 } from './pad-affect.js';
 
@@ -934,6 +935,8 @@ export function currentMood(dataDir, chatKey = '', now = Date.now()) {
     const energy = Math.round(clamp(base.energy + lE * LOCAL_WEIGHT, 0, 100) * 10) / 10;
     const mood = Math.round(clamp(base.mood + lM * LOCAL_WEIGHT, 0, 100) * 10) / 10;
     const pad = readCurrentPad(dataDir, { sleeping: base.sleeping, now });
+    pad.quadrant = classifyPadQuadrant({ ...pad, energy });
+    pad.compatEnergy = energy;
     return {
       scope,
       energy, mood,
@@ -1198,14 +1201,14 @@ export function behaviorOf({ energy = BASELINE.energy, mood = BASELINE.mood, pad
   const m = clamp(mood, 0, 100);
 
   // 精力档：决定"能说多少"
-  const energyTier = e < 20 ? 'exhausted' : e < 40 ? 'tired' : e < 70 ? 'normal' : 'fresh';
+  const energyTier = e < 20 ? 'exhausted' : lowEnergy(e) ? 'tired' : e < 70 ? 'normal' : 'fresh';
   let maxSentences = energyTier === 'exhausted' ? 1 : energyTier === 'tired' ? 2 : energyTier === 'normal' ? 3 : 4;
 
   // 心情档：决定"想不想说话、语气如何"
   const moodTier = m < 25 ? 'bad' : m < 40 ? 'low' : m < 65 ? 'ok' : 'good';
 
   // ★ P1 PAD + 社交电量硬调制（若传入 pad，优先以社交电量可调百分比乘算 + 3 项硬调制为准）
-  const padMod = pad ? computePadModulation(pad, opts) : null;
+  const padMod = pad ? computePadModulation(pad, { ...opts, energy: e }) : null;
 
   let participationFactor = 1;
   if (padMod) {
@@ -1267,13 +1270,11 @@ export function moodPrompt(dataDir, chatKey = '', now = Date.now()) {
     ];
     // ★ 这里是"真的影响行为"的地方：给出**可执行的上限**，不是形容词
     lines.push(`- 这一轮最多说 ${b.maxSentences} 句${b.maxSentences <= 2 ? '，能一句说完就别两句' : ''}。`);
-    lines.push(`- 语气：${b.toneNote}。`);
+    lines.push(`- 语气：${b.toneNote.replace(/。$/, '')}。`);
     if (!b.proactiveAllowed) {
       lines.push('- 这一轮**不要主动开新话题**；有人找你再说。');
     }
-    if (cur.sleeping) {
-      lines.push('- 这个点通常已经睡了；被叫醒就回得短一点、慢一点，别硬撑。');
-    }
+    if (cur.sleeping) lines.push('- 现在是休息时段，简短回应就好。');
 
     // ── ★ 归因（用户要求："可以说一句在另外一个群遇到了什么事，但不用牵涉到具体情况"）
     //   ★★ 三条硬约束，缺一条就变成"泄露隐私"或"瞎编原因"：
@@ -1294,7 +1295,7 @@ export function moodPrompt(dataDir, chatKey = '', now = Date.now()) {
         + `\n- 但如果没人问，**不要主动提起**；也别说"我心情不好"这种自陈。`
       );
     } else {
-      lines.push('- 有人问你怎么这样，就说"没什么，就有点累/还好"这类含糊带过；**不要编具体原因**。');
+      lines.push('- 被问起时按当下感受简单回答，不要编造具体原因。');
     }
 
     lines.push('- 不要提"精力""心情""数值"这些词，也不要解释这条设定。');
@@ -1402,7 +1403,10 @@ export function moodOverview(dataDir, { now = Date.now() } = {}) {
       });
     }
     const pad = readCurrentPad(dataDir, { sleeping: global.sleeping, now });
-    const padMod = computePadModulation(pad, { moodCfg: getConfig()?.moodEngine });
+    const energy = Math.round(global.energy * 10) / 10;
+    pad.quadrant = classifyPadQuadrant({ ...pad, energy });
+    pad.compatEnergy = energy;
+    const padMod = computePadModulation(pad, { energy, moodCfg: getConfig()?.moodEngine });
     return {
       global: {
         energy: Math.round(global.energy * 10) / 10,

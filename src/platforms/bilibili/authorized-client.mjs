@@ -44,7 +44,8 @@ export async function openOwnedBiliClient(options, deps={}) {
     catch (e) {
       if (options.signal?.aborted) throw Error('Bilibili authorization cancelled');
       // Only positive evidence of logout/UID mismatch invalidates a saved session.
-      throw Error(['BILI_API_-101','BILI_IDENTITY_MISMATCH'].includes(e?.code) ? 'reauth_required' : 'authorization_failed');
+      const failure=Error(['BILI_API_-101','BILI_IDENTITY_MISMATCH'].includes(e?.code) ? 'reauth_required' : 'authorization_failed');
+      failure.phase='resume_identity';failure.transient=e?.transient===true;throw failure;
     }
   }
   if (options.interactive !== true) throw Error('reauth_required');
@@ -53,11 +54,12 @@ export async function openOwnedBiliClient(options, deps={}) {
 async function interactive(options,{fetchImpl = globalThis.fetch, now = Date.now, wait = sleep} = {},owned) {
   const {onQr,signal}=options;
   if (typeof onQr !== 'function' || signal?.aborted) throw Error('Bilibili authorization unavailable');
-  let verified, minimum, confirmedId, capturedRefreshToken = '';
+  let verified, minimum, confirmedId, capturedRefreshToken = '', phase='qr_generate';
   // Only first-time, explicitly interactive enrollment may discover the account.
   // The passport hint is never proof: checked() still verifies it against authenticated nav.
   const enroll=owned && options.enroll===true && options.selfId==null && options.peerId==null;
-  const challenge = createPassportChallenge({fetchImpl,now,async onApproved(cookie, extra) {
+  const challenge = createPassportChallenge({fetchImpl,now,onStage:step=>{phase=step;},async onApproved(cookie, extra) {
+    phase='qr_session';
     if (extra && typeof extra.refreshToken === 'string' && extra.refreshToken) {
       capturedRefreshToken = extra.refreshToken;
     }
@@ -66,7 +68,12 @@ async function interactive(options,{fetchImpl = globalThis.fetch, now = Date.now
     if(enroll){const hint=cookie.split('; ').find(p=>p.startsWith('DedeUserID='))?.slice('DedeUserID='.length);
       if(!/^[1-9]\d{0,15}$/.test(hint??'')||!Number.isSafeInteger(Number(hint)))throw Error('authorization_failed');
       target={...options,selfId:hint};}
-    verified = await checked(target,owned ? minimum : cookie,fetchImpl,owned);
+    // [layer: protocol] Fresh approval owns a new generation. Never import a previous
+    // binding's token; all later metadata frames must include this approval's token.
+    if (owned) target={...target,refreshMeta:capturedRefreshToken ? {refreshToken:capturedRefreshToken} : null};
+    phase='qr_identity';
+    try { verified = await checked(target,owned ? minimum : cookie,fetchImpl,owned); }
+    catch(e){if(e?.code==='BILI_IDENTITY_MISMATCH')phase='qr_identity_mismatch';throw e;}
     confirmedId=target.selfId;
   }});
   const cancel=()=>challenge.cancel();
@@ -74,12 +81,15 @@ async function interactive(options,{fetchImpl = globalThis.fetch, now = Date.now
   let end='failed';
   try {
     const {qrUrl,expiresAt}=await challenge.start();
+    phase='qr_present';
     if (!signal?.aborted) await onQr({url:qrUrl,expiresAt});
+    phase='qr_poll';
     while (!signal?.aborted) {
       await wait(PASSPORT_POLL_MS,undefined,{signal});
       const {status}=await challenge.poll();
       if (status==='approved' && verified && !signal?.aborted) {
         if (owned) {
+          phase='qr_persist';
           await options.onPersist(minimum,confirmedId);
           if (capturedRefreshToken && typeof options.onRefreshMeta === 'function') {
             await options.onRefreshMeta({ refreshToken: capturedRefreshToken }, confirmedId);
@@ -92,5 +102,7 @@ async function interactive(options,{fetchImpl = globalThis.fetch, now = Date.now
     }
   } catch { /* Never forward errors, response text, or URLs across the host boundary. */ }
   finally { minimum=undefined; capturedRefreshToken=''; signal?.removeEventListener('abort',cancel); cancel(); }
-  throw Error(`Bilibili authorization ${signal?.aborted?'cancelled':end}`);
+  const failure=Error(`Bilibili authorization ${signal?.aborted?'cancelled':end}`);
+  if(owned)failure.phase=phase;
+  throw failure;
 }

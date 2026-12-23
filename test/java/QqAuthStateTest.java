@@ -49,12 +49,12 @@ public final class QqAuthStateTest {
         check(!expired.isOnline(), "token-expired is offline");
         check(expired.isOfflineAlert(), "token-expired triggers offline alert");
         check(expired.healthLevel(true) == QqAuthState.LEVEL_OFFLINE_ACTION, "level offline action");
-        check(expired.shortBadge(true).contains("票据过期"), "badge labels token expired");
+        check(expired.shortBadge(true).contains("会话失效") && !expired.detailMessage(true).contains("140022015"), "legacy local token does not prove platform code");
 
         QqAuthState kicked = QqAuthState.parseBotJson(
                 "{\"phase\":\"kicked-offline\",\"uin\":\"\",\"offlineReason\":\"kicked_1006501\"}");
         check(kicked.isOfflineAlert(), "kicked-offline triggers alert");
-        check(kicked.shortBadge(true).contains("被踢"), "badge labels kicked");
+        check(kicked.shortBadge(true).contains("下线记录") && !kicked.detailMessage(true).contains("1006501"), "badge does not translate a local terminal into platform code");
 
         QqAuthState degraded = QqAuthState.parseBotJson(
                 "{\"phase\":\"degraded\",\"uin\":\"100000001\",\"needsManualLogin\":false}");
@@ -82,7 +82,7 @@ public final class QqAuthStateTest {
         check(storm.healthLevel(true) == QqAuthState.LEVEL_DEGRADED, "sso storm level degraded");
         check(storm.shortBadge(true).contains("票据异常") && storm.shortBadge(true).contains("-10003"),
                 "sso storm badge surfaces -10003");
-        check(storm.detailMessage(true).contains("静默掉线"), "sso storm detail explains silent offline");
+        check(!storm.detailMessage(true).contains("掉线") && storm.detailMessage(true).contains("5 次"), "sso error counts are not proof of a disconnect");
 
         // 单次 -10004 且无连续风暴（ticketErrorCount=1）不得误报掉线
         QqAuthState single10004 = QqAuthState.parseBotJson(
@@ -107,7 +107,7 @@ public final class QqAuthStateTest {
         check(!postWakeDead.isOnline(), "postWakeSilentSuspected must not report green online");
         check(postWakeDead.healthLevel(true) == QqAuthState.LEVEL_DEGRADED, "postWakeSilentSuspected raises degraded level");
         check(postWakeDead.silenceAlertBadge().contains("唤醒后零入站"), "silenceAlertBadge highlights wake silence");
-        check(postWakeDead.shortBadge(true).contains("哑火"), "shortBadge mentions 疑似哑火");
+        check(postWakeDead.shortBadge(true).equals("唤醒后零入站"), "shortBadge describes the observation only");
 
         QqAuthState fail1504 = QqAuthState.parseBotJson(
                 "{\"phase\":\"agent-running\",\"uin\":\"100000001\",\"msfStatus\":\"1\","
@@ -136,11 +136,11 @@ public final class QqAuthStateTest {
                         + "\"msfStatus\":\"online\",\"offlineReason\":\"sso_ticket_revoked_-10003\"}", staleAge);
         check(latestIncident.hasConfirmedSessionEnd(), "legacy final ticket evidence remains valid after expiry");
         check(!latestIncident.isOnline(), "legacy MSF flag never overrides the terminal evidence");
-        check(latestIncident.shortBadge(true).equals("QQ 会话失效 · 待人工登录"), "ticket failure is explicit");
+        check(latestIncident.shortBadge(true).contains("本地保护"), "local stop is explicit");
         check(latestIncident.monitorDetail(true).contains("-10003"), "detail preserves observed error code");
         check(latestIncident.monitorDetail(true).contains("数据已过期"), "freshness stays visible separately");
         check(!latestIncident.monitorDetail(true).contains("平台的下线通知"), "ticket failure is not a kick notification");
-        check(latestIncident.shortBadge(false).contains("会话失效"), "stopped host does not erase the final fault");
+        check(latestIncident.shortBadge(false).contains("本地保护"), "stopped host does not erase the final fault");
 
         QqAuthState lastOnline = QqAuthState.parseBotJson(
                 "{\"phase\":\"agent-running\",\"uin\":\"12345678\",\"msfStatus\":\"online\"}", staleAge);
@@ -152,10 +152,30 @@ public final class QqAuthStateTest {
         check(transition.shortBadge(true).equals("当前状态未知"), "stale manual transition stays unknown");
         QqAuthState ended = QqAuthState.parseBotJson(
                 "{\"phase\":\"token-expired\",\"needsManualLogin\":true,\"offlineReason\":\"sso_ticket_revoked_-10004\"}", staleAge);
-        check(ended.shortBadge(true).contains("会话失效"), "new terminal phase retains qualified ticket evidence");
+        check(ended.shortBadge(true).contains("本地保护"), "new terminal phase retains qualified ticket evidence");
+        QqAuthState quick = QqAuthState.parseBotJson("{\"phase\":\"token-expired\",\"needsManualLogin\":true,\"quickLoginResultCode\":\"140022015\"}");
+        check(quick.shortBadge(true).contains("140022015") && quick.detailMessage(true).contains("未建立新登录"), "quick failure is not a new session end");
+        check(!quick.hasConfirmedSessionEnd(), "legacy quick return does not create a second terminal");
+        QqAuthState saved = QqAuthState.parseBotJson("{\"phase\":\"token-expired\",\"offlineReason\":\"sso_ticket_revoked_-10003\",\"quickRecord\":\"eligible\",\"needsManualLogin\":true}", staleAge);
+        check(!saved.canQuickLogin && saved.forDisplay(false).monitorDetail(false).contains("可先点") && saved.quickRecordLabel().contains("匹配"), "manual login survives a stopped process without enabling recovery");
+        QqAuthState rejected = QqAuthState.parseBotJson("{\"phase\":\"waiting-manual-login\",\"quickRecord\":\"eligible\",\"quickStage\":\"rejected\",\"quickLoginResultCode\":140022015,\"needsManualLogin\":true}");
+        check(rejected.forDisplay(false).detailMessage(true).contains("已找到") && rejected.shortBadge(true).contains("140022015") && !rejected.hasConfirmedSessionEnd(), "matched but rejected");
+        check(!rejected.quickRecordLabel().contains("可尝试") && rejected.detailMessage(true).contains("手动扫码"), "a local match is not approval after refusal");
+        QqAuthState unread = QqAuthState.parseBotJson("{\"phase\":\"waiting-manual-login\",\"quickStage\":\"not_submitted\",\"quickRecord\":\"read_error\",\"needsManualLogin\":true}");
+        check(unread.detailMessage(true).contains("读取异常") && unread.detailMessage(true).contains("未提交"), "read error is not an empty list");
+        for (String[] pair : new String[][]{{"disabled","标志为否"},{"absent","未返回"},{"non_boolean","格式未知"},{"mixed","不一致"},{"","未确认"}}) {
+            QqAuthState flag = QqAuthState.parseBotJson("{\"phase\":\"waiting-manual-login\",\"quickStage\":\"not_submitted\",\"quickRecord\":\"not_eligible\",\"needsManualLogin\":true,\"quickFlag\":\"" + pair[0] + "\"}");
+            check(flag.detailMessage(true).contains(pair[1]) && flag.detailMessage(true).contains("未提交"), "quick flag: " + pair[0]);
+        }
+        QqAuthState pending = QqAuthState.parseBotJson("{\"phase\":\"quick-login\",\"quickStage\":\"accepted\"}");
+        check(!pending.isOnline() && pending.shortBadge(true).contains("待确认身份"), "acceptance alone is not authentication");
+        QqAuthState uncertain = QqAuthState.parseBotJson("{\"phase\":\"onebot-ready\",\"uin\":\"100000001\",\"msfStatus\":\"1\",\"unconfirmedSinceTraffic\":2}");
+        check(!uncertain.isOnline() && uncertain.shortBadge(true).contains("回执待核对") && uncertain.detailMessage(true).contains("送达情况未知"), "unconfirmed sends remain uncertain despite msf 1");
         QqAuthState platformNotice = QqAuthState.parseBotJson("{\"phase\":\"kicked-offline\"}", staleAge);
         check(platformNotice.hasConfirmedSessionEnd(), "platform kick remains a known historical terminal event");
-        check(platformNotice.shortBadge(true).contains("平台通知"), "only kick phase labels platform notification");
+        check(platformNotice.shortBadge(true).contains("下线记录") && !platformNotice.shortBadge(true).contains("平台通知"), "legacy phase alone does not establish the notification source");
+        QqAuthState observed = QqAuthState.parseBotJson("{\"phase\":\"kicked-offline\",\"terminalEvidence\":{\"source\":\"native.lifecycle\",\"observedAt\":100}}", staleAge);
+        check(observed.shortBadge(true).contains("收到 QQ 下线通知") && observed.monitorDetail(true).contains("数据已过期"), "explicit notification and stale snapshot are separate facts");
     }
 
     private static void testVerifyAndDeepLinkSafety() {

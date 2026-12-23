@@ -26,6 +26,9 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 final class PrivateChatScreen extends Screen {
 
     private final BotConfigHost cfg;
+    private final BotConfigScreen.SaveSession saves;
+    private Map<String, Object> initial;
+    private boolean leaving;
 
     private Object data;
     private boolean loaded;
@@ -42,10 +45,14 @@ final class PrivateChatScreen extends Screen {
     private LinearLayout body;
     private EditText cooldownInput;
     private EditText maxMsgsInput;
+    private TextView personaLabel;
+    private TextView whitelistLabel;
+    private boolean visitingWhitelist;
 
     PrivateChatScreen(AppShell shell, BotConfigHost host) {
         super(shell);
         this.cfg = host;
+        this.saves = new BotConfigScreen.SaveSession(this, host);
     }
 
     @Override
@@ -71,10 +78,8 @@ final class PrivateChatScreen extends Screen {
         barRow.setPadding(dp(Theme.S3), dp(Theme.S2), dp(Theme.S2), dp(Theme.S2));
         TextView reloadBtn = Ui.button(activity, t, "重新载入", false);
         reloadBtn.setOnClickListener(v -> {
-            loaded = false;
-            ensureLoaded();
-            render();
-            host().toast("已恢复已保存的私聊设置");
+            if (hasUnsavedChanges()) saves.confirmDiscard(this::reload);
+            else reload();
         });
         TextView saveBtn = Ui.button(activity, t, "保存私聊设置", true);
         saveBtn.setOnClickListener(v -> save());
@@ -95,6 +100,18 @@ final class PrivateChatScreen extends Screen {
         render();
     }
 
+    private void reload() {
+        loaded = false;
+        ensureLoaded();
+        if (loadError != null && initial != null) {
+            host().toast(loadError + "，草稿保留");
+            loadError = null;
+            return;
+        }
+        render();
+        if (loadError == null) host().toast("已恢复已保存的私聊设置");
+    }
+
     private void ensureLoaded() {
         if (loaded) return;
         loaded = true;
@@ -105,18 +122,25 @@ final class PrivateChatScreen extends Screen {
                 loadError = "读不到 config.json";
                 return;
             }
-            data = BotConfigJson.parse(raw);
-            Object pc = BotConfigJson.get(data, "privateChat");
-            enabled = BotConfigJson.get(pc, "enabled") == null || ModelsScreen.U.truthy(BotConfigJson.get(pc, "enabled"));
-            replyCooldownSec = intOf(BotConfigJson.get(pc, "replyCooldownSec"), 0, 0, 3600);
-            proactiveEnabled = ModelsScreen.U.truthy(BotConfigJson.get(pc, "proactiveEnabled"));
-            allowImage = BotConfigJson.get(pc, "allowImage") == null || ModelsScreen.U.truthy(BotConfigJson.get(pc, "allowImage"));
-            allowVoice = BotConfigJson.get(pc, "allowVoice") == null || ModelsScreen.U.truthy(BotConfigJson.get(pc, "allowVoice"));
-            maxMessagesPerRun = intOf(BotConfigJson.get(pc, "maxMessagesPerRun"), 3, 1, 10);
-            personaId = ModelsScreen.U.s(BotConfigJson.get(pc, "personaId")).trim();
+            loadForm(BotConfigJson.parse(raw));
         } catch (Throwable ex) {
             loadError = "读取配置失败：" + ex.getMessage();
         }
+    }
+
+    private void loadForm(Object doc) {
+        Object pc = BotConfigJson.get(doc, "privateChat");
+        if (!BotConfigJson.isObject(doc) || (pc != BotConfigJson.MISSING && !BotConfigJson.isObject(pc)))
+            throw new IllegalArgumentException("私聊配置不是对象");
+        data = doc;
+        enabled = !BotConfigJson.has(pc, "enabled") || ModelsScreen.U.truthy(BotConfigJson.get(pc, "enabled"));
+        replyCooldownSec = intOf(BotConfigJson.displayValue(doc, "privateChat.replyCooldownSec"), 0, 0, 3600);
+        proactiveEnabled = ModelsScreen.U.truthy(BotConfigJson.get(pc, "proactiveEnabled"));
+        allowImage = !BotConfigJson.has(pc, "allowImage") || ModelsScreen.U.truthy(BotConfigJson.get(pc, "allowImage"));
+        allowVoice = !BotConfigJson.has(pc, "allowVoice") || ModelsScreen.U.truthy(BotConfigJson.get(pc, "allowVoice"));
+        maxMessagesPerRun = intOf(BotConfigJson.displayValue(doc, "privateChat.maxMessagesPerRun"), 3, 1, 10);
+        personaId = ModelsScreen.U.s(BotConfigJson.get(pc, "personaId")).trim();
+        initial = form();
     }
 
     private void render() {
@@ -135,28 +159,27 @@ final class PrivateChatScreen extends Screen {
         c1.addView(switchRow("启用私聊回复", "关闭后机器人将忽略所有好友/临时私聊消息（不触发唤醒）", enabled,
                 on -> enabled = on));
         c1.addView(Ui.divider(activity, t));
-        c1.addView(switchRow("允许私聊主动关怀", "开启后机器人会偶尔向熟络好友主动发私信问候", proactiveEnabled,
+        c1.addView(switchRow("允许私聊主动关怀（兼容项）", "可保存，未确认当前核心使用此开关", proactiveEnabled,
                 on -> proactiveEnabled = on));
 
-        List<Object> allowPriv = BotConfigJson.asArray(BotConfigJson.get(data, "allow.private"));
-        int allowCount = allowPriv == null ? 0 : allowPriv.size();
         c1.addView(Ui.divider(activity, t));
         LinearLayout wlRow = Ui.row(activity);
         wlRow.setPadding(0, dp(Theme.S2), 0, dp(Theme.S1));
         LinearLayout wlInfo = Ui.column(activity);
         wlInfo.addView(Ui.strong(activity, "私聊白名单", Theme.T_BODY, t.textPrimary));
-        wlInfo.addView(Ui.text(activity,
-                allowCount > 0 ? ("当前允许 " + allowCount + " 位好友私聊（支持一键拉取全部好友）")
-                        : "当前未填私聊白名单 · 点击前往挑选好友",
-                Theme.T_CAP, t.textSecondary));
+        whitelistLabel = Ui.text(activity, whitelistSummary(data), Theme.T_CAP, t.textSecondary);
+        wlInfo.addView(whitelistLabel);
         wlRow.addView(wlInfo, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
         TextView wlBtn = Ui.button(activity, t, "选好友", false);
-        wlBtn.setOnClickListener(v -> shell.pushBotConfigGroup(shell.currentBotId(), "白名单"));
+        wlBtn.setOnClickListener(v -> {
+            visitingWhitelist = true;
+            shell.pushBotConfigGroup(shell.currentBotId(), "白名单");
+        });
         wlRow.addView(wlBtn, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
         c1.addView(wlRow, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
         // 区块 2：回复节奏与多模态
-        TextView s2 = Ui.strong(activity, "回复节奏与多模态", Theme.T_CAP, t.textSecondary);
+        TextView s2 = Ui.strong(activity, "回复节奏与多模态（兼容项）", Theme.T_CAP, t.textSecondary);
         LinearLayout.LayoutParams s2lp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
         s2lp.topMargin = dp(Theme.S3);
         s2lp.bottomMargin = dp(Theme.S1);
@@ -164,8 +187,9 @@ final class PrivateChatScreen extends Screen {
 
         LinearLayout c2 = Ui.addCard(body, activity, t, 0);
         c2.addView(Ui.strong(activity, "私聊回复冷却（秒）", Theme.T_BODY, t.textPrimary));
-        c2.addView(Ui.text(activity, "0 = 不限制，对方每发一句都立即响应；设 10~60 可防刷屏连发",
+        c2.addView(Ui.text(activity, "0～3600 秒。以下设置保留供兼容使用，未确认当前核心执行私聊冷却、拆分或媒体限制。",
                 Theme.T_CAP, t.textSecondary));
+        showAliasNotice(c2, "privateChat.replyCooldownSec");
         cooldownInput = new EditText(activity);
         cooldownInput.setInputType(InputType.TYPE_CLASS_NUMBER);
         cooldownInput.setSingleLine(true);
@@ -177,8 +201,9 @@ final class PrivateChatScreen extends Screen {
 
         c2.addView(Ui.divider(activity, t));
         c2.addView(Ui.strong(activity, "单轮最多连发条数", Theme.T_BODY, t.textPrimary));
-        c2.addView(Ui.text(activity, "默认 3 条，限制私聊一次回复拆成多少个气泡（1~10）",
+        c2.addView(Ui.text(activity, "每轮气泡数（1～10）",
                 Theme.T_CAP, t.textSecondary));
+        showAliasNotice(c2, "privateChat.maxMessagesPerRun");
         maxMsgsInput = new EditText(activity);
         maxMsgsInput.setInputType(InputType.TYPE_CLASS_NUMBER);
         maxMsgsInput.setSingleLine(true);
@@ -189,12 +214,12 @@ final class PrivateChatScreen extends Screen {
         c2.addView(maxMsgsInput, milp);
 
         c2.addView(Ui.divider(activity, t));
-        c2.addView(switchRow("私聊允许发送图片/表情包", "关闭后私聊仅发文字", allowImage, on -> allowImage = on));
+        c2.addView(switchRow("私聊允许发送图片/表情包", "兼容项，不代替工具权限", allowImage, on -> allowImage = on));
         c2.addView(Ui.divider(activity, t));
         c2.addView(switchRow("私聊允许发送语音", "需已配置语音合成 TTS", allowVoice, on -> allowVoice = on));
 
         // 区块 3：私聊专属人设
-        TextView s3 = Ui.strong(activity, "私聊专属人设", Theme.T_CAP, t.textSecondary);
+        TextView s3 = Ui.strong(activity, "私聊专属人设（兼容项，未确认核心使用）", Theme.T_CAP, t.textSecondary);
         LinearLayout.LayoutParams s3lp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
         s3lp.topMargin = dp(Theme.S3);
         s3lp.bottomMargin = dp(Theme.S1);
@@ -204,9 +229,8 @@ final class PrivateChatScreen extends Screen {
         LinearLayout pRow = Ui.row(activity);
         LinearLayout pInfo = Ui.column(activity);
         pInfo.addView(Ui.strong(activity, "当前私聊人设", Theme.T_BODY, t.textPrimary));
-        pInfo.addView(Ui.text(activity,
-                personaId.isEmpty() ? "跟随全局默认人设" : ("独立人设：" + personaId),
-                Theme.T_CAP, t.textSecondary));
+        personaLabel = Ui.text(activity, personaText(), Theme.T_CAP, t.textSecondary);
+        pInfo.addView(personaLabel);
         pRow.addView(pInfo, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
         TextView pickBtn = Ui.button(activity, t, "选择人设", false);
         pickBtn.setOnClickListener(v -> showPersonaPicker());
@@ -214,6 +238,24 @@ final class PrivateChatScreen extends Screen {
         c3.addView(pRow, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
         body.addView(new View(activity), Ui.llp(MATCH_PARENT, dp(Theme.TOUCH + Theme.S4 + 24)));
+    }
+
+    private String whitelistSummary(Object doc) {
+        List<Object> items = BotConfigJson.asArray(BotConfigJson.get(doc, "allow.private"));
+        return items == null || items.isEmpty() ? "名单为空，实际范围取决于放行设置" : "名单已登记 " + items.size() + " 位好友";
+    }
+
+    @Override void onAttach() {
+        super.onAttach();
+        if (!visitingWhitelist) return;
+        visitingWhitelist = false;
+        // 有草稿时不能重置基线，否则无法发现专页在同一字段上的冲突。
+        try {
+            Object latest = BotConfigJson.parse(cfg.loadConfigJson());
+            if (!BotConfigJson.isObject(latest)) throw new IllegalArgumentException();
+            if (hasUnsavedChanges()) whitelistLabel.setText(whitelistSummary(latest));
+            else { loadForm(latest); render(); }
+        } catch (Exception ex) { whitelistLabel.setText("未能刷新名单，请重新载入"); }
     }
 
     private View switchRow(String title, String sub, boolean checked, java.util.function.Consumer<Boolean> onChange) {
@@ -228,6 +270,15 @@ final class PrivateChatScreen extends Screen {
         sw.setOnCheckedChangeListener((btn, isChecked) -> onChange.accept(isChecked));
         row.addView(sw, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
         return row;
+    }
+
+    private void showAliasNotice(LinearLayout box, String path) {
+        String notice = BotConfigJson.aliasNotice(data, path);
+        if (!notice.isEmpty()) box.addView(Ui.text(activity, notice, Theme.T_CAP, t.textPrimary));
+    }
+
+    private String personaText() {
+        return personaId.isEmpty() ? "跟随全局默认人设" : ("独立人设：" + personaId);
     }
 
     private void showPersonaPicker() {
@@ -253,39 +304,56 @@ final class PrivateChatScreen extends Screen {
                 .setTitle("选择私聊专属人设")
                 .setItems(arr, (d, idx) -> {
                     personaId = ids.get(idx);
-                    render();
+                    personaLabel.setText(personaText());
                 })
                 .setNegativeButton("取消", null)
                 .show();
     }
 
-    @SuppressWarnings("unchecked")
+    private Map<String, Object> form() {
+        Map<String, Object> values = new LinkedHashMap<>();
+        values.put("enabled", enabled);
+        values.put("replyCooldownSec", replyCooldownSec);
+        values.put("proactiveEnabled", proactiveEnabled);
+        values.put("allowVoice", allowVoice);
+        values.put("allowImage", allowImage);
+        values.put("maxMessagesPerRun", maxMessagesPerRun);
+        values.put("personaId", personaId);
+        return values;
+    }
+
+    @Override boolean hasUnsavedChanges() {
+        return initial != null && (!initial.equals(form())
+                || !String.valueOf(replyCooldownSec).equals(cooldownInput.getText().toString())
+                || !String.valueOf(maxMessagesPerRun).equals(maxMsgsInput.getText().toString()));
+    }
+
+    @Override boolean handleBack() {
+        if (leaving || !hasUnsavedChanges()) return false;
+        saves.confirmDiscard(() -> { leaving = true; shell.handleBack(); });
+        return true;
+    }
+
     private void save() {
+        if (initial == null || loadError != null) { host().toast("请先重新载入配置"); return; }
         try {
-            if (cooldownInput != null) {
-                replyCooldownSec = intOf(cooldownInput.getText().toString().trim(), 0, 0, 3600);
-            }
-            if (maxMsgsInput != null) {
-                maxMessagesPerRun = intOf(maxMsgsInput.getText().toString().trim(), 3, 1, 10);
-            }
-            Object base = (data instanceof Map) ? BotConfigJson.deepCopy(data) : new LinkedHashMap<String, Object>();
-            if (!(base instanceof Map)) base = new LinkedHashMap<String, Object>();
-            Map<String, Object> pc = new LinkedHashMap<String, Object>();
-            pc.put("enabled", enabled);
-            pc.put("replyCooldownSec", replyCooldownSec);
-            pc.put("proactiveEnabled", proactiveEnabled);
-            pc.put("allowVoice", allowVoice);
-            pc.put("allowImage", allowImage);
-            pc.put("maxMessagesPerRun", maxMessagesPerRun);
-            pc.put("personaId", personaId);
-            ((Map<String, Object>) base).put("privateChat", pc);
-            if (cfg != null && cfg.saveConfigJson(BotConfigJson.write(base))) {
-                data = base;
+            int cooldown = Integer.parseInt(cooldownInput.getText().toString().trim());
+            int bubbles = Integer.parseInt(maxMsgsInput.getText().toString().trim());
+            if (cooldown < 0 || cooldown > 3600 || bubbles < 1 || bubbles > 10) throw new NumberFormatException();
+            replyCooldownSec = cooldown;
+            maxMessagesPerRun = bubbles;
+            Map<String, Object> values = form();
+            if (values.equals(initial)) { host().toast("没有需要保存的改动"); return; }
+            Object draft = BotConfigJson.deepCopy(data);
+            for (String key : values.keySet()) if (!values.get(key).equals(initial.get(key)))
+                BotConfigJson.setEdited(draft, "privateChat." + key, values.get(key));
+            saves.save(data, draft, result -> {
+                loadForm(result);
                 host().toast("私聊设置已保存");
                 render();
-            } else {
-                host().toast("保存失败，请重试");
-            }
+            });
+        } catch (NumberFormatException ex) {
+            host().toast("请填写整数：冷却 0～3600 秒，气泡数 1～10");
         } catch (Throwable ex) {
             host().toast("保存出错：" + ex.getMessage());
         }

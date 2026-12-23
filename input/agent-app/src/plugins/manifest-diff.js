@@ -60,6 +60,7 @@ export function permissionProjection(manifest) {
   }
   return {
     apiVersion: Number(m.apiVersion) || 1,
+    ...(Array.isArray(m.platforms) ? { platforms: [...m.platforms].sort() } : {}),
     capabilities: [...new Set((Array.isArray(m.capabilities) ? m.capabilities : []).map(String))].sort(),
     httpDomains: [...new Set((Array.isArray(m.httpDomains) ? m.httpDomains : []).map(String))].sort(),
     tools,
@@ -154,6 +155,9 @@ export function diffManifests(previous, next, {
   changed.publisher = String(previousPublisher || '') !== String(nextPublisher || '');
   changed.signature = String(previousSignature || '') !== String(nextSignature || '');
   changed.apiVersion = before.apiVersion !== after.apiVersion;
+  if (!same(before.platforms ?? null, after.platforms ?? null)) {
+    changed.platforms = { from: before.platforms ?? null, to: after.platforms ?? null };
+  }
 
   const permissionChanged = Boolean(
     added.capabilities.length || removed.capabilities.length
@@ -163,7 +167,7 @@ export function diffManifests(previous, next, {
     || changed.quotas.length || added.quotas.length || removed.quotas.length
     || added.secrets.length || removed.secrets.length
     || added.schedule.length || removed.schedule.length || changed.schedule.length
-    || changed.publisher || changed.signature || changed.apiVersion
+    || changed.publisher || changed.signature || changed.apiVersion || changed.platforms
   );
 
   const summary = [];
@@ -190,6 +194,7 @@ export function diffManifests(previous, next, {
   if (changed.publisher) summary.push('发布者变了');
   if (changed.signature) summary.push('签名变了');
   if (changed.apiVersion) summary.push('apiVersion 变了');
+  if (changed.platforms) summary.push(`适用平台变更：${before.platforms?.join('、') ?? '本体'} → ${after.platforms?.join('、') ?? '本体'}`);
 
   const diffHash = sha256(stableStringify({ added, removed, changed, permissionChanged }));
 
@@ -207,6 +212,7 @@ export function diffManifests(previous, next, {
       ...(added.secrets.length || removed.secrets.length ? ['secrets'] : []),
       ...(added.schedule.length || removed.schedule.length || changed.schedule.length ? ['schedule'] : []),
       ...(changed.publisher || changed.signature ? ['publisher'] : []),
+      ...(changed.platforms ? ['platforms'] : []),
       ...(changed.apiVersion ? ['apiVersion'] : [])
     ],
     added,

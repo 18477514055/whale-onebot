@@ -21,14 +21,30 @@ public final class HealthArchiveEngineTest {
 
     public static void main(String[] args) throws Exception {
         long t0 = 1_796_110_000_000L; // 固定基准时刻
+        String prefix="{\"src\":\"container\",\"bootId\":\"b\",\"loginSegmentId\":\"l\",\"evidence\":\"observed\",\"tsWall\":";
+        HealthArchiveEngine.Report local = HealthArchiveEngine.parseRecords(Arrays.asList(
+                prefix+t0+",\"code\":\"LOGIN_OK\",\"source\":\"native.login\"}",
+                prefix+(t0+1000)+",\"code\":\"MSF_SSO_ERR\",\"source\":\"native.msf\",\"sourceCode\":\"-10004\"}",
+                prefix+(t0+60000)+",\"code\":\"LOGIN_SAMPLE\",\"snapshot\":{\"ticketPending\":true,\"lastInboundAt\":"+(t0+500)+"}}",
+                prefix+(t0+90000)+",\"code\":\"TOKEN_EXPIRED\",\"source\":\"local.ticket_rule\"}"),null,7,t0+100000);
+        HealthArchiveEngine.OnlineSegment ls=local.segments.get(0);
+        HealthArchiveEngine.Report late=HealthArchiveEngine.parseRecords(Arrays.asList(
+                prefix+t0+",\"code\":\"LOGIN_OK\",\"source\":\"native.login\"}",
+                prefix+(t0+1076)+",\"code\":\"MSF_SSO_ERR\",\"source\":\"native.msf\",\"sourceCode\":\"-10003\"}",
+                prefix+(t0+2286)+",\"code\":\"KICKED_OFFLINE\",\"source\":\"native.lifecycle\",\"observedAt\":"+(t0+1000)+"}"),null,7,t0+100000);
+        HealthArchiveEngine.OnlineSegment ns=late.segments.get(0);
+        check(ns.endAt==t0+1000 && ns.firstTicketErrorAt==0 && ns.terminalWindowErrors==1 && ns.endReason.contains("原生下线通知"),"13026 teardown error follows native notice");
+        check(ls.ticketPendingSamples==1 && ls.firstTicketErrorAt==t0+1000 && ls.lastInboundAt==t0+500 && ls.endReason.contains("本地保护"),"local stop and first error have separate clocks");
         HealthArchiveEngine.Meta ticket = HealthArchiveEngine.metaOf("TOKEN_EXPIRED", "-10003", "container");
+        HealthArchiveEngine.Meta observation = HealthArchiveEngine.metaOf("QUICK_LOGIN_OBSERVATION", "T5", "container");
+        check(!observation.isOfflineEvent && !observation.isErrorEvent && HealthArchiveEngine.ATTR_UNKNOWN.equals(observation.attribution), "观测不计故障或下线");
         check(ticket.isOfflineEvent && HealthArchiveEngine.ATTR_UNKNOWN.equals(ticket.attribution),
                 "票据失效是会话故障，平台原因仍未知");
         HealthArchiveEngine.Meta stop = HealthArchiveEngine.metaOf("QQ_PROCESS_STOPPED_AWAITING_USER", "rc=42", "android");
         check(!stop.isOfflineEvent && !stop.isErrorEvent && HealthArchiveEngine.ATTR_INTERNAL.equals(stop.attribution),
                 "本地按设计停止不是第二次掉线或崩溃");
 
-        // 1. 噪音过滤 + 连环 -10004/-10003 + 5m 伴随观测聚合 + 双口径在线台账 + 人工标注反哺
+        // 1. 旧档：无操作或直接引用时，时间相邻和相同错误码均不构成关联。
         List<String> events = Arrays.asList(
                 // 老版高频噪音（必须跳过，不污染事故）
                 "{\"tsWall\":" + (t0 + 1000) + ",\"seq\":1,\"code\":\"INBOUND_BATCH\",\"evidence\":\"observed\"}",
@@ -58,28 +74,27 @@ public final class HealthArchiveEngineTest {
 
         HealthArchiveEngine.Report r = HealthArchiveEngine.parseRecords(events, anns, 7, t0 + 3_000_000);
         check(r.summary.silenceNoneCount == 1, "四象限 SILENCE_NONE 计数应为 1");
-        // 连环 -10004 + 2 条 -10003 + followup 合并为 1 起事故 + LLM + B站 + 出站失败 + 人工关闭 = 5 起
-        check(r.incidents.size() == 5, "聚合事故数应为 5，实际 " + r.incidents.size());
+        check(r.summary.totalEvents == 10 && r.incidents.size() == 8, "应保留 10 条事件、8 起独立记录，实际 " + r.incidents.size());
 
         HealthArchiveEngine.Incident ssoInc = null;
         for (HealthArchiveEngine.Incident it : r.incidents) {
             if ("SSO_ANOMALY_OBSERVED".equals(it.code)) ssoInc = it;
         }
         check(ssoInc != null, "应找到 SSO_ANOMALY_OBSERVED 聚合事故");
-        check(ssoInc.count == 3, "伴随的 2 条 -10003 应折叠进同起事故(count=3)，实际 " + ssoInc.count);
+        check(ssoInc.count == 1 && ssoInc.rawEvents.size() == 1, "未引用的 -10003 不折叠");
         check(ssoInc.experimental, "应保留测试观测标记");
-        check(ssoInc.followupSummary.contains("5分钟伴随"), "5 分钟伴随汇总应挂载到事故卡");
+        check(ssoInc.followupSummary.isEmpty() && !ssoInc.suspectedSilentOffline, "无引用不得自动挂载伴随记录或推断下线");
         check(ssoInc.annotation != null && HealthArchiveEngine.LABEL_TRUE_OFFLINE.equals(ssoInc.annotation.label),
                 "人工标注应正确挂载");
         check("手机QQ显示离线".equals(ssoInc.annotation.note), "人工标注备注应保留");
 
-        // 双口径在线台账验证（Q14）
+        // 旧业务记录没有登录证据，手动停止与人证不能改写登录时间。
         check(r.segments.size() == 1, "在线台账应有 1 段，实际 " + r.segments.size());
         HealthArchiveEngine.OnlineSegment seg = r.segments.get(0);
-        check(!seg.active, "USER_STOP_QQ 应闭合在线段");
-        check(seg.mainDurationMs == 2_390_000L, "主在线时长应为 2390s，实际 " + seg.mainDurationMs);
-        check(seg.hasSuspectedOffline, "期间人工确认真下线应标记双口径疑似/确认静默下线");
-        check(seg.effectiveDurationMs == 1_190_000L, "有效在线时长应为 1190s，实际 " + seg.effectiveDurationMs);
+        check(!seg.active && "unknown".equals(seg.status), "旧业务记录不证明原生登录");
+        check(seg.mainDurationMs == 0 && seg.endAt == 0 && seg.businessReadyAt == t0 + 10000, "不借用其它来源的停止时间");
+        check(!seg.hasSuspectedOffline && r.summary.totalOffline == 0, "标注不改变机器观测");
+        check(seg.effectiveDurationMs == 0 && r.summary.currentOnlineMs == 0, "不估算登录时长");
 
         // 错误码观测榜反哺验证（Q7/Q16）
         HealthArchiveEngine.CodeStat ssoStat = null;
@@ -87,8 +102,8 @@ public final class HealthArchiveEngineTest {
             if ("SSO_ANOMALY_OBSERVED:-10004".equals(cs.codeKey)) ssoStat = cs;
         }
         check(ssoStat != null, "错误码观测榜应含 SSO_ANOMALY_OBSERVED:-10004");
-        check(ssoStat.markedTrueOffline == 1 && ssoStat.followupSuspectedOffline == 1,
-                "错误码观测榜应正确反哺人工标注与 5m 伴随统计");
+        check(ssoStat.markedTrueOffline == 1 && ssoStat.followupSuspectedOffline == 0 && ssoStat.followupChecked == 0,
+                "错误码观测榜仅保留直接关联标注，不能添加其它记录的结论");
 
         // 5 大域与三分类统计验证（Q8）
         check(r.summary.byDomain.get(HealthArchiveEngine.DOMAIN_AGENT) == 1, "AI 核心域应为 1");
@@ -131,8 +146,9 @@ public final class HealthArchiveEngineTest {
         // 4. v1.2.27 诊断包 [2d] 聊天与 AI 执行错误格式化验证
         String sampleGrouped = "{\"status\":{\"counts\":{\"open\":2132,\"critical\":71,\"acknowledged\":0,\"resolved\":0}},\"summary\":{\"totalGroups\":2,\"totalHits\":12,\"openHits\":12,\"criticalHits\":3,\"byPlatform\":{\"qq\":10,\"bilibili\":0,\"douyin\":0,\"agent\":2}},\"groups\":[{\"severity\":\"critical\",\"platform\":\"qq\",\"state\":\"open\",\"titleZh\":\"OneBot 发送网关超时 (HTTP 504 · 结果未知)\",\"semanticCode\":\"ONEBOT_HTTP_504\",\"source\":\"sender\",\"totalHits\":3,\"latestMessage\":\"OneBot send_group_msg HTTP 504\"}],\"chatControls\":[{\"chatKey\":\"group:200000003\",\"mode\":\"blocked\"}]}";
         String bundle2d = HealthArchiveEngine.formatChatIncidentsForBundle(sampleGrouped);
-        check(bundle2d.contains("open=2132") && bundle2d.contains("ONEBOT_HTTP_504") && bundle2d.contains("group:200000003=blocked"),
-                "诊断包 [2d] 格式化应包含汇总计数、语义码分组与受控群闸门");
+        check(bundle2d.contains("open=2132") && bundle2d.contains("ONEBOT_HTTP_504") && bundle2d.contains("#1=blocked")
+                        && !bundle2d.contains("200000003") && !bundle2d.contains("真因"),
+                "诊断包 [2d] 格式化应包含汇总计数、语义码分组与匿名受控群闸门");
 
         System.out.println("HealthArchiveEngineTest OK (" + checks + " checks passed)");
     }

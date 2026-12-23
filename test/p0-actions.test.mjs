@@ -79,9 +79,10 @@ test('P0 会话元信息：get_login_info / get_version_info / can_send_image / 
   assert.equal(typeof version.app_version, 'string');
   assert.ok(version.app_version.length > 0);
 
-  assert.deepEqual(await f.bridge.call('can_send_image', {}), { yes: true });
+  // This fixture exposes forwardMsg only, no sendMsg or image placement.
+  assert.deepEqual(await f.bridge.call('can_send_image', {}), { yes: false });
   const record = await f.bridge.call('can_send_record', {});
-  assert.equal(typeof record.yes, 'boolean');
+  assert.equal(record.yes, false);
 });
 
 test('P0 精华：set_essence_msg 用索引里的 msgRandom/msgSeq 调内核 addGroupEssence', async t => {

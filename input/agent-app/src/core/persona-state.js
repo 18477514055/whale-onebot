@@ -67,8 +67,8 @@ function inWindow(minute, start, end) {
 }
 
 function activityOf(minute, sleeping) {
-  if (sleeping) return '这个点通常已经睡了';
-  if (minute < 9 * 60) return '刚起床，还没完全清醒';
+  if (sleeping) return '现在是休息时段';
+  if (minute < 9 * 60) return '早上，看看消息';
   if (minute < 12 * 60) return '在忙自己的事';
   if (minute < 14 * 60) return '刚吃完饭，在歇着';
   if (minute < 18 * 60) return '在忙';
@@ -124,15 +124,15 @@ export function computePersonaState(prev = {}, persona = {}, now = Date.now()) {
 }
 
 function stateLine(state) {
-  const energy = state.energy < 25 ? '很累，话会少一点'
-    : state.energy < 50 ? '有点累'
+  const energy = state.energy < 20 ? '很累，话会少一点'
+    : state.energy < 40 ? '有点困'
       : state.energy < 80 ? '还好' : '精神不错';
   const mood = state.mood > 25 ? '心情挺好'
     : state.mood < -25 ? '有点烦，别硬聊'
       : state.mood < -10 ? '有点低落'
         : '心情一般';
   const sleepNote = state.sleeping
-    ? '这个点通常已经睡了；如果被叫醒，回复短一点、慢一点，别硬撑。'
+    ? '回复可以短一点、慢一点。'
     : '按这个状态说话，不要提"能量/心情数值"，也不要解释这条设定。';
   return `【你现在的状态】${state.activity}；${energy}，${mood}。${sleepNote}`;
 }

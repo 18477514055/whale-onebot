@@ -1,241 +1,246 @@
 /**
  * [layer: protocol] 第一模式统一监测中心事件日志、跨会话账号风险档案与出口 IP 观测器。
  *
- * 原则（2026-12-13 Q2/Q3/Q5/Q8 拍板）：
- * - 绝不因监测或档案强制锁死功能干扰用户使用；
- * - 所有协议报错、下线、被踢、限流、字段自洽偏差、出口 IP 变化与回调观测均翻译为通俗易懂的中文人话，
- *   持久化到 <stateDir> 供 Web 与 Android「监测中心」统一呈现。
+ * 本地事件名不等于来源返回码。只按精确事件名展示记录；不从日志、耗时或历史解释猜测原因。
+ * 监测写入与业务控制分离，失败留下缺口，不改变登录、联网或保护动作。
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { isIP } from 'node:net';
 import path from 'node:path';
 
 export const MONITOR_EVENT_CATALOG = Object.freeze({
   KICKED_OFFLINE: {
     category: 'offline',
     severity: 'critical',
-    title: '账号被服务器踢下线',
-    explain: '腾讯服务器主动断开了当前登录态（常见原因：账号风控复核、异地登录冲突或在手机 QQ 手动点了下线）。',
-    advice: '请勿短时间内反复扫码硬顶；先观察 24 小时并确认没有在其他设备同号互踢，再手动重新上线。'
+    title: '收到登录下线通知',
+    explain: '记录到下线事件。下线原因以当次通知为准。',
+    advice: '核对这次登录的原始通知。'
   },
   '1006501': {
     category: 'offline',
     severity: 'critical',
-    title: 'QQ 安全中心提示登录态失效（1006501）',
-    explain: '账号当前登录凭证已被安全中心撤回，通常与近期高频重登、出口 IP 漂移或账号处在安全观察期有关。',
-    advice: '已自动停止后台重连防止加重风控；建议静置冷却后再单次扫码登录，期间不要频繁更换设备指纹。'
+    title: '本地记录编号 1006501',
+    explain: '本地编号不代表平台提供了同一返回码。',
+    advice: '核对当次通知的来源和原文。'
   },
   '-10004': {
     category: 'offline',
     severity: 'critical',
-    title: 'QQ 服务器强制登出（-10004）',
-    explain: '底层长连接收到强制登出指令，登录会话已经终止。',
-    advice: '检查是否在手机端手动退出或代理出口突变，确认网络稳定后再手动重新扫码。'
+    title: '记录编号 -10004',
+    explain: '仅凭编号不能确认登录是否结束。',
+    advice: '核对同次登录的状态记录。'
   },
   '-10003': {
     category: 'offline',
     severity: 'critical',
-    title: 'SSO 票据连续失效（-10003）',
-    explain: '虽然底层连接可能仍看似连着，但实际收发身份票据已失效（俗称「假在线」）。',
-    advice: '请手动点击一次重新扫码刷新登录态；系统已停止无意义的循环快登。'
+    title: '记录编号 -10003',
+    explain: '仅凭编号不能确认登录是否结束。',
+    advice: '核对同次登录的状态记录。'
   },
   MANUAL_LOGOUT: {
     category: 'offline',
     severity: 'warn',
-    title: '检测到手动下线 / 主动退出',
-    explain: '你在手机 QQ 或控制台主动结束了本次登录会话。',
-    advice: '属正常人工操作；需要恢复时手动重新上线即可。'
+    title: '收到退出登录记录',
+    explain: '记录类型为手动退出，未据此认定操作人。',
+    advice: '核对操作记录。'
   },
   MSF_DISCONNECTED: {
     category: 'offline',
     severity: 'warn',
-    title: 'QQ 底层长连接暂时断开',
-    explain: '与腾讯服务器的长连接（MSF）发生波动或断网，期间消息收发会暂停。',
-    advice: '先等待底层自动重连；若反复断开请检查宿主机网络、路由器或代理稳定性。'
+    title: 'MSF 长连接断开',
+    explain: '连接状态和登录状态分开记录。',
+    advice: '核对后续连接状态。'
   },
   MSF_RECOVERED: {
     category: 'offline',
     severity: 'info',
-    title: 'QQ 底层长连接已恢复在线',
-    explain: '网络波动结束后长连接已重新连上，消息收发恢复正常。',
+    title: 'MSF 长连接恢复',
+    explain: '此记录只反映连接状态，不确认消息收发。',
     advice: ''
   },
   QUICK_LOGIN_FAILED: {
     category: 'offline',
     severity: 'warn',
     title: '免扫码快登未通过',
-    explain: '本地保存的快速登录票据已过期或不被当前网络环境接受。',
-    advice: '已停止自动重试，请手动点击「获取二维码」扫码登录一次。'
+    explain: '本次快速登录未成功。',
+    advice: '核对当次登录返回信息。'
   },
   QR_EXPIRED: {
     category: 'offline',
     severity: 'info',
     title: '登录二维码已过期',
-    explain: '二维码在有效期内未被扫描，为防风控已停止后台自动续刷。',
+    explain: '记录到二维码过期状态。',
     advice: '准备扫码时再手动点击「获取 / 刷新二维码」。'
   },
   SEND_RATE_BLOCKED: {
     category: 'error',
     severity: 'warn',
-    title: '发消息触发防风控限流保护（1429）',
-    explain: '短时间内发言、贴表情或高危管理操作超出了安全节流阈值，本次发送已被协议端温柔拦截保护账号。',
-    advice: '属于保护性拦截；若群里特别活跃可适当放宽配置里的发信频控上限。'
+    title: '发送受限记录（本地分类 1429）',
+    explain: '本地分类不代表平台返回码。',
+    advice: '核对本次操作的提交和返回记录。'
   },
   GROUP_MUTED_120: {
     category: 'error',
     severity: 'warn',
-    title: '目标群聊禁言拦截（120）',
-    explain: '机器人在该群正处于单人禁言或全员禁言状态，腾讯拒绝本次群发言。',
-    advice: '已自动记入懒禁言缓存，解禁前不再重复刷接口。'
+    title: '群消息发送记录',
+    explain: '本地分类不能确认群内禁言状态。',
+    advice: '核对本次发送返回信息。'
   },
   ONEBOT_AUTH_FAILED: {
     category: 'error',
     severity: 'error',
-    title: '内部通信鉴权失败（1401 / 1403）',
-    explain: '机器人核心与协议端之间的 Token 不一致，导致消息或指令被拒收。',
-    advice: '重启一次机器人让控制台自动对齐共享 Token；如为自定义外接核心，请核对 onebotToken。'
+    title: 'OneBot 鉴权未通过',
+    explain: '记录到内部接口鉴权失败。',
+    advice: '核对接口鉴权日志。'
   },
   BOT_START_FAILED: {
     category: 'error',
     severity: 'critical',
     title: '协议端进程启动失败或早退',
-    explain: 'QQ 协议端进程在启动后短时间内异常退出，常见于原生库依赖缺失或文件不完整。',
-    advice: '可在设备页点「体检 (doctor)」查看依赖，或导出脱敏诊断包排查具体报错。'
+    explain: '本次启动未完成。',
+    advice: '核对进程启动日志和退出状态。'
   },
   LLM_401: {
     category: 'error',
     severity: 'error',
-    title: '大模型 API Key 鉴权失败（401）',
-    explain: '当前配置的 AI 模型供应商拒绝了你的 API Key 或接口地址。',
-    advice: '前往「模型库」检查 API Key 是否过期、填错或余额不足。'
+    title: '模型请求记录（401）',
+    explain: '仅凭状态编号不能确定凭据状态。',
+    advice: '核对模型服务的当次返回。'
   },
   LLM_429: {
     category: 'error',
     severity: 'warn',
-    title: '大模型请求限流或额度耗尽（429）',
-    explain: '上游模型渠道返回频率超限或额度不足，导致本轮未能正常出字。',
-    advice: '可切换备用模型，或在配置里稍微调低插话频率。'
+    title: '模型请求记录（429）',
+    explain: '仅凭状态编号不能确定剩余额度。',
+    advice: '核对模型服务的当次返回。'
   },
   PRE_OFFLINE_FORENSICS: {
     category: 'diagnostic',
     severity: 'warn',
-    title: '掉线前 5 分钟行为与错误回放',
-    explain: '系统在检测到踢下线或票据失效的瞬间，自动保存了此前 5 分钟内的接口调用频次、原生报错码、MSF 闪断次数与进程资源快照，用于持续打磨机器人拟人度。',
-    advice: '在监测中心查看高频报错接口或异常动作序列，逐项修正不像正常 QQ 的代码反应。'
+    title: '会话结束前的运行快照',
+    explain: '快照记录同时段的动作、返回和连接状态，不判定下线原因。',
+    advice: '核对快照的时间范围和缺口。'
   },
   CONSISTENCY_WARN: {
     category: 'diagnostic',
     severity: 'warn',
     title: '客户端上报字段发现不一致',
-    explain: '启动自检检测到上报给协议端的系统版本、架构或 UA 存在前后矛盾，可能增加环境识别风险。',
-    advice: '不会影响当前正常运行；展开下方明细即可看到具体哪项字段不一致。'
+    explain: '本次自检有未通过项。',
+    advice: '核对自检明细。'
   },
   CONSISTENCY_OK: {
     category: 'diagnostic',
     severity: 'info',
     title: '客户端上报字段自洽体检通过',
-    explain: '启动前检查的平台、内核架构、QQ 版本、AppID、UA 与主机名全部保持一致。',
+    explain: '本次自检项目通过。',
     advice: ''
   },
   RISK_YELLOW: {
     category: 'risk',
     severity: 'warn',
-    title: '防风控进入黄色降速观察期',
-    explain: '由于处于新设备/新号冷启动期或近期发生过异常事件，协议端已自动放慢发言节奏保护账号。',
-    advice: '正常使用即可，持续平稳运行后会自动恢复绿灯。'
+    title: '本地保护状态：黄灯',
+    explain: '这是本地状态，不是平台对账号的判定。',
+    advice: '核对本地状态变化记录。'
   },
   RISK_RED: {
     category: 'risk',
     severity: 'critical',
-    title: '检测到高危安全/下线信号',
-    explain: '协议端捕获到了踢下线或连续票据失效等严重风控信号。',
-    advice: '建议让账号休息一段时间，不要在短时间内频繁重登或更换设备指纹。'
+    title: '本地保护状态：红灯',
+    explain: '这是本地状态，不是平台对账号的判定。',
+    advice: '核对本地状态变化记录。'
   },
   RISK_HISTORY_ADVISORY: {
     category: 'risk',
     severity: 'warn',
-    title: '账号近期存在多次踢号历史',
-    explain: '跨会话风险档案记录到该账号近 72 小时内或 30 天内多次被踢下线，当前仍处在敏感观察期。',
-    advice: '不会强制拦截你的操作，但强烈建议降低群聊发言频率、保持当前设备指纹不变。'
+    title: '下线历史记录提示',
+    explain: '统计来自本地历史档案。',
+    advice: '核对各次下线原始通知。'
   },
   EGRESS_IP_CHANGED: {
     category: 'network',
     severity: 'warn',
-    title: '检测到网络出口公网 IP 发生变化',
-    explain: '当前机器访问外网的公网 IP 与登录时不同（常见于路由器重播、切换代理节点或手机切换 Wi-Fi/流量）。',
-    advice: '若跨城市频繁跳变容易触发异地安全复核，建议尽量保持长期固定的家宽或本地静态出口。'
+    title: '公网探针读数变化',
+    explain: '相邻两次同地址族的探测结果不同。',
+    advice: '核对采样时间和读数。'
   },
   EGRESS_IP_FLAP: {
     category: 'network',
     severity: 'error',
-    title: '30 分钟内公网出口 IP 多次跳变',
-    explain: '短时间内公网出口连续切换，腾讯侧可能判定为异常漫游或代理轮换。',
-    advice: '请检查是否开启了自动切换节点的代理规则，建议为 QQ 流量锁定固定出口节点或直连家宽。'
+    title: '30 分钟内公网探针读数多次变化',
+    explain: '仅统计本次基线建立后的同地址族变化。',
+    advice: '核对各次探测记录。'
   },
   EGRESS_IP_READY: {
     category: 'network',
     severity: 'info',
-    title: '已记录本次登录网络出口 IP',
-    explain: '系统已记录当前出口 IP 作为本次在线基线，后续如发生出口漂移会在这里提醒你。',
+    title: '已记录本次公网探针基线',
+    explain: '该读数来自公网探测服务，不代表业务连接的实际路径。',
     advice: ''
   },
   CALLBACK_OBSERVED: {
     category: 'diagnostic',
     severity: 'info',
-    title: '观测到官方原生模块回调调用',
-    explain: '只读探针记录到官方 wrapper.node 触发了引擎或 O3Misc 回调，留作第一模式兼容性分析依据。',
+    title: '记录到原生模块回调',
+    explain: '只记录回调名称和参数数量。',
     advice: ''
   },
   CATCHUP_SKIPPED_COLD_START: {
     category: 'diagnostic',
     severity: 'info',
-    title: '冷启动首 24 小时已跳过全量群历史补课',
-    explain: '为避免新号/新设备刚上线就在 1 分钟内连续拉取几十个群的历史记录，系统已自动跳过本次启动补课。',
-    advice: '新收到的实时消息不受影响，满 24 小时后将自动恢复正常补课。'
+    title: '本次启动跳过群历史补取',
+    explain: '此记录仅指历史消息补取。',
+    advice: '如需核对实时入站，请查看入站记录。'
   }
 });
 
+const REDACTED = '***REDACTED***';
+const PRIVATE_KEY = /token|secret|credential|authorization|cookie|password|passwd|apikey|privatekey|accesskey|proxyauth|sessdata|bilijct|dedeuserid|actimevalue|sessionkey|sessionid|ticket|signature|qrcode|qrimage|qrurl|prompt|chattext|messagebody|rawmessage|payload|base64|openid|userid|groupid|messageid|nickname|phone|email|^(?:pwd|auth|key|sig|skey|pskey|sid|uin|uid|qq|account|qr|body|content|text|message|messages|headers|args|preview|chat|media|image|voice|audio|video|file)$|密钥|令牌|密码|二维码|票据|聊天正文|提示词/i;
+
 export function desensitizeMonitorText(text) {
-  return String(text || '')
-    .replace(/(sk-[A-Za-z0-9_-]{8,})/g, 'sk-***REDACTED***')
-    .replace(/(Bearer\s+[A-Za-z0-9._~+/=-]{8,})/gi, 'Bearer ***REDACTED***')
-    .replace(/((?:SESSDATA|bili_jct|DedeUserID|ac_time_value|cookie|password|token|apiKey|api_key|proxy_auth)["']?\s*[:=]\s*["']?)([^"'\s,;}{]+)/gi, '$1***REDACTED***')
-    .replace(/(https?|socks5h?):\/\/([^:@/\s]+):([^@/\s]+)@/gi, '$1://$2:***@');
+  if (!['string', 'number', 'bigint'].includes(typeof text)) return '';
+  return String(text)
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/gi, REDACTED)
+    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, REDACTED)
+    .replace(/\b(?:https?|socks5h?|wss?):\/\/[^/\s@]+@/gi, (url) => url.split('://')[0] + '://***@')
+    .replace(/data:[^\s,]+;base64,[^\s]+/gi, REDACTED)
+    // 头、票据、正文可能带空格、多个 Cookie、转义引号；不尝试仅遮第一个词。
+    .replace(/((?:\b[\w-]{0,64}(?:token|secret|cookie|password|passwd|credential|authorization|ticket|signature|prompt|api[_-]?key|proxy[_-]?auth|session[_-]?(?:id|key)|qr(?:[_-]?(?:code|url|image))?|sessdata|bili_jct|dedeuserid|ac_time_value|skey)|\b(?:uid|uin|user_id|group_id|raw_message|message|content|body|pwd|auth|sig|key)|密钥|令牌|密码|二维码|票据|聊天正文|提示词)[\\"']?\s*[:=：]\s*)[\s\S]*/i, '$1' + REDACTED);
+}
+
+// 只拷贝数据字段，不调用输入对象的 getter/toJSON，不原地修改调用方的 meta。
+function cleanMeta(meta, seen = new WeakSet(), depth = 0) {
+  if (meta == null || typeof meta === 'boolean' || typeof meta === 'number') return meta;
+  if (typeof meta !== 'object') return desensitizeMonitorText(meta);
+  if (depth > 16 || seen.has(meta) || ArrayBuffer.isView(meta)) return REDACTED;
+  seen.add(meta);
+  const out = Array.isArray(meta) ? [] : {};
+  for (const key of Object.keys(meta)) {
+    if (['__proto__', 'constructor', 'prototype', 'toJSON'].includes(key)) continue;
+    const desc = Object.getOwnPropertyDescriptor(meta, key);
+    out[desensitizeMonitorText(key)] = PRIVATE_KEY.test(key.replace(/[^a-z\d\u4e00-\u9fff]/gi, '')) || !Object.hasOwn(desc, 'value')
+      ? REDACTED : cleanMeta(desc.value, seen, depth + 1);
+  }
+  seen.delete(meta);
+  return out;
 }
 
 export function translateMonitorEvent(code, rawMessage = '') {
-  const key = String(code || '').trim();
-  const msg = String(rawMessage || '').trim();
-  if (key && MONITOR_EVENT_CATALOG[key]) {
-    return { code: key, ...MONITOR_EVENT_CATALOG[key] };
-  }
-  const combined = `${key} ${msg}`.toLowerCase();
-  if (combined.includes('1006501')) return { code: '1006501', ...MONITOR_EVENT_CATALOG['1006501'] };
-  if (combined.includes('-10004')) return { code: '-10004', ...MONITOR_EVENT_CATALOG['-10004'] };
-  if (combined.includes('-10003') || combined.includes('sso_ticket')) return { code: '-10003', ...MONITOR_EVENT_CATALOG['-10003'] };
-  if (combined.includes('kicked')) return { code: 'KICKED_OFFLINE', ...MONITOR_EVENT_CATALOG.KICKED_OFFLINE };
-  if (combined.includes('manual_logout')) return { code: 'MANUAL_LOGOUT', ...MONITOR_EVENT_CATALOG.MANUAL_LOGOUT };
-  if (combined.includes('1429') || combined.includes('rate_limit') || combined.includes('rate limit')) {
-    return { code: 'SEND_RATE_BLOCKED', ...MONITOR_EVENT_CATALOG.SEND_RATE_BLOCKED };
-  }
-  if (combined.includes('1401') || combined.includes('1403') || combined.includes('unauthorized')) {
-    return { code: 'ONEBOT_AUTH_FAILED', ...MONITOR_EVENT_CATALOG.ONEBOT_AUTH_FAILED };
-  }
-  if (combined.includes('result=120') || combined.includes('muted')) {
-    return { code: 'GROUP_MUTED_120', ...MONITOR_EVENT_CATALOG.GROUP_MUTED_120 };
-  }
+  // 保留旧签名，但原文只进入 detail，不再当作代码、解释或归因依据。
+  const key = desensitizeMonitorText(code).trim();
+  if (Object.hasOwn(MONITOR_EVENT_CATALOG, key)) return { code: key, ...MONITOR_EVENT_CATALOG[key] };
   return {
     code: key || 'RUNTIME_NOTICE',
-    category: 'error',
-    severity: 'warn',
-    title: key ? `运行事件：${key}` : '运行状态提示',
-    explain: desensitizeMonitorText(msg).slice(0, 220) || '检测到一条协议或运行端状态记录。',
-    advice: '若影响正常收发，可展开详情或导出诊断包进一步排查。'
+    category: 'diagnostic',
+    severity: 'info',
+    title: /^[A-Z0-9_.:-]{1,80}$/i.test(key) ? `运行记录：${key}` : '运行记录',
+    explain: '未根据记录内容推定原因。',
+    advice: '核对记录来源与当次原文。'
   };
 }
 
 function writeJsonAtomic(file, obj) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, file);
@@ -250,44 +255,131 @@ function readJsonSafe(file, fallback = null) {
   }
 }
 
-/**
- * 持久化人话监测事件流（<stateDir>/monitor-events.jsonl），支持按条数读取与自动截断保体积。
- */
+function appendLine(file, entry) {
+  const line = JSON.stringify(entry) + '\n';
+  // 上次中断可能只留下半行；隔开尾行，避免下一条有效记录也被 JSON 解析器丢弃。
+  const fd = fs.openSync(file, 'a+', 0o600);
+  try {
+    const { size } = fs.fstatSync(fd);
+    const tail = Buffer.alloc(1);
+    if (size) fs.readSync(fd, tail, 0, 1, size - 1);
+    fs.writeFileSync(fd, size && tail[0] !== 10 ? '\n' + line : line);
+  } finally { fs.closeSync(fd); }
+}
+
+function appendDaily(stateDir, track, entry) {
+  const d = new Date(entry.tsWall);
+  const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const dir = path.join(stateDir, 'health');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  appendLine(path.join(dir, `${track}-${day}.jsonl`), entry);
+}
+
+function identity(context, fields = {}) {
+  let segment = fields.loginSegmentId ?? fields.sessionId;
+  if (segment == null && typeof context.getSessionId === 'function') {
+    try { segment = context.getSessionId(); } catch { /* 启动早期尚无登录段 */ }
+  }
+  const sessionId = desensitizeMonitorText(segment);
+  return {
+    botId: desensitizeMonitorText(fields.botId ?? context.botId),
+    bootId: desensitizeMonitorText(fields.bootId ?? context.bootId),
+    sessionId, loginSegmentId: sessionId,
+    incidentId: desensitizeMonitorText(fields.incidentId),
+    ...(fields.operationId != null ? { operationId: desensitizeMonitorText(fields.operationId) } : {})
+  };
+}
+
+function evidenceFields(fields) {
+  const source = desensitizeMonitorText(fields.source).trim() || 'unknown';
+  const evidenceRef = desensitizeMonitorText(fields.evidenceRef).trim();
+  const evidence = source !== 'unknown' && (fields.evidence === 'observed' || (fields.evidence === 'inferred' && evidenceRef))
+    ? fields.evidence : 'unknown';
+  const unknown = desensitizeMonitorText(fields.unknown).trim()
+    || (evidence === 'unknown' ? (source === 'unknown' ? '记录来源未知' : '缺少有效证据等级或引用') : '');
+  // 不能用事件名、标题或原文替来源补码；显式返回的 0 也是有效读数。
+  const sourceCode = Number.isFinite(fields.sourceCode) ? fields.sourceCode : desensitizeMonitorText(fields.sourceCode);
+  return {
+    source, sourceCode, evidence, evidenceRef, unknown,
+    ...(Number.isFinite(fields.occurredAt) ? { occurredAt: fields.occurredAt } : {})
+  };
+}
+
+function presentation(fields) {
+  const info = translateMonitorEvent(fields.code);
+  if (['offline', 'error', 'diagnostic', 'risk', 'network', 'platform'].includes(fields.category)) info.category = fields.category;
+  if (['info', 'warn', 'error', 'critical'].includes(fields.severity)) info.severity = fields.severity;
+  return info;
+}
+
+function summaryOf(entry) {
+  return entry.detail.length <= 400 ? entry : { ...entry, detail: entry.detail.slice(0, 400), detailTruncated: true };
+}
+
+function readEntry(row) {
+  const legacy = row.v !== 2;
+  const entry = {
+    v: legacy ? 1 : 2, id: desensitizeMonitorText(row.id),
+    at: Number(row.at ?? row.tsWall) || 0, tsWall: Number(row.tsWall ?? row.at) || 0,
+    ...(Number.isFinite(row.observedAt) ? { observedAt: row.observedAt } : {}),
+    tsMono: Number.isFinite(row.tsMono) ? row.tsMono : null,
+    ...identity({}, row), platform: desensitizeMonitorText(row.platform) || 'unknown',
+    ...evidenceFields(row), ...presentation(row), detail: desensitizeMonitorText(row.detail),
+    ...(row.meta && typeof row.meta === 'object' ? { meta: cleanMeta(row.meta) } : {}),
+    ...(row.detailTruncated ? { detailTruncated: true } : {}),
+    ...(row.archiveFailed ? { archiveFailed: true } : {})
+  };
+  // v1 会从正文子串生成分类、数字码乃至整段原因；不能逆向猜测当时输入。
+  if (legacy) {
+    Object.assign(entry, {
+      legacy: true, legacyCode: entry.code, code: 'HISTORICAL_RECORD', sourceCode: '',
+      category: 'diagnostic', severity: 'info', title: '历史监测记录',
+      explain: '旧分类和文案未经核实。', advice: '核对历史原档与同期通知。', detail: '',
+      evidence: 'unknown', unknown: '旧记录的分类与来源对应关系未知'
+    });
+    delete entry.meta;
+  }
+  return summaryOf(entry);
+}
+
+/** 全量轨按本地自然日追加；monitor-events.jsonl 只作可重建的兼容摘要。 */
 export class MonitorEventLog {
-  constructor(stateDir, { botId = 'local', maxEntries = 300 } = {}) {
+  constructor(stateDir, { botId = 'local', maxEntries = 300, bootId = '', getSessionId = null } = {}) {
     this.stateDir = path.resolve(stateDir);
     this.file = path.join(this.stateDir, 'monitor-events.jsonl');
     this.botId = String(botId || 'local');
-    this.maxEntries = maxEntries;
+    this.bootId = bootId;
+    this.getSessionId = getSessionId;
+    this.maxEntries = Math.max(1, Math.floor(Number(maxEntries)) || 300);
     this._writesSinceTrim = 0;
+    this.writeFailures = { archive: 0, summary: 0 };
   }
 
-  record({ code = '', message = '', platform = 'qq', meta = null, severity = '', title = '', explain = '', advice = '', category = '' } = {}) {
-    const info = translateMonitorEvent(code, message);
+  record(fields = {}) {
+    const at = Date.now();
     const entry = {
-      id: `mev-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
-      at: Date.now(),
-      botId: this.botId,
-      platform,
-      code: info.code,
-      category: category || info.category,
-      severity: severity || info.severity,
-      title: title || info.title,
-      explain: explain || info.explain,
-      advice: advice !== '' ? advice : info.advice,
-      detail: desensitizeMonitorText(message).slice(0, 400),
-      ...(meta && typeof meta === 'object' ? { meta } : {})
+      v: 2, id: `mev-${at.toString(36)}-${crypto.randomBytes(6).toString('hex')}`,
+      at, observedAt: at, tsWall: at, tsMono: Number(process.hrtime.bigint() / 1000000n),
+      ...identity(this, fields), platform: desensitizeMonitorText(fields.platform) || 'qq',
+      ...evidenceFields(fields), ...presentation(fields),
+      detail: desensitizeMonitorText(fields.message ?? fields.detail)
     };
+    if (fields.meta && typeof fields.meta === 'object') {
+      try { entry.meta = cleanMeta(fields.meta); } catch { entry.meta = { unavailable: true }; }
+    }
+    try { appendDaily(this.stateDir, 'monitor', entry); }
+    catch { entry.archiveFailed = true; this.writeFailures.archive++; }
+    const summary = entry.archiveFailed ? entry : summaryOf(entry);
     try {
-      fs.mkdirSync(this.stateDir, { recursive: true });
-      fs.appendFileSync(this.file, JSON.stringify(entry) + '\n', { mode: 0o600 });
+      fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+      appendLine(this.file, summary);
       this._writesSinceTrim += 1;
       if (this._writesSinceTrim >= 40) {
         this._writesSinceTrim = 0;
         this._trim();
       }
-    } catch {}
-    return entry;
+    } catch { summary.summaryFailed = true; this.writeFailures.summary++; }
+    return summary;
   }
 
   _trim() {
@@ -295,11 +387,23 @@ export class MonitorEventLog {
       if (!fs.existsSync(this.file)) return;
       const lines = fs.readFileSync(this.file, 'utf8').split(/\r?\n/).filter(Boolean);
       if (lines.length <= this.maxEntries) return;
-      const kept = lines.slice(-this.maxEntries).join('\n') + '\n';
+      // 原有 v1、无法解析和原档失败的行没有副本，不能按摘要淘汰。
+      const kept = lines.filter((line, index) => index >= lines.length - this.maxEntries || !hasArchiveCopy(line)).join('\n') + '\n';
       const tmp = `${this.file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, kept, { mode: 0o600 });
       fs.renameSync(tmp, this.file);
-    } catch {}
+    } catch { this.writeFailures.summary++; }
+  }
+
+  rebuildSummary() {
+    const history = fs.existsSync(this.file) ? fs.readFileSync(this.file, 'utf8').split(/\r?\n/).filter(Boolean) : [];
+    const rows = readDailySummaries(this.stateDir, this.maxEntries);
+    if (!rows.length) return false;
+    const retained = history.filter(line => !hasArchiveCopy(line));
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, [...retained, ...rows.map(row => JSON.stringify(row))].join('\n') + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, this.file);
+    return true;
   }
 
   readRecent(limit = 100) {
@@ -307,18 +411,44 @@ export class MonitorEventLog {
   }
 }
 
+function hasArchiveCopy(line) {
+  try {
+    const row = JSON.parse(line);
+    return row?.v === 2 && !row.archiveFailed;
+  } catch { return false; }
+}
+
+function parseRecent(lines, limit) {
+  const out = [];
+  for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
+    if (!lines[i]) continue;
+    try {
+      const row = JSON.parse(lines[i]);
+      if (row && typeof row === 'object' && !Array.isArray(row)) out.push(readEntry(row));
+    } catch { /* 跳过坏行，不占用有效条数 */ }
+  }
+  return out.reverse();
+}
+
+function readDailySummaries(stateDir, limit) {
+  const dir = path.join(stateDir, 'health');
+  if (!fs.existsSync(dir)) return [];
+  const rows = [];
+  const days = fs.readdirSync(dir).filter(name => /^monitor-\d{8}\.jsonl$/.test(name)).sort().reverse();
+  for (const name of days) {
+    const lines = fs.readFileSync(path.join(dir, name), 'utf8').split(/\r?\n/);
+    rows.unshift(...parseRecent(lines, limit - rows.length));
+    if (rows.length >= limit) break;
+  }
+  return rows;
+}
+
 export function readMonitorEventsFile(filePath, limit = 100) {
   try {
-    if (!fs.existsSync(filePath)) return [];
-    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
-    const out = [];
-    for (const line of lines.slice(-Math.max(1, Math.min(500, limit)))) {
-      try {
-        const obj = JSON.parse(line);
-        if (obj && typeof obj === 'object') out.push(obj);
-      } catch {}
-    }
-    return out.sort((a, b) => Number(b.at || 0) - Number(a.at || 0));
+    const n = Math.max(1, Math.min(500, Math.floor(Number(limit)) || 1));
+    let out = fs.existsSync(filePath) ? parseRecent(fs.readFileSync(filePath, 'utf8').split(/\r?\n/), n) : [];
+    if (!out.length && path.basename(filePath) === 'monitor-events.jsonl') out = readDailySummaries(path.dirname(filePath), n);
+    return out.reverse().sort((a, b) => b.at - a.at);
   } catch {
     return [];
   }
@@ -384,11 +514,11 @@ export class RiskProfileStore {
     }
   }
 
-  recordKick({ code = '1006501', msg = '' } = {}) {
+  recordKick({ code = 'KICKED_OFFLINE', msg = '' } = {}) {
     const now = Date.now();
     this.data.kicks.push({
       at: now,
-      code: String(code || 'KICKED_OFFLINE'),
+      code: desensitizeMonitorText(code) || 'KICKED_OFFLINE',
       msg: desensitizeMonitorText(msg).slice(0, 200)
     });
     if (this.data.kicks.length > 50) this.data.kicks = this.data.kicks.slice(-50);
@@ -414,18 +544,18 @@ export class RiskProfileStore {
       recentKicks30d,
       totalKicks: this.data.kicks.length,
       advisoryLevel,
-      recentKicks: this.data.kicks.slice(-8)
+      recentKicks: this.data.kicks.slice(-8).map(k => ({
+        at: k.at,
+        ...(String(k.code) === '1006501' ? { code: 'KICKED_OFFLINE', legacy: true, evidence: 'unknown', msg: '' }
+          : { code: desensitizeMonitorText(k.code), msg: desensitizeMonitorText(k.msg) })
+      }))
     };
   }
 }
 
-function maskIpIfNeeded(ip) {
-  return String(ip || '').trim();
-}
-
 /**
  * 轻量公网出口 IP 观测器（<stateDir>/egress.json）。
- * 每 20 分钟检查一次，发现相对登录 IP 变化或 30 分钟连续抖动时记录进监测中心，不阻断业务。
+ * 每 20 分钟检查一次；只比较当前登录段内同地址族的成功探测结果。
  */
 export class EgressIpMonitor {
   constructor(stateDir, {
@@ -441,29 +571,21 @@ export class EgressIpMonitor {
     this.onUpdate = typeof onUpdate === 'function' ? onUpdate : null;
     this._timer = null;
     this._initialTimer = null;
-    this.state = this._load();
+    this._generation = 0;
+    this._resetBaseline();
   }
 
-  _load() {
-    const raw = readJsonSafe(this.file, null);
-    if (raw && typeof raw === 'object') {
-      return {
-        loginIp: String(raw.loginIp || ''),
-        currentIp: String(raw.currentIp || ''),
-        city: String(raw.city || ''),
-        isp: String(raw.isp || ''),
-        proxyConfigured: Boolean(raw.proxyConfigured),
-        lastCheckedAt: Number(raw.lastCheckedAt || 0),
-        lastError: String(raw.lastError || ''),
-        changes: Array.isArray(raw.changes) ? raw.changes.slice(-30) : []
-      };
-    }
-    return {
+  _resetBaseline(proxyConfigured = false) {
+    // 旧文件只是上次的快照，不证明这次登录使用同一出口。
+    this._generation++;
+    this.state = {
       loginIp: '',
       currentIp: '',
       city: '',
       isp: '',
-      proxyConfigured: false,
+      proxyConfigured: Boolean(proxyConfigured),
+      baselineAt: 0,
+      sampleAt: 0,
       lastCheckedAt: 0,
       lastError: '',
       changes: []
@@ -471,7 +593,7 @@ export class EgressIpMonitor {
   }
 
   _save() {
-    try { writeJsonAtomic(this.file, this.state); } catch {}
+    try { writeJsonAtomic(this.file, this.snapshot()); } catch {}
     if (this.onUpdate) {
       try { this.onUpdate(this.snapshot()); } catch {}
     }
@@ -479,19 +601,23 @@ export class EgressIpMonitor {
 
   snapshot() {
     const now = Date.now();
-    const recent30m = this.state.changes.filter((c) => now - Number(c.at || 0) <= 30 * 60_000).length;
+    const recent30m = this.state.changes.filter(c => c.at <= now && now - c.at <= 30 * 60_000).length;
+    const { loginIp, currentIp, lastError } = this.state;
+    const baselineComparable = !lastError && !!isIP(loginIp) && isIP(loginIp) === isIP(currentIp);
     return {
       ...this.state,
-      changedSinceLogin: Boolean(this.state.loginIp && this.state.currentIp && this.state.loginIp !== this.state.currentIp),
+      baselineComparable,
+      changedSinceLogin: baselineComparable && loginIp !== currentIp,
       changesLast30m: recent30m
     };
   }
 
   async probeOnce({ isLoginBaseline = false, proxyConfigured = false } = {}) {
+    if (isLoginBaseline) this._resetBaseline(proxyConfigured);
+    const generation = this._generation;
     const fn = this.fetchImpl || globalThis.fetch;
     if (typeof fn !== 'function') return this.snapshot();
     this.state.proxyConfigured = Boolean(proxyConfigured);
-    const isIpv4 = (ip) => /^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip);
     // 优先使用纯 IPv4 探测端点，避免家庭宽带 IPv4/IPv6 双栈下同一宽带反复误报「出口 IP 跳变」
     const probes = [
       { url: 'https://api4.ipify.org?format=json', parse: (txt) => JSON.parse(txt)?.ip || '' },
@@ -512,7 +638,8 @@ export class EgressIpMonitor {
         });
         if (!res?.ok) { lastErr = `HTTP ${res?.status || 0}`; continue; }
         const text = await res.text();
-        const candidate = maskIpIfNeeded(p.parse(text));
+        const candidate = String(p.parse(text) || '').trim();
+        // 沿用原来的端点轮询与停止条件，只在统计时校验读数。
         if (/^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-f:]{4,}$/i.test(candidate)) {
           detectedIp = candidate;
           break;
@@ -524,44 +651,51 @@ export class EgressIpMonitor {
       }
     }
 
+    // 旧段晚到的探测响应不能覆盖新段基线。
+    if (generation !== this._generation) return this.snapshot();
     const now = Date.now();
     this.state.lastCheckedAt = now;
-    if (!detectedIp) {
-      this.state.lastError = lastErr || 'probe_failed';
+    if (!isIP(detectedIp)) {
+      this.state.lastError = desensitizeMonitorText(lastErr) || 'probe_failed';
       this._save();
+      this.monitorLog?.record({ code: 'EGRESS_PROBE_FAILED', source: 'egress-probe', evidence: 'observed',
+        category: 'network', severity: 'warn', message: this.state.lastError, unknown: '本次公网探针读数未知' });
       return this.snapshot();
     }
 
+    if (isIP(detectedIp) === 6) detectedIp = new URL(`http://[${detectedIp}]`).hostname.slice(1, -1);
     this.state.lastError = '';
+    this.state.sampleAt = now;
     const prevIp = this.state.currentIp;
     if (isLoginBaseline || !this.state.loginIp) {
+      this.state.baselineAt = now;
       this.state.loginIp = detectedIp;
       this.state.currentIp = detectedIp;
       this._save();
       this.monitorLog?.record({
-        code: 'EGRESS_IP_READY',
-        message: `当前网络出口 IP：${detectedIp}${proxyConfigured ? '（已启用应用层代理）' : '（直连出口）'}`,
+        code: 'EGRESS_IP_READY', source: 'egress-probe', evidence: 'observed',
+        message: `首次成功探测：${detectedIp}`,
         meta: { ip: detectedIp, proxyConfigured }
       });
       return this.snapshot();
     }
 
     this.state.currentIp = detectedIp;
-    const sameIpFamily = Boolean(prevIp && isIpv4(prevIp) === isIpv4(detectedIp));
+    const sameIpFamily = isIP(prevIp) === isIP(detectedIp);
     if (prevIp && prevIp !== detectedIp && sameIpFamily) {
       this.state.changes.push({ at: now, from: prevIp, to: detectedIp });
       if (this.state.changes.length > 30) this.state.changes = this.state.changes.slice(-30);
-      const recent30m = this.state.changes.filter((c) => now - Number(c.at || 0) <= 30 * 60_000).length;
+      const recent30m = this.snapshot().changesLast30m;
       if (recent30m >= 2) {
         this.monitorLog?.record({
-          code: 'EGRESS_IP_FLAP',
-          message: `30 分钟内出口 IP 连续跳变 ${recent30m} 次（${prevIp} → ${detectedIp}，登录基线：${this.state.loginIp}）`,
+          code: 'EGRESS_IP_FLAP', source: 'egress-probe', evidence: 'observed',
+          message: `30 分钟内探针读数变化 ${recent30m} 次（${prevIp} → ${detectedIp}）`,
           meta: { from: prevIp, to: detectedIp, loginIp: this.state.loginIp, changesLast30m: recent30m }
         });
       } else {
         this.monitorLog?.record({
-          code: 'EGRESS_IP_CHANGED',
-          message: `网络出口 IP 从 ${prevIp} 变为 ${detectedIp}（登录基线：${this.state.loginIp}）`,
+          code: 'EGRESS_IP_CHANGED', source: 'egress-probe', evidence: 'observed',
+          message: `公网探针读数从 ${prevIp} 变为 ${detectedIp}`,
           meta: { from: prevIp, to: detectedIp, loginIp: this.state.loginIp }
         });
       }
@@ -572,6 +706,8 @@ export class EgressIpMonitor {
 
   start({ proxyConfigured = false } = {}) {
     this.stop();
+    this._resetBaseline(proxyConfigured);
+    this._save();
     this._initialTimer = setTimeout(() => {
       void this.probeOnce({ isLoginBaseline: !this.state.loginIp, proxyConfigured });
     }, 8000);
@@ -583,6 +719,7 @@ export class EgressIpMonitor {
   }
 
   stop() {
+    this._generation++;
     if (this._initialTimer) { clearTimeout(this._initialTimer); this._initialTimer = null; }
     if (this._timer) { clearInterval(this._timer); this._timer = null; }
   }
@@ -603,19 +740,12 @@ export class CallbackObserver {
     return (...args) => {
       this.counts[name] = (this.counts[name] || 0) + 1;
       if (!this.samples[name]) {
-        const preview = args.map((a) => {
-          if (a === null || a === undefined) return String(a);
-          if (typeof a === 'object') {
-            try { return JSON.stringify(a).slice(0, 120); } catch { return `[Object ${Object.keys(a).slice(0, 6).join(',')}]`; }
-          }
-          return String(a).slice(0, 80);
-        });
-        this.samples[name] = { firstAt: Date.now(), argc: args.length, preview };
+        this.samples[name] = { firstAt: Date.now(), argc: args.length, preview: [] };
         if (name !== 'Engine.onLog' && !this._reported.has(name)) {
           this._reported.add(name);
           this.monitorLog?.record({
-            code: 'CALLBACK_OBSERVED',
-            message: `观测到原生回调 ${name}（入参数量 ${args.length}${preview.length ? `，样例：${preview.join(', ')}` : ''}）`,
+            code: 'CALLBACK_OBSERVED', source: 'callback-observer', evidence: 'observed',
+            message: `观测到原生回调 ${name}（入参数量 ${args.length}）`,
             meta: { callback: name, argc: args.length }
           });
         }
@@ -633,15 +763,23 @@ export class CallbackObserver {
   }
 }
 
+function numericReading(value) {
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) value = Number(value);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
 /**
- * 2026-12-18：协议行为与掉线前 5 分钟回放追踪器（服务「长期监测 + 逐步打磨非正常 QQ 反应」）。
+ * 协议行为与会话结束前 5 分钟回放追踪器。
  * - 维护 1 分钟窗口（随 TRAFFIC_MINUTE 落盘）与 60 分钟滚动汇总（action 频次 + 原生拒绝码）
  * - 维护最近 5 分钟环形事件流（最多 120 条关键动作/报错/MSF 闪断）
  * - 定期及掉线瞬间原子落盘 <stateDir>/forensics-latest.json，供 Web 与 Android 监测中心直接展示。
  */
 export class BehaviorForensicsTracker {
-  constructor(stateDir, { maxRing = 120, ringWindowMs = 5 * 60_000 } = {}) {
+  constructor(stateDir, { maxRing = 120, ringWindowMs = 5 * 60_000, botId = 'local', bootId = '', getSessionId = null } = {}) {
     this.stateDir = stateDir;
+    this.botId = botId;
+    this.bootId = bootId;
+    this.getSessionId = getSessionId;
     this.filePath = stateDir ? path.join(stateDir, 'forensics-latest.json') : '';
     this.maxRing = maxRing;
     this.ringWindowMs = ringWindowMs;
@@ -651,28 +789,38 @@ export class BehaviorForensicsTracker {
     this.actionEvents60m = [];
     this.msfFlaps5m = [];
     this._lastPersistAt = 0;
+    this._ringDroppedAt = null;
+    this._actionsDroppedAt = null;
   }
 
   #prune(now) {
     const cut5m = now - this.ringWindowMs;
     while (this.ring.length && this.ring[0].at < cut5m) this.ring.shift();
+    if (this.ring.length > this.maxRing) {
+      this._ringDroppedAt = this.ring.splice(0, this.ring.length - this.maxRing).at(-1)?.at;
+    }
     while (this.msfFlaps5m.length && this.msfFlaps5m[0] < cut5m) this.msfFlaps5m.shift();
     const cut60m = now - 3600_000;
     while (this.actionEvents60m.length && this.actionEvents60m[0].at < cut60m) this.actionEvents60m.shift();
+    if (this.actionEvents60m.length > 4000) {
+      this._actionsDroppedAt = this.actionEvents60m.splice(0, this.actionEvents60m.length - 3000).at(-1)?.at;
+    }
   }
 
-  recordAction(action, { ok = true, retcode = 0, nativeResult = null, nativeCode = '', now = Date.now() } = {}) {
-    const act = String(action || 'unknown').slice(0, 64);
+  recordAction(action, { ok = true, retcode = null, nativeResult = null, nativeCode = '', now = Date.now() } = {}) {
+    const act = desensitizeMonitorText(action).slice(0, 64) || 'unknown';
+    retcode = numericReading(retcode);
+    nativeResult = numericReading(nativeResult);
+    nativeCode = desensitizeMonitorText(nativeCode).slice(0, 32);
     this.minuteActions[act] = (this.minuteActions[act] || 0) + 1;
     let rejectKey = '';
-    if (!ok || (Number(retcode) && Number(retcode) !== 0)) {
+    if (!ok || (retcode != null && retcode !== 0)) {
       rejectKey = nativeResult != null
         ? `${act}:r${nativeResult}`
         : `${act}:rc${retcode || nativeCode || 'err'}`;
       this.minuteRejects[rejectKey] = (this.minuteRejects[rejectKey] || 0) + 1;
     }
     this.actionEvents60m.push({ at: now, action: act, rejectKey });
-    if (this.actionEvents60m.length > 4000) this.actionEvents60m.splice(0, this.actionEvents60m.length - 3000);
     const interesting = !ok || Boolean(rejectKey)
       || /^(send_|mark_|set_|get_forward|fetch_custom_face|add_custom_face|group_poke|friend_poke|delete_msg)/.test(act);
     if (interesting) {
@@ -680,11 +828,9 @@ export class BehaviorForensicsTracker {
         at: now,
         kind: rejectKey ? 'error' : 'action',
         action: act,
-        retcode: Number(retcode) || 0,
-        ...(nativeResult != null ? { nativeResult } : {}),
-        ...(nativeCode ? { nativeCode: String(nativeCode).slice(0, 32) } : {})
+        retcode, nativeResult,
+        ...(nativeCode ? { nativeCode } : {})
       });
-      if (this.ring.length > this.maxRing) this.ring.splice(0, this.ring.length - this.maxRing);
     }
     this.#prune(now);
   }
@@ -693,8 +839,7 @@ export class BehaviorForensicsTracker {
     const s = String(status ?? '');
     if (s === '0' || s === '2' || s === 'disconnected') {
       this.msfFlaps5m.push(now);
-      this.ring.push({ at: now, kind: 'msf', action: `msf_status_${s}`, retcode: 0 });
-      if (this.ring.length > this.maxRing) this.ring.splice(0, this.ring.length - this.maxRing);
+      this.ring.push({ at: now, kind: 'msf', action: `msf_status_${s}`, retcode: null });
     }
     this.#prune(now);
   }
@@ -728,7 +873,7 @@ export class BehaviorForensicsTracker {
     return { actionCounts, nativeRejects, fdCount, memfdCount };
   }
 
-  buildSnapshot({ reason = 'live', now = Date.now() } = {}) {
+  buildSnapshot({ reason = 'live', now = Date.now(), ...context } = {}) {
     this.#prune(now);
     const acts60 = {};
     const rejs60 = {};
@@ -747,8 +892,11 @@ export class BehaviorForensicsTracker {
     const { fdCount, memfdCount } = this.sampleProcessFds();
     return {
       v: 1,
-      capturedAt: now,
-      reason: String(reason || 'live'),
+      ...identity(this, context), platform: 'qq', source: 'behavior-forensics', evidence: 'observed',
+      capturedAt: now, at: now, tsWall: now, tsMono: Number(process.hrtime.bigint() / 1000000n),
+      reason: reason === 'kicked_1006501' ? 'native_kicked_offline' : desensitizeMonitorText(reason) || 'live',
+      timelineTruncated: this.ring.length > 40 || (this._ringDroppedAt != null && this._ringDroppedAt >= now - this.ringWindowMs),
+      actionsTruncated: this._actionsDroppedAt != null && this._actionsDroppedAt >= now - 3600_000,
       msfFlaps5m: this.msfFlaps5m.length,
       fdCount,
       memfdCount,
@@ -758,16 +906,21 @@ export class BehaviorForensicsTracker {
     };
   }
 
-  saveSnapshot({ reason = 'live', now = Date.now() } = {}) {
-    const snap = this.buildSnapshot({ reason, now });
+  saveSnapshot({ reason = 'live', now = Date.now(), ...context } = {}) {
+    const snap = this.buildSnapshot({ reason, now, ...context });
     this._lastPersistAt = now;
     if (!this.filePath) return snap;
+    if (snap.reason !== 'live' && snap.reason !== 'periodic_5m') {
+      try {
+        appendDaily(this.stateDir, 'forensics', {
+          ...snap, last5mTimeline: this.ring,
+          timelineTruncated: this._ringDroppedAt != null && this._ringDroppedAt >= now - this.ringWindowMs
+        });
+      } catch { snap.archiveFailed = true; }
+    }
     try {
-      fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
-      const tmp = `${this.filePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(snap, null, 2), { mode: 0o600 });
-      fs.renameSync(tmp, this.filePath);
-    } catch {}
+      writeJsonAtomic(this.filePath, snap);
+    } catch { snap.summaryFailed = true; }
     return snap;
   }
 }

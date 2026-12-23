@@ -127,12 +127,49 @@ test('HTTP-style decimal count and group parameters normalize while uncalibrated
     assert.throws(() => validateParams('get_group_msg_history', { group_id: 20001, count }));
     await assert.rejects(f.bridge.call('get_group_msg_history', { group_id: 20001, count }), { code: 'INVALID_PARAMS' });
   }
-  for (const extra of [{ reverse_order: true }, { reverseOrder: false }, { no_cache: true }, { message_id: 1 }]) {
+  for (const extra of [{ reverse_order: true }, { reverseOrder: false }, { no_cache: true }, { message_id: 1, message_seq: '1' },
+    { message_id: 1, reverse_order: false }, {message_id: -1}, {message_id: 2147483648}, {message_id: [1]}]) {
     assert.throws(() => validateParams('get_group_msg_history', { group_id: 20001, ...extra }));
     await assert.rejects(f.bridge.call('get_group_msg_history', { group_id: 20001, ...extra }), { code: 'INVALID_PARAMS' });
   }
   for (const seq of [0, '0', '01', -1, 1.5, false, 9007199254740992, '9223372036854775808']) assert.throws(() => validateParams('get_group_msg_history', { group_id: 20001, message_seq: seq }));
   assert.equal(f.calls.length, 1);
+});
+
+test('indexed history cursor distinguishes equal group sequences, rejects other groups and never guesses an ID', async t => {
+  const f = await fixture(t), core = new OneBotCore({bridge:f.bridge});
+  t.after(()=>core.close());
+  const first=raw('52'), second=raw('52',{msgId:'90071992547409996'});
+  f.bridge.messages.put(first);
+  const message_id=f.bridge.messages.put(second);
+  const query = (params) => core.dispatch({action:'get_group_msg_history',params:{group_id:20001,message_id,...params}});
+  assert.equal((await query({group_id:20002})).retcode,1404);
+  assert.equal((await query({message_id:message_id+1})).retcode,1404);
+  assert.equal(f.calls.length,0);
+  f.state.response.msgList=[second,raw('51')];
+  const result=await query({message_id:String(message_id),count:2,reverse_order:'true'});
+  assert.equal(result.retcode,0);
+  assert.deepEqual(result.data.messages.map(m=>m.message_seq),['51','52']);
+  assert.deepEqual(f.calls[0],['history',{chatType:2,peerUid:'20001',guildId:''},second.msgId,2,false]);
+  f.state.response.msgList=[raw('53')];
+  assert.equal((await query({})).retcode,1502);
+  assert.equal((await query({message_id:'0'})).retcode,0);
+  assert.equal(f.calls.at(-1).length,3);
+});
+
+test('private history by message_id checks resolved peer and rejects an evicted cursor during lookup',async t=>{
+  const f=await fixture(t,{maxMessages:2});
+  const anchor=raw('53',{chatType:1,peerUid:'u_friend',peerUin:'10001'});
+  const message_id=f.bridge.messages.put(anchor);
+  const query=()=>f.bridge.call('get_friend_msg_history',{user_id:10001,message_id});
+  f.state.response.msgList=[anchor];
+  assert.equal((await query()).messages[0].message_id,message_id);
+  assert.equal(f.calls.find(c=>c[0]==='history')[2],anchor.msgId);
+  f.state.history=()=>{f.bridge.messages.put(raw('54'));f.bridge.messages.put(raw('55'));return f.state.response;};
+  await assert.rejects(query(),{code:'HISTORY_CURSOR_UNAVAILABLE'});
+  const foreign=f.bridge.messages.put({...anchor,peerUid:'u_other'});
+  await assert.rejects(f.bridge.call('get_friend_msg_history',{user_id:10001,message_id:foreign}),{code:'HISTORY_CURSOR_UNAVAILABLE'});
+  assert.equal(f.calls.filter(c=>c[0]==='history').length,2);
 });
 
 test('message_seq resolves only an exact current same-group sequence and sends its distinct native msgId', async t => {

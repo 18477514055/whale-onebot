@@ -45,6 +45,7 @@ echo "================================================================"
 echo "  Whale OneBot 容器已启动（Web 控制台端口：$WHALE_PORT）"
 echo "  获取免密带 Token 登录链接：docker exec -it <容器名> whale auth-url"
 echo "  终端一键建机向导：         docker exec -it <容器名> whale quickstart"
+echo "  离线复算登录段与分钟轨：   docker exec -it <容器名> whale verify-run"
 echo "================================================================"
 
 exec /opt/whale-onebot/bin/whale daemon \

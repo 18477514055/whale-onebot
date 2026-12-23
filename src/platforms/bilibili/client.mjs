@@ -135,10 +135,11 @@ export class BiliClient {
       response = await this.#fetch(url, {
         method, redirect: 'manual', signal: AbortSignal.timeout(12000), headers: { Cookie: this.#outboundCookie(), ...headers }, body,
       });
-    } catch { throw problem('transport failed', uncertain); }
+    } catch { throw Object.assign(problem('transport failed', uncertain),{transient:method==='GET'}); }
     if (!response.ok) {
       if ((response.status >= 300 && response.status < 400) || [401,403,412,429].includes(response.status)) this.#stop(`HTTP ${response.status}`, uncertain, `BILI_HTTP_${response.status}`);
-      throw problem('upstream unavailable', uncertain, false, `BILI_HTTP_${response.status}`);
+      throw Object.assign(problem('upstream unavailable', uncertain, false, `BILI_HTTP_${response.status}`),
+        {transient:method==='GET' && [502,503,504].includes(response.status)});
     }
     return response;
   }

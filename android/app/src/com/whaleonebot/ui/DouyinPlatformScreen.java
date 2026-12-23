@@ -79,6 +79,10 @@ final class DouyinPlatformScreen extends Screen {
         tabCfgLp.leftMargin = dp(Theme.S2);
         tabRow.addView(tCfg, tabCfgLp);
         content.addView(tabRow, topMargin(dp(Theme.S2)));
+        LinearLayout capabilities = Ui.addCard(content, activity, t, Theme.S2);
+        capabilities.addView(Ui.strong(activity, "接入能力 · 只读准备", Theme.T_BODY, t.textPrimary));
+        capabilities.addView(Ui.text(activity, "可核验登录状态、管理公开作品候选。入队不等于已读取作品。\n消息接收、评论和私信自动化尚未接通；只有登录状态不会启动这些操作。",
+                Theme.T_CAP, t.textSecondary), topMargin(dp(Theme.S1)));
 
         if (!isConfigTab) {
         // ---------------- 1. 账号登录与实时健康卡（本机 & 远程统一） ----------------
@@ -200,7 +204,7 @@ final class DouyinPlatformScreen extends Screen {
         LinearLayout permCard = Ui.addCard(content, activity, t, Theme.S1);
         final DouyinSettings.Config cfg = RemoteBridge.loadDouyinConfig(activity, botId);
         permCard.addView(Ui.text(activity,
-                "开启开关 = 允许机器人自主执行该操作；关闭（默认）= 每次执行前必须经你在手机端明确授权。",
+                "以下是将来接入时使用的权限偏好，不代表当前支持执行。关闭表示每次都要请求授权。",
                 Theme.T_CAP, t.textSecondary));
 
         for (int i = 0; i < DouyinSettings.WRITE_ACTIONS.length; i++) {
@@ -213,7 +217,7 @@ final class DouyinPlatformScreen extends Screen {
             LinearLayout textCol = Ui.column(activity);
             textCol.addView(Ui.strong(activity, actionLabel, Theme.T_BODY, t.textPrimary));
             final TextView stateHint = Ui.text(activity,
-                    autonomous ? "当前：自主进行（无需每次弹窗确认）" : "当前：需要授权（默认安全策略）",
+                    autonomous ? "预设：免逐次确认（未执行）" : "预设：逐次确认（未执行）",
                     Theme.T_CAP, autonomous ? t.toneStrong : t.textSecondary);
             textCol.addView(stateHint, topMargin(dp(2)));
             row.addView(textCol, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
@@ -223,9 +227,9 @@ final class DouyinPlatformScreen extends Screen {
             sw.setOnCheckedChangeListener((btn, checked) -> {
                 cfg.actions.put(actionKey, checked ? DouyinSettings.MODE_AUTONOMOUS : DouyinSettings.MODE_APPROVAL);
                 RemoteBridge.saveDouyinConfig(activity, botId, cfg);
-                stateHint.setText(checked ? "当前：自主进行（无需每次弹窗确认）" : "当前：需要授权（默认安全策略）");
+                stateHint.setText(checked ? "预设：免逐次确认（未执行）" : "预设：逐次确认（未执行）");
                 stateHint.setTextColor(checked ? t.toneStrong : t.textSecondary);
-                host().toast(actionLabel + "：" + (checked ? "已切为自主进行" : "已恢复为需要授权"));
+                host().toast(actionLabel + "：仅修改授权偏好，不会触发操作");
             });
             row.addView(sw, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
             permCard.addView(row, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
@@ -236,7 +240,7 @@ final class DouyinPlatformScreen extends Screen {
         LinearLayout browseCard = Ui.addCard(content, activity, t, Theme.S1);
         LinearLayout browseRow = Ui.row(activity);
         LinearLayout browseText = Ui.column(activity);
-        browseText.addView(Ui.strong(activity, "启用定时浏览计划", Theme.T_BODY, t.textPrimary));
+        browseText.addView(Ui.strong(activity, "定时浏览偏好（尚未接入调度）", Theme.T_BODY, t.textPrimary));
         browseText.addView(Ui.text(activity,
                 "周期 " + cfg.browseIntervalMin + " 分钟 · 每日浏览上限 " + cfg.dailyBrowseBudget
                         + " 条 · 写操作上限 " + cfg.dailyWriteBudget + " 次",
@@ -247,7 +251,7 @@ final class DouyinPlatformScreen extends Screen {
         browseSw.setOnCheckedChangeListener((btn, checked) -> {
             cfg.browseEnabled = checked;
             RemoteBridge.saveDouyinConfig(activity, botId, cfg);
-            host().toast(checked ? "已开启定时浏览计划" : "已暂停定时浏览");
+            host().toast("仅修改偏好，未启动定时浏览");
         });
         browseRow.addView(browseSw, Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
         browseCard.addView(browseRow, Ui.llp(MATCH_PARENT, WRAP_CONTENT));

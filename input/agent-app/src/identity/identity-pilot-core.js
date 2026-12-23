@@ -139,6 +139,8 @@ export class IdentityPilotManager {
     this.friendSyncError = '';
     this.friendSnapshotAt = 0;
     this.friendSyncing = null;
+    this._friendRead = null;
+    this._friendSyncCooldownUntil = 0;
     this.pendingIncomingEvents = [];
     this.friendReviewGeneration = 1;
     this.friendReviewControllers = new Map();
@@ -234,10 +236,38 @@ export class IdentityPilotManager {
     return this.onebot.connected !== false && this.onebot.dualVerified !== false;
   }
 
-  async readFriends() {
-    const result = await this.onebot.call('get_friend_list');
-    const rows = Array.isArray(result) ? result : result?.data;
-    if (!Array.isArray(rows)) throw new Error('OneBot 好友列表响应格式无效');
+  async readFriends(signal) {
+    signal?.throwIfAborted();
+    if (!this.canSyncFriends()) throw new Error('好友列表读取等待连接就绪');
+    if (Date.now() < this._friendSyncCooldownUntil) throw new Error('好友列表读取冷却中，暂不重复查询');
+    const socket = this.onebot.socket, self = this.onebot.selfId, epoch = this.onebot.connectionEpoch;
+    const sameConnection = () => socket === this.onebot.socket && self === this.onebot.selfId && epoch === this.onebot.connectionEpoch;
+    const valid = () => this.canSyncFriends() && sameConnection();
+    if (this._friendRead && !this._friendRead.valid()) throw new Error('上一连接的好友列表尚在收尾');
+    if (!this._friendRead) {
+      // 先登记再调用，适配器同步抛错时也能释放在途项。各入口只共享读，不共享写权限。
+      const request = Promise.resolve().then(async () => {
+        signal?.throwIfAborted();
+        if (!valid()) throw new Error('好友列表连接已切换');
+        const result = await this.onebot.call('get_friend_list', {}, 15000, signal);
+        const rows = Array.isArray(result) ? result : result?.data;
+        if (!Array.isArray(rows)) throw new Error('OneBot 好友列表响应格式无效');
+        return rows;
+      }).catch(error => {
+        // 原先在外层 catch 开启冷却，但内部已把失败转成 false，外层实际收不到。
+        if (this._friendRead?.request === request && !signal?.aborted && sameConnection()) {
+          const code = String(error?.retcode ?? error?.nativeResult ?? error?.code ?? '');
+          const prolonged = ['1500','1502','1006507','ETIMEDOUT'].includes(code) || error?.name === 'TimeoutError'
+            || /retcode=150[02]\b|1006507|Native query|timeout|timed out/i.test(String(error?.message ?? ''));
+          this._friendSyncCooldownUntil = Date.now() + (prolonged ? 30 * 60_000 : 60_000);
+        }
+        throw error;
+      }).finally(() => { if (this._friendRead?.request === request) this._friendRead = null; });
+      this._friendRead = {request, valid};
+    }
+    const rows = await this._friendRead.request;
+    signal?.throwIfAborted();
+    if (!valid()) throw new Error('好友列表读取期间连接已切换');
     return rows;
   }
 
@@ -248,6 +278,7 @@ export class IdentityPilotManager {
 
   async reindex() {
     if (!this.identityStore || !identityPilotEnabled(this.config())) return this.status();
+    const store = this.identityStore;
     const cfg = this.config();
     const allowSource = (chatKey, userId) => sourceAllowed(chatKey, userId, cfg);
     let friends = [];
@@ -257,8 +288,10 @@ export class IdentityPilotManager {
       friends = this.identityStore.listKnownFriends();
     } else try {
       friends = await this.readFriends();
+      if (store !== this.identityStore) return this.status();
       this.friendSnapshotAt = Date.now();
     } catch (error) {
+      if (store !== this.identityStore) return this.status();
       this.friendSyncError = String(error?.message ?? error);
       friends = this.identityStore.listKnownFriends();
     }
@@ -845,17 +878,12 @@ export class IdentityPilotManager {
     ) {
       return true;
     }
+    if (!this.canSyncFriends() || signal?.aborted || Date.now() < this._friendSyncCooldownUntil) return false;
     if (!this.friendSyncing) {
       const store = this.identityStore;
       this.friendSyncing = (async () => {
         try {
-          const result = await this.onebot.call('get_friend_list', {}, 15000, signal);
-          const friends = Array.isArray(result)
-            ? result
-            : Array.isArray(result?.data)
-              ? result.data
-              : null;
-          if (!friends) throw new Error('OneBot 好友列表响应格式无效');
+          const friends = await this.readFriends(signal);
           if (this.identityStore !== store) return false;
           store.replaceKnownFriends(friends);
           this.friendSnapshotAt = Date.now();
@@ -869,7 +897,9 @@ export class IdentityPilotManager {
         }
       })();
     }
-    return Boolean(await this.friendSyncing);
+    const socket = this.onebot.socket, store = this.identityStore;
+    const fresh = await this.friendSyncing;
+    return Boolean(fresh && !signal?.aborted && this.canSyncFriends() && socket === this.onebot.socket && store === this.identityStore);
   }
 
   async #runFriendReview(store, opportunityId, snapshot, { repliedThisRun = false } = {}) {

@@ -9,11 +9,11 @@ import {
   KIND,
   REASON_CLASS,
   validateEvidence
-} from '../android/app/assets/health/events.mjs';
+} from '../android/health/events.mjs';
 import {
   DEFAULT_SILENCE_THRESHOLD_MS,
   createSilenceTracker
-} from '../android/app/assets/health/settlement.mjs';
+} from '../android/health/settlement.mjs';
 
 const START_AT = 10_000; // 起始墙钟必须 >0：tick() 用 lastNoteAt>0 作累加守卫
 
@@ -92,7 +92,7 @@ test('象限② 有入站 + 零成功出站 => SILENT_NO_REPLY（evidence=observ
     `validateEvidence 实际=${JSON.stringify(validateEvidence(ev))} 期望=[]`);
 });
 
-test('象限③ 零入站 + 有出站尝试 => INBOUND_STALL_SUSPECT（恒为 inferred 且带 unknown）', () => {
+test('象限③ 零入站 + 有出站尝试 => 仅保留规则键和原计数，原因未知', () => {
   const h = harness();
   h.tracker.onlineStart();
   h.tracker.noteOutboundAttempt(2);
@@ -102,7 +102,7 @@ test('象限③ 零入站 + 有出站尝试 => INBOUND_STALL_SUSPECT（恒为 in
   assert.ok(ev, `tick 实际=${ev} 期望=结算事件`);
   assert.equal(ev.code, CODE.INBOUND_STALL_SUSPECT,
     `code 实际=${ev.code} 期望=${CODE.INBOUND_STALL_SUSPECT}`);
-  assert.equal(ev.evidence, EVIDENCE.INFERRED, `evidence 实际=${ev.evidence} 期望=inferred`);
+  assert.equal(ev.evidence, EVIDENCE.UNKNOWN);
   assert.ok(String(ev.evidenceRef).trim().length > 0,
     `evidenceRef 实际=${JSON.stringify(ev.evidenceRef)} 期望=非空（必须给出 file:line）`);
   assert.ok(String(ev.unknown).trim().length > 0,
@@ -221,14 +221,15 @@ test('reasonClass: blocked（且优先于 processed_but_skipped）', () => {
     `reasonClass 实际=${ev.reasonClass} 期望=${REASON_CLASS.BLOCKED}（blocked 优先）`);
 });
 
-test('reasonClass: processed_but_skipped（零出站尝试、有已处理入站）', () => {
+test('有桥投影且未尝试发送不等于业务主动跳过', () => {
   const h = harness();
   h.tracker.onlineStart();
   h.tracker.noteInboundMessage(2);
   h.tracker.noteInboundProcessed(2);
   const ev = settleAfter(h, 1000);
-  assert.equal(ev.reasonClass, REASON_CLASS.PROCESSED_BUT_SKIPPED,
-    `reasonClass 实际=${ev.reasonClass} 期望=${REASON_CLASS.PROCESSED_BUT_SKIPPED}`);
+  assert.equal(ev.reasonClass, REASON_CLASS.NO_ATTEMPT);
+  assert.equal(ev.snapshot.inboundProcessed, 2);
+  assert.ok(ev.unknown.includes('原因'));
 });
 
 test('reasonClass 顺序：blocked 与「尝试并失败」并存时 attempt_failed 胜出', () => {
@@ -256,7 +257,7 @@ test('reasonClass：有尝试但既无成功也无失败记录 => unknown（不�
   assert.ok(String(ev.unknown).trim().length > 0, 'unknown 字段必须写明不知道什么');
 });
 
-test('reasonClass: 五类全部可达，计数不完整时必须承认 unknown', () => {
+test('reasonClass: 四类可达，不能由桥投影推导 processed_but_skipped', () => {
   const seen = new Set();
   for (const blocked of [0, 1]) {
     for (const attempts of [0, 1]) {
@@ -280,7 +281,7 @@ test('reasonClass: 五类全部可达，计数不完整时必须承认 unknown',
   }
   const actual = [...seen].sort();
   const expected = [REASON_CLASS.ATTEMPT_FAILED, REASON_CLASS.BLOCKED, REASON_CLASS.NO_ATTEMPT,
-    REASON_CLASS.PROCESSED_BUT_SKIPPED, REASON_CLASS.UNKNOWN].sort();
+    REASON_CLASS.UNKNOWN].sort();
   assert.deepEqual(actual, expected,
     `可达 reasonClass 实际=${JSON.stringify(actual)} 期望=${JSON.stringify(expected)}（other 为保留位，不可达）`);
 });
@@ -416,7 +417,7 @@ test('onSettlement 收到结算事件；回调抛错不影响结算', () => {
 // 同时计入 outboundAttempts 与 outboundOk，故「只有成功计数、没有尝试计数」也算出站活动）
 // ---------------------------------------------------------------------------
 
-test('零入站 + 只有成功出站计数（无尝试计数）=> 仍判 INBOUND_STALL_SUSPECT（inferred）', () => {
+test('零入站 + 只有成功出站计数（无尝试计数）=> 仍保留规则但不定因', () => {
   const h = harness();
   h.tracker.onlineStart();
   h.tracker.noteOutboundOk(1);
@@ -427,8 +428,8 @@ test('零入站 + 只有成功出站计数（无尝试计数）=> 仍判 INBOUND
     `snapshot.inboundMessages 实际=${ev.snapshot.inboundMessages} 期望=0（确实零入站）`);
   assert.equal(ev.snapshot.outboundAttempts, 0,
     `snapshot.outboundAttempts 实际=${ev.snapshot.outboundAttempts} 期望=0`);
-  assert.equal(ev.evidence, EVIDENCE.INFERRED,
-    `evidence 实际=${ev.evidence} 期望=inferred`);
+  assert.equal(ev.evidence, EVIDENCE.UNKNOWN);
+  assert.ok(ev.unknown.length > 0);
   assert.equal(ev.evidenceRef.length > 0 || ev.code === CODE.INBOUND_STALL_SUSPECT, true);
   assert.equal(ev.reasonClass, '',
     `reasonClass 实际=${ev.reasonClass} 期望=空字符串（该分支不计算失败谱系）`);

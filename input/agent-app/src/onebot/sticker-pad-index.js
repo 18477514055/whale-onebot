@@ -144,6 +144,7 @@ export function pickStickerByIntent(entries, rawQuery, {
   minScore = 0.22,
   repeatBlockMs = 30 * 60_000,
   repeatDecayMs = 120 * 60_000,
+  eligible = null,
   random = Math.random
 } = {}) {
   const query = extractStickerIntent(rawQuery);
@@ -188,7 +189,13 @@ export function pickStickerByIntent(entries, rawQuery, {
   }
 
   scored.sort((a, b) => b.score - a.score);
-  const top3 = scored.slice(0, 3);
+  // [layer: core] 发送侧只在得分排序后检查可用性；不要为一个短语逐张访问整个磁盘库。
+  const top3 = [];
+  for (const candidate of scored) {
+    if (eligible && !eligible(candidate.entry)) continue;
+    top3.push(candidate);
+    if (top3.length === 3) break;
+  }
   if (!top3.length) {
     return { entry: null, score: 0, candidates: [], query };
   }

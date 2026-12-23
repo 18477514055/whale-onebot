@@ -358,6 +358,44 @@ async function main() {
     return;
   }
 
+  if (cmd === 'quick-login') {
+    const bots = await apiCall('GET', '/api/host/bots');
+    const botId = (args[1] && !args[1].startsWith('--')) ? args[1] : bots.data?.activeBotId;
+    const res = await apiCall('POST', `/api/host/bots/${encodeURIComponent(botId)}/qq/quick-login`, {});
+    console.log(JSON.stringify(res.data, null, 2));
+    return;
+  }
+
+  if (cmd === 'verify-run') {
+    const sup = new BotSupervisor({ repoRoot: REPO_ROOT, whaleHome: paths.home });
+    const botId = (args[1] && !args[1].startsWith('--')) ? args[1] : sup.loadRegistry().activeBotId;
+    const bot = sup.getBot(botId);
+    if (!bot) {
+      console.error(`[whale] 未找到机器人：${botId || '(空)'}`);
+      process.exit(1);
+    }
+    const healthDir = path.join(sup.botPaths(bot).stateDir, 'health');
+    if (!fs.existsSync(healthDir)) {
+      console.error(`[whale] 尚未产生健康事件目录：${healthDir}`);
+      process.exit(1);
+    }
+    const { spawnSync } = await import('node:child_process');
+    const passArgs = [path.join(REPO_ROOT, 'scripts', 'verify-login-run.mjs'), healthDir];
+    const hours = flag('hours', '');
+    if (hours) passArgs.push('--hours', hours);
+    const runNum = flag('run', '');
+    if (runNum) passArgs.push('--run', runNum);
+    if (args.includes('--json')) passArgs.push('--json');
+    const r = spawnSync(process.execPath, passArgs, { stdio: 'inherit' });
+    process.exit(r.status ?? 1);
+  }
+
+  if (cmd === 'extensions') {
+    const res = await apiCall('GET', '/api/extension-library?peerId=local');
+    console.log(JSON.stringify(res.data, null, 2));
+    return;
+  }
+
   if (cmd === 'diag') {
     const res = await apiCall('GET', '/api/host/health-archive/export');
     const content = typeof res.text === 'string' ? res.text : JSON.stringify(res.data, null, 2);
@@ -371,22 +409,25 @@ async function main() {
     return;
   }
 
-  console.log(`Whale OneBot Linux CLI
+  console.log(`Whale OneBot Cross-Platform CLI (Linux / Windows)
 用法：
-  whale doctor [--json]                        5 项 Linux 健康自检
+  whale doctor [--json]                        宿主机 5 项健康自检
   whale auth-url [--host 127.0.0.1 --port 41909] 打印带 Token 免登控制台地址
   whale quickstart [--name X --preset daily-balanced --groups 12345] 终端一步建机向导
-  whale qq-install [--arch x64|arm64] [--deb]  官方 QQ .deb 免 root 下载与解包
+  whale qq-install [--arch x64|arm64] [--deb|--exe] 官方 QQ 客户端免安装解包
   whale daemon [--host 127.0.0.1 --port 41909] 启动宿主管家守护进程
   whale status                                 查看宿主、本机 Bot 与多端状态
   whale start [botId] [--role agent|qq|bili|all]
   whale stop  [botId] [--role all|agent|qq|bili]
-  whale qr    [botId] [--request]              终端显示 QQ 登录二维码（--request 按需触发一次）
+  whale qr          [botId] [--request]        终端显示 QQ 登录二维码（--request 按需触发一次）
+  whale quick-login [botId]                    按需触发一次手动免扫码快登（不注销凭据、不自动重试）
+  whale verify-run  [botId] [--hours 24|168] [--json] 离线复算登录段、终止路径与分钟双轨
+  whale extensions                             查看本机全局扩展库（插件/MCP/技能）
   whale pair  [--uri whale-pair://v1?...]      生成本机 60s 配对码或配对远端节点
   whale peers                                  列出所有已连接/已配对的多端设备
   whale logs  [botId] [--role agent|qq|bili]   查看实时日志
   whale diag  [--out diag.json]                导出脱敏全栈健康诊断包
-  whale service install|uninstall|unit         管理 systemd --user 后台服务`);
+  whale service install|uninstall|unit         管理 Linux systemd --user 后台服务`);
 }
 
 main().catch((err) => {

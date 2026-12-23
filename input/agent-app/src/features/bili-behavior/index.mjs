@@ -55,11 +55,12 @@ export function createBehavior({
   random = Math.random,
   timer,
   accountId = 'default',
+  quota: sharedQuota,
   fsOps,
 }) {
   const resolved = resolvePaths(paths);
   const library = createLibrary({ dir: resolved.libraryDir, clock, fsOps });
-  const quota = createQuota({
+  const quota = sharedQuota ?? createQuota({
     accountId,
     clock,
     filePath: resolved.quotaPath,
@@ -92,6 +93,7 @@ export function createBehavior({
     resetVerifyStop: engine.resetVerifyStop,
     getState: engine.getState,
     getEvents: engine.getEvents,
+    drainEvents: engine.drainEvents,
   };
 }
 

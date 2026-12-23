@@ -20,6 +20,10 @@ final class BiliProtocolControl {
         // 这次 Run 属于哪个机器人/槽位：写动作开关要按「这个槽位的行为配置」决定。
         String botId, bindingId;
         int port, received; Process proc; long at, expiresAt, lastReceived;
+        boolean published;
+        Process behavior;
+        int behaviorFailures;
+        long nextBehaviorAttempt;
         Run(boolean interactive) { this.interactive=interactive; }
     }
     private static synchronized void recordEvent(String k, String msg) {
@@ -84,58 +88,53 @@ final class BiliProtocolControl {
         return row;
     }
     private static boolean current(String k, Run r) { return runs.get(k)==r && !"stopped".equals(r.state); }
+    private static final int MAX_WIRE_BYTES = 16384;
+    private static final class ConfigException extends IOException {
+        ConfigException(String message) { super(message); }
+    }
     private static String frame(InputStream in) throws IOException {
-        byte[] data = new byte[8192]; int n=0;
+        byte[] data = new byte[MAX_WIRE_BYTES]; int n=0;
         try {
             for (;;) {
                 int next=in.read();
                 if (next==-1 && n==0) return null;
                 if (next=='\n') return new String(data,0,n,StandardCharsets.UTF_8);
-                if (next<0 || n==data.length) throw new IOException();
+                if (next<0) throw new IOException();
+                if (n==data.length) throw new ConfigException("协议回执超过 16384 字节，请精简登录信息后重新连接");
                 data[n++]=(byte)next;
             }
         } finally { Arrays.fill(data,(byte)0); }
     }
-    /** 设备上的协议端是否带「纯 Node 发评论」实现（= 新协议端）。老协议没有这个文件，绝不能传写开关。 */
-    private static boolean supportsWriteActions(Context c){
-        try{
-            File files=c.getFilesDir();
-            return new File(files,"rootfs/opt/whale/bili-protocol/src/platforms/bilibili/actions/reply.mjs").isFile();
-        }catch(Exception e){return false;}
-    }
-    /** 用户在 B 站行为里开了「评论」才允许公开写；读不到就当不允许。 */
-    private static boolean userAllowsWrites(Run r){
-        try{
-            if(lastCtx==null||r==null||r.botId==null||r.bindingId==null)return false;
-            return com.whaleonebot.ui.BiliSettings.getBool(lastCtx,r.botId,r.bindingId,"write.enabled",false);
-        }catch(Exception e){return false;}
-    }
-
-    private static void writeInput(Process p,Run r,String saved,JSONObject refreshMeta,BiliSystemResolver resolver) throws Exception {
+    private static void writeInput(Context context,Process p,Run r,String saved,JSONObject refreshMeta,BiliSystemResolver resolver) throws Exception {
         JSONObject input=r.enrollment?new JSONObject().put("enroll",true).put("interactive",true):new JSONObject().put("selfId",r.self).put("peerId",r.peer.isEmpty()?JSONObject.NULL:r.peer)
             .put("token",r.token).put("interactive",r.interactive);
-        // ★ 写动作（发评论这类）**按能力探测**再决定传不传，不靠版本号猜：
-        //   旧协议端不认这个键（实测会让协议端起不来、页面显示「授权或启动失败」），
-        //   新协议端（带 actions/reply.mjs 的纯 Node 发评论实现）才接受它。
-        //   判据 = 设备上真的存在那个回退实现 + 用户真的打开了「评论」。两者缺一就不传。
-        if(!r.enrollment && lastCtx!=null && supportsWriteActions(lastCtx) && userAllowsWrites(r)) input.put("allowAccountWrites", true);
-        // 私信对端没配、但填了「管理员 UID」时，就用管理员当私信对端 —— 否则协议端读/回私信
-        // 都要求这个 peer（实测：不配 peer 时 bili_dm_sessions 直接 1400）。
-        if(!r.enrollment && r.peer.isEmpty() && lastCtx!=null && r.botId!=null && r.bindingId!=null){
-            try{
-                String admin=com.whaleonebot.ui.BiliSettings.getString(
-                    com.whaleonebot.ui.BiliSettings.get(lastCtx,r.botId,r.bindingId),"admin.uid","").trim();
-                if(admin.matches("[1-9][0-9]{3,19}")) input.put("peerId",admin);
-            }catch(Exception ignored){}
+        // Administrator registration never selects a DM recipient. The protocol
+        // tree was checked by mountProtocol before starting this child.
+        if(!r.enrollment){
+            JSONObject policy=com.whaleonebot.ui.BiliSettings.get(context,r.botId,r.bindingId);
+            boolean owner=com.whaleonebot.ui.BiliRuntime.ownsBehavior(r.botId,r.bindingId);
+            if (com.whaleonebot.ui.BiliSettings.legacyWrites(policy)) input.put("allowAccountWrites",true);
+            else input.put("writeGrants",com.whaleonebot.ui.BiliSettings.writeGrants(policy));
+            // 日限为零仍由收件箱负责入站，不能切回固定对端自动回复绕过日限。
+            input.put("allowDmReply",owner && Boolean.TRUE.equals(policy.opt("dm.enabled")));
+            JSONArray allow=policy.optJSONArray("dm.allowUids"),deny=policy.optJSONArray("dm.denyUids");
+            if(allow==null || deny==null || allow.length()>200 || deny.length()>200)
+                throw new ConfigException("请检查私信黑白名单，每份最多 200 个有效 UID");
+            input.put("dmAllowUids",allow);
+            input.put("dmDenyUids",deny);
         }
         if(resolver!=null)input.put("androidResolver",resolver.name);
         if(saved!=null)input.put("savedCookie",saved);
         if(refreshMeta!=null)input.put("refreshMeta",refreshMeta);
         byte[] wire=input.toString().getBytes(StandardCharsets.UTF_8);
-        try(OutputStream out=p.getOutputStream()){out.write(wire);}finally{Arrays.fill(wire,(byte)0);}
+        try(OutputStream out=p.getOutputStream()){
+            if(wire.length>MAX_WIRE_BYTES)throw new ConfigException("登录与授权配置超过 16384 字节，请精简私信名单或登录信息后重新连接");
+            out.write(wire);
+        }finally{Arrays.fill(wire,(byte)0);}
     }
     private static void launch(Context c,String bot,String binding,String peer,Run r) {
         String k=key(bot,binding); Process p=null; File hosts=null; BiliSystemResolver resolver=null; boolean restored=false, offered=false; String pending=null; JSONObject pendingMeta=null;
+        String activeCookie=null; boolean saving=false;
         try {
             BiliSessionStore store=BiliSessionStore.of(c);
             BiliRefreshStore refreshStore=BiliRefreshStore.of(c);
@@ -144,7 +143,8 @@ final class BiliProtocolControl {
                 if(!current(k,r))return;
                 if(r.enrollment){r.self="";r.peer="";}else{JSONObject row=selection(c,bot,binding,peer);r.self=row.getString("accountId");r.peer=row.optString("peerId");}
                 String saved=r.interactive?null:store.load(bot,binding,r.self);
-                JSONObject refreshMeta=r.interactive?null:refreshStore.load(bot,binding,r.self);
+                JSONObject refreshMeta=r.interactive?null:refreshStore.forSession(bot,binding,r.self,saved);
+                activeCookie=saved;
                 if (!r.interactive && saved==null) {r.state="reauth_required";recordEvent(k,"missing_saved_session");return;}
                 restored=saved!=null;
                 File files=c.getFilesDir();String core=InstalledRuntimeHost.core(files,bot);ProcessBuilder builder;
@@ -153,13 +153,14 @@ final class BiliProtocolControl {
                 if(!new File(files,"rootfs/opt/whale/bili-protocol/src/platforms/bilibili/service.mjs").isFile() ||
                    !new File(files,"rootfs/opt/whale/bili-protocol-host.mjs").isFile()){r.state="runtime_missing";return;}
                 builder=ContainerService.containerBuilder(files,"exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp TZ=Asia/Shanghai node /opt/whale/bili-protocol-host.mjs");}
+                ManagedBiliHost.mountProtocol(c,builder);
                 byte[] bytes=new byte[32];new SecureRandom().nextBytes(bytes);
                 r.token=android.util.Base64.encodeToString(bytes,android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING|android.util.Base64.URL_SAFE);
                 Arrays.fill(bytes,(byte)0);
                 p=builder
                     .redirectErrorStream(false).redirectError(new File("/dev/null")).start();r.proc=p;
                 if(core!=null&&!r.enrollment)resolver=new BiliSystemResolver();
-                writeInput(p,r,saved,refreshMeta,resolver);
+                writeInput(c,p,r,saved,refreshMeta,resolver);
                 recordEvent(k, r.enrollment?"launch_enroll":(r.interactive?"launch_interactive":"launch_resume"));
             }
             try(InputStream in=new BufferedInputStream(p.getInputStream())) {
@@ -175,7 +176,7 @@ final class BiliProtocolControl {
                                 final String uid=msg.getString("selfId"),cookie=msg.getString("cookie");
                                 final JSONObject eMeta=msg.optJSONObject("meta");
                                 String problem=com.whaleonebot.ui.BotRegistry.enrollBili(bot,binding,r.newSlot,uid,new com.whaleonebot.ui.BotRegistry.NewSession(){
-                                    public void save()throws Exception{if(store.present(bot,binding))throw new IOException();store.save(bot,binding,uid,cookie);if(eMeta!=null)refreshStore.save(bot,binding,uid,eMeta);}
+                                    public void save()throws Exception{if(store.present(bot,binding))throw new IOException();refreshStore.saveForSession(bot,binding,uid,cookie,eMeta);store.save(bot,binding,uid,cookie);}
                                     public void discard()throws Exception{store.forget(bot,binding);refreshStore.forget(bot,binding);}
                                 });r.state=problem==null?"enrolled":problem;r.challenge=null;recordEvent(k,"enroll_done state="+r.state);return;
                             }
@@ -183,9 +184,18 @@ final class BiliProtocolControl {
                                 if(r.self!=null && r.self.equals(msg.optString("selfId"))){
                                     JSONObject rm=msg.optJSONObject("meta");
                                     if(rm!=null){
-                                        if(r.interactive && !restored) pendingMeta=rm;
-                                        else refreshStore.save(bot,binding,r.self,rm);
-                                        recordEvent(k,"refresh_meta_saved");
+                                        if(r.interactive && !restored) {pendingMeta=rm;recordEvent(k,"refresh_meta_pending");}
+                                        else {
+                                            saving=true;
+                                            if(activeCookie==null || !activeCookie.equals(store.load(bot,binding,r.self)))throw new IOException();
+                                            if(pending!=null){
+                                                if(rm.optString("refreshToken").isEmpty())throw new IOException();
+                                                refreshStore.saveForSession(bot,binding,r.self,pending,rm);
+                                                store.save(bot,binding,r.self,pending);
+                                                activeCookie=pending;pending=null;recordEvent(k,"cookie_auto_refreshed");
+                                            }else refreshStore.saveForSession(bot,binding,r.self,activeCookie,rm);
+                                            saving=false;recordEvent(k,"refresh_meta_saved");
+                                        }
                                     }
                                 }
                                 continue;
@@ -196,9 +206,9 @@ final class BiliProtocolControl {
                                 if(offered)throw new IOException();
                                 offered=true; pending=msg.getString("cookie");
                             }else{
-                                // 自动续期回写的最新 Cookie：立即加密替换主会话密文
-                                store.save(bot,binding,r.self,msg.getString("cookie"));
-                                recordEvent(k,"cookie_auto_refreshed");
+                                // [layer: shell-android] 续期先等同一子进程紧随的元数据，再提交这对凭据。
+                                if(pending!=null)throw new IOException();
+                                pending=msg.getString("cookie");
                             }
                         } else {
                             String state=msg.getString("state");r.challenge=null;
@@ -206,25 +216,40 @@ final class BiliProtocolControl {
                             case "awaiting_confirmation": {
                                 String u=msg.getString("url"); long end=msg.getLong("expiresAt"),now=System.currentTimeMillis();
                                 if(!r.interactive || !(u.startsWith("https://passport.bilibili.com/h5-app/passport/login/scan?")||u.startsWith("https://account.bilibili.com/h5/account-h5/auth/scan-web?")) || u.length()>512||end<=now||end>now+185000)throw new IOException();
-                                r.challenge=u;r.expiresAt=end;break;
+                                r.challenge=u;r.expiresAt=end;recordEvent(k,"qr_ready");break;
                             }
                             case "verified": {
                                 if(!r.self.equals(msg.optString("selfId")))throw new IOException();
                                 int port=msg.getInt("port");if(port<1024||port>65535)throw new IOException();
+                                if(r.interactive && !restored){
+                                    if(pending==null || !r.self.equals(selection(c,bot,binding,peer).getString("accountId")))throw new IOException();
+                                    saving=true;
+                                    refreshStore.saveForSession(bot,binding,r.self,pending,pendingMeta);
+                                    store.save(bot,binding,r.self,pending);
+                                    activeCookie=pending;pending=null;restored=true;saving=false;
+                                    recordEvent(k,pendingMeta==null?"verified_without_refresh":"refresh_meta_saved");pendingMeta=null;
+                                    retryWindows.remove(k); // 仅新授权成功开启新预算；普通重连成功不清空滚动窗口。
+                                }
                                 notify=!"verified".equals(r.state);r.port=port;r.received=Math.max(0,msg.optInt("received"));r.lastReceived=msg.optLong("lastReceived");r.lastError="";
-                                if(notify){retryWindows.remove(k);recordEvent(k,"verified port="+port);}
+                                if(notify)recordEvent(k,"verified");
                                 break;
                             }
-                            case "disconnected": break;
+                            case "disconnected":
+                                stopBehavior(r);
+                                if(r.published) com.whaleonebot.ui.BiliRuntime.clearSlot(c,bot,binding);
+                                r.published=false;break;
                             case "reauth_required": case "identity_mismatch":
                                 // ★ 2026-11-28 问答 Q18 拍板：任何情况绝不自动删除绑定槽位、配置或旧密文，仅标为需重登并高优告警！
                                 r.state="reauth_required";r.lastError="B 站会话已确认失效（-101/账号不匹配），请重新授权";
                                 recordEvent(k,"reauth_required_preserved_slot");
                                 notifyReauth=true;
                                 break;
-                            case "session_unconfirmed": case "authorization_required": case "authorization_failed": case "expired":
+                            case "configuration_too_large": throw new ConfigException("授权配置超过 16384 字节，请精简私信名单后重新连接");
+                            case "invalid_dm_list": throw new ConfigException("请检查私信黑白名单，每份最多 200 个有效 UID");
+                            case "network_error": case "session_unconfirmed": case "authorization_required": case "authorization_failed": case "expired":
                             case "stopped": case "failed": case "invalid_configuration":
-                                r.state=state;r.lastError=state;recordEvent(k,"terminal_state="+state);return;
+                                r.state=state;r.lastError=authStep(msg.optString("step"));
+                                recordEvent(k,"terminal_state="+state+(r.lastError.isEmpty()?"":" step="+r.lastError));return;
                             default: throw new IOException();
                             }
                             r.state=state;r.at=android.os.SystemClock.elapsedRealtime();
@@ -234,33 +259,31 @@ final class BiliProtocolControl {
                                         "检测到 B 站登录态已过期，原有配置与绑定槽位已完整保留，点击前往重新扫码或网页登录。",null);
                                 return;
                             }
-                            if("verified".equals(state)&&r.port>=1024){
-                                com.whaleonebot.ui.BiliRuntime.publishProtocol(c,bot,r.self,r.port,r.token);
-                                if(notify){try{com.whaleonebot.ui.BiliRuntime.publish(c,bot,binding);}catch(Exception ignored){}}
+                            if("verified".equals(state)&&r.port>=1024&&!r.published&&com.whaleonebot.ui.BiliRuntime.ownsBehavior(bot,binding)){
+                                r.published=com.whaleonebot.ui.BiliRuntime.publish(c,bot,binding)==1 &&
+                                    com.whaleonebot.ui.BiliRuntime.publishProtocol(c,bot,binding,r.self,r.port,r.token);
                             }
-                        }
-                        if(pending!=null && "verified".equals(r.state)) {
-                            if(!r.self.equals(selection(c,bot,binding,peer).getString("accountId")))throw new IOException();
-                            store.save(bot,binding,r.self,pending);
-                            if(pendingMeta!=null){refreshStore.save(bot,binding,r.self,pendingMeta);pendingMeta=null;}
-                            restored=true;pending=null;
+                            if(r.published&&"verified".equals(state)) ensureBehavior(c,r,k);
                         }
                     }
                     if(notify)ContainerService.onProtocolVerified(c,bot,binding);
                 }
             }
+        } catch(ConfigException invalid) {
+            synchronized(BiliProtocolControl.class){if(current(k,r)){r.state="invalid_configuration";r.lastError=invalid.getMessage();recordEvent(k,"invalid_configuration");}}
         } catch(Exception ignored) {
-            synchronized(BiliProtocolControl.class){if(current(k,r)){r.state="authorization_failed";r.lastError="异常退出";recordEvent(k,"exception_authorization_failed");}}
+            synchronized(BiliProtocolControl.class){if(current(k,r)){r.state="authorization_failed";r.lastError=saving?"本机安全保存失败":"本机启动或通信失败";recordEvent(k,"exception_authorization_failed step="+r.lastError);}}
         } finally {
             if(resolver!=null)resolver.close();
             if(hosts!=null)hosts.delete();
             boolean scheduleRetry=false; long retryDelayMs=0L;
             synchronized(BiliProtocolControl.class){if(p!=null&&p.isAlive())p.destroy();r.token=null;r.challenge=null;
+                stopBehavior(r);
+                if(current(k,r)&&r.published)com.whaleonebot.ui.BiliRuntime.clearSlot(c,bot,binding);
                 if(Arrays.asList("starting","awaiting_confirmation","verified","disconnected").contains(r.state))r.state="failed";
-                // 非 -101 / 非手动停止 / 非交互式授权 / 非配置无效，且确有已保存凭证时走指数退避自愈重连（5s→15s→30s→60s，每小时上限 6 次）
-                if(current(k,r) && !r.enrollment && !r.interactive && restored
-                        && Arrays.asList("session_unconfirmed","failed","disconnected","authorization_failed").contains(r.state)){
-                    long now=System.currentTimeMillis();
+                // 仅明确网络暂错可复用已保存会话，包括手动扫码已核验的进程；不重放扫码、身份拒绝或写操作。
+                if(current(k,r) && !r.enrollment && restored && "network_error".equals(r.state)){
+                    long now=android.os.SystemClock.elapsedRealtime();
                     List<Long> hist=retryWindows.computeIfAbsent(k,x->new ArrayList<>());
                     hist.removeIf(ts->now-ts>3600_000L);
                     if(hist.size()<6){
@@ -273,7 +296,7 @@ final class BiliProtocolControl {
                         recordEvent(k,"auto_backoff_exhausted");
                         ContainerService.postPlatformAlertNotification(c,"bilibili",
                                 "B 站账号自动重连受限（UID "+r.self+"）",
-                                "网络或风控导致 B 站持续断连（本小时已重试 6 次），请检查网络后手动点击快速登录。",null);
+                                "B 站连接未恢复，本小时已达到重试上限。请先查看连接记录，具体原因待核实。",null);
                     }
                 }
             }
@@ -281,18 +304,58 @@ final class BiliProtocolControl {
                 final long delay=retryDelayMs; final Context app=c.getApplicationContext(); final String peerCopy=peer==null?"":peer;
                 Thread rt=new Thread(()->{
                     try{Thread.sleep(delay);}catch(InterruptedException e){return;}
-                    synchronized(BiliProtocolControl.class){if(!current(k,r))return;}
-                    try{if(selection(app,bot,binding,peerCopy)!=null)start(app,bot,binding,peerCopy);}catch(Exception ignored){}
+                    synchronized(BiliProtocolControl.class){
+                        if(!current(k,r))return;
+                        try{if(selection(app,bot,binding,peerCopy).getString("accountId").equals(r.self))start(app,bot,binding,peerCopy);}catch(Exception ignored){}
+                    }
                 },"bili-backoff");
                 rt.setDaemon(true);rt.start();
             }
         }
     }
+    static String authStep(String step){
+        switch(step){
+            case "qr_generate":return "获取二维码失败";
+            case "qr_present":return "显示二维码失败";
+            case "qr_poll":return "查询扫码状态失败";
+            case "qr_scanned":return "已扫码，未取得确认结果";
+            case "qr_session":return "已确认，登录信息不完整";
+            case "qr_identity":return "已确认，账号核验失败";
+            case "qr_identity_mismatch":return "未登录或与绑定账号不符";
+            case "qr_persist":return "授权结果交接失败";
+            case "resume_identity":return "已存会话核验失败";
+            default:return "";
+        }
+    }
     static boolean owned(JSONObject row){return "bilibili".equals(row.optString("platform"))&&row.optString("accountId").matches("[1-9][0-9]{0,15}")&&row.optString("httpUrl").isEmpty()&&row.optString("wsUrl").isEmpty();}
-    private static void halt(Run r){if(r!=null){r.state="stopped";r.token=null;r.challenge=null;if(r.proc!=null)r.proc.destroy();}}
+    // The legacy behavior worker belongs to this Bilibili run, not to the QQ
+    // process tree. Managed bindings have their own scheduler inside server.js.
+    private static void ensureBehavior(Context c,Run r,String k){
+        File files=c.getFilesDir();
+        if(!ContainerService.canRunBiliBehavior() || BackgroundPolicy.wasStopped(c,"bound."+r.botId)
+                || !com.whaleonebot.ui.BotRegistry.platformEnabled(r.botId,"bilibili")
+                || !com.whaleonebot.ui.BiliRuntime.ownsBehavior(r.botId,r.bindingId)){
+            stopBehavior(r);return;
+        }
+        if(r.behavior!=null&&r.behavior.isAlive())return;
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(r.behavior!=null){r.behavior=null;r.behaviorFailures++;r.nextBehaviorAttempt=now+60000L;recordEvent(k,"behavior_exited");}
+        if(r.behaviorFailures>=3||now<r.nextBehaviorAttempt||InstalledRuntimeHost.core(files,r.botId)!=null)return;
+        try{
+            if(!new File(files,"rootfs/input/agent-app/src/features/bili-behavior/worker.mjs").isFile())throw new IOException();
+            r.behavior=ContainerService.spawnInContainerTo(files,
+                "cd /input/agent-app && HOME=/agent/home QQ_AGENT_DATA_DIR=/agent/data TZ=Asia/Shanghai exec node /input/agent-app/src/features/bili-behavior/worker.mjs /agent/data",
+                new File(files,"rootfs/opt/whale/qq-state/bili-worker.log"));
+            recordEvent(k,"behavior_started");
+        }catch(Exception failure){r.behaviorFailures++;r.nextBehaviorAttempt=now+60000L;recordEvent(k,"behavior_start_failed");}
+    }
+    private static void stopBehavior(Run r){
+        if(r.behavior!=null){r.behavior.destroy();r.behavior=null;}
+    }
+    private static void halt(Run r){if(r!=null){stopBehavior(r);if(lastCtx!=null&&r.published)com.whaleonebot.ui.BiliRuntime.clearSlot(lastCtx,r.botId,r.bindingId);r.state="stopped";r.token=null;r.challenge=null;if(r.proc!=null)r.proc.destroy();}}
     /** 停掉的 Run 的端口/令牌已经没用了：把端点文件抹掉，免得行为 worker 一直往死端口上撞。 */
     private static void forgetEndpoint(String bot){try{if(lastCtx!=null)com.whaleonebot.ui.BiliRuntime.clearProtocol(lastCtx,bot);}catch(Exception ignored){}}
-    static synchronized void stop(String bot,String binding){halt(runs.get(key(bot,binding)));forgetEndpoint(bot);}
+    static synchronized void stop(String bot,String binding){halt(runs.get(key(bot,binding)));if(lastCtx!=null)com.whaleonebot.ui.BiliRuntime.clearSlot(lastCtx,bot,binding);}
     static synchronized void stopBotAccounts(String bot){String prefix=key(bot,"scope");prefix=prefix.substring(0,prefix.indexOf(':')+1);for(Map.Entry<String,Run> e:runs.entrySet())if(e.getKey().startsWith(prefix))halt(e.getValue());forgetEndpoint(bot);}
     static synchronized void stopAll(){for(Run r:runs.values())halt(r);}
     static synchronized boolean hasSaved(Context c,String bot,String binding){try{return BiliSessionStore.of(c).present(bot,binding);}catch(Exception ignored){return false;}}
@@ -400,8 +463,8 @@ final class BiliProtocolControl {
             if (expectedUid == null || expectedUid.trim().isEmpty()) {
                 String problem = com.whaleonebot.ui.BotRegistry.enrollBili(bot, binding, newSlot, uid, new com.whaleonebot.ui.BotRegistry.NewSession() {
                     public void save() throws Exception {
+                        rstore.saveForSession(bot,binding,uid,minCookie,meta);
                         store.save(bot, binding, uid, minCookie);
-                        if (meta.length() > 0) rstore.save(bot, binding, uid, meta);
                     }
                     public void discard() throws Exception {
                         store.forget(bot, binding);
@@ -412,12 +475,15 @@ final class BiliProtocolControl {
                     return res.put("ok", false).put("error", "绑定入库失败：" + problem);
                 }
             } else {
-                store.save(bot, binding, uid, minCookie);
-                if (meta.length() > 0) rstore.save(bot, binding, uid, meta);
+                synchronized(BiliProtocolControl.class){
+                    rstore.saveForSession(bot,binding,uid,minCookie,meta);
+                    store.save(bot, binding, uid, minCookie);
+                    stop(bot,binding);
+                }
             }
             String k = key(bot, binding);
-            retryWindows.remove(k);
-            recordEvent(k, "manual_import_ok uid=" + uid + " hasRef=" + !refTok.isEmpty());
+            synchronized(BiliProtocolControl.class){retryWindows.remove(k);}
+            recordEvent(k, "manual_import_ok hasRef=" + !refTok.isEmpty());
             return res.put("ok", true).put("uid", uid).put("uname", uname).put("hasRefresh", !refTok.isEmpty());
         } catch (Exception ex) {
             try { return res.put("ok", false).put("error", ex.getMessage() == null ? "导入失败" : ex.getMessage()); }

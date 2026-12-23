@@ -34,15 +34,23 @@ export function openManualQrRequests(stateDir, clock = Date.now, kind = 'qr') {
   if (kind !== 'qr' && kind !== 'quick') throw new TypeError('Unsupported manual login intent');
   const receipts = path.join(stateDir, `manual-${kind}-receipts`);
   const receipt = (value, phase) => path.join(receipts, `${value.id}.${phase}`);
+  function current() {
+    try {
+      const file = path.join(stateDir, `manual-${kind}.json`);
+      if (fs.statSync(file).size > 1024) return null;
+      const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!validManualQrRequest(value, clock())) return null;
+      return { id: value.id, at: value.at, force: value.force };
+    } catch { return null; }
+  }
   return {
+    isCurrent(value) {
+      const latest = current();
+      return !!latest && latest.id === value.id && latest.at === value.at && latest.force === value.force;
+    },
     pending() {
-      try {
-        const file = path.join(stateDir, `manual-${kind}.json`);
-        if (fs.statSync(file).size > 1024) return null;
-        const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (!validManualQrRequest(value, clock()) || fs.existsSync(receipt(value, 'submitted'))) return null;
-        return { id: value.id, at: value.at, force: value.force };
-      } catch { return null; }
+      const value = current();
+      return value && !fs.existsSync(receipt(value, 'submitted')) ? value : null;
     },
     claim(value, phase) {
       if (!validManualQrRequest(value, clock()) || !['handoff', 'submitted'].includes(phase)) return false;

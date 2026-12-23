@@ -103,6 +103,10 @@ test('Agent 核心 health-reporter.js 脱敏、60s 同指纹节流与异步落�
     const files = fs.readdirSync(dir).filter((f) => f.startsWith('agent-events-') && f.endsWith('.jsonl'));
     assert.equal(files.length, 1);
     const content = fs.readFileSync(path.join(dir, files[0]), 'utf8');
+    const rows = content.trim().split('\n').map(JSON.parse);
+    assert.equal(rows.length, 2, '通知节流不能吞掉异常原始事件');
+    assert.notEqual(rows[0].id, rows[1].id);
+    assert.ok(rows.some(row => row.detail === 'second hit within 60s'));
     assert.ok(content.includes('AGENT_LLM_FAIL'));
     assert.ok(!content.includes('sk-1234567890abcdef1234567890'), 'API Key 必须自动脱敏');
     assert.ok(content.includes('***'));

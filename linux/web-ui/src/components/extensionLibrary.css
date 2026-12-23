@@ -1,0 +1,29 @@
+.ext-library {
+  display: flex; flex-direction: column; min-width: 0; gap: var(--spacingVerticalL);
+  color: var(--colorNeutralForeground1); font-size: var(--fontSizeBase400); line-height: 1.5; overflow-wrap: anywhere;
+}
+.ext-library p { margin-block: var(--spacingVerticalXS); }
+.ext-library small { font-size: var(--fontSizeBase300); color: var(--colorNeutralForeground2); }
+.ext-library b { font-size: var(--fontSizeBase300); color: var(--colorBrandForeground1); }
+.ext-library .command-bar, .ext-library .segmented { flex-wrap: wrap; }
+.ext-library .command-bar > div { min-width: 0; }
+.ext-library .command-title { white-space: normal; }
+.ext-library .ext-controls, .ext-library .ext-entry {
+  display:flex; flex-wrap:wrap; gap:var(--spacingHorizontalM); align-items:center;
+}
+.ext-library .ext-controls { align-items: flex-end; }
+.ext-library form { margin-top:var(--spacingVerticalS); }
+.ext-library .ext-controls label { max-width:100%; font-size:var(--fontSizeBase300); }
+.ext-library .f-select, .ext-library .f-input { display:block; max-width:100%; margin-top:var(--spacingVerticalXS); }
+.ext-library .f-btn:disabled { background:var(--colorNeutralBackgroundDisabled); color:var(--colorNeutralForeground2); border-color:var(--colorNeutralStrokeDisabled); }
+.ext-library .segmented-btn:disabled { cursor:not-allowed; }
+.ext-library .segmented-btn:active:not(:disabled) { background:var(--colorNeutralBackground1Pressed); }
+.ext-single summary { cursor:pointer; min-height:var(--spacingVerticalXXL); }
+.ext-single summary:hover { text-decoration:underline; }
+.ext-single summary:active { color:var(--colorBrandForeground1); }
+.ext-single summary:focus-visible { outline:var(--strokeWidthThick) solid var(--colorStrokeFocus2); }
+.ext-library .ext-entry { padding-block:var(--spacingVerticalL); }
+.ext-library .ext-entry > div { flex:1 1 26rem; min-width:0; }
+.ext-library :focus-visible { outline:var(--strokeWidthThick) solid var(--colorStrokeFocus2); outline-offset:var(--strokeWidthThick); }
+.ext-library [role=alert] { color:var(--statusErrFg); }
+@media (prefers-reduced-motion: reduce) { .ext-library * { transition:none; } }

@@ -2,7 +2,7 @@
 // QQ 收藏表情（SnowLuma fetch_custom_face_detail）是"源"，本地库是 AI 认知层。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, getConfig } from '../core/config.js';
+import { DATA_DIR, DEFAULT_CONFIG, getConfig, normalizeExpressionLevel } from '../core/config.js';
 import { sanitizeUserText } from '../core/util.js';
 import { normalizePadVector, STICKER_PAD_TAG_VERSION } from './sticker-pad-index.js';
 
@@ -325,7 +325,10 @@ function clipLine(text, max = LABEL_CHARS) {
 }
 
 export function buildStickerContext(entries, max = 10, { vision = true } = {}) {
-  const all = (Array.isArray(entries) ? entries : [])
+  if (!Array.isArray(entries) || !entries.length) return '';
+  const stCfg = getConfig()?.sticker || {};
+  if (stCfg.enabled === false) return '';
+  const all = entries
     .map(normalizeStickerEntry)
     .filter((entry) => entry && !entry.hidden)
     // ★ 提示词候选也只列"现在真能发出去"的：没有本地文件的收藏 URL 早已过期，
@@ -340,7 +343,6 @@ export function buildStickerContext(entries, max = 10, { vision = true } = {}) {
 
   // ★ P1 表情包情感-向量检索模式：老表情后台精标过半（或全部完成）且启用向量检索时，
   //   彻底淘汰把 60 条清单硬塞系统提示词，改为极简意图标签协议（立省大量 Prompt Token）。
-  const stCfg = getConfig()?.sticker || {};
   const taggedCount = list.filter((e) => Number(e.padTagVersion) >= STICKER_PAD_TAG_VERSION && e.padVector).length;
   const vectorReady = stCfg.vectorSearchEnabled !== false
     && taggedCount >= Math.min(list.length, Math.max(1, Math.ceil(list.length * 0.5)));
@@ -403,7 +405,7 @@ export function buildStickerContext(entries, max = 10, { vision = true } = {}) {
     ? `这 ${top.length} 个都还没用过（用掉一张，下一张会自动顶上来）`
     : (unusedTotal > 0
       ? `前 ${familiar.filter((e) => (e.useCount || 0) > 0).length} 个是常用的，后 ${top.length - familiar.filter((e) => (e.useCount || 0) > 0).length} 个是没用过/很久没用的`
-        + ` —— 优先挑后面这批没见过的用（库里还有 ${unusedTotal} 张没发过；一张用过了就像老图一样可以一直用，别老是那两三张）`
+        + ` —— 同样贴切时可以换张新的（库里还有 ${unusedTotal} 张没发过）`
       : `前 ${topUsed} 个是常用的，后 ${top.length - topUsed} 个是最近没用过的（换着用，别老是那两三张；库里暂时没有没用过的了）`);
   // 关闭图片输入时不能提 get_sticker_image（那个工具已经不在工具表里了）
   const tail = vision
@@ -414,45 +416,30 @@ export function buildStickerContext(entries, max = 10, { vision = true } = {}) {
     + `群里要"发表情"时优先挑前者：\n${lines.join('\n')}`;
 }
 
-/** 发送前的表情包策略提示（软策略）。 */
-export function buildStickerStrategyHint(level = 1, { vision = true, cardFirst = false } = {}) {
-  // 活跃度引导放在系统提示的策略段里（而不是"本次输入"的【表情包用法】）——
-  // 同一主题两处引导会左右脑互搏（Kondius 2026-09-07）：策略讲时机、档位讲频率，
-  // 合并成一处由档位直接改写频率行。
-  // ⚠️ 索引严格对应 0~3 档，与 ui 的 STICKER_LEVELS 一致。
-  const freqByLevel = [
-    '表情包是备选项，不勉强；纯文字回应完全没问题。',
-    '频率：普通闲聊不用每条都配；大约每 3~5 轮来一张就够，热闹/玩梗时可以更密，但不要连续刷屏。',
-    '频率：回应、吐槽、接梗时优先考虑配一个贴切的表情，让对话更有活人感；别每次都用同一张。',
-    '频率：你是表情包爱好者——能配表情的地方尽量配，接梗/调侃/附和时几乎都会带一张，聊天要有表情包的烟火气；注意换着用，不要连发同一张。'
-  ][Math.min(3, Math.max(0, Number(level) || 0))];
-  // 角色卡优先（Issue #40）：表情包也是"怎么说"的一部分，平台只交代工具与边界，
-  // 时机/频率/真人感交给角色卡 —— 否则换卡后仍是同一种"每 3~5 轮一张"的节奏。
-  if (cardFirst) return [
-    '【表情包策略】',
-    '- 时机：按角色设定决定用不用；被逗笑、接梗、赞同、自嘲、无语、告别等场景都合适，别人发表情/图片时也可以回一张。',
-    '- 频率：按角色设定；别连续刷屏，同一张别连着用。',
-    '- 选择：先看备注/笔记/标签能不能对上语境——完全贴切的优先，语义接近、氛围对的也可以用，不用等 100% 契合；只有明显不搭才别发。',
-    vision
-      ? '- 清单里标「没用过」的也可以直接用，不确定是什么就先 get_sticker_image 看一眼；用掉一张，下一张没用过的会自己顶上来。'
-      : '- 清单里标「没用过」的挑有备注的用（清单里没备注的不会列出来）；看不到图，别对没把握的图硬发挥。',
-    '- 发送：用 send_sticker；一条消息只能是一张表情，不能在同一气泡里附带文字；想说的话先用 send_message 作为单独气泡发出，再单独发表情。',
-    '- 选图很简单：stickerId 直接填【可用表情包】里那行开头的备注名（不要背长 id），备注里独特的一小段也行，系统会自动匹配；命中不唯一时才需要完整 id（可用 list_stickers 看全库）。',
-    '- 不要：在严肃/正式/敏感话题硬塞表情；不要一条消息里塞多个表情；不要把文字和表情混在同一个气泡里。'
+// 无论人设模式，频率只在系统策略段提示一次；不按轮计数，不影响是否开口。
+const STICKER_PREFERENCE = ['不鼓励，特别贴切时偶尔用', '偶尔，约 1/4', '较积极，约 1/3 或略多', '很积极，约 1/2'];
+const KAOMOJI_PREFERENCE = ['不鼓励，特别贴切时偶尔用', '偶尔，约 1/10', '较积极，约 1/5', '很积极，约 1/3'];
+
+export function buildStickerStrategyHint(level, { vision = true, enabled = true, kaomojiLevel } = {}) {
+  const defaults = DEFAULT_CONFIG.sticker;
+  const common = [
+    '【表情包策略】闲聊表达偏好',
+    '- 先决定要不要开口。以下只看你自己发出的闲聊气泡，不看群消息数或对话轮数。比例是大致语感，不是配额；不要计数、硬塞、补发或为此多开口。',
+    '- 按当下场景、关系和语气自然用，认真交流时以内容为主，不贴切就不用。角色卡明确禁用哪一种，就不用那一种。',
+    `- 颜文字：${KAOMOJI_PREFERENCE[normalizeExpressionLevel(kaomojiLevel, defaults.kaomojiEncourage)]}。可以把 (´▽｀) 或 (´･_･\`) 这类字符表情自然写进话里，按角色和心情变化，不照抄示例、不句句挂在末尾。`
+  ];
+  if (!enabled) return [
+    ...common,
+    '- 【系统设置覆盖角色设定】表情包功能已关闭，即使角色设定提到也不要调用图库工具。颜文字仍按自己的偏好使用。'
   ].join('\n');
   return [
-    '【表情包策略：像真人一样用，不刷屏】',
-    '- 合适时机：被戳中笑点/槽点、接梗、赞同、自嘲、安慰、无语、赢了/输了、告别/晚安，都可以自然用；别人发了表情包/图片时，接完话基本都要回一张自己的。',
-    `- ${freqByLevel}`,
-    '- 选择：先看备注/笔记/标签能不能对上语境——完全贴切的优先，语义接近、氛围对的也可以用，不用等 100% 契合；只有明显不搭才别发。',
-    '- 换新的：清单里标「没用过」的优先用（尤其已经写好了备注的）——收藏不用等于白收藏；同一张别连着用，同一轮里也不要重复。',
-    // 关掉图片输入时 get_sticker_image 不在工具表里，这条要换口径：只让模型用看得懂的（有备注的）
+    ...common,
+    `- 表情包：${STICKER_PREFERENCE[normalizeExpressionLevel(level, defaults.encourage)]}。和颜文字是两项独立偏好，不互相抵扣或补足，QQ 系统表情也不算这两种。`,
+    '- 接梗、笑场、无语、附和时，一张贴切的表情包可以单独顶一句，不必先发文字。别人发图也不必跟图；没合适的就算了，同一张别连着用。',
+    '- 用 send_sticker 单独发一张，不能在同一气泡里附带文字。看【可用表情包】按语境选图：有清单时 stickerId 填备注名，重名可用 list_stickers 查完整 id；情感向量检索就绪时也可填简短意图。',
     vision
-      ? '- 清单里标「没用过」的也可以直接用，不确定是什么就先 get_sticker_image 看一眼；用掉一张，下一张没用过的会自己顶上来。'
-      : '- 清单里标「没用过」的挑有备注的用（清单里没备注的不会列出来）；看不到图，别对没把握的图硬发挥。',
-    '- 发送：用 send_sticker；一条消息只能是一张表情，不能在同一气泡里附带文字；想说的话先用 send_message 作为单独气泡发出，再单独发表情。',
-    '- 选图很简单：stickerId 直接填【可用表情包】里那行开头的备注名（不要背长 id），备注里独特的一小段也行，系统会自动匹配；命中不唯一时才需要完整 id（可用 list_stickers 看全库）。',
-    '- 不要：在严肃/正式/敏感话题硬塞表情；不要每次都用同一个；不要一条消息里塞多个表情；不要把文字和表情混在同一个气泡里。'
+      ? '- 先看备注和标签，不确定画面时可以用 get_sticker_image 看一眼。'
+      : '- 看不到图库原图，只挑备注有把握的用。'
   ].join('\n');
 }
 

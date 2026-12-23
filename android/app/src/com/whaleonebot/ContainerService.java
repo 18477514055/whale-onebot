@@ -84,8 +84,9 @@ public class ContainerService extends Service {
     private volatile boolean freezeLatch = false;
     /** 容器就绪后自动拉起机器人，只拉一次。 */
     private static volatile boolean autoBotStarted = false;
-    /** 启动来源：{"user","watchdog"}。C1：只有"watchdog"才自动拉 QQ。 */
-    static volatile String launchSource = "user";
+    /** System recovery must never become an explicit QQ request. */
+    private volatile boolean recovering;
+    private boolean foregroundReady;
     static final String EXTRA_LAUNCH_SOURCE = "launch_source";
     /** 用户明确要求停止（持久化到 SharedPreferences，防止系统杀后台后丢失用户意图）。 */
     private static volatile boolean botStopRequested = false;
@@ -152,6 +153,9 @@ public class ContainerService extends Service {
     /** 出码兜底守护线程是否在跑（用户连点「刷新二维码」时不重复起线程）。 */
     private static final String MANUAL_QR_FILE = "manual-qr.json";
     private static final String EXTRA_MANUAL_QR = "manualQr";
+    private static final String EXTRA_QUICK_ID = "manualQuickId";
+    private final java.util.concurrent.atomic.AtomicReference<String> pendingQuickBoot = new java.util.concurrent.atomic.AtomicReference<>();
+    private static long lastQuickClick;
     private static final String EXTRA_FORCE_QR = "forceQr";
     private static final long MANUAL_QR_WINDOW_MS = 115_000L;
     private static final int MANUAL_QR_HANDOFF_EXIT = 43;
@@ -160,6 +164,13 @@ public class ContainerService extends Service {
     private static volatile File logFile = null;
     private PowerManager.WakeLock wakeLock = null;
     private WifiManager.WifiLock wifiLock = null;
+    /** P1-2：每 9 分钟自动续租 PARTIAL_WAKE_LOCK（防国产 ROM 静默没收无超时长锁）。 */
+    private java.util.Timer wakeLockRenewTimer = null;
+    /** P1-3：内核 flock/fcntl 单实例锁（进程异常退出由内核自动释放，绝不留脏锁）。 */
+    private ShellRuntimeGuards.InstanceLock serviceInstanceLock = null;
+    private static final long WAKE_LOCK_LEASE_MS = 10L * 60L * 1000L;
+    private static final long WAKE_LOCK_RENEW_PERIOD_MS = 9L * 60L * 1000L;
+    private static final long CONTAINER_LOG_MAX_BYTES = 4L * 1024L * 1024L;
     private Thread worker;
     private volatile Thread cancelledBoot;
     private volatile boolean agentContainerReady;
@@ -183,12 +194,18 @@ public class ContainerService extends Service {
 
     public static void startAgent(Context c) {
         if (c == null) return;
+        BackgroundPolicy.userStart(c);
+        BackgroundPolicy.setStopped(BackgroundPolicy.agentKey(c), false);
         agentStopRequested = false;
         Intent i = new Intent(c, ContainerService.class).setAction(ACTION_START_AGENT);
         if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
     }
 
     public static void stopAgent(Context c) {
+        if (c != null) {
+            BackgroundPolicy.prefs(c);
+            BackgroundPolicy.setStopped(BackgroundPolicy.agentKey(c), true);
+        }
         agentStopRequested = true;
         Process p = agentProc;
         agentProc = null;
@@ -231,6 +248,26 @@ public class ContainerService extends Service {
     /** Q13：为 0 平台纯本体多开机器人独立启动核心进程（无需 QQ/B 站 binding 绑定）。 */
     public static void startExtraBotAgent(final Context c, final String botId, final String coreId, final int port) {
         if (c == null || botId == null || botId.isEmpty() || port <= 0) return;
+        BackgroundPolicy.prefs(c).edit().putBoolean("extra." + botId, true).apply();
+        if (!running) {
+            Context app = c.getApplicationContext();
+            pendingExtras.put(botId, () -> launchExtra(app, botId, coreId, port));
+            start(c);
+            return;
+        }
+        launchExtra(c, botId, coreId, port);
+    }
+
+    private static final java.util.concurrent.ConcurrentHashMap<String, Runnable> pendingExtras = new java.util.concurrent.ConcurrentHashMap<>();
+    boolean canResumeWorkers() {
+        return running && agentContainerReady && cancelledBoot != worker && !BackgroundPolicy.stopped(this);
+    }
+    void restoreExtra(String botId, String coreId) {
+        if (recovering && canResumeWorkers()) launchExtra(this, botId, coreId, 41930 + Math.abs(botId.hashCode() % 400));
+    }
+
+    private static void launchExtra(final Context c, final String botId, final String coreId, final int port) {
+        if (!botId.matches("[a-zA-Z0-9_-]{1,64}") || (coreId != null && !coreId.matches("[a-zA-Z0-9_-]{0,64}"))) return;
         final File files = c.getApplicationContext().getFilesDir();
         new Thread(() -> {
             Process prev = extraAgentProcs.get(botId);
@@ -261,7 +298,8 @@ public class ContainerService extends Service {
                         + " WHALE_CORE_ID=" + safeCore
                         + " exec node /input/agent-app/src/server.js --whale-standalone-agent --whale-bot-id=" + botId;
                 Process np = spawnInContainerTo(files, cmd, logOut);
-                extraAgentProcs.put(botId, np);
+                if (extraAgentProcs.putIfAbsent(botId, np) != null) { np.destroy(); return; }
+                if (!running || !BackgroundPolicy.prefs(c).getBoolean("extra." + botId, false)) np.destroy();
                 np.waitFor();
                 extraAgentProcs.remove(botId, np);
             } catch (Throwable t) {
@@ -272,31 +310,26 @@ public class ContainerService extends Service {
 
     public static void stopExtraBotAgent(String botId) {
         if (botId == null || botId.isEmpty()) return;
+        BackgroundPolicy.forgetExtra(botId);
+        pendingExtras.remove(botId);
         Process p = extraAgentProcs.remove(botId);
         if (p != null) { try { p.destroy(); } catch (Throwable ignored) {} }
     }
 
     public static void start(Context c) { start(c, "user"); }
 
-    /**
-     * [layer: shell-android] 带**启动来源**的启动。2026-11-29 裁定（C1）：来源决定是否自动拉 QQ。
-     *
-     * <p>用户原话：「被人打开的不用拉QQ，被闹钟打开的要拉」。
-     * <ul>
-     *   <li>{@code "watchdog"}：系统闹钟把我们拉回来（说明是被后台杀掉的）⇒ 自动恢复 QQ；</li>
-     *   <li>其它（{@code "user"}）：人主动打开 App ⇒ 只起容器与 Agent，QQ 等用户自己点。</li>
-     * </ul>
-     * 这样避免「人只是来看一眼」也被算成一次自动重登。
-     */
     public static void start(Context c, String source) {
-        launchSource = source == null ? "user" : source;
+        if ("user".equals(source)) BackgroundPolicy.userStart(c);
         Intent i = new Intent(c, ContainerService.class)
                 .setAction(ACTION_START)
-                .putExtra(EXTRA_LAUNCH_SOURCE, launchSource);
+                .putExtra(EXTRA_LAUNCH_SOURCE, source);
         if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
     }
 
     public static void stop(Context c) {
+        BackgroundPolicy.stop(c);
+        new File(c.getFilesDir(), "rootfs/opt/whale/qq-state/manual-quick.json").delete();
+        pendingUserStartQq = false;
         c.startService(new Intent(c, ContainerService.class).setAction(ACTION_STOP));
     }
 
@@ -461,11 +494,12 @@ public class ContainerService extends Service {
         public final long actual;
         public final String bootId;
         public final String detail;
+        public final ProtocolRead protocolRead;
 
         HealthEvent(long tsWall, long seq, String code, String fp, String kind,
                     String evidence, String evidenceRef, String unknown, String reasonClass,
                     String decision, String ruleId, long threshold, long actual,
-                    String bootId, String detail) {
+                    String bootId, String detail, ProtocolRead protocolRead) {
             this.tsWall = tsWall;
             this.seq = seq;
             this.code = nz(code);
@@ -481,6 +515,7 @@ public class ContainerService extends Service {
             this.actual = actual;
             this.bootId = nz(bootId);
             this.detail = nz(detail);
+            this.protocolRead = protocolRead;
         }
 
         /** 单行 JSON → 事件；任何畸形行返回 null（宁可不显示，也不猜）。 */
@@ -503,7 +538,8 @@ public class ContainerService extends Service {
                         rule == null ? 0L : rule.optLong("threshold", 0L),
                         rule == null ? 0L : rule.optLong("actual", 0L),
                         s(o, "bootId"),
-                        s(o, "detail"));
+                        s(o, "detail"),
+                        ProtocolRead.from(o));
             } catch (Throwable ignored) {
                 return null;
             }
@@ -516,6 +552,85 @@ public class ContainerService extends Service {
         private static String s(org.json.JSONObject o, String key) {
             String v = o.optString(key, "");
             return "null".equals(v) ? "" : v;
+        }
+    }
+
+    /** 只投影协议读取事件的已知标签和数值，不把 snapshot、地址或正文交给视图。 */
+    public static final class ProtocolRead {
+        public final String action;
+        public final String stage;
+        public final String codes;
+
+        private ProtocolRead(String action, String stage, String codes) {
+            this.action = action;
+            this.stage = stage;
+            this.codes = codes;
+        }
+
+        static ProtocolRead from(org.json.JSONObject event) {
+            boolean forward = "FORWARD_READ_RESULT".equals(event.opt("code"));
+            if (!forward && !"MEDIA_READ_RESULT".equals(event.opt("code"))) return null;
+            if (!"observed".equals(event.opt("evidence")) || !"result".equals(event.opt("kind"))
+                    || !"local.protocol".equals(event.opt("source")) || !"qq_chat".equals(event.opt("domain"))) return null;
+            org.json.JSONObject snap = event.optJSONObject("snapshot");
+            if (snap == null) return null;
+            String action;
+            if (forward && "get_forward_msg".equals(snap.opt("action"))) action = "合并转发";
+            else if (!forward && "get_message_images".equals(snap.opt("action"))) action = "图片";
+            else if (!forward && "get_message_videos".equals(snap.opt("action"))) action = "视频";
+            else return null;
+            String stage = stageLabel(forward, snap.optString("stage", ""));
+            if (stage == null) return null;
+            Object ret = snap.opt("retcode");
+            if (!integerInRange(ret, 0, 9999)) return null;
+            String codes = "协议返回 " + ret;
+            Object nativeResult = snap.opt("nativeResult");
+            if (integerInRange(nativeResult, -999999999, 999999999)) {
+                codes += " · 原生码 " + nativeResult;
+                if (forward && ((Number) nativeResult).intValue() == 5) codes += "（原因未知）";
+            }
+            return new ProtocolRead(action, stage, codes);
+        }
+
+        private static boolean integerInRange(Object value, int min, int max) {
+            if (!(value instanceof Integer || value instanceof Long)) return false;
+            long n = ((Number) value).longValue();
+            return n >= min && n <= max;
+        }
+
+        private static String stageLabel(boolean forward, String stage) {
+            if (forward) {
+                switch (stage) {
+                    case "forwardNodes": return "已返回节点";
+                    case "forwardEmpty": return "节点列表为空";
+                    case "forwardMalformed": return "返回格式异常";
+                    case "forwardOuterRejected": return "外层读取被拒绝";
+                    case "forwardInnerRejected": return "内层读取被拒绝";
+                    case "forwardMissing": return "未找到转发引用";
+                    case "forwardNested": return "不支持嵌套转发";
+                    case "forwardUnsupported": return "不支持此类转发内容";
+                    case "forwardTimeout": return "读取超时";
+                    case "forwardUnavailable": return "转发记录不可用";
+                    default: return null;
+                }
+            }
+            switch (stage) {
+                case "indexMiss": return "未命中消息索引";
+                case "mediaIndexChanged": return "读取中索引切换";
+                case "readbackUnverified": return "未能核实回读消息";
+                case "noVideo": return "未找到视频";
+                case "transferFailed": return "视频传输失败";
+                case "mediaTimeout": return "读取超时";
+                case "mediaCancelled": return "读取中止或上下文变化";
+                case "mediaRejected": return "读取请求未成功";
+                case "mediaEmpty": return "未返回媒体条目";
+                case "mediaInline": return "已返回内嵌数据";
+                case "mediaPath": return "已返回文件路径";
+                case "mediaLink": return "已返回链接";
+                case "mediaNoLocator": return "未返回可识别的媒体地址";
+                case "mediaMixed": return "返回了多种媒体形式";
+                default: return null;
+            }
         }
     }
 
@@ -673,12 +788,11 @@ public class ContainerService extends Service {
                 return;
             }
             fileBytes = len;
-            if (offset < 0L) {
-                // 首次：只读文件尾部一个窗口（事件文件不设上限，从头读等于把历史全拉一遍）。
-                long from = Math.max(0L, len - HEALTH_READ_CHUNK);
-                offset = from;
-                readWindow(f, from, len, from > 0L);
-                return;
+            boolean cold = offset < 0L;
+            if (cold) {
+                // 冷启动从末尾三个窗口开始，仍用四轮总预算。留一轮给跨窗的半行，
+                // 仅首窗可能从 UTF-8 行中间起读。后续增量刷新不重扫旧事件。
+                offset = Math.max(0L, len - HEALTH_READ_CHUNK * (HEALTH_READ_ROUNDS - 1));
             }
             if (len < offset) {
                 // 文件被清空/重建（writer 重启或手工清理）：重置游标，不假装这段历史还在。
@@ -689,7 +803,7 @@ public class ContainerService extends Service {
             for (int round = 0; round < HEALTH_READ_ROUNDS; round++) {
                 long from = offset;
                 if (from >= len) break;
-                readWindow(f, from, len, false);
+                readWindow(f, from, len, cold && round == 0 && from > 0L);
                 if (offset <= from) break;   // 没有完整行可推进，等下次
             }
         }
@@ -790,6 +904,10 @@ public class ContainerService extends Service {
                     .setContentText(message == null ? "点击查看原因并一键恢复在线" : message)
                     .setStyle(new Notification.BigTextStyle().bigText(message == null ? "" : message))
                     .setSmallIcon(android.R.drawable.stat_sys_warning)
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setPublicVersion(new Notification.Builder(ctx, ALERT_CHANNEL)
+                            .setSmallIcon(android.R.drawable.stat_sys_warning)
+                            .setContentTitle("WhaleOneBot").setContentText("有新的服务提醒").build())
                     .setAutoCancel(true)
                     .setContentIntent(pi)
                     .build();
@@ -811,7 +929,12 @@ public class ContainerService extends Service {
     public static void startBot(Context c) { startQqOnly(c); }
 
     private static void startBot(Context c, boolean manualQr) {
+        startBot(c, manualQr, null);
+    }
+
+    private static void startBot(Context c, boolean manualQr, String quickId) {
         Intent i = new Intent(c, ContainerService.class).setAction(ACTION_BOT).putExtra(EXTRA_MANUAL_QR, manualQr);
+        if (quickId != null) i.putExtra(EXTRA_QUICK_ID, quickId);
         if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
     }
 
@@ -834,23 +957,52 @@ public class ContainerService extends Service {
     }
 
     /** 用户显式点击「免扫码登录」：一次一个持久请求，不经通用命令通道，不自动重试。 */
-    public static void startQuickLogin(Context c) {
+    public static synchronized String startQuickLogin(Context c) {
         File files = c.getFilesDir();
         File qq = new File(files, "rootfs/opt/whale/qq-state");
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (lastQuickClick > 0 && now - lastQuickClick < 2000) return "已收到上一次点击，请等待结果。";
+        if (canHandOffManualQr(files)) return "有待处理的二维码请求，本次未发起快登。";
+        boolean live = botRunning();
+        if (live) {
+            QqAuthState st = QqAuthState.parseBotJson(readBotStateJson(files), botStateAgeMs(files));
+            if (st.isOnline()) return "QQ 已在线，无需登录。";
+            if ("quick-login".equals(st.phase)) return "快登结果尚未确认，未重复提交。";
+            if ("stopping".equals(st.phase) || (st.hasConfirmedSessionEnd() && !st.hasQuickOutcome() && !st.restoredPrompt()))
+                return "上一段正在结束，请等进程停止后再点免扫码登录。";
+            if (!st.uin.isEmpty() || st.isSessionInitializing()) return "已有 QQ 会话，请先核对当前连接，未发起快登。";
+            if ("requesting-qr".equals(st.phase) || "qr-ready".equals(st.phase) || "scanned".equals(st.phase))
+                return "扫码流程进行中，未同时提交快登。";
+        }
+        final String id;
         try {
-            publishManualLogin(qq, false, "quick");
+            id = publishManualLogin(qq, false, "quick");
         } catch (Exception e) {
             android.util.Log.w("WhaleLog", "manual quick-login intent not persisted; no login attempted");
-            return;
+            return "本机未能保存请求，未发起免扫码登录。";
         }
-        setBotStopRequested(c, false);
-        if (!running) start(c);
-        if (!botRunning()) startBot(c, true);
+        lastQuickClick = now;
+        try {
+            setBotStopRequested(c, false);
+            if (!running) start(c);
+            if (!live) startBot(c, false, id);
+            return "免扫码请求已保存，等待 QQ 处理。不会自动重试。";
+        } catch (RuntimeException e) { return "请求已保存，但启动未确认。请核对 QQ 状态。"; }
+    }
+
+    private void dispatchPendingQuickBoot() {
+        String id = pendingQuickBoot.getAndSet(null);
+        if (id != null && canResumeWorkers() && !botStopRequested && isPendingLogin(svcFilesDir(), "quick", id))
+            startBot(this, false, id);
     }
 
     private static boolean canHandOffManualQr(File files) {
+        return isPendingLogin(files, "qr", null);
+    }
+
+    private static boolean isPendingLogin(File files, String kind, String expectedId) {
         File stateDir = new File(files, "rootfs/opt/whale/qq-state");
-        File request = new File(stateDir, MANUAL_QR_FILE);
+        File request = new File(stateDir, "qr".equals(kind) ? MANUAL_QR_FILE : "manual-quick.json");
         if (!request.isFile() || request.length() > 1024L) return false;
         try {
             org.json.JSONObject data = new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(request.toPath()),
@@ -860,16 +1012,17 @@ public class ContainerService extends Service {
             long now = System.currentTimeMillis();
             if (!id.matches("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
                     || at <= 0 || at > now || now - at > MANUAL_QR_WINDOW_MS || !(data.opt("force") instanceof Boolean)) return false;
-            File receipts = new File(stateDir, "manual-qr-receipts");
+            if (expectedId != null && !expectedId.equals(id)) return false;
+            File receipts = new File(stateDir, "manual-" + kind + "-receipts");
             // An explicit newer click may supersede the old request during the handoff.
             return !new File(receipts, id + ".submitted").exists();
         } catch (Throwable ignored) { return false; }
     }
 
     public static Runnable enrollBiliAccount(Context c,String bot,String slot,boolean fresh){return BiliProtocolControl.enroll(c,bot,slot,fresh);}
-    public static void startBiliProtocol(Context c,String bot,String binding,String peer){BiliProtocolControl.start(c,bot,binding,peer);}
-    public static void restartBiliProtocol(Context c,String bot,String binding,String peer){BiliProtocolControl.restart(c,bot,binding,peer);}
-    public static void stopBiliProtocol(String bot,String binding){BiliProtocolControl.stop(bot,binding);}
+    public static void startBiliProtocol(Context c,String bot,String binding,String peer){BackgroundPolicy.allowBinding(c,bot,binding);BiliProtocolControl.start(c,bot,binding,peer);}
+    public static void restartBiliProtocol(Context c,String bot,String binding,String peer){BackgroundPolicy.allowBinding(c,bot,binding);BiliProtocolControl.restart(c,bot,binding,peer);}
+    public static void stopBiliProtocol(String bot,String binding){BackgroundPolicy.setStopped("bili."+bot+"."+binding,true);BiliProtocolControl.stop(bot,binding);}
     public static org.json.JSONObject biliProtocolStatus(String bot,String binding){return BiliProtocolControl.status(bot,binding);}
     public static boolean hasBiliSession(Context c,String bot,String binding){return BiliProtocolControl.hasSaved(c,bot,binding);}
     public static boolean forgetBiliSession(Context c,String bot,String binding){return BiliProtocolControl.forget(c,bot,binding);}
@@ -878,22 +1031,41 @@ public class ContainerService extends Service {
     public static String biliBlackboxLog(int lines){return BiliProtocolControl.blackboxLog(lines);}
     public static org.json.JSONObject importBiliCookie(Context c,String bot,String binding,String expectedUid,boolean newSlot,String rawCookie,String acTimeValue){return BiliProtocolControl.importManualSession(c,bot,binding,expectedUid,newSlot,rawCookie,acTimeValue);}
     public static void setBindingToken(Context c,String bot,String binding,String token){ BindingControl.token(c,bot,binding,token); }
-    public static void startBoundBot(Context c,String bot){SavedBindingStartup.onStart(c,bot); queueBoundBot(c,bot);}
+    public static void startBoundBot(Context c,String bot){
+        if (!running) start(c);
+        SavedBindingStartup.onStart(c,bot);
+        queueBoundBot(c,bot);
+    }
     static void queueBoundBot(Context c,String bot){
         if(InstalledRuntimeHost.core(c.getFilesDir(),bot)!=null){dispatchBoundStart(c,bot,InstalledRuntimeHost.request(c.getFilesDir(),bot,true));return;}
         dispatchBoundStart(c,bot,BindingControl.queue(bot));
     }
-    static void onProtocolVerified(Context c,String bot,String binding){if(InstalledRuntimeHost.core(c.getFilesDir(),bot)!=null){dispatchBoundStart(c,bot,InstalledRuntimeHost.request(c.getFilesDir(),bot,false),"bilibili",binding);return;}dispatchBoundStart(c,bot,BindingControl.verifiedTicket(c,bot,binding));}
+    static boolean canRunBiliBehavior(){ return running && !agentStopRequested && isAgentRunning(); }
+    static void onProtocolVerified(Context c,String bot,String binding){
+        if (!running || BackgroundPolicy.stopped(c) || BackgroundPolicy.wasStopped(c, "bound." + bot)
+                || BackgroundPolicy.wasStopped(c, "bili." + bot + "." + binding)) return;
+        if(InstalledRuntimeHost.core(c.getFilesDir(),bot)!=null){dispatchBoundStart(c,bot,InstalledRuntimeHost.request(c.getFilesDir(),bot,false),"bilibili",binding);return;}
+        dispatchBoundStart(c,bot,BindingControl.verifiedTicket(c,bot,binding));
+    }
     private static void dispatchBoundStart(Context c,String bot,String ticket){dispatchBoundStart(c,bot,ticket,null,null);}
     private static void dispatchBoundStart(Context c,String bot,String ticket,String platform,String slot){
         if(ticket==null)return;
         Intent i=new Intent(c,ContainerService.class).setAction("com.whaleonebot.BOUND").putExtra("bot",bot).putExtra("ticket",ticket).putExtra("platform",platform).putExtra("slot",slot);
         if(Build.VERSION.SDK_INT>=26)c.startForegroundService(i);else c.startService(i);
     }
-    public static void stopBoundBot(String bot){ InstalledRuntimeHost.stop(bot);BindingControl.stop(bot); }
+    public static void stopBoundBot(String bot){
+        BackgroundPolicy.setStopped("bound." + bot, true);
+        stopBotWorkers(bot);
+    }
+    private static void stopBotWorkers(String bot) {
+        BiliProtocolControl.stopBotAccounts(bot);
+        BindingControl.stop(bot);
+        InstalledRuntimeHost.stop(bot);
+    }
     public static void startInstalledPlatform(Context c,String bot,String platform)throws Exception {
         File files=c.getFilesDir();String ticket=InstalledRuntimeHost.requestPlatform(files,bot,platform);if(ticket==null)throw new IllegalStateException("platform unavailable");
-        if("bilibili".equals(platform)){org.json.JSONArray rows=BindingControl.find(BindingControl.bots(files),bot).getJSONArray("bindings");for(int i=0;i<rows.length();i++){org.json.JSONObject row=rows.getJSONObject(i);if(row.optBoolean("enabled",true)&&BiliProtocolControl.owned(row)&&BiliProtocolControl.hasSaved(c,bot,row.getString("id")))BiliProtocolControl.start(c,bot,row.getString("id"),row.optString("peerId"));}}
+        if (!running) start(c);
+        if("bilibili".equals(platform)) SavedBindingStartup.onStart(c,bot);
         dispatchBoundStart(c,bot,ticket,platform,null);
     }
     /** Caller has durably disabled this managed robot's platform. Leave vault and other platforms alone. */
@@ -906,7 +1078,10 @@ public class ContainerService extends Service {
         if("bilibili".equals(platform))BiliProtocolControl.stopBotAccounts(bot);
         for(String id:ids)InstalledRuntimeHost.stopBinding(bot,id);
     }
-    public static void stopInstalledBinding(String bot,String binding){InstalledRuntimeHost.stopBinding(bot,binding);}
+    public static void stopInstalledBinding(String bot,String binding){
+        BackgroundPolicy.setStopped("bili."+bot+"."+binding,true);
+        InstalledRuntimeHost.stopBinding(bot,binding);
+    }
     public static java.io.Closeable pauseForMaintenance(Context c,String bot)throws java.io.IOException{return InstalledRuntimeHost.pause(c,bot);}
     public static org.json.JSONObject bindingStatus(Context c, String bot) {
         File files = c.getFilesDir();
@@ -1103,6 +1278,7 @@ public class ContainerService extends Service {
             pendingUserStartQq = false;
             setBotStopRequested(app, true);
             new File(app.getFilesDir(), "rootfs/opt/whale/qq-state/" + MANUAL_QR_FILE).delete();
+            new File(app.getFilesDir(), "rootfs/opt/whale/qq-state/manual-quick.json").delete();
             try {
                 HealthEventWriter.write(app.getFilesDir(), "action", "USER_STOP_QQ",
                         null, null, "observed", "", "", "", "用户手动点击关闭 QQ（已抑制自动拉起）");
@@ -1169,7 +1345,7 @@ public class ContainerService extends Service {
                 setBotStopRequested(app, false);
                 pendingUserStartQq = true;
                 stopBot(false, app);
-                stop(app);
+                app.startService(new Intent(app, ContainerService.class).setAction(ACTION_STOP));
                 try { Thread.sleep(1200L); } catch (InterruptedException ignored) {}
                 start(app);
             }
@@ -1185,6 +1361,7 @@ public class ContainerService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        BackgroundPolicy.prefs(this);
         loadBotStopRequested(this);
         purgeLegacyPasswordVault(this);
         com.whaleonebot.net.MirrorPrefs.attach(this);
@@ -1195,10 +1372,28 @@ public class ContainerService extends Service {
         }
         try {
             startForeground(1, buildNotification());
+            foregroundReady = true;
         } catch (Throwable t) {
             android.util.Log.e("WhaleOneBot", "startForeground failed", t);
+            stopSelf();
+            return;
         }
+    }
+
+    private boolean initialized;
+    private void initializeService() {
+        if (initialized) return;
+        initialized = true;
+        agentStopRequested = BackgroundPolicy.wasStopped(this, BackgroundPolicy.agentKey(this));
         if (logFile != null) log("service onCreate");
+        try {
+            File lockFile = new File(new File(svcFilesDir(), "tmp"), "container-service.lock");
+            serviceInstanceLock = ShellRuntimeGuards.tryAcquireInstanceLock(lockFile, "ContainerService");
+            if (serviceInstanceLock == null) {
+                logLine("INSTANCE_LOCK: another process holds container-service.lock (continuing defensively)");
+            }
+        } catch (Throwable ignored) {}
+        syncDynamicResolvConf(svcFilesDir(), null);
         registerNetworkRecoveryCallback();
         startOfflineAlertWatcher();
         startSelfCheckSampler();
@@ -1215,12 +1410,58 @@ public class ContainerService extends Service {
 
     /** 构造前台通知（onCreate 与每个 start 命令都要用一次，满足 5 秒规则）。 */
     private Notification buildNotification() {
-        Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
-                ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
-        return b.setContentTitle("WhaleOneBot")
-                .setContentText("容器服务运行中")
-                .setSmallIcon(android.R.drawable.stat_sys_download)
+        Intent open = new Intent(this, MainActivity.class).putExtra("open_workbench", true)
+                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        android.app.PendingIntent workbench = android.app.PendingIntent.getActivity(this, 1, open,
+                android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification brief = new Notification.Builder(this, CHANNEL)
+                .setContentTitle("WhaleOneBot").setContentText("服务运行中")
+                .setSmallIcon(android.R.drawable.stat_notify_sync).setContentIntent(workbench).build();
+        return new Notification.Builder(this, CHANNEL).setContentTitle("WhaleOneBot")
+                .setContentText("服务运行中 · 点击返回工作台")
+                .setCategory(Notification.CATEGORY_SERVICE).setOngoing(true).setOnlyAlertOnce(true)
+                .setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(brief)
+                .setSmallIcon(android.R.drawable.stat_notify_sync).setContentIntent(workbench)
                 .build();
+    }
+
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        if (rootIntent != null && rootIntent.getComponent() != null
+                && !MainActivity.class.getName().equals(rootIntent.getComponent().getClassName())) return;
+        java.util.Set<String> allowed = new java.util.HashSet<>();
+        String primary = "";
+        if (BackgroundPolicy.enabled(this)) try {
+            org.json.JSONArray bots = BindingControl.bots(getFilesDir());
+            primary = BackgroundPolicy.primary(bots);
+            for (int i=0; i<bots.length(); i++) {
+                org.json.JSONObject bot = bots.getJSONObject(i);
+                if (BackgroundPolicy.eligible(this,bot)) allowed.add(bot.getString("id"));
+            }
+            if (!allowed.isEmpty()) {
+                for (int i=0; i<bots.length(); i++) {
+                    String id = bots.getJSONObject(i).getString("id");
+                    if (!allowed.contains(id)) {
+                        stopExtraBotAgent(id);
+                        try { stopBotWorkers(id); }
+                        catch (RuntimeException e) { logLine("Failed to stop one background worker"); }
+                    }
+                }
+            }
+        } catch (Exception e) { allowed.clear(); }
+        if (allowed.isEmpty()) {
+            BackgroundPolicy.clearReady(this);
+            running = false;
+            pendingUserStartQq = false;
+            cancelledBoot = worker;
+            stopSelf();
+        } else if (!allowed.contains(primary)) {
+            agentStopRequested = true;
+            Process active = agentProc;
+            agentProc = null;
+            if (active != null) active.destroy();
+            pendingUserStartQq = false;
+            stopBot(true, this);
+        }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -1228,15 +1469,37 @@ public class ContainerService extends Service {
         // ★ 每次 startForegroundService 之后系统都给 5 秒窗口要求 startForeground；
         //   onCreate 里已经调过一次，但如果服务实例还活着（onStartCommand 直接进来）就会漏掉，
         //   Android 14 会直接抛 ForegroundServiceDidNotStartInTimeException 把进程打死。
-        if (Build.VERSION.SDK_INT >= 26) {
-            try { startForeground(1, buildNotification()); } catch (Throwable ignored) {}
-        }
+        if (!foregroundReady) return START_NOT_STICKY;
+        try { startForeground(1, buildNotification()); }
+        catch (RuntimeException e) { stopSelf(); return START_NOT_STICKY; }
         if (ACTION_STOP.equals(action)) {
-            releaseKeepAliveLocks();
-            stopContainer();
+            pendingQuickBoot.set(null);
+            running = false;
+            cancelledBoot = worker;
             stopSelf();
             return START_NOT_STICKY;
         }
+        boolean boot = intent != null && "boot".equals(intent.getStringExtra(EXTRA_LAUNCH_SOURCE));
+        if (intent == null || boot) {
+            pendingQuickBoot.set(null);
+            if (!BackgroundPolicy.canRecover(this, boot)) {
+                if (!initialized) stopSelf();
+                return START_NOT_STICKY;
+            }
+            recovering = true;
+            pendingUserStartQq = false;
+        } else if ((ACTION_START.equals(action) || "com.whaleonebot.BOUND".equals(action)) && BackgroundPolicy.stopped(this)) {
+            if (!initialized) stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_START_AGENT.equals(action) || ACTION_LOGIN.equals(action) || ACTION_REFRESH_QR.equals(action)) {
+            BackgroundPolicy.userStart(this);
+        }
+        if (!initialized && (ACTION_STOP_AGENT.equals(action) || ACTION_STOP_GATEWAY.equals(action))) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        initializeService();
         acquireKeepAliveLocks();
         if (ACTION_STOP_AGENT.equals(action)) {
             agentStopRequested = true;
@@ -1274,7 +1537,7 @@ public class ContainerService extends Service {
         if ("com.whaleonebot.BOUND".equals(action)) {
             String bot=intent.getStringExtra("bot");
             String ticket=intent.getStringExtra("ticket");new Thread(()->{if(InstalledRuntimeHost.core(getFilesDir(),bot)!=null)InstalledRuntimeHost.reconcile(this,bot,ticket,intent.getStringExtra("platform"),intent.getStringExtra("slot"));else if(intent.getStringExtra("platform")==null)BindingControl.launch(this,bot,ticket);},"bound-start").start();
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
         // ★ 2026-11-24 真机事故（这是「扫码永远不出码」的真因）：
         //   这一行以前在「rootfs 里有 .whale-public-environment（内置环境）」或「legacy 未选中」时，
@@ -1314,6 +1577,15 @@ public class ContainerService extends Service {
         if (ACTION_BOT.equals(action)) {
             final File files = svcFilesDir();
             final boolean manualQrStart = intent != null && intent.getBooleanExtra(EXTRA_MANUAL_QR, false);
+            final String quickId = intent.getStringExtra(EXTRA_QUICK_ID);
+            if (quickId != null) {
+                if (manualQrStart || botStopRequested || !isPendingLogin(files, "quick", quickId)) return START_STICKY;
+                if (!agentContainerReady) {
+                    pendingQuickBoot.set(quickId);
+                    if (agentContainerReady) dispatchPendingQuickBoot();
+                    return START_STICKY;
+                }
+            }
             new Thread(() -> {
                 // ★ D290 启动锁：把「判断是否在跑 + purgeStale + spawn + 记句柄」整段串行化。
                 //   以前这段完全无锁：两个 ACTION_BOT 并发进来会各起一个 container-bot.mjs，
@@ -1336,10 +1608,11 @@ public class ContainerService extends Service {
                         // 2026-12-17：注入 WHALE_MSF_IPV4_ONLY=1，根治双栈宽带 PPPoE IPv6 MTU 1492 黑洞导致的 MSF 每 18 秒闪断循环
                         np = spawnInContainerTo(files,
                                 "cd /opt/whale && WHALE_WITH_AGENT=0 WHALE_SPOOF_PROC=1 WHALE_MSF_IPV4_ONLY=1 WHALE_FAKE_HOSTNAME=" + fakeHostname(files)
-                                + " WHALE_FAKE_MAC=" + fakeMac(files)
+                                + " WHALE_BILI_EXTERNAL_WORKER=1 WHALE_FAKE_MAC=" + fakeMac(files)
                                 + " WHALE_GNUTLS_LIB=/usr/lib/aarch64-linux-gnu/libgnutls.so.30"
                                 + " LD_PRELOAD=/opt/whale/native/libwhale-device.so "
-                                + "exec node container-bot.mjs" + (manualQrStart ? " --manual-qr" : ""),
+                                + "exec node container-bot.mjs" + (manualQrStart ? " --manual-qr" : "")
+                                + (quickId == null ? "" : " --manual-quick=" + quickId),
                                 new File(files, "rootfs/opt/whale/qq-state/bot.log"));
                         botProc = np;
                     } catch (Throwable t) { logLine("BOT FAIL: " + t); return; }
@@ -1373,7 +1646,8 @@ public class ContainerService extends Service {
                     // Stop even if the snapshot is unavailable: a stale/missing file must not start a new login.
                     if (rc == 42) {
                         consecutiveEarlyExits = 0;
-                        QqAuthState last = QqAuthState.parseBotJson(readBotStateJson(files), botStateAgeMs(files));
+                        String terminalRaw = readBotStateJson(files);
+                        QqAuthState last = QqAuthState.parseBotJson(terminalRaw, botStateAgeMs(files));
                         File snapshotFile = new File(files, "rootfs/opt/whale/qq-state/bot.json");
                         boolean terminalSnapshot = snapshotFile.lastModified() >= botSpawnAt
                                 && !last.snapshotStale && last.hasConfirmedSessionEnd();
@@ -1382,6 +1656,15 @@ public class ContainerService extends Service {
                                     .put("phase", terminalSnapshot ? last.phase : "process-exit")
                                     .put("offlineReason", terminalSnapshot ? last.offlineReason : "")
                                     .put("rc", rc).put("lifetimeMs", lifetimeMs);
+                            if (terminalSnapshot) {
+                                org.json.JSONObject record = new org.json.JSONObject(terminalRaw);
+                                for (String key : new String[]{"incidentId", "loginSegmentId"}) {
+                                    String id = record.optString(key, "");
+                                    if (id.matches("(?:end|login)-[0-9a-f-]{36}")) snap.put(key, id);
+                                }
+                                org.json.JSONObject health = record.optJSONObject("health");
+                                if (health != null) snap.put("relatedBootId", health.optString("bootId", ""));
+                            }
                             HealthEventWriter.write(files, "result", "QQ_PROCESS_STOPPED_AWAITING_USER",
                                     new org.json.JSONObject().put("id", "botProcessExit").put("actual", rc),
                                     snap, "observed", "", "", "", "QQ 已按会话终止流程退出，等待人工登录");
@@ -1500,13 +1783,19 @@ public class ContainerService extends Service {
         unregisterNetworkRecoveryCallback();
         if (alertWatcher != null) { alertWatcher.interrupt(); alertWatcher = null; }
         if (selfCheckSampler != null) { selfCheckSampler.interrupt(); selfCheckSampler = null; }
+        DouyinSessionVerifier.stopKeepAliveLoop();
         releaseKeepAliveLocks();
         if(http!=null)http.stop();
+        try {
+            ShellRuntimeGuards.InstanceLock lk = serviceInstanceLock;
+            serviceInstanceLock = null;
+            if (lk != null) lk.close();
+        } catch (Throwable ignored) {}
         stopContainer();
         super.onDestroy();
     }
 
-    /** 监听 Android 网络切换/恢复（Wi-Fi ↔ 流量 / 夜间重拨），防抖 5s 后温和唤醒容器会话（绝不杀进程）。 */
+    /** 监听 Android 网络切换/恢复（Wi-Fi ↔ 流量 / 夜间重拨）：动态同步容器 /etc/resolv.conf 并防抖 5s 温和唤醒。 */
     private void registerNetworkRecoveryCallback() {
         try {
             android.net.ConnectivityManager cm =
@@ -1514,7 +1803,16 @@ public class ContainerService extends Service {
             if (cm == null) return;
             android.net.ConnectivityManager.NetworkCallback cb = new android.net.ConnectivityManager.NetworkCallback() {
                 @Override
+                public void onLinkPropertiesChanged(android.net.Network network, android.net.LinkProperties lp) {
+                    syncDynamicResolvConf(svcFilesDir(), lp);
+                }
+
+                @Override
                 public void onAvailable(android.net.Network network) {
+                    try {
+                        android.net.LinkProperties lp = cm.getLinkProperties(network);
+                        syncDynamicResolvConf(svcFilesDir(), lp);
+                    } catch (Throwable ignored) {}
                     long now = System.currentTimeMillis();
                     if (now - lastNetWakeAt < 5000L) return;
                     lastNetWakeAt = now;
@@ -1531,6 +1829,39 @@ public class ContainerService extends Service {
             netCallback = cb;
         } catch (Throwable t) {
             android.util.Log.w("WhaleLog", "registerNetworkRecoveryCallback failed", t);
+        }
+    }
+
+    /** P1-1：从 Android ConnectivityManager 读取当前网络 DNS，带 SHA-256 守卫同步至容器 /etc/resolv.conf。 */
+    private void syncDynamicResolvConf(File files, android.net.LinkProperties explicitLp) {
+        if (files == null) return;
+        try {
+            File etcDir = new File(files, "rootfs/etc");
+            if (!etcDir.isDirectory()) return;
+            android.net.LinkProperties lp = explicitLp;
+            if (lp == null) {
+                android.net.ConnectivityManager cm =
+                        (android.net.ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null && Build.VERSION.SDK_INT >= 23) {
+                    android.net.Network active = cm.getActiveNetwork();
+                    if (active != null) lp = cm.getLinkProperties(active);
+                }
+            }
+            List<String> dnsList = new ArrayList<>();
+            if (lp != null && lp.getDnsServers() != null) {
+                for (java.net.InetAddress addr : lp.getDnsServers()) {
+                    if (addr != null && addr.getHostAddress() != null) {
+                        dnsList.add(addr.getHostAddress());
+                    }
+                }
+            }
+            File resolv = new File(etcDir, "resolv.conf");
+            boolean changed = ShellRuntimeGuards.syncResolvConfIfChanged(resolv, dnsList);
+            if (changed) {
+                logLine("NET_DNS_SYNC: updated /etc/resolv.conf (servers=" + dnsList.size() + ")");
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("WhaleLog", "syncDynamicResolvConf failed", t);
         }
     }
 
@@ -1605,9 +1936,6 @@ public class ContainerService extends Service {
             }
         } catch (Throwable ignored) {
             return false;
-        }
-        if (ctx != null) {
-            try { Watchdog.setEnabled(ctx, next.effectiveWatchdogEnabled()); } catch (Throwable ignored) { }
         }
         try {
             String note = (summary != null && !summary.trim().isEmpty())
@@ -1738,7 +2066,8 @@ public class ContainerService extends Service {
         th.start();
     }
 
-    private final java.util.Map<String, String> lastPlatformStates = new java.util.HashMap<>();
+    private final PlatformObservations platformObservations = new PlatformObservations();
+    private boolean platformSampleMissing;
 
     /**
      * [layer: shell-android] 跨平台（B 站 / 抖音）会话状态跃迁采集（Q1 拍板）：
@@ -1754,19 +2083,16 @@ public class ContainerService extends Service {
                     String key = "bili:" + b.id + ":" + row.id;
                     org.json.JSONObject bs = ContainerService.biliProtocolStatus(b.id, row.id);
                     String st = bs == null ? "" : bs.optString("state", "");
-                    String prev = lastPlatformStates.get(key);
-                    lastPlatformStates.put(key, st);
-                    if (st.isEmpty() || st.equals(prev)) continue;
-                    if ("reauth_required".equals(st) || "expired".equals(st) || "error".equals(st)) {
-                        String code = "error".equals(st) ? "BILI_ERROR" : "BILI_SESSION_EXPIRED";
-                        String msg = bs == null ? "" : bs.optString("refreshSummary", bs.optString("error", ""));
+                    if ("verified".equals(st) && (row.accountId==null || row.accountId.isEmpty()
+                            || !row.accountId.equals(bs.optString("selfId")))) st="identity_mismatch";
+                    String code = platformObservations.observe(key,true,st);
+                    if (!code.isEmpty()) {
                         org.json.JSONObject sn = new org.json.JSONObject()
-                                .put("phase", st).put("platform", "bilibili")
-                                .put("bot", b.name).put("uid", row.accountId);
+                                .put("phase", st).put("platform", "bilibili").put("botId",b.id).put("slotId",row.id);
                         HealthEventWriter.write(files, "platform", code,
                                 new org.json.JSONObject().put("id", "biliState").put("actual", st),
                                 sn, "observed", "", "", "",
-                                "B 站(" + b.name + " UID " + row.accountId + ") 状态变为 " + st + (msg.isEmpty() ? "" : "：" + msg));
+                                "B 站状态记录：" + st);
                     }
                 }
                 // 2. 抖音登录态
@@ -1775,20 +2101,23 @@ public class ContainerService extends Service {
                         com.whaleonebot.ui.DouyinSettings.sessionSummary(this, b.id);
                 if (dy != null && dy.saved) {
                     String st = dy.state == null ? "" : dy.state;
-                    String prev = lastPlatformStates.get(dKey);
-                    lastPlatformStates.put(dKey, st);
-                    if (!st.isEmpty() && !st.equals(prev) && ("expired".equals(st) || "error".equals(st))) {
-                        String code = "error".equals(st) ? "DOUYIN_ERROR" : "DOUYIN_SESSION_EXPIRED";
+                    String code = platformObservations.observe(dKey,false,st);
+                    if (!code.isEmpty()) {
                         org.json.JSONObject sn = new org.json.JSONObject()
-                                .put("phase", st).put("platform", "douyin").put("bot", b.name);
+                                .put("phase", st).put("platform", "douyin").put("botId",b.id);
                         HealthEventWriter.write(files, "platform", code,
                                 new org.json.JSONObject().put("id", "douyinState").put("actual", st),
                                 sn, "observed", "", "", "",
-                                "抖音(" + b.name + ") 状态变为 " + st + (dy.lastError == null || dy.lastError.isEmpty() ? "" : "：" + dy.lastError));
+                                "抖音状态记录：" + st);
                     }
-                }
+                } else if (dy != null) platformObservations.observe(dKey,false,"removed");
             }
-        } catch (Throwable ignored) { }
+            platformSampleMissing=false;
+        } catch (Throwable ignored) {
+            if (!platformSampleMissing) HealthEventWriter.write(files,"platform","PLATFORM_SAMPLE_MISSING",
+                    null,null,"observed","","","本轮平台状态未完整读取","本轮平台状态采样中断");
+            platformSampleMissing=true;
+        }
     }
 
     /** 读本地假死判定阈值（keepalive.halfDead.heartbeatFreezeMs，默认 180s）。 */
@@ -1983,8 +2312,17 @@ public class ContainerService extends Service {
                     wakeLock.setReferenceCounted(false);
                 }
             }
-            if (wakeLock != null && !wakeLock.isHeld()) {
-                wakeLock.acquire();
+            if (wakeLock != null) {
+                // P1-2：采用 10 分钟租期 + 每 9 分钟周期续租，防国产 ROM 静默回收无超时静态锁
+                wakeLock.acquire(WAKE_LOCK_LEASE_MS);
+            }
+            if (wakeLockRenewTimer == null && wakeLock != null) {
+                wakeLockRenewTimer = new java.util.Timer("whale-wakelock-renew", true);
+                wakeLockRenewTimer.scheduleAtFixedRate(new java.util.TimerTask() {
+                    @Override public void run() {
+                        renewWakeLockIfRunning();
+                    }
+                }, WAKE_LOCK_RENEW_PERIOD_MS, WAKE_LOCK_RENEW_PERIOD_MS);
             }
         } catch (Throwable t) {
             android.util.Log.w("WhaleLog", "acquire wakeLock failed", t);
@@ -2007,7 +2345,20 @@ public class ContainerService extends Service {
         }
     }
 
+    private synchronized void renewWakeLockIfRunning() {
+        try {
+            if (!running && !isAgentRunning() && !botRunning()) return;
+            if (wakeLock != null) wakeLock.acquire(WAKE_LOCK_LEASE_MS);
+        } catch (Throwable ignored) {}
+    }
+
     private synchronized void releaseKeepAliveLocks() {
+        try {
+            if (wakeLockRenewTimer != null) {
+                wakeLockRenewTimer.cancel();
+                wakeLockRenewTimer = null;
+            }
+        } catch (Throwable ignored) {}
         try {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         } catch (Throwable ignored) {}
@@ -2282,7 +2633,16 @@ public class ContainerService extends Service {
             Map<String, String> env = pb.environment();
             env.put("LD_LIBRARY_PATH", bin.getAbsolutePath());
             env.put("PROOT_TMP_DIR", tmp.getAbsolutePath());
-            env.put("PROOT_NO_SECCOMP", "1");
+            // 2026-12-18（P0-2）：默认启用 PRoot seccomp 加速（真机实测 50K readSync 3535ms -> 44ms，提速 80.3 倍，
+            // 消除 O3 145MB 扫描拖垮手机 CPU 91% 与 1502/1504 超时）；仅老内核实测降级标记存在时回退 PROOT_NO_SECCOMP=1。
+            final boolean seccompDisabledFallback = ShellRuntimeGuards.isSeccompFallbackEnabled(files);
+            if (seccompDisabledFallback) {
+                env.put("PROOT_NO_SECCOMP", "1");
+                logLine("PROOT_SECCOMP=disabled (fallback flag present)");
+            } else {
+                env.remove("PROOT_NO_SECCOMP");
+                logLine("PROOT_SECCOMP=enabled (fast path)");
+            }
             // proot 默认去 <termux模仿的prefix>/libexec/proot/loader 找它的 loader；
             // 那个路径属于 Termux（读不到 → execve 全部 Permission denied），必须指到我们自己的。
             env.put("PROOT_LOADER", new File(new File(files, "libexec/proot"), "loader").getAbsolutePath());
@@ -2305,19 +2665,31 @@ public class ContainerService extends Service {
             BufferedReader r = new BufferedReader(new InputStreamReader(bootProcess.getInputStream(), "UTF-8"));
             String line;
             boolean savedBindingsChecked=false;
+            boolean seccompFatalDetected = false;
             while ((line = r.readLine()) != null) {
                 log("[container] " + line);
+                if (!seccompDisabledFallback && ShellRuntimeGuards.looksLikeSeccompFatalLine(line)) {
+                    seccompFatalDetected = true;
+                }
                 if(!savedBindingsChecked && line.contains("--- container ready ---")){
                     savedBindingsChecked=true;
                     if (cancelledBoot == Thread.currentThread()) break;
                     agentContainerReady = true;
+                    if (recovering && !BackgroundPolicy.primaryAllowed(this)) agentStopRequested = true;
+                    if (!canResumeWorkers()) break;
+                    BackgroundPolicy.ready(this);
+                    dispatchPendingQuickBoot();
                     // Q1/Q2：容器就绪后自动拉起独立常驻主机器人核心（严守绝不自动拉起/登录 QQ），让用户进 App 即看心情与全看板
                     if (!agentStopRequested) startAgentInternal();
                     try { InstalledRuntimeHost.containerReady(this); }
                     catch (Throwable t) { log("installed runtime startup failed: " + t); }
+                    for (String id : pendingExtras.keySet()) {
+                        Runnable task = pendingExtras.remove(id);
+                        if (task != null && canResumeWorkers()) task.run();
+                    }
                     try { SavedBindingStartup.onReady(this); }
                     catch (Throwable t) { log("saved binding startup failed: " + t); }
-                    maybeAutoStartMobileGateway();
+                    if (canResumeWorkers()) maybeAutoStartMobileGateway();
                 }
                 // 容器就绪后不再因保活模式、闹钟来源或陈旧快照自动拉起 QQ。
                 // 免扫码登录与二维码都只由用户显式操作触发。
@@ -2334,6 +2706,14 @@ public class ContainerService extends Service {
             }
             int rc = bootProcess.waitFor();
             log("容器退出 rc=" + rc);
+            if (!savedBindingsChecked && !seccompDisabledFallback && (seccompFatalDetected || rc == 159)) {
+                try {
+                    File flag = new File(files, ShellRuntimeGuards.PROOT_SECCOMP_FALLBACK_FLAG);
+                    if (flag.getParentFile() != null) flag.getParentFile().mkdirs();
+                    writeUtf8(flag, "fallback_at=" + System.currentTimeMillis() + " rc=" + rc + "\n");
+                    logLine("PROOT_SECCOMP_FALLBACK_ARMED: 老内核检测到 seccomp 异常（rc=" + rc + "），下次启动将自动降级");
+                } catch (Throwable ignored) {}
+            }
         } catch (Throwable t) {
             log("!! boot 异常: " + t);
         } finally {
@@ -2368,8 +2748,16 @@ public class ContainerService extends Service {
                     }
                     File outLog = new File(files, "rootfs/opt/whale/qq-state/agent-standalone.log");
                     mkdirs(outLog.getParentFile());
+                    // Bind private room history to the registered local owner, never
+                    // to whichever device is currently selected by the dashboard.
+                    String owner = "";
+                    try { owner = BackgroundPolicy.primary(BindingControl.bots(files)); }
+                    catch (Exception unavailable) { logLine("AGENT: local owner unavailable; private rooms disabled"); }
+                    String identity = owner.matches("[A-Za-z0-9_-]{1,64}") && !"default".equals(owner)
+                            ? " WHALE_BOT_ID=" + owner : " WHALE_ROOM_DISABLED=1";
                     String cmd = "cd /input/agent-app"
                             + " && HOME=/agent/home QQ_AGENT_DATA_DIR=/agent/data AGENT_DATA_DIR=/agent/data"
+                            + identity
                             + " WHALE_STATE_DIR=/opt/whale/qq-state"
                             + " exec node /input/agent-app/src/server.js --whale-standalone-agent";
                     np = spawnInContainerTo(files, cmd, outLog);
@@ -2443,10 +2831,12 @@ public class ContainerService extends Service {
     private void stopContainer() {
         cancelledBoot = worker;
         agentContainerReady = false;
-        InstalledRuntimeHost.stopAll();
+        pendingExtras.clear();
+        running = false;
+        try { InstalledRuntimeHost.stopAll(); }
+        catch (RuntimeException e) { logLine("Failed to stop one installed worker"); }
         BindingControl.stopAll();
         BiliProtocolControl.stopAll();
-        running = false;
         Process gp = gatewayProc;
         gatewayProc = null;
         if (gp != null) { try { gp.destroy(); } catch (Throwable ignored) {} }
@@ -2733,6 +3123,7 @@ public class ContainerService extends Service {
                 logLine("etc identity: /etc/gai.conf -> ipv4-first");
             }
             chmod644(gaiConf);
+            syncDynamicResolvConf(files, null);
         } catch (Throwable t) { logLine("etc identity sync FAIL: " + t); }
     }
 
@@ -2796,8 +3187,9 @@ public class ContainerService extends Service {
      * 「扫码不出码」这种问题就完全没法定位（只能猜）。以后排查一律 {@code adb logcat -s WhaleLog}。
      */
     void logLine(String s) {
-        log(s);
-        try { android.util.Log.i("WhaleLog", String.valueOf(s)); } catch (Throwable ignored) { }
+        String safe = LogSecretRedactor.redact(String.valueOf(s));
+        log(safe);
+        try { android.util.Log.i("WhaleLog", safe); } catch (Throwable ignored) { }
     }
 
     private static String now() {
@@ -2807,9 +3199,13 @@ public class ContainerService extends Service {
     private void log(String s) {
         File f = logFile;
         if (f == null) return;
-        String line = "[" + now() + "] " + s + "\n";
-        try (java.io.FileOutputStream out = new java.io.FileOutputStream(f, true)) {
-            out.write(line.getBytes("UTF-8"));
+        String safe = LogSecretRedactor.redact(String.valueOf(s));
+        String line = "[" + now() + "] " + safe + "\n";
+        try {
+            ShellRuntimeGuards.rotateLogIfNeeded(f, CONTAINER_LOG_MAX_BYTES);
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f, true)) {
+                out.write(line.getBytes("UTF-8"));
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -2870,7 +3266,12 @@ public class ContainerService extends Service {
         //   （实测：CANNOT LINK EXECUTABLE "bin/proot": library ".../libgnutls.so.30" not found）。
         //   gnutls 必须在「容器内」给 node 预加载 —— 见 ACTION_LOGIN 里那条命令。
         pb.environment().put("PROOT_TMP_DIR", tmp.getAbsolutePath());
-        pb.environment().put("PROOT_NO_SECCOMP", "1");
+        // 2026-12-18（P0-2）：与 boot() 一致，默认启用 PRoot seccomp 加速（80x 提速）；仅老内核降级标记存在时关闭
+        if (ShellRuntimeGuards.isSeccompFallbackEnabled(files)) {
+            pb.environment().put("PROOT_NO_SECCOMP", "1");
+        } else {
+            pb.environment().remove("PROOT_NO_SECCOMP");
+        }
         pb.environment().put("PROOT_LOADER", new File(new File(files, "libexec/proot"), "loader").getAbsolutePath());
         pb.redirectErrorStream(true);
         return pb;
@@ -3020,6 +3421,17 @@ public class ContainerService extends Service {
                 if (cur != null && cur.isAlive()) {
                     int curPid = (int) pidOf(cur);
                     if (curPid > 0 && (pid == curPid || isAncestorOf(pid, curPid))) continue;
+                }
+                // P1-3 双重防误杀：同时保护活跃的常驻 agentProc 与容器主 bootProcess 及其 proot 祖先
+                Process curAgent = agentProc;
+                if (curAgent != null && curAgent.isAlive()) {
+                    int apid = (int) pidOf(curAgent);
+                    if (apid > 0 && (pid == apid || isAncestorOf(pid, apid))) continue;
+                }
+                Process curContainer = proc;
+                if (curContainer != null && curContainer.isAlive()) {
+                    int cpid = (int) pidOf(curContainer);
+                    if (cpid > 0 && (pid == cpid || isAncestorOf(pid, cpid))) continue;
                 }
                 try { android.os.Process.killProcess(pid); killed++; } catch (Throwable ignored) {}
             }

@@ -10,11 +10,13 @@ import { resolveSelfName } from '../core/util.js';
 import {
   loadStickerStore, saveStickerStore, mergeStickerLibrary, STICKER_SYNC_LIMIT,
   findSticker, formatStickerList, applyStickerNote, markStickerUsed,
-  normalizeStickerEntry
+  normalizeStickerEntry, isStickerSendable
 } from './stickers.js';
 
 const STICKER_ASSET_DIR = path.join(DATA_DIR, 'sticker-assets');
 const MAX_STICKER_BYTES = 8 * 1024 * 1024;
+const FACE_READ_COOLDOWN_MS = 6 * 3600_000;
+const QQ_FAVORITES_LIMIT = 500;
 
 function cleanMetadata(value, max) {
   return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
@@ -51,9 +53,11 @@ const log = createLogger('sticker');
 
 export class StickerManager {
   #lastFileSig = null;
+  #capacityRead = null;
 
-  constructor(onebot) {
+  constructor(onebot, { flow } = {}) {
     this.onebot = onebot;
+    this.flow = flow;
     this.storageError = null;
     try {
       this.entries = loadStickerStore(undefined, { strict: true });
@@ -119,13 +123,23 @@ export class StickerManager {
     const cfg = getConfig().sticker || {};
     const res = pickStickerByIntent(this.entries, intentQuery, {
       currentPad,
+      // [layer: core] 旧实现把清单已排除的失效收藏重新纳入意图候选，可能选中死链接。选图前只查本地，不探活、不补发。
+      eligible: entry => isStickerSendable(entry),
       minScore: Number.isFinite(Number(cfg.minMatchScore)) ? Number(cfg.minMatchScore) : 0.35,
       repeatBlockMs: Math.max(1, Number(cfg.repeatBlockMinutes) || 30) * 60_000,
       repeatDecayMs: Math.max(10, Number(cfg.repeatDecayMinutes) || 120) * 60_000
     });
     if (!res.entry) return { sticker: null, score: 0, query: res.query };
-    const ready = await this.findForSend(res.entry.id);
-    return { sticker: ready, score: res.score, query: res.query, candidates: res.candidates };
+    for (const candidate of [{id:res.entry.id, score:res.score}, ...res.candidates.filter(c => c.id !== res.entry.id)]) {
+      const entry = this.entries.find(e => e.id === candidate.id && !e.hidden);
+      if (!entry) continue;
+      // 只在发出请求之前换候选。旧库有文件名但文件丢失/损坏时，不为它重新联网。
+      const image = entry.localFile ? this.readImage(entry.id) : null;
+      if (entry.localFile && !image) continue;
+      const sticker = image ? {...entry, url:`base64://${image.buffer.toString('base64')}`} : entry;
+      if (sticker.url) return {sticker, score:candidate.score, query:res.query, candidates:res.candidates};
+    }
+    return {sticker:null, score:0, query:res.query, candidates:[]};
   }
 
   get enabled() {
@@ -254,8 +268,8 @@ export class StickerManager {
     }
     // 2026-12-18：fetchFavEmojiList 在 QQ 3.2.36 上若连续返回 result=7 decode failed，
     // 失败后必须按 6 小时退避，绝不能因 syncedAt===0 在每回合聊天都重打一遍必报错的原生接口（本地表情库照常可用）。
-    const failCooldownMs = 6 * 3600 * 1000;
-    if (!force && this.syncFailAt && now - this.syncFailAt < failCooldownMs) {
+    if (!force && (this.#faceReadBlocked(now) || (this.syncFailAt && now - this.syncFailAt < FACE_READ_COOLDOWN_MS))) {
+      this.#markFace('faceReadSkip');
       return { entries: this.entries, fromCache: true, backoff: true };
     }
     if (this.syncing) {
@@ -266,12 +280,12 @@ export class StickerManager {
       // 等它 settle（成败都算）再实实在在地拉一次，并接管 this.syncing 的所有权，
       // 免得旧请求收尾时把链尾清掉。
       const inflight = this.syncing;
-      const chained = inflight.catch(() => {}).then(() => this.#runSync());
+      const chained = inflight.catch(() => {}).then(() => this.#runSync(true));
       this.syncing = chained;
       chained.then(() => { if (this.syncing === chained) this.syncing = null; }, () => { if (this.syncing === chained) this.syncing = null; });
       return chained;
     }
-    const run = this.#runSync();
+    const run = this.#runSync(force);
     this.syncing = run;
     // 只有还归自己所有时才清：链式强同步会把 this.syncing 换成新链尾。
     run.then(() => { if (this.syncing === run) this.syncing = null; }, () => { if (this.syncing === run) this.syncing = null; });
@@ -287,31 +301,56 @@ export class StickerManager {
     return snap;
   }
 
-  #runSync() {
-    return (async () => {
-      try {
-        // 同步窗口固定按上限拉，**不能**挂在 sticker.promptMaxStickers 上 ——
-        // 那个设置只决定"系统提示里常驻几条"，改小它会让同步只拉到一小截，
-        // 而 mergeStickerLibrary 会把没出现在这次响应里的 QQ 收藏剪掉（连同备注、使用计数）。
-        const count = STICKER_SYNC_LIMIT;
-        // 给单次表情同步设 12s 短超时，避免 MSF 波动时挂死 120s
-        const data = await this.onebot.call('fetch_custom_face_detail', { count }, 12000);
-        const fetched = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : null);
-        if (!fetched) throw new Error('fetch_custom_face_detail 返回 data 不是数组');
-        // 只有拿到合法数组才合并，避免异常响应清空本地库
-        const nextEntries = mergeStickerLibrary(this.entries, fetched);
-        this.saveEntries(nextEntries);
-        this.syncedAt = Date.now();
-        this.syncFailAt = 0;
-        this.syncFailCount = 0;
-        return { entries: this.entries, fromCache: false };
-      } catch (error) {
-        // 同步失败不致命：记录退避时间戳，本地缓存继续用，避免每回合重复撞报错接口
-        this.syncFailAt = Date.now();
-        this.syncFailCount = (this.syncFailCount || 0) + 1;
-        return { entries: this.entries, fromCache: true, error: String(error?.message ?? error) };
+  #faceReadBlocked(now) {
+    return this.qqFailAt != null && now - this.qqFailAt < FACE_READ_COOLDOWN_MS;
+  }
+
+  #markFace(stage) {
+    try { this.flow?.mark(stage); } catch { /* 统计异常不改变读取或写保护 */ }
+  }
+
+  // 同一原生动作共用失败时钟；只统计远程读取与响应格式错误，本地落库失败不熔断容量查询。
+  async #readFaces(capacity) {
+    if (typeof this.onebot?.call !== 'function') throw new Error('OneBot 未就绪');
+    this.#markFace(capacity ? 'faceCapacityRead' : 'faceSyncRead');
+    try {
+      const data = capacity
+        ? await this.onebot.call('fetch_custom_face_detail', { count: QQ_FAVORITES_LIMIT }, 15000, null)
+        : await this.onebot.call('fetch_custom_face_detail', { count: STICKER_SYNC_LIMIT }, 12000);
+      const list = Array.isArray(data) ? data : data?.data;
+      if (!Array.isArray(list)) throw new Error('fetch_custom_face_detail 返回 data 不是数组');
+      // 只有同步（特别是显式强刷）可在冷却内探测恢复。较早的容量结果不清除较新的失败。
+      if (!capacity) this.qqFailAt = null;
+      return list;
+    } catch (error) {
+      this.qqFailAt = Date.now();
+      this.#markFace('faceReadError');
+      throw error;
+    }
+  }
+
+  async #runSync(force) {
+    try {
+      // 普通同步只等在途容量探测的结论；绝不拿容量列表或 promptMaxStickers 截短的结果合库。
+      if (!force && this.#capacityRead) {
+        await this.#capacityRead;
+        if (this.#faceReadBlocked(Date.now())) {
+          this.#markFace('faceReadSkip');
+          return { entries: this.entries, fromCache: true, backoff: true };
+        }
       }
-    })();
+      const fetched = await this.#readFaces(false);
+      const nextEntries = mergeStickerLibrary(this.entries, fetched);
+      this.saveEntries(nextEntries);
+      this.syncedAt = Date.now();
+      this.syncFailAt = 0;
+      this.syncFailCount = 0;
+      return { entries: this.entries, fromCache: false };
+    } catch (error) {
+      this.syncFailAt = Date.now();
+      this.syncFailCount = (this.syncFailCount || 0) + 1;
+      return { entries: this.entries, fromCache: true, error: String(error?.message ?? error) };
+    }
   }
 
   async list(query = '', limit = 48, force = false) {
@@ -590,7 +629,7 @@ export class StickerManager {
     const sender = String(message?.senderName || '').trim().slice(0, 12);
     const note = String(pick.note || '').trim() || (sender ? `自动收藏 · ${sender}` : '自动收藏');
     // 优先加进 QQ 收藏表情：链接稳定、QQ 客户端里也能用、发出去更可靠
-    if (cfg.saveToQqFavorites !== false && !(await this.#qqFavoritesFull())) {
+    if (cfg.saveToQqFavorites !== false && (await this.qqFavoritesState()).full === false) {
       const qq = await this.#addToQqFavorites(usedUrl);
       if (qq?.emojiId) {
         try {
@@ -611,42 +650,33 @@ export class StickerManager {
     return entry;
   }
 
-  /**
-   * QQ 收藏表情的容量状态（非会员 500 个）：控制台据此说明"新收藏会进本地库（发出去是图片）"。
-   * 复用 #qqFavoritesFull 的 10 分钟缓存，别多打一次接口。
-   */
+  /** 容量成功缓存 10 分钟；未知时同样改存本地，但不向控制台报告为已满。 */
   async qqFavoritesState() {
-    const full = await this.#qqFavoritesFull();
-    const count = Number.isFinite(this.qqCount) ? this.qqCount : null;
-    return { count, limit: 500, full, checkedAt: this.qqCountAt || 0 };
-  }
-
-  /** QQ 收藏表情有上限（非会员 500 个）；满了或原生接口异常就改存本地库。成功缓存 10 分钟，失败熔断 6 小时。 */
-  async #qqFavoritesFull() {
+    if (this.qqCountAt != null && Date.now() - this.qqCountAt < 600_000) {
+      return { count: this.qqCount, limit: QQ_FAVORITES_LIMIT, full: this.qqFull, checkedAt: this.qqCountAt };
+    }
+    const unknown = { count: null, limit: QQ_FAVORITES_LIMIT, full: null, checkedAt: 0 };
+    if (typeof this.onebot?.call !== 'function') return unknown;
+    // 先有容量探测时直接合并，避免同步等待探测、探测又反向等同步。先有同步时等失败时钟落地。
+    if (this.#capacityRead) return this.#capacityRead;
+    if (this.syncing) await this.syncing;
+    if (this.#capacityRead) return this.#capacityRead;
     const now = Date.now();
-    if (this.qqCountAt && now - this.qqCountAt < 600000) return this.qqFull === true;
-    if (typeof this.onebot?.call !== 'function') return true;
-    // 2026-12-18：fetchFavEmojiList 报 result=7 / retcode=1500 时保守返回 true（直接走稳定的本地表情库，
-    // 绝不每 60 秒重打一遍原生接口也不继续硬撞 add_custom_face 引发第二轮 1500 报错）。
-    const failCooldownMs = 6 * 3600 * 1000;
-    if (this.qqFailAt && now - this.qqFailAt < failCooldownMs) return true;
-    if (this.qqWriteBlockedUntil && now < this.qqWriteBlockedUntil) return true;
-    try {
-      const data = await this.onebot.call('fetch_custom_face_detail', { count: 500 }, 15000, null);
-      const list = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : null);
-      if (!list) {
-        this.qqFailAt = now;
-        return true;
-      }
-      this.qqCountAt = now;
+    if (this.#faceReadBlocked(now) || now < this.qqWriteBlockedUntil) {
+      this.#markFace('faceReadSkip');
+      return unknown;
+    }
+    this.#capacityRead = this.#readFaces(true).then(list => {
+      this.qqCountAt = Date.now();
       this.qqCount = list.length;
-      this.qqFull = list.length >= 500;
-      this.qqFailAt = 0;
+      this.qqFull = list.length >= QQ_FAVORITES_LIMIT;
       if (this.qqFull) log.info('[sticker] QQ 收藏表情已满（' + list.length + '/500），这张改存本地库');
-      return this.qqFull;
-    } catch {
-      this.qqFailAt = now;
-      return true;
+      return { count: this.qqCount, limit: QQ_FAVORITES_LIMIT, full: this.qqFull, checkedAt: this.qqCountAt };
+    }, () => unknown);
+    try {
+      return await this.#capacityRead;
+    } finally {
+      this.#capacityRead = null;
     }
   }
 

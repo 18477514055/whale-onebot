@@ -147,8 +147,9 @@ final class DashKit {
                     i == selected ? t.onAccent : t.textSecondary);
             if (i == selected) chip.setTypeface(Typeface.DEFAULT_BOLD);
             chip.setGravity(Gravity.CENTER);
-            chip.setSingleLine(true);
-            chip.setPadding(Ui.dp(c, 10), Ui.dp(c, 8), Ui.dp(c, 10), Ui.dp(c, 8));
+            chip.setMinimumHeight(Ui.dp(c, Theme.TOUCH));
+            int inset = Ui.dp(c, labels.length >= 4 ? Theme.S1 / 2 : Theme.S1);
+            chip.setPadding(inset, Ui.dp(c, Theme.S1), inset, Ui.dp(c, Theme.S1));
             chip.setBackground(Drawables.stateful(
                     Drawables.round(i == selected ? t.accent : t.ghostFill,
                             i == selected ? 0 : t.ghostStroke, Ui.dp(c, 1), Ui.dp(c, Theme.R_PILL)),
@@ -163,7 +164,7 @@ final class DashKit {
                 }
             });
             Ui.press(chip, 0.96f);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP_CONTENT);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, MATCH_PARENT);
             lp.weight = 1f;
             if (i > 0) lp.leftMargin = Ui.dp(c, Theme.S1);
             bar.addView(chip, lp);

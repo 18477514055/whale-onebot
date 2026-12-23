@@ -81,7 +81,7 @@ export function createDmReply({ log = console, minChars = 2, maxChars = 60, chat
         userPrompt: user,
         inputMessages,
         response: res,
-        sent: draft ? [{ text: draft.slice(0, max), at: Date.now() }] : [],
+        sent: [], // 生成草稿不代表平台已经受理
         startedAt,
         endedAt: Date.now(),
       });
@@ -140,7 +140,7 @@ export function createCommentGenerator({ log = console, minChars = LIMITS.min, m
       '【UP 主】' + clip(video?.author, 40),
       Number(video?.durationSec) > 0 ? '【时长】' + Math.round(Number(video.durationSec) / 60) + ' 分钟' : '',
       video?.desc ? '【简介】' + clip(video.desc, 240) : '',
-      context?.replyOnly ? '【要求】这条是对别人评论的回复，观点要和下面某一条接得上。' : '',
+      context?.replyOnly ? '【请回复这条评论】' + clip(context.replies?.[0]?.text ?? comments?.[0]?.text, 160) : '',
       seen ? '【已看到的评论】\n' + seen : '',
       internal ? '【自己以前的笔记（仅供参考，别照抄，别提到"资料"）】\n' + internal : '',
     ].filter(Boolean).join('\n');
@@ -177,7 +177,7 @@ export function createCommentGenerator({ log = console, minChars = LIMITS.min, m
         userPrompt: brief,
         inputMessages,
         response: res,
-        sent: text ? [{ text, at: Date.now() }] : [],
+        sent: [],
         startedAt,
         endedAt: Date.now(),
       });

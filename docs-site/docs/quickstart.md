@@ -1,12 +1,19 @@
-# 四端快速开始
+# 多端快速开始
 
-> 所有发行包均内置精准 Node.js v24.20.0 与自研原生扩展，**无需在宿主机安装 Node.js**，且**不包含任何腾讯二进制**。
+> 所有发行包均内置精准 Node.js v24.20.0 与自研原生扩展，**无需在宿主机安装 Node.js**，且**绝不包含任何腾讯二进制**（首次运行时按需免安装获取官方客户端）。
 
-## 1. Linux（x86_64 / arm64）自包含包
+## 1. 电脑端唯一入口：桌面控制台（Windows / Linux）
+
+下载并运行桌面控制台（`Whale-OneBot-1.4.5-win-x64-setup.exe` / `-green.zip` 或 `Whale-OneBot-1.4.5-linux-x64.AppImage`）：
+
+- **一键部署中心**：支持本机 Windows、本机 Linux、本机 WSL2、云服务器（SSH / 单行脚本）、局域网电脑（P2P 配对码）五类目标；
+- **全功能工作台**：与手机端 `1.3.32` 能力完全对齐——事故分型监测中心、免扫码优先快登、21 组 422 项搜索与撤销配置、B 站五类写权限分权、全局模型库/扩展库及本机授权独立聊天室。
+
+## 2. Linux（x86_64 / arm64）无头裸包
 
 ```bash
-tar -xzf whale-onebot-linux-x64-1.3.0.tar.gz
-cd whale-onebot-linux-x64-1.3.0
+tar -xzf whale-onebot-linux-x64-1.4.5.tar.gz
+cd whale-onebot-linux-x64-1.4.5
 
 # 1. 运行 5 项健康自检
 ./bin/whale doctor
@@ -17,12 +24,16 @@ cd whale-onebot-linux-x64-1.3.0
 # 3. 启动宿主管家（或执行 ./install.sh 安装 systemd --user 常驻服务）
 ./bin/whale daemon
 
-# 4. 在另一终端启动内置核心与 QQ，并拉取终端二维码
-./bin/whale start --role all
+# 4. 一步建机并按需登录（支持终端二维码或免扫码快登）
+./bin/whale quickstart
 ./bin/whale qr --request
+# 已有本机凭据时可按需尝试一次免扫码快登：
+./bin/whale quick-login
+# 离线复算登录段、终止路径与双轨分钟统计：
+./bin/whale verify-run --hours 24
 ```
 
-## 2. Docker（纯无头，无需 X11 / Xvfb）
+## 3. Docker（纯无头，无需 X11 / Xvfb）
 
 ```bash
 docker compose up -d
@@ -30,24 +41,25 @@ docker compose up -d
 # 健康探针
 curl http://127.0.0.1:41909/healthz
 
-# 启动并获取终端二维码
+# 获取带 Token 免密控制台链接
+docker exec whale-onebot whale auth-url
+
+# 启动并按需获取终端二维码或复算监测轨
 docker exec whale-onebot whale start --role all
 docker exec whale-onebot whale qr --request
+docker exec whale-onebot whale verify-run
 ```
 
-## 3. Windows x64（免安装自包含包 / 桌面双角色）
+## 4. Windows x64 命令行自包含包
 
-- **命令行自包含包**：解压 `whale-onebot-win-x64-1.3.0.zip`：
+解压 `whale-onebot-win-x64-1.4.5.zip`：
 
 ```powershell
 .\bin\whale.cmd doctor
-# 若本机未安装 QQNT，可执行免安装官方 exe 解包（已安装正版 QQNT 会自动零拷贝复用）
 .\bin\whale.cmd qq-install
 .\start-whale.cmd
 ```
 
-- **Electron 桌面双角色控制台**：直接运行 `Whale-OneBot-1.3.0-win-x64-portable.exe`，可同时在本机跑机器人并多页并控手机/服务器。
+## 5. Android arm64
 
-## 4. Android arm64
-
-下载最新 `WhaleOneBot-v1.2.31-release.apk` 安装，按内置线性向导完成体检、建档、模型 Key 配置与登录即可。
+安装最新 Release 签名 APK（`whale-onebot-1.3.32.apk`），按内置引导完成体检、内置环境与核心就绪、模型库/扩展库配置及多平台上线。

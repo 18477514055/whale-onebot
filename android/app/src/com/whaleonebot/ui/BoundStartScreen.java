@@ -138,7 +138,7 @@ final class BoundStartScreen extends Screen {
         TextView stopQqBtn = Ui.button(activity, t, "关闭 QQ", false);
         stopQqBtn.setOnClickListener(v -> PromptSheet.showConfirm(
                 activity, "关闭 QQ？",
-                "只停掉 QQ（机器人）进程：容器与 Agent 继续运行，登录态原地保留。关闭后不会被自动拉起。",
+                "仅停止 QQ 进程，不主动清除登录记录。容器与 Agent 继续运行，QQ 不会自动拉起。",
                 "关闭 QQ", () -> host().stopQqOnly(), "取消"));
         TextView startQqBtn = Ui.button(activity, t, "打开 QQ", true);
         startQqBtn.setOnClickListener(v -> confirmProxyIfHijacked(() -> host().startQqOnly()));
@@ -148,7 +148,7 @@ final class BoundStartScreen extends Screen {
         qqOnOffRow.addView(startQqBtn, qqLp);
         healthCard.addView(qqOnOffRow, topMargin(dp(Theme.S2)));
         healthCard.addView(Ui.text(activity,
-                "被踢下线后拉不到二维码时：先「关闭 QQ」再「打开 QQ」，就能重新出码，不必重启整个容器。"
+                "如果需要重新启动 QQ 进程，可先「关闭 QQ」再「打开 QQ」。"
                         + "「打开 QQ」只启动进程，不会登录；需要时点「免扫码登录」或「获取二维码」。",
                 Theme.T_CAP, t.textSecondary), topMargin(dp(4)));
 
@@ -179,12 +179,19 @@ final class BoundStartScreen extends Screen {
         // ---- 纯粹扫码登录区（已移除不稳定且高风控的账密通道，保留扫码 + 本机免扫码快登） ----
         qrChannelPane = Ui.column(activity);
         qrChannelPane.addView(Ui.text(activity,
-                "推荐使用手机 QQ 扫码或一键拉起本机 QQ 完成授权。QQ 进程不会自行登录：需要免扫码登录或二维码时，由你点下面的按钮。",
+                "有本机记录可先试一次免扫码登录。如果 QQ 返回 140022015，请手动获取二维码重新授权。",
                 Theme.T_CAP, t.textSecondary), topMargin(dp(Theme.S1)));
 
-        TextView quickBtn = Ui.button(activity, t, "免扫码登录（用本机已保存的登录态）", false);
-        quickBtn.setOnClickListener(v -> host().manualQuickLogin());
-        LinearLayout.LayoutParams qbLp = Ui.llp(MATCH_PARENT, dp(Theme.TOUCH));
+        TextView quickBtn = Ui.button(activity, t, "免扫码登录", true);
+        quickBtn.setOnClickListener(v -> {
+            BotRegistry.Bot primary = BotRegistry.primary();
+            if (primary == null || !bot.id.equals(primary.id)) {
+                host().toast("此入口只用于本机主机器人，未向其他账号发起快登。"); return;
+            }
+            confirmProxyIfHijacked(() -> host().manualQuickLogin());
+        });
+        quickBtn.setMinHeight(dp(Theme.TOUCH));
+        LinearLayout.LayoutParams qbLp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
         qbLp.topMargin = dp(Theme.S2);
         qrChannelPane.addView(quickBtn, qbLp);
 
@@ -193,7 +200,7 @@ final class BoundStartScreen extends Screen {
         qrChannelPane.addView(qrCountdownText, topMargin(dp(Theme.S1)));
 
         LinearLayout qrMainRow = Ui.row(activity);
-        reqQrBtn = Ui.button(activity, t, "获取 / 刷新二维码", true);
+        reqQrBtn = Ui.button(activity, t, "获取 / 刷新二维码", false);
         reqQrBtn.setOnClickListener(v -> {
             if (RemoteBridge.qqClientVersion(activity) == null) {
                 host().toast("容器里还没有 QQ：先去「环境配置」装 QQ 安装包，回来再登录");
@@ -306,7 +313,7 @@ final class BoundStartScreen extends Screen {
 
     private void openSessionActionsSheet() {
         String[] options = {
-                "打开登录健康与网络保活自检中心",
+                "打开监测中心",
                 "安全下线（仅退 QQ 会话，B 站与主运行端继续运行）",
                 "切换账号（清除旧号登录态与快登，准备登新机器人号）",
                 "强制重新登录（释放旧连接并立即按需出 1 张新码）",
@@ -355,8 +362,8 @@ final class BoundStartScreen extends Screen {
         }
         PromptSheet.showConfirm(
                 activity,
-                "检测到全局代理（TUN）正在劫持流量",
-                "当前手机开启了全局代理（如 sing-box/Clash），此时连接 QQ 极易导致 MSF -10003 掉线或被腾讯安全中心风控。\n\n建议前往「登录健康中心」复制绕行规则后再上线。",
+                "网络配置待核对",
+                "检测到 VPN 或 DNS 配置标记，尚未核验 QQ 的实际流量路径。可在监测中心的自检页查看网络记录。",
                 "继续执行", proceed,
                 "先不执行");
     }
@@ -440,7 +447,7 @@ final class BoundStartScreen extends Screen {
         // 1. 刷新顶部健康卡
         String silBadge = auth.silenceAlertBadge();
         String sig = running + "|" + qqLive + "|" + auth.canQuickLogin + "|" + auth.error + "|" + level
-                + "|" + auth.phase + "|" + auth.uin + "|" + auth.offlineReason + "|" + auth.offlineMessage + "|" + auth.verifyUrl
+                + "|" + auth.phase + "|" + auth.uin + "|" + auth.offlineReason + "|" + auth.shortBadge(running) + "|" + auth.verifyUrl + "|" + auth.quickRecordLabel()
                 + "|msf:" + auth.msfStatus + "|" + auth.lastMsfError + "|" + auth.ssoTicketErrorCount
                 + "|anom:" + auth.isAnomalyDegraded() + ":" + silBadge
                 + "|risk:" + auth.riskDefenseLevel + ":" + auth.riskDefenseReason + ":" + auth.coldStartActive + ":" + Math.round(auth.coldStartAgeHours * 10.0)
@@ -477,11 +484,10 @@ final class BoundStartScreen extends Screen {
                 if (!auth.clientVer.isEmpty()) meta.append("QQ ").append(auth.clientVer);
                 if (!auth.hostname.isEmpty()) meta.append(meta.length() > 0 ? " · " : "").append("设备 ").append(auth.hostname);
                 if (!auth.kernelRelease.isEmpty()) meta.append(meta.length() > 0 ? " · " : "").append(auth.kernelRelease);
-                if (running) meta.append(meta.length() > 0 ? " · " : "").append("快登票据：").append(auth.canQuickLogin ? "可用" : "需重新登录");
-                String riskLabel = "red".equals(auth.riskDefenseLevel) ? "红灯止损"
-                        : ("yellow".equals(auth.riskDefenseLevel) ? "黄灯降速" : "绿灯正常");
-                meta.append(meta.length() > 0 ? "\n防风控：" : "防风控：").append(riskLabel);
-                if (!auth.riskDefenseReason.isEmpty()) meta.append(" (").append(auth.riskDefenseReason).append(")");
+                if (running) meta.append(meta.length() > 0 ? " · " : "").append("本机快登记录：").append(auth.quickRecordLabel());
+                String riskLabel = "red".equals(auth.riskDefenseLevel) ? "红灯"
+                        : ("yellow".equals(auth.riskDefenseLevel) ? "黄灯" : ("green".equals(auth.riskDefenseLevel) ? "绿灯" : "未知"));
+                meta.append(meta.length() > 0 ? "\n本地保护档位：" : "本地保护档位：").append(riskLabel);
                 meta.append(" · 冷启动预热：");
                 if (auth.coldStartActive) {
                     meta.append("预热中 ")
@@ -489,9 +495,9 @@ final class BoundStartScreen extends Screen {
                             .append("h/").append(auth.coldStartTotalHours).append("h（限速 ")
                             .append(Math.round(auth.coldStartRateFactor * 100.0)).append("%）");
                 } else {
-                    meta.append("已完成");
+                    meta.append("未见启用记录");
                 }
-                String netDiag = host().networkDiagnosticSummary();
+                String netDiag = RemoteBridge.isRemote() ? "请在被控机核对网络设置" : host().networkDiagnosticSummary();
                 if (netDiag != null && !netDiag.isEmpty()) meta.append(meta.length() > 0 ? "\n网络出口：" : "网络出口：").append(netDiag);
                 healthMeta.setText(qqLive && !auth.phase.isEmpty() ? meta.toString() : "");
             }
@@ -776,6 +782,6 @@ final class BoundStartScreen extends Screen {
         if ("stopping".equals(state)) return "停止中";
         if ("failed".equals(state)) return "异常退出";
         if ("unknown".equals(state)) return "状态未知";
-        return "已停止";
+        return "stopped".equals(state) ? "已停止" : "状态未知";
     }
 }

@@ -1,16 +1,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { callPeerConsole } from '../api.js';
+import { isSkillTarget, marketAction } from '../utils/marketActions.js';
+import ExtensionLibraryPage from './ExtensionLibraryPage.jsx';
 
 /**
  * 机器人级扩展与市场中心（Q17 / Q18）：
- * - 插件市场与写操作审批（Whale OneBot 自有脱敏市场 5 款通用插件 + 已装管理 + 待批批准/拒绝）
+ * - 插件索引、已装管理与待批批准/拒绝
  * - 技能市场（Whale OneBot 自有技能目录 + 已装启停/重载）
  * - MCP 市场与官方 Registry（15 款精选：手机友好 HTTP/SSE + 桌面推荐 stdio；在线检索 registry.modelcontextprotocol.io）
  */
-export default function MarketPage({ peerId = 'local', botId = '', botName = '' }) {
-  const [tab, setTab] = useState('plugins'); // 'plugins' | 'skills' | 'mcp'
+export default function MarketPage({ peerId, botId, botName = '', onChanged, hasDraft = false, localCoreId, onOpenExtensions, tabId }) {
+  const [tab, setTab] = useState(localCoreId ? 'library' : 'plugins');
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
+  const [loadError, setLoadError] = useState('');
 
   // Plugins state
   const [pluginsData, setPluginsData] = useState(null);
@@ -41,7 +44,14 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
   };
 
   const loadAll = useCallback(async () => {
+    if (!peerId || !botId || tab === 'library') return;
     setBusy(true);
+    setLoadError('');
+    const report = (...results) => {
+      if (results.some(result => result.status === 'rejected' || result.value?.ok === false)) {
+        setLoadError('部分数据未能加载，请检查机器人核心和市场索引后刷新。');
+      }
+    };
     try {
       if (tab === 'plugins') {
         const [pRes, cRes, pendRes] = await Promise.allSettled([
@@ -49,7 +59,10 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
           callPeerConsole(peerId, `api/plugins/index${q}`),
           callPeerConsole(peerId, `api/plugins/pending${q}`)
         ]);
-        if (pRes.status === 'fulfilled') setPluginsData(pRes.value);
+        report(pRes, cRes, pendRes);
+        setPluginsData(pRes.value || null);
+        setPluginCatalog([]);
+        setPendingApprovals([]);
         if (cRes.status === 'fulfilled') {
           const list = cRes.value?.plugins || cRes.value?.items || cRes.value?.catalog || [];
           setPluginCatalog(Array.isArray(list) ? list : []);
@@ -62,17 +75,26 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
           callPeerConsole(peerId, `api/skills${q}`),
           callPeerConsole(peerId, `api/skills/market${q}`)
         ]);
-        if (sRes.status === 'fulfilled') setSkillsData(sRes.value);
+        report(sRes, mRes);
+        setSkillsData(isSkillTarget(sRes.value, botId) ? sRes.value : null);
+        setSkillsMarket([]);
+        if (!isSkillTarget(sRes.value, botId) || (mRes.status === 'fulfilled' &&
+            (sRes.value.scopeId !== mRes.value?.scopeId || !isSkillTarget(mRes.value, botId)))) {
+          setLoadError('技能目录与机器人实例不匹配，请刷新重试。');
+          return;
+        }
         if (mRes.status === 'fulfilled') {
           const list = mRes.value?.skills || mRes.value?.items || mRes.value?.results || [];
-          setSkillsMarket(Array.isArray(list) ? list : []);
+          setSkillsMarket(Array.isArray(list) ? list.filter(sk => !sk.localOnly) : []);
         }
       } else {
         const [mRes, cRes] = await Promise.allSettled([
           callPeerConsole(peerId, `api/mcp${q}`),
           callPeerConsole(peerId, `api/mcp/presets${q}`)
         ]);
-        if (mRes.status === 'fulfilled') setMcpData(mRes.value);
+        report(mRes, cRes);
+        setMcpData(mRes.value || null);
+        setMcpMarket([]);
         if (cRes.status === 'fulfilled') {
           const list = cRes.value?.results || cRes.value?.presets || cRes.value?.servers || [];
           setMcpMarket(Array.isArray(list) ? list : []);
@@ -89,16 +111,27 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
     loadAll();
   }, [loadAll]);
 
-  const act = async (label, path, body) => {
+  const confirmWrite = (label, detail = '') => {
+    if (!botId || !peerId || hasDraft) {
+      notify('请先在工作台保存当前机器人配置，再操作市场。');
+      return false;
+    }
+    return window.confirm(`确认${label}？\n机器人：${botName || botId}（${peerId} / ${botId}）${detail ? `\n${detail}` : ''}`);
+  };
+
+  const refreshAfterWrite = async () => {
+    await Promise.all([loadAll(), onChanged?.()]);
+  };
+
+  const act = async (label, path, body, detail = '') => {
     setBusy(true);
     try {
-      const res = await callPeerConsole(peerId, path, {
-        method: 'POST',
-        body: JSON.stringify(body || {})
-      });
-      if (res?.ok === false) throw new Error(res.error || '操作未成功');
+      const done = await marketAction({ path, data: body, detail, skills: skillsData, botId,
+        request: (url, options) => callPeerConsole(peerId, url, options),
+        confirm: message => confirmWrite(label, message) });
+      if (!done) return;
       notify(`${label}已完成`);
-      await loadAll();
+      await refreshAfterWrite();
     } catch (err) {
       notify(`${label}失败：${err.message}`);
     } finally {
@@ -120,18 +153,21 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
   };
 
   const importMcpServer = async (srv, title) => {
+    if (!confirmWrite(`部署并启用 MCP「${title || srv.id}」`, `服务 ${srv.id}（${srv.transport || 'stdio'}）将打开 MCP 总开关。同名项不覆盖。`)) return;
     setBusy(true);
     try {
       const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
       const curMcp = cfgRes?.mcp || { enabled: true, servers: [] };
-      const list = Array.isArray(curMcp.servers) ? curMcp.servers.filter((s) => s.id !== srv.id) : [];
+      if (!Array.isArray(curMcp.servers) || !srv.id) throw new Error('没有有效的服务列表或标识');
+      if (curMcp.servers.some(s => s.id?.toLowerCase() === srv.id.toLowerCase())) throw new Error('已有同名服务，请在已配置列表管理');
+      const list = [...curMcp.servers];
       list.push({ ...srv, enabled: true });
       await callPeerConsole(peerId, `api/config${q}`, {
         method: 'POST',
-        body: JSON.stringify({ mcp: { ...curMcp, enabled: true, servers: list } })
+        body: { mcp: { ...curMcp, enabled: true, servers: list } }
       });
       notify(`已部署并启用 MCP「${title || srv.id}」`);
-      await loadAll();
+      await refreshAfterWrite();
     } catch (err) {
       notify(`部署 MCP 失败：${err.message}`);
     } finally {
@@ -140,16 +176,17 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
   };
 
   const toggleMcpGlobal = async (enabled) => {
+    if (!confirmWrite(`${enabled ? '启用' : '停用'} MCP 总开关`)) return;
     setBusy(true);
     try {
       const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
       const curMcp = cfgRes?.mcp || { enabled: false, servers: [] };
       await callPeerConsole(peerId, `api/config${q}`, {
         method: 'POST',
-        body: JSON.stringify({ mcp: { ...curMcp, enabled } })
+        body: { mcp: { ...curMcp, enabled } }
       });
       notify(enabled ? '已开启 MCP 外部工具' : '已关闭 MCP 外部工具');
-      await loadAll();
+      await refreshAfterWrite();
     } catch (err) {
       notify(`切换 MCP 总开关失败：${err.message}`);
     } finally {
@@ -158,6 +195,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
   };
 
   const toggleMcpServer = async (id, enabled) => {
+    if (!confirmWrite(`${enabled ? '启用' : '停用'} MCP「${id}」`, enabled ? '同时打开 MCP 总开关。' : '')) return;
     setBusy(true);
     try {
       const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
@@ -167,10 +205,10 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
       );
       await callPeerConsole(peerId, `api/config${q}`, {
         method: 'POST',
-        body: JSON.stringify({ mcp: { ...curMcp, enabled: enabled ? true : curMcp.enabled, servers: list } })
+        body: { mcp: { ...curMcp, enabled: enabled ? true : curMcp.enabled, servers: list } }
       });
       notify(`${enabled ? '已启用' : '已停用'} MCP「${id}」`);
-      await loadAll();
+      await refreshAfterWrite();
     } catch (err) {
       notify(`切换 MCP 失败：${err.message}`);
     } finally {
@@ -202,7 +240,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
   };
 
   const saveEditingMcp = async () => {
-    if (!editingMcp) return;
+    if (!editingMcp || !confirmWrite(`保存 MCP「${editingMcp.id}」`, editingMcp.enabled ? '服务和 MCP 总开关将启用。' : '')) return;
     setBusy(true);
     try {
       const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
@@ -235,11 +273,11 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
       });
       await callPeerConsole(peerId, `api/config${q}`, {
         method: 'POST',
-        body: JSON.stringify({ mcp: { ...curMcp, enabled: editingMcp.enabled ? true : curMcp.enabled, servers: list } })
+        body: { mcp: { ...curMcp, enabled: editingMcp.enabled ? true : curMcp.enabled, servers: list } }
       });
       setEditingMcp(null);
       notify(`已保存 MCP「${editingMcp.id}」并重载`);
-      await loadAll();
+      await refreshAfterWrite();
     } catch (err) {
       notify(`保存 MCP 失败：${err.message}`);
     } finally {
@@ -248,6 +286,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
   };
 
   const testMcpServer = async (id) => {
+    if (!confirmWrite(`连接测试 MCP「${id}」`, '测试会连接远程服务或启动本地服务进程。')) return;
     setBusy(true);
     try {
       const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
@@ -255,7 +294,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
       if (!found) throw new Error('未找到该 MCP 配置');
       const res = await callPeerConsole(peerId, `api/mcp/test${q}`, {
         method: 'POST',
-        body: JSON.stringify({ server: found })
+        body: { server: found }
       });
       if (res?.ok) notify(`MCP「${id}」连通正常（${(res.tools || []).length} 个工具）`);
       else notify(`MCP「${id}」测通失败：${res?.error || '连接异常'}`);
@@ -267,6 +306,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
   };
 
   const removeMcpServer = async (id) => {
+    if (!confirmWrite(`移除 MCP「${id}」`)) return;
     setBusy(true);
     try {
       const cfgRes = await callPeerConsole(peerId, `api/config${q}`);
@@ -274,10 +314,10 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
       const list = Array.isArray(curMcp.servers) ? curMcp.servers.filter((s) => s.id !== id) : [];
       await callPeerConsole(peerId, `api/config${q}`, {
         method: 'POST',
-        body: JSON.stringify({ mcp: { ...curMcp, servers: list } })
+        body: { mcp: { ...curMcp, servers: list } }
       });
       notify(`已移除 MCP「${id}」`);
-      await loadAll();
+      await refreshAfterWrite();
     } catch (err) {
       notify(`移除 MCP 失败：${err.message}`);
     } finally {
@@ -285,28 +325,38 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
     }
   };
 
-  const installedPlugins = Array.isArray(pluginsData?.plugins) ? pluginsData.plugins : [];
+  const installedPlugins = Array.isArray(pluginsData?.plugins) ? pluginsData.plugins.filter(p => p.installed !== false) : [];
   const installedSkills = Array.isArray(skillsData?.skills) ? skillsData.skills : [];
   const installedMcp = Array.isArray(mcpData?.status) ? mcpData.status : [];
 
+  if (!peerId || !botId) return <div role="alert">请先选择目标机器人。</div>;
   return (
     <div className="col" style={{ gap: 14 }}>
       <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-        <div className="segmented" role="tablist">
-          <button role="tab" aria-selected={tab === 'plugins'} className={`segmented-btn ${tab === 'plugins' ? 'active' : ''}`} onClick={() => setTab('plugins')}>
-            🔌 插件市场与审批 {pendingApprovals.length > 0 ? `(${pendingApprovals.length})` : ''}
+        <div className="segmented" role="tablist" style={{ flexWrap: 'wrap' }}>
+          <button role="tab" disabled={busy} aria-selected={tab === 'library'} className={`segmented-btn ${tab === 'library' ? 'active' : ''}`} onClick={() => setTab('library')}>
+            从扩展库选用
           </button>
-          <button role="tab" aria-selected={tab === 'skills'} className={`segmented-btn ${tab === 'skills' ? 'active' : ''}`} onClick={() => setTab('skills')}>
-            ✨ 技能市场
+          <button role="tab" disabled={busy} aria-selected={tab === 'plugins'} className={`segmented-btn ${tab === 'plugins' ? 'active' : ''}`} onClick={() => setTab('plugins')}>
+            🔌 插件管理与审批 {pendingApprovals.length > 0 ? `(${pendingApprovals.length})` : ''}
           </button>
-          <button role="tab" aria-selected={tab === 'mcp'} className={`segmented-btn ${tab === 'mcp' ? 'active' : ''}`} onClick={() => setTab('mcp')}>
-            🧰 MCP 市场与官方 Registry
+          <button role="tab" disabled={busy} aria-selected={tab === 'skills'} className={`segmented-btn ${tab === 'skills' ? 'active' : ''}`} onClick={() => setTab('skills')}>
+            技能管理
+          </button>
+          <button role="tab" disabled={busy} aria-selected={tab === 'mcp'} className={`segmented-btn ${tab === 'mcp' ? 'active' : ''}`} onClick={() => setTab('mcp')}>
+            🧰 MCP 管理
           </button>
         </div>
-        <button className="f-btn sm" disabled={busy} onClick={loadAll}>{busy ? '刷新中…' : '↻ 刷新'}</button>
+        {tab !== 'library' && <button className="f-btn sm" disabled={busy} onClick={loadAll}>{busy ? '刷新中…' : '↻ 刷新'}</button>}
       </div>
 
-      {toast && <div className="f-card accent-border" style={{ padding: '10px 14px' }}>{toast}</div>}
+      {tab === 'library' && (localCoreId && peerId === 'local' ?
+        <ExtensionLibraryPage key={JSON.stringify([peerId,botId,localCoreId])} peerId={peerId} tabId={tabId}
+          target={{botId,coreId:localCoreId,name:botName}} onManage={onOpenExtensions} onApplied={onChanged} hasDraft={hasDraft} /> :
+        <div role="status">此设备不支持直接选用本机扩展库。可继续管理当前机器人的已装项目，不会写入本机。</div>)}
+      {tab !== 'library' && loadError && <div role="alert">{loadError}</div>}
+      {hasDraft && <div role="status">工作台有未保存的配置，保存后才可修改扩展。</div>}
+      {toast && <div className="f-card accent-border" role="status" style={{ padding: '10px 14px' }}>{toast}</div>}
 
       {/* 插件市场与审批 */}
       {tab === 'plugins' && (
@@ -322,8 +372,8 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
                     {p.preview && <div className="caption">预览：{p.preview}</div>}
                   </div>
                   <div className="row" style={{ gap: 6 }}>
-                    <button className="f-btn primary sm" disabled={busy} onClick={() => act('批准插件操作', `api/plugins/approval${q}`, { id: p.pluginId, pluginId: p.pluginId, pendingId: p.id, decision: 'approve' })}>批准</button>
-                    <button className="f-btn danger sm" disabled={busy} onClick={() => act('拒绝插件操作', `api/plugins/approval${q}`, { id: p.pluginId, pluginId: p.pluginId, pendingId: p.id, decision: 'reject' })}>拒绝</button>
+                    <button className="f-btn primary sm" disabled={busy} onClick={() => act('批准插件操作', `api/plugins/approval${q}`, { id: p.pluginId, pluginId: p.pluginId, pendingId: p.id, decision: 'approve' }, `${p.label || p.action}：${p.target || p.id}`)}>批准</button>
+                    <button className="f-btn danger sm" disabled={busy} onClick={() => act('拒绝插件操作', `api/plugins/approval${q}`, { id: p.pluginId, pluginId: p.pluginId, pendingId: p.id, decision: 'reject' }, `${p.label || p.action}：${p.target || p.id}`)}>拒绝</button>
                   </div>
                 </div>
               ))}
@@ -333,7 +383,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
           <section className="f-card col">
             <h3 className="f-card-title">📦 已安装插件（{installedPlugins.length}）</h3>
             {installedPlugins.length === 0 ? (
-              <div className="caption">当前机器人（{botName || botId}）尚未安装插件，可从下方官方市场一键安装。</div>
+              <div className="caption">{pluginsData ? '尚未安装插件，可从下方索引选择。' : '未取得已装插件列表。'}</div>
             ) : installedPlugins.map((pl) => (
               <div key={pl.id} className="f-list-row row-between">
                 <div>
@@ -351,11 +401,12 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
             ))}
           </section>
 
-          <section className="f-card col">
+          <details className="f-card ext-single">
+            <summary>单独管理此机器人的插件索引（不使用扩展库）</summary>
             <div className="f-card-header">
               <div>
-                <h3 className="f-card-title">🛒 Whale OneBot 官方插件市场（首批 5 款通用插件 · sha256 严格校验）</h3>
-                <div className="caption">来源：Whale OneBot 独立维护索引（bilibili / gacha / meme-finder / pixiv-illust / suan-gua），安装后需手动启用</div>
+                <h3 className="f-card-title">插件索引（{pluginCatalog.length}）</h3>
+                <div className="caption">由当前机器人按索引 ID 下载并校验，安装后需手动启用。</div>
               </div>
             </div>
             {pluginCatalog.length === 0 ? (
@@ -363,23 +414,23 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
             ) : (
               <div className="grid-2" style={{ gap: 10 }}>
                 {pluginCatalog.map((item) => (
-                  <div key={item.id} className="f-card col" style={{ gap: 6 }}>
+                  <div key={item.id} className="f-list-row col" style={{ alignItems: 'stretch' }}>
                     <div className="row-between">
                       <strong>{item.name || item.id}</strong>
-                      <span className="f-pill">v{item.version || '1.0.0'}</span>
+                      {item.version && <span className="f-pill">v{item.version}</span>}
                     </div>
                     <div className="caption">{item.description}</div>
                     <div className="row-between" style={{ marginTop: 4 }}>
-                      <span className="caption">{item.category || '通用'}</span>
-                      <button className="f-btn primary sm" disabled={busy} onClick={() => act(`安装插件 ${item.name || item.id}`, `api/plugins/install${q}`, { id: item.id, url: item.url, sha256: item.sha256 })}>
-                        一键安装
+                      <span className="caption">{item.compatible === false ? item.reason || '版本不兼容' : `来源：${item.source || '当前索引'}`}</span>
+                      <button className="f-btn primary sm" disabled={busy || !item.id || item.compatible === false} onClick={() => act(`安装插件 ${item.name || item.id}`, `api/plugins/install${q}`, { id: item.id }, `来源：${item.source || '当前索引'}；版本：${item.version || '未标注'}`)}>
+                        安装插件
                       </button>
                     </div>
                   </div>
                 ))}
               </div>
             )}
-          </section>
+          </details>
         </div>
       )}
 
@@ -388,40 +439,55 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
         <div className="col" style={{ gap: 14 }}>
           <section className="f-card col">
             <div className="f-card-header">
-              <h3 className="f-card-title">✨ 已加载技能（{installedSkills.length}）</h3>
-              <button className="f-btn sm" disabled={busy} onClick={() => act('重载技能', `api/skills/reload${q}`, {})}>热重载</button>
+              <h3 className="f-card-title">已加载技能（{installedSkills.length}）</h3>
+              {skillsData?.scopeId && <button className="f-btn sm" disabled={busy} onClick={() => act(
+                skillsData.enabled ? '关闭技能总开关' : '开启技能总开关', `api/skills/state${q}`, { enabled: !skillsData.enabled })}>
+                {skillsData.enabled ? '关闭技能总开关' : '开启技能总开关'}
+              </button>}
+              <button className="f-btn sm" disabled={busy || !skillsData} onClick={() => act('重载技能', `api/skills/reload${q}`, {})}>热重载</button>
             </div>
             {installedSkills.length === 0 ? (
-              <div className="caption">尚未安装技能。</div>
+              <div className="caption">{skillsData ? '尚未安装技能。' : '未取得已装技能列表。'}</div>
             ) : installedSkills.map((sk) => (
               <div key={sk.id || sk.name} className="f-list-row row-between">
                 <div>
                   <strong>{sk.title || sk.name || sk.id}</strong>
+                  <span className="f-pill">{sk.source === 'builtin' ? '内置' : sk.source === 'user' ? '用户安装' : '来源未知'}</span>
+                  {sk.quarantined && <span className="f-pill warn">已隔离</span>}
                   <div className="caption">{sk.description}</div>
                 </div>
-                <button className="f-btn danger sm" disabled={busy} onClick={() => act('卸载技能', `api/skills/market/uninstall${q}`, { id: sk.id || sk.name })}>卸载</button>
+                <div className="row">
+                  {skillsData.scopeId && !sk.quarantined && Array.isArray(skillsData.enabledIds) && <button className="f-btn sm" disabled={busy} onClick={() => act(
+                    `${sk.enabled ? '停用' : '启用'}技能「${sk.id}」`, `api/skills/state${q}`,
+                    { enabledIds: sk.enabled ? skillsData.enabledIds.filter(id => id !== sk.id) : [...skillsData.enabledIds, sk.id] },
+                    '修改默认名单，不改变会话覆盖或总开关。')}>{sk.enabled ? '停用' : '启用'}</button>}
+                  {sk.source === 'user' && sk.id && <button className="f-btn danger sm" disabled={busy} onClick={() => act('卸载技能', `api/skills/market/uninstall${q}`, { id: sk.id })}>卸载</button>}
+                </div>
               </div>
             ))}
           </section>
 
-          <section className="f-card col">
+          <details className="f-card ext-single">
+            <summary>单独管理此机器人的技能市场（不使用扩展库）</summary>
             <h3 className="f-card-title">🛒 Whale OneBot 技能市场（{skillsMarket.length}）</h3>
             {skillsMarket.length === 0 ? (
               <div className="caption">暂无技能目录项。</div>
             ) : (
               <div className="grid-2" style={{ gap: 10 }}>
                 {skillsMarket.map((sk) => (
-                  <div key={sk.id || sk.name} className="f-card col" style={{ gap: 6 }}>
+                  <div key={sk.id || sk.name} className="f-list-row col" style={{ alignItems: 'stretch' }}>
                     <strong>{sk.title || sk.name || sk.id}</strong>
                     <div className="caption">{sk.description}</div>
-                    <button className="f-btn primary sm" style={{ alignSelf: 'flex-end' }} disabled={busy} onClick={() => act(`安装技能 ${sk.title || sk.id}`, `api/skills/market/install${q}`, { id: sk.id || sk.name, url: sk.url })}>
-                      安装
+                    <button className="f-btn primary sm" style={{ alignSelf: 'flex-end' }}
+                      disabled={busy || !skillsData || !sk.id || sk.builtin || sk.installedSource === 'builtin' || installedSkills.some(s => s.id === sk.id && s.source !== 'user')}
+                      onClick={() => act(`安装技能 ${sk.title || sk.name || sk.id}`, `api/skills/market/install${q}`, { id: sk.id })}>
+                      {sk.builtin || sk.installedSource === 'builtin' ? '内置技能' : sk.installed ? '预览并更新' : '预览并安装'}
                     </button>
                   </div>
                 ))}
               </div>
             )}
-          </section>
+          </details>
         </div>
       )}
 
@@ -541,7 +607,8 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
             )}
           </section>
 
-          <section className="f-card col">
+          <details className="f-card ext-single">
+            <summary>为此机器人单独搜索官方 MCP Registry（不使用扩展库）</summary>
             <div className="f-card-header">
               <div>
                 <h3 className="f-card-title">🌐 官方 MCP Registry 在线检索（支持远程 HTTP/SSE 与 npm/oci stdio）</h3>
@@ -584,9 +651,10 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
                 ))}
               </div>
             )}
-          </section>
+          </details>
 
-          <section className="f-card col">
+          <details className="f-card ext-single">
+            <summary>为此机器人单独部署 MCP 预设（不使用扩展库）</summary>
             <div className="f-card-header">
               <div>
                 <h3 className="f-card-title">⭐ Whale OneBot 精选常用 MCP 目录（{mcpMarket.length} 款）</h3>
@@ -612,7 +680,7 @@ export default function MarketPage({ peerId = 'local', botId = '', botName = '' 
                 </div>
               ))}
             </div>
-          </section>
+          </details>
         </div>
       )}
     </div>

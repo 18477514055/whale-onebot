@@ -31,7 +31,7 @@ import {
   tierToSlider as _tierToSlider
 } from '../core/tier-slider.js';
 export { _sliderToTier as sliderToTier, _tierToSlider as tierToSlider };
-import { formatFullTime, formatShortTime, quotePrefixFor, safeSlice, sanitizeUserText, resolveSelfName, stripQuoteMessageId } from '../core/util.js';
+import { formatFullTime, formatShortTime, formatQuoteRef, quotePrefixFor, safeSlice, sanitizeUserText, resolveSelfName, stripQuoteMessageId } from '../core/util.js';
 
 import { buildLocalPromptLines, extractSupportUrl } from './local-prompt.js';
 import { renderLocalMemorySegments } from './local-prompt-segments.js';
@@ -64,11 +64,11 @@ function toolProtocol(grounded = false, cardFirst = false) {
   return [
     '【工作方式 —— 先读懂再动手】',
     '1. 你运行在一个事件驱动的桥接程序里：每次有新消息（或主动机会），系统会新开一次处理，把【上次会话交接】【过去状态】和【本次唤醒】放进上下文。生命周期模式可能同时带入同一线程的旧模型轮次；始终以最后一个【本次唤醒】为当前输入。',
-    '2. 【发言的唯一通道】你没有聊天输入框：写下的任何文本都只是内部草稿，QQ 里永远看不到。想让对方看到，必须调用 send_message；没调用 = 没说出口 = 对方眼里你已读不回。',
+    `2. 【发言的唯一通道】正文只是内部草稿，QQ 里看不到。要发文字就调用 send_message${stickerOn ? '；一张表情包能表达时可直接用 send_sticker，不用另发文字' : ''}。`,
     '3. send_message：想发一条就传字符串；想分多条就传数组（例如 ["在的","叫我干嘛"]）。数组里的每个字符串是一条完整消息，不要把同一句话拆到两条里。',
     '4. 如果对方可能话没说完、或你想再等等看后续发展，可以什么都不发直接结束（或调用 finish）；等有新消息时你会被再次叫来，届时再决定。这不是失职，是正常节奏。',
     '5. 决定不回：直接安静结束（或调用 finish），文本区一个字都不要写。"不回了""不接了"写在文本里既发不出去、也毫无意义——沉默就是零输出。',
-    '    · 例外：有人**明确问你**（私聊、@ 你、引用你、提到你的名字）而你做不了时（功能没启用、没有权限、没有这个工具），也要用 send_message 简短说明原因；不要只在正文里写——正文在 QQ 里看不到。',
+    '    · 例外：有人**明确问你**（私聊、@ 你、引用你、直接叫你而非仅提到你的名字）而你做不了时，才用 send_message 简短说明原因；别替其他机器人解释。',
     `6. 工具调用是本能动作：send_message="打字发送"，get_recent_messages="往前翻聊天记录"${stickerOn ? '，send_sticker="发表情"' : ''}。内心不要写"我调用 xx 获取数据"这种伪代码。`,
     grounded
       ? '7. 【空格不是分句符号】分气泡用数组，空格和换行是正文的一部分。技术内容保留英文间隔、代码缩进与换行，不把一段代码拆成多个气泡。'
@@ -254,36 +254,21 @@ function memoryRules(identityPilotAvailable = false, friendProposalAvailable = f
   return lines.join('\n');
 }
 
-/** 拍一拍的用法。cardFirst：只讲机制，不规定"像真人一样手贱"的语气。 */
-function pokeLine(cardFirst = false) {
-  return cardFirst
-    ? '【拍一拍】send_poke 可以发 QQ 拍一拍。收到消息里的 [拍一拍] 事件时可以按角色设定回应，也可以回一个拍一拍；偶尔主动戳一下正在聊的人/熟人也可以，但别频繁。'
-    : '【拍一拍】send_poke 可以发 QQ 拍一拍。收到消息里的 [拍一拍] 事件时可以自然回应（"？干嘛""再拍试试""哈哈"），也可以回一个拍一拍。有时也可以主动戳一下正在聊的人/熟人，像真人手贱一下反而更拟真；但别频繁。';
+function pokeLine() {
+  return '【拍一拍】能收到 [拍一拍] 通知，可以按角色自然回复文字。当前没有确认可用的回拍能力，不要声称已经拍了对方。';
 }
 
-function stickerRules(grounded = false, cardFirst = false) {
-  // 活跃度档位直接改写策略段的频率行（引导统一在系统提示，不在"本次输入"重复）
+function stickerRules() {
   const cfg = getConfig();
-  // 表情包总开关关掉时，orchestrator 会把 send_sticker / list_stickers / get_sticker_image /
-  // collect_sticker / sticker_note 五个工具一起摘掉。提示词不能继续教它们（否则模型每轮都去调
-  // 一个必然失败的工具）—— 只保留与表情包无关的「拍一拍」。
-  if (cfg.sticker?.enabled === false) {
-    return [
-      '- 【系统设置覆盖角色设定】表情包功能已关闭：send_sticker / list_stickers / get_sticker_image / collect_sticker 都不在工具表里，即使角色设定提到也不要调用；想表达情绪可以用 send_face 发 QQ 系统表情。',
-      '',
-      pokeLine(cardFirst)
-    ].join('\n');
-  }
-  const lvl = Math.min(3, Math.max(0, Number(cfg.sticker?.encourage) || 0));
-  // 表情库看图会因三件事被摘掉工具：图片输入关、模型不支持图片、或「消息类型」关了表情查看。
-  // 口径收敛在 stickerVisionEnabled（与编排器同一判定），否则关掉后提示词还在教一个不存在的工具。
-  const vision = stickerVisionEnabled(cfg);
+  // 三种人设模式共用同一份软提示。总开关只撤图库能力和频率，不撤文字表达。
   return [
-    grounded
-      ? `${buildStickerStrategyHint(0, { vision, cardFirst })}\n- 表情偏好：${['少用', '适中', '较多', '喜欢用'][lvl]}；只是倾向，不按轮数凑配额，场景、关系与认真交流优先。`
-      : buildStickerStrategyHint(lvl, { vision, cardFirst }),
+    buildStickerStrategyHint(cfg.sticker?.encourage, {
+      enabled: cfg.sticker?.enabled !== false,
+      vision: stickerVisionEnabled(cfg),
+      kaomojiLevel: cfg.sticker?.kaomojiEncourage
+    }),
     '',
-    pokeLine(cardFirst)
+    pokeLine()
   ].join('\n');
 }
 
@@ -300,7 +285,7 @@ function runGuidance(cardFirst = false) {
   return [
     '【每次运行的决策顺序】',
     '- 先看最近聊天、线程状态和本次新消息，判断有没有人在找你、是否仍属于正在进行的话题、值不值得说话。',
-    '- 想说话：调用 send_message；要分条就传数组。引用消息只使用上下文或工具返回的真实消息 id。',
+    '- 发文字：调用 send_message；要分条就传数组。引用消息只使用上下文或工具返回的真实消息 id。',
     ...(cardFirst ? [] : ['- 回话别只做点评：接住对方之后，常常再带一句自己的（反问一句、你这边的事、你的看法），让话能往下走。']),
     '- 不想说话：直接结束或调用 finish。没被点名/@ 时，不回是正常选项，不是失职。',
     // 补话关掉后不会再收到这种系统提醒，这条引导（和它占的 token）一起去掉
@@ -343,7 +328,7 @@ function qqSceneRules(grounded = false, platform = null, chatKey = '', cardFirst
     cardFirst
       ? '- 有人明确冲着你说话（@ 你、问你问题、接你的话茬）时，默认要回一句（篇幅与语气按角色设定），别已读不回让人干等；只有明显与你无关或误 @ 时才不回。'
       : '- 有人明确冲着你说话（@ 你、问你问题、接你的话茬）时，默认要回一句——可以短、可以敷衍、可以不痛不痒，但别已读不回让人干等；只有明显与你无关或误 @ 时才不回。',
-    '- 带「引用/回复」的消息（如 `[引用#102·某群友：原文]`）表示这句话是在回应被引用的人：`#102` 是被引用那条的消息 id，可以在历史里定位它；引用对象标着「我」时，引的就是你自己发过的话。引用对象不是你时别抢话；只有引用的是你自己的消息、或文字里明确 @/提到你，才需要回应。',
+    '- `[引用#102·某群友：原文]` 里的 #102 是被引原文，不是新问题。要回提问者，引用他这行开头的 #消息号。群里可能有多个机器人；别人谈到你、转述你、向别的机器人下指令，都不等于叫你。',
     cardFirst
       ? '- 消息里的 `[卡片 QQ空间：标题 — 描述]` 是别人转发进来的分享（说说、文章、音乐等），方括号里就是可见的标题与描述；写着「你自己的动态」时，那就是你自己的空间动态被转进群了——可以按角色设定接一句，别当没看见，也别把它当成图片去发表情。'
       : '- 消息里的 `[卡片 QQ空间：标题 — 描述]` 是别人转发进来的分享（说说、文章、音乐等），方括号里就是可见的标题与描述；写着「你自己的动态」时，那就是你自己的空间动态被转进群了——可以自然接一句（认出来/意外/吐槽都行），别当没看见，也别把它当成图片去发表情。'
@@ -359,7 +344,7 @@ function qqSceneRules(grounded = false, platform = null, chatKey = '', cardFirst
     const triggers = [];
     if (canViewImages) {
       viewTools.push('get_message_images');
-      triggers.push(`消息里出现 [图片] / [表情包]${canSeeVideo ? ' / [视频]' : ''}`);
+      triggers.push(`消息里出现 [图片] / [表情包] / 图片文件${canSeeVideo ? ' / [视频] / 视频文件' : ''}`);
     }
     if (stickerOn && canViewStickers) {
       viewTools.push('get_sticker_image');
@@ -369,23 +354,19 @@ function qqSceneRules(grounded = false, platform = null, chatKey = '', cardFirst
       stickerBits.push(`- ${triggers.join('，或')}时，可以用 ${viewTools.join(' / ')} 看图（你能直接看懂图片内容），再自然回应；不要假装看不到图，也不要编造图片内容；工具获取失败就老实说看不到。`);
     }
     if (canViewImages) {
-      stickerBits.push(cardFirst
-        ? '- 【看图先读情绪，别描述画面】别人发图/表情包时，先判断它传达的态度（无语、嘲讽、卖萌、赞同、震惊、摆烂、委屈、敷衍等），再直接对那个态度说话；不要描述画面、也不要逐帧解释。拿不准就按角色设定回应，别硬编情绪。'
-        : '- 【看图先读情绪，别描述画面】别人发图/表情包时，先定个性：它传达的是什么态度（无语/呆滞、嘲讽/阴阳、卖萌撒娇、赞同捧场、震惊、玩笑式威胁、摆烂、委屈、催人、敷衍…），然后直接对那个态度说话。禁止描述画面：像「你这猫怎么流口水了」「这图是啥意思」都算描述；对态度说话的例子：流口水的猫＝呆滞/看傻 → 「你这是什么呆滞表情」「看傻了？」；维尼拿棍＝玩笑式威胁 → 「拿棍子吓唬谁呢」。拿不准就轻描淡写回一句，别硬编情绪、也别逐帧解释。');
+      stickerBits.push('- 明确请你看图、读字、识别或分析时，按实际取得的画面回答；只在闲聊斗图时侧重表情的态度，不硬编情绪。引用看原消息，合并转发先展开再看节点。网页分享走对应的网页或平台工具，封面、标题、声音都不代表看过视频。单项读取失败只说明那一项，不要说自己一直没有视觉能力。');
     } else {
       stickerBits.push('- 别人发来的图片/表情包你看不到内容（「消息类型」里关掉了图片查看）：消息里的 [图片] / [表情包] 只是占位提示，如实说明看不到即可，不要编造图片内容。');
       // 角色卡是管理员内容，里面可能写着"用 get_message_images 看图"；工具已摘，
       // 必须在机制层面明确覆盖，否则模型会按角色卡去调一个不存在的工具。
       stickerBits.push('- 【系统设置覆盖角色设定】「消息类型」里关闭了消息图片查看：get_message_images 不在工具表里，即使角色设定提到它也无法调用；看不到图片就照实说，不要假装看过。');
     }
-    if (!canViewStickers) {
+    if (stickerOn && !canViewStickers) {
       stickerBits.push('- 【系统设置覆盖角色设定】「消息类型」里关闭了表情库看图：get_sticker_image 不在工具表里，即使角色设定提到它也无法调用；按备注名发送表情（send_sticker）不受影响。');
     }
     if (stickerOn) {
       stickerBits.push(`- 消息里的 [QQ表情14 微笑] / [QQ表情489] 是对方发的 QQ 系统表情（编号是 QQ 表情编号，不是表情库的 stickerId）：想回同一个就用 send_face 传名字（如 微笑）；要发图片表情就用 send_sticker 传备注名（见【可用表情包】），别拿这个编号去 ${canViewStickers ? 'get_sticker_image / ' : ''}send_sticker。`);
-      stickerBits.push(cardFirst
-        ? '- 想表达情绪时可以用 send_face 发 QQ 系统表情（如 微笑 / 得意 / 流泪 / 玫瑰 / 汪汪），也可以用 send_sticker 发图库里的图片表情（stickerId 直接填备注名，不用背长 id）；都是一条只能一个表情、不能带文字。是否使用、频率与场景按角色设定。'
-        : '- 想表达情绪时可以用 send_face 发 QQ 系统表情（如 微笑 / 得意 / 流泪 / 玫瑰 / 汪汪），也可以用 send_sticker 发图库里的图片表情（stickerId 直接填备注名，不用背长 id）；都是一条只能一个表情、不能带文字。接梗、被逗笑、吐槽、无语、自嘲时，优先想一下有没有贴切的表情，该用就用，别连着刷。');
+      stickerBits.push('- send_face 发 QQ 系统表情（如 微笑 / 得意 / 流泪 / 玫瑰 / 汪汪），send_sticker 发图库里的图片表情；都是一条只能一个表情、不能带文字。');
     } else {
       stickerBits.push(cardFirst
         ? '- 想表达情绪时可以用 send_face 发 QQ 系统表情（如 微笑 / 得意 / 流泪 / 玫瑰 / 汪汪）；一条只能一个表情、不能带文字。是否使用、频率与场景按角色设定。'
@@ -541,7 +522,7 @@ function qqSceneRules(grounded = false, platform = null, chatKey = '', cardFirst
       ? '- 你听不了语音：消息里的 [语音] [文件…m4a|mp3 等] 只是占位提示，如实话一句"这边听不了语音"即可，不要编造声音内容；但 [视频] 的**画面**可以用 get_message_images 看（2×2 四宫格＝4 帧），看完照常说画面内容。'
       : '- 你无法处理语音/视频/音频文件：消息里的 [语音] [视频] [文件…m4a|mp3|mp4 等] 只是占位提示，如实话一句"这边听不了语音"即可，不要编造音频内容。');
   }
-  lines.push('- [卡片消息] 是占位符无法查看；[合并转发聊天记录] / [转发消息 …] 用 read_forward 工具 + 那条消息前的 #数字 展开看全文；[卡片聊天记录 …] 这种卡片协议端常常不给可取的内容，取不到就照实说看不到，别编造里面的内容。');
+  lines.push('- [卡片消息] 是占位符；合并记录可用 read_forward 加外层消息前的 #数字 尝试展开。仅预览、截断、未展开的内容都不是全文；不要猜测缺失部分，失败后不要连续重试。');
   return lines.join('\n');
 }
 
@@ -813,7 +794,7 @@ export function buildSystemPrompt({
     '',
     memoryRules(identityPilotAvailable, friendProposalAvailable),
     '',
-    stickerRules(grounded, cardFirst),
+    stickerRules(),
     '',
     qqSceneRules(grounded, platformOverride, chatKey, cardFirst),
     '',
@@ -890,7 +871,7 @@ function participationText(level, cardFirst = false) {
 
 // withId：是否带 "#消息id" 前缀。id 只在需要引用/看图的场景展示（触发批、带图消息），
 // 纯文本历史行不带，避免整屏数字噪音。
-function formatEntry(m, { withId = true } = {}) {
+function formatEntry(m, { withId = true, dialogue = null } = {}) {
   const senderId = String(m.senderId || '');
   // 显示名口径（备注/代号优先于群名片 + 段头弱化）统一在 core/display-name.js ——
   // 工具结果与这里必须同口径，否则同一个人在一处叫"pyy"、另一处叫群名片（2026-10-10 反馈）
@@ -903,7 +884,8 @@ function formatEntry(m, { withId = true } = {}) {
   const replyPrefix = quotePrefixFor(m);
   const hasMid = m.mid !== null && m.mid !== undefined && String(m.mid) !== '';
   const idPrefix = withId && hasMid ? `#${m.mid} ` : '';
-  return `[${formatShortTime(m.ts)}] ${idPrefix}${adminTag}${who}：${replyPrefix}${m.text}`;
+  const relation = dialogue?.relation(m);
+  return `[${formatShortTime(m.ts)}] ${idPrefix}${relation ? `〔${relation}〕` : ''}${adminTag}${who}：${replyPrefix}${m.text}`;
 }
 
 /** 正则元字符转义（名字来自配置与群名片，可能含 . * ( 这类字符）。 */
@@ -951,6 +933,115 @@ export function hitKeyword(text, keywords = []) {
   return false;
 }
 
+// [layer: core] 同一条入站只判一次指向口径，唤醒、逐行标注、续接和出站校验共用。昵称不能覆盖已知账号。
+export function groupAddress(entry, ctx = {}) {
+  const id = String(ctx.selfId || '').trim();
+  const raw = String(entry?.text ?? '').trim();
+  const reply = entry?.reply;
+  // 引用中可能再含 [图片] 等内层标签；先按真实引用块整段去掉。正文仍原样呈现，只对判定排除转述。
+  const prefix = reply && raw.startsWith('[引用') ? formatQuoteRef(reply) : '';
+  const unquoted = prefix && raw.startsWith(prefix) ? raw.slice(prefix.length).trimStart() : raw.replace(/^\[引用[^\]]*\]\s*/, '');
+  const body = /^\[(?:合并转发|卡片聊天记录|转发消息)/.test(unquoted) ? '' : unquoted
+    .replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"|`[^`\n]*`/gu,' ')
+    .replace(/^(?:他说|她说|原话|转述|有人说)\s*[：:].*$/gmu,'').trim();
+  const author = String(reply?.senderId || '').trim();
+  const toSelf = Boolean(author && id ? author === id : reply?.self === true);
+  const toOther = Boolean(author && id ? author !== id : reply?.self === false);
+  const at = atTargetsIn(body);
+  const ids = at.ids.filter(x => /^\d+$/.test(x));
+  const byId = Boolean(id && ids.includes(id));
+  const other = entry?.mentionsOther === true;
+  const mine = entry?.mentionsSelf === true || (!other && (byId || (!ids.length && !toOther && isAtMe(body, ctx))));
+  const otherAt = !mine && (other || (!!id && ids.some(v => v !== id)) || at.names.some(n => !/^(全体成员?|all)$/i.test(n)));
+  const poke = entry?.eventKind === 'poke';
+  const pokeSelf = Boolean(poke && id && String(entry.targetUserId || '') === id && !entry.pokeThrottled && getConfig().conversation?.pokeReplyEnabled !== false);
+  const names = [ctx.selfNickname, ctx.botName, ctx.accountNickname].map(n => String(n || '').trim().toLowerCase()).filter(Boolean);
+  const lower = body.toLowerCase();
+  const withoutAt = lower.replace(/@[^\s，。！？；：、,.!?;:]+/gu,' ');
+  const mentioned = names.some(n => withoutAt.includes(n));
+  // 仅独立呼语或清楚的第二人称问句；「小鲸鱼今天又下线了」「听说小鲸鱼」不做直呼。
+  const called = !reply && !raw.startsWith('[引用') && !at.all && names.some(n => n.length > 1 && lower.startsWith(n)
+    && /^(?:$|[，,、:：!！?？]|\s*(?:在吗|在不在|你(?:好|能|会|来|看|说|觉得|怎么|帮)|帮我|请问|怎么看|能不能|出来一下))/.test(lower.slice(n.length).trimStart()));
+  // 一句话也能换对象：“@另一个 你先说。小鲸，你呢？”只把第二个清楚的呼语交给自己。
+  const separateCall = (otherAt || toOther) && withoutAt.split(/[。！？!?；;\n]/u).slice(toOther && !otherAt ? 0 : 1).some(part =>
+    names.some(n => n.length > 1 && part.trimStart().startsWith(n)
+      && /^[，,：:\s]*(?:你呢|你也|你怎么看|你觉得|你来|你说说|轮到你|帮我)/u.test(part.trimStart().slice(n.length))));
+  const kind = entry?.self ? 'self' : mine ? 'at' : pokeSelf ? 'poke' : separateCall ? 'joint' : otherAt ? 'other-at'
+    : toSelf ? 'reply' : toOther || (poke && entry?.targetUserId) ? 'other-reply'
+    : reply || raw.startsWith('[引用') ? 'unknown' : called ? 'call' : mentioned ? 'mention' : 'public';
+  return { kind, body, all: at.all, mentioned, toSelf, toOther, direct: ['at','poke','reply','call','joint'].includes(kind),
+    aside: ['other-at','other-reply','unknown'].includes(kind) };
+}
+
+// [layer: core] 用本轮局部代号表示发言人和收件人；不把账号拼进提示词、不凭昵称合并身份。
+// 只提供可复核的对话线索。上一句对过话不是本句点名，不能据此升档、代答或自动绑定发送目标。
+export function groupDialogue(entries, recent, ctx) {
+  const self = String(ctx.selfId || '');
+  const aliases = new Map();
+  const alias = id => {
+    const key = String(id || '');
+    if (!key) return '';
+    if (key === self) return '我';
+    if (!aliases.has(key)) aliases.set(key, `成员${ctx.speakerLabel?.(key) || aliases.size + 1}`);
+    return aliases.get(key);
+  };
+  for (const m of entries) if (!m.self) alias(m.senderId);
+  const sameChat = m => !m.chatKey || !ctx.chatKey || m.chatKey === ctx.chatKey;
+  const relation = m => {
+    if (!sameChat(m)) return '';
+    const from = m.self ? '我' : alias(m.senderId) || '群友';
+    const a = groupAddress(m,ctx);
+    const quoted = a.toSelf ? '我' : alias(m.reply?.senderId);
+    const target = m.self ? alias(m.targetUserId) || quoted
+      : a.kind === 'joint' ? '他人和我' : a.kind === 'at' || a.kind === 'poke' ? '我'
+      : a.kind === 'other-at' ? alias(m.targetUserId) || '他人'
+      : a.kind === 'reply' || a.kind === 'other-reply' ? quoted || '他人' : '';
+    return from + (target ? `→${target}` : '') + (quoted && quoted !== target ? `；引${quoted}` : '');
+  };
+  const last = new Map(), hints = new Map(), possibleFollowUps = new Set();
+  const remember = m => {
+    if (!sameChat(m) || m.eventKind === 'game-secret') return;
+    const a = groupAddress(m,ctx);
+    const from = m.self ? self : String(m.senderId || '');
+    const target = m.self ? String(m.targetUserId || m.reply?.senderId || '')
+      : a.kind === 'other-at' ? String(m.targetUserId || '')
+      : a.kind === 'other-reply' ? String(m.reply?.senderId || '') : a.direct ? self : '';
+    const link = {m, relation:relation(m)};
+    if (from && !m.self && (target || a.aside)) last.set(from,link);
+    if (target && target !== self) last.set(target,link);
+  };
+  for (const m of recent) remember(m);
+  for (const m of entries) {
+    const prior = last.get(String(m.senderId || ''));
+    const a = groupAddress(m,ctx);
+    if (prior && !a.direct && !a.aside && !a.all && a.body && !m.self) {
+      const elapsed = Number(m.ts) - Number(prior.m.ts);
+      const mid = String(prior.m.mid ?? '');
+      if (elapsed >= 0 && elapsed <= (ctx.linkWindowMs ?? 120000) && /^-?[1-9]\d*$/.test(mid)) {
+        hints.set(m, `上次定向交流 #${mid} ${prior.relation}，是否续问看内容`);
+        // [layer: core] 甲接着我对他的答复问、乙又恰好 @ 我时，不能因为乙有显式标记就禁止回甲。
+        // 只扩展可选引用行；不触发必回、不把甲的任意新话强判成追问。
+        if (prior.m.self && a.kind === 'public' && /[?？]|(?:你刚才|你之前|那(?:个|如果|要是|第)|接着|然后|还有|继续|为啥|怎么|呢$|吗$)/u.test(a.body)) {
+          possibleFollowUps.add(m);
+        }
+      }
+    }
+    remember(m);
+  }
+  return {relation, hint:m => hints.get(m) || '', possibleFollowUp:m => possibleFollowUps.has(m)};
+}
+
+export function groupReplyFocus(entries, ctx) {
+  const rows = entries.filter(m => m && !m.self).map(m => ({ m, address: groupAddress(m, ctx) }));
+  const targets = rows.filter(r => r.address.direct);
+  const identity = ({m}) => ({mid:String(m.mid ?? ''), senderId:String(m.senderId || '')});
+  const choices = targets.map(identity);
+  const followUps = rows.filter(r => ctx.dialogue?.possibleFollowUp?.(r.m)).map(identity);
+  const senders = new Set(rows.map(r => String(r.m.senderId || '')));
+  return { choices, followUps, mixed: senders.size > 1 || rows.some(r => r.address.aside) && choices.length > 0,
+    asideOnly: rows.length > 0 && rows.every(r => r.address.aside) };
+}
+
 /**
  * 决定这批消息**是否值得机器人回应**，以及回应时带多少条已读历史。
  *
@@ -987,22 +1078,16 @@ export function resolveContextTier({
   // 滑条上的数字就是概率（0~100），存在 randomPercent 里；老配置由 config 层迁移过。
   const probability = clampProbability(c.randomPercent, 100);
 
-  const texts = (triggerEntries || []).map((e) => String(e?.text ?? ''));
-  // 被 @ 的判定优先用入库时按原始消息段算出来的 mentionsSelf：群里给机器人改过名片时，
-  // 消息文本里是**群名片**，跟 botName / 登录昵称都对不上，只按文本判断会漏 —— 表现为
-  // "档位调低之后 @ 它也不回"。文本路径保留给非存档来源的调用方（预览、测试、旧数据）。
-  const atMe = (triggerEntries || []).some((entry) => entry?.mentionsSelf === true)
-    || texts.some((t) => isAtMe(t, { selfNickname, botName, selfId }));
-  // 拍一拍命中的是机器人：属于直接互动，按"被点名"必回，不被随机概率吞掉。
-  const pokeMe = getConfig().conversation?.pokeReplyEnabled !== false
-    && (triggerEntries || []).some((entry) => entry?.eventKind === 'poke'
-      && String(entry?.targetUserId || '') === String(selfId || ''));
+  const addresses = (triggerEntries || []).filter(m => m && !m.self).map(m => groupAddress(m, {selfNickname, botName, selfId}));
+  const atMe = addresses.some(a => a.kind === 'at');
+  const pokeMe = addresses.some(a => a.kind === 'poke');
   // 引用机器人自己的发言也是明确在跟它说话：和 @ 同级，不该被低概率档位吞掉。
   // 只在 legacy 档位生效；threaded/lifecycle 的线程续接是另一套逻辑（tier 5），不能抢在它前面。
-  const replyToMe = conversationMode === 'legacy' && Boolean(selfId)
-    && (triggerEntries || []).some((entry) => entry?.reply
-      && String(entry.reply.senderId || '') === String(selfId));
-  const keyword = hitKeyword(texts.join('\n'), c.keywords);
+  const replyToMe = conversationMode === 'legacy' && addresses.some(a => a.kind === 'reply');
+  const names = [selfNickname,botName].map(n => String(n || '').trim().toLowerCase()).filter(Boolean);
+  const keywords = Array.isArray(c.keywords) ? c.keywords : [];
+  const nonNameKeywords = keywords.filter(k => !names.some(n => n.includes(String(k).trim().toLowerCase())));
+  const keyword = addresses.some(a => !a.aside && hitKeyword(a.body, a.kind === 'mention' ? nonNameKeywords : keywords));
   // 掷骰子：调用方可传入已固定的 roll（0-100），避免重复随机
   const rollValue = roll === null || roll === undefined ? Math.random() * 100 : Number(roll);
   // 省 Token 模式：各档读多少条"夹上限"（关闭时上限为 null，行为与以前完全一致）
@@ -1019,9 +1104,8 @@ export function resolveContextTier({
   if (replyToMe) {
     return { tier: 1, count: n0(c.atCount, saverCaps?.atCount), reason: '被引用', shouldRespond: true };
   }
-  // 明确在叫别人：允许插嘴（用户口径 2026-11-22：「插嘴不是不行」），
-  // 但绝不能算成"被艾特"，也不能替被叫的人回答 —— 后者靠逐行标签与诚实边界约束，
-  // 不靠在这里把话堵死。
+  // [layer: core] 指向只说明以谁的身份参与。用户选的 40% 就是 40%，不再给旁观行乘 1/5 或封顶。
+  const asideOnly = addresses.length > 0 && addresses.every(a => a.aside);
   if (keyword) {
     return { tier: 2, count: n0(c.keywordCount, saverCaps?.keywordCount), reason: '关键词命中', shouldRespond: true };
   }
@@ -1039,7 +1123,7 @@ export function resolveContextTier({
   }
 
   // 都没命中：不响应（调用方会把这批标记已读）
-  return { tier: 0, count: 0, reason: '未触发', shouldRespond: false };
+  return { tier: 0, count: 0, reason: '未触发', shouldRespond: false, ...(asideOnly ? {asideOnly, probability} : {}) };
 }
 
 /** 与控制台四个「条已读」输入框的上限一致；超过它只会在 UI 上造成"配置没生效"的错觉。 */
@@ -1051,7 +1135,7 @@ export const PAST_STATE_MAX_CHARS = 100000;
  * 组装"过去状态"文本：消息 JSON 的最近一段（带时间与已读语义）。
  * 读取条数由**上下文档位**决定（见 resolveContextTier），不再是固定值。
  */
-export function buildPastState(store, chatKey, { excludeIds = [], limit = null } = {}) {
+export function buildPastState(store, chatKey, { excludeIds = [], limit = null, dialogue = null } = {}) {
   const cfg = getConfig().store;
   const layering = cfg.contextLayering || {};
   const layered = layering.enabled !== false;
@@ -1096,7 +1180,7 @@ export function buildPastState(store, chatKey, { excludeIds = [], limit = null }
   const selected = [];
   const lines = [];
   for (const m of [...messages].reverse()) {
-    const line = formatEntry({ ...m, text: safeSlice(m.text, 2000) }, { withId: true });
+    const line = formatEntry({ ...m, text: safeSlice(m.text, 2000) }, { withId: true, dialogue });
     if (line.length + 1 > remaining) break;
     remaining -= line.length + 1;
     lines.unshift(line);
@@ -1136,34 +1220,23 @@ function atTargetsIn(text) {
 function triggerLabels(entry, ctx) {
   const labels = [];
   const text = String(entry?.text ?? '');
-  const lower = text.toLowerCase();
   const persona = getConfig().persona || {};
-  const nick = String(ctx.selfNickname || '').toLowerCase();
-  // 按群人设时 ctx.botName 是那个群生效的名字（见 orchestrator 的 buildUserPrompt 调用）
-  const botName = String(ctx.botName || persona.botName || '').toLowerCase();
+  const address = groupAddress(entry, {...ctx,botName:ctx.botName ?? persona.botName});
   const notes = getConfig().memberNotes || {};
   // 「提到我（备注名）」说的是"消息里提到**我**的备注名"，所以查机器人自己的备注；
   // 查发言者的备注会变成"他说了他自己的备注名"——既漏判又误判。
   const selfNote = notes[String(ctx.selfId || '')];
   const selfNoteLower = String(selfNote || '').toLowerCase();
-  // 点名判定以入库时按原始消息段算出的 mentionsSelf 为准：群里给机器人改过群名片时，
-  // 文本里是群名片，跟 selfNickname/botName 都对不上（档位判定优先用它也是这个原因）。
-  // 文本兜底留给非存档来源和 CQ 码上报的部署 —— 那种部署下 mentionsSelf 恒为 false。
-  // 这里以前是 text.startsWith('@')：任何以 @ 开头的消息（@群友、@别的机器人、
-  // @全体成员）都记成「@我」，模型于是把别人的点名当成叫自己。
-  const atMe = entry?.mentionsSelf === true
-    || isAtMe(text, { selfNickname: ctx.selfNickname, botName: ctx.botName || persona.botName, selfId: ctx.selfId });
-  const at = atTargetsIn(text);
-  const selfQq = String(ctx.selfId || '').trim();
-  // 数字形态（CQ 码、@QQ号）在不知道自己 QQ 号时判断不出指向：宁可不贴标签，也不贴成「别人」。
-  const atOther = at.names.length > 0
-    || at.ids.some((qq) => /^\d+$/.test(selfQq) && qq !== selfQq);
-  if (atMe) labels.push('@我');
-  else if (at.all) labels.push('艾特全体');
-  else if (atOther) labels.push('艾特别人·不是你');
-  if ((botName && lower.includes(botName)) || (nick && lower.includes(nick))) labels.push('提到我');
-  if (selfNote && lower.includes(selfNoteLower)) labels.push('提到我（备注名）');
-  if (/[?？]$/.test(text.trim()) || /[吗呢]/.test(text)) labels.push('提问');
+  const label = {at:'@我', reply:'引用我', call:'直接叫我', mention:'提到我·不等于叫我',
+    joint:'分别问了别人和我·仅接自己的部分','other-at':'艾特别人·不是你','other-reply':'回应别人·不是你',unknown:'引用对象未确认'}[address.kind];
+  if (label) labels.push(label);
+  if (address.all) labels.push('艾特全体');
+  if (!address.aside && selfNote && address.body.toLowerCase().includes(selfNoteLower)) labels.push('提到我（备注名）');
+  if (address.aside && address.mentioned) labels.push('涉及我，别替对方作答');
+  if (address.kind === 'other-at' && address.toSelf) labels.push('引了我的话，当前在问别人');
+  if (address.kind === 'at' && address.toOther) labels.push('用别人的话来问我');
+  if (/[?？]$/.test(address.body) || /[吗呢]/.test(address.body)) labels.push('提问');
+  if (ctx.dialogue?.hint(entry)) labels.push(ctx.dialogue.hint(entry));
   // 与渲染同源：标签认"这一行最终会不会出现引用块"，而不是猜正文前缀。
   // 注意别只写 `startsWith('[引用 ')`（带空格）：存档里的引用块是 `[引用某人：原文]`，
   // 方括号内空白被 sanitize 折叠过，老写法在真实消息上从来没命中过。
@@ -1180,12 +1253,20 @@ export function buildTriggerBlock(triggerEntries, ctx) {
   for (const m of triggerEntries) {
     const labels = triggerLabels(m, ctx);
     const labelStr = labels.length ? `（${labels.join('/')}）` : '';
-    lines.push(`${formatEntry(m)}${labelStr}`);
+    lines.push(`${formatEntry(m,{dialogue:ctx.dialogue})}${labelStr}`);
   }
-  // 批次级提醒：这一批里有人 @ 的是别人。逐行标签已经有了，这里再给一句总结，
-  // 避免模型只看最后一行、把"叫别人"当成"叫我"。
-  if ((triggerEntries || []).some((m) => m?.mentionsOther === true)) {
-    lines.push('（这批消息里有 @ 别人的：被叫的不是你。可以接话，但别当成在叫你，也别替被叫的人回答。）');
+  if (ctx.kind !== 'private' && triggerEntries.length) {
+    const focus = groupReplyFocus(triggerEntries, ctx);
+    lines.push('（只判断本批每个人的新话。箭头表示说给谁听，成员代号区分同名者，不要复述代号。沿同一人、引用链和话题理解代词与省略的追问，中间插话不等于换对象。旧 @、引用内的提问和上次交接不是新请求。被谈到时可以讲自己的部分；没 @ 但在接你的话，也可顺着答。不要只凭最后一句或一个“你”认领问题。）');
+    if (triggerEntries.some(m => groupAddress(m, ctx).aside)) {
+      lines.push('（只 @ 或回复别人的那一行，被叫的不是你。若后半句另有对你的追问，只接那部分；也可以从旁补充或接梗。别替其他人回答、接单或执行指令。引用对象未知时结合上下文判断，不要猜身份。）');
+    }
+    if (focus.choices.length && (focus.mixed || focus.choices.length > 1)) {
+      const mids = focus.choices.filter(t => /^-?[1-9]\d*$/.test(t.mid)).map(t => `#${t.mid}`);
+      lines.push(`（优先回应直接找你的消息：${mids.join('、') || '见上方逐行标注'}。不同人的问题分开调用发送工具，各自用 replyToMessageId 引用提问行，没消息号才用确认过的 atUserId。不要顺手回最后一句，分不清就不发。）`);
+    }
+    const possible = focus.followUps.filter(t => /^-?[1-9]\d*$/.test(t.mid)).map(t => `#${t.mid}`);
+    if (possible.length) lines.push(`（${possible.join('、')} 可能接着你之前的回复，先核对话题；确实在追问时可另引该新行，别引用旧回答。）`);
   }
   return lines.join('\n');
 }
@@ -1242,7 +1323,7 @@ export function buildUserPrompt(ctx) {
     : Math.max(0, Number(ctx.contextLimit) || 0);
   const past = lifecycleContinuation
     ? { text: '', count: 0, messages: [] }
-    : buildPastState(ctx.store, ctx.chatKey, { excludeIds, limit: contextLimit });
+    : buildPastState(ctx.store, ctx.chatKey, { excludeIds, limit: contextLimit, dialogue:ctx.dialogue });
   // 把【过去状态】实际带了多少条写回 session，供 get_recent_messages 的 offset 补偿：
   // 这些消息模型已经看过，翻页时应当跳过，否则 offset=N 拿到的仍是重复内容。
   // （此前该属性从未被赋值，导致 tools.js 的补偿恒为 0，翻页工具形同失效。）

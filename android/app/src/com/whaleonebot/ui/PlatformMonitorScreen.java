@@ -143,18 +143,18 @@ final class PlatformMonitorScreen extends Screen {
                 Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
         LinearLayout top = Ui.row(activity);
-        TextView globalBtn = Ui.button(activity, t, "全局检测中心", false);
+        TextView globalBtn = Ui.button(activity, t, "监测中心", false);
         globalBtn.setOnClickListener(v -> shell.pushLoginHealth());
-        TextView archiveBtn = Ui.button(activity, t, "全栈故障档案", false);
+        TextView archiveBtn = Ui.button(activity, t, "故障档案", false);
         archiveBtn.setOnClickListener(v -> shell.pushHealthArchive());
         TextView refBtn = Ui.button(activity, t, loading ? "刷新中…" : "刷新", true);
         Ui.enabled(refBtn, !loading);
         refBtn.setOnClickListener(v -> reload());
-        top.addView(globalBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
-        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+        top.addView(globalBtn, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
         aLp.leftMargin = dp(6);
         top.addView(archiveBtn, aLp);
-        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 0.75f);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.75f);
         rLp.leftMargin = dp(6);
         top.addView(refBtn, rLp);
         content.addView(top, mt(dp(Theme.S1)));
@@ -186,13 +186,8 @@ final class PlatformMonitorScreen extends Screen {
             boolean contRun = host().containerRunning();
             boolean warn = qq.snapshotStale || !contRun || qq.isOfflineAlert()
                     || "degraded".equals(qq.phase) || qq.isMsfDisconnected() || qq.isSsoTicketInvalid();
-            LinearLayout head = Ui.row(activity);
-            head.addView(Ui.strong(activity, "1. QQ 通道实时状态", Theme.T_BODY, t.textPrimary),
-                    new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-            head.addView(Ui.pill(activity, t,
-                    qq.shortBadge(contRun),
-                    warn ? Ui.TONE_WARN : Ui.TONE_OK), Ui.llp(WRAP_CONTENT, WRAP_CONTENT));
-            c.addView(head, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+            MonitorViews.line(c,t,"QQ 通道状态",true);
+            MonitorViews.line(c,t,(warn?"请核对 · ":"")+qq.shortBadge(contRun),false);
             c.addView(Ui.text(activity,
                     qq.monitorDetail(contRun),
                     Theme.T_CAP, t.textSecondary), mt(dp(4)));
@@ -233,7 +228,7 @@ final class PlatformMonitorScreen extends Screen {
                             RemoteBridge.restartBili(activity, b.id, row.id, row.peerId);
                             host().toast("已触发 B 站热重启");
                         } else {
-                            shell.pushBiliAccounts(b.id, "start");
+                            shell.pushBiliAccounts(b.id, "login:"+row.id);
                         }
                     });
                     r.addView(btn, Ui.llp(WRAP_CONTENT, dp(38)));
@@ -249,9 +244,10 @@ final class PlatformMonitorScreen extends Screen {
                 String stText = !dy.saved ? "未登录" : dy.state + (dy.nickname.isEmpty() ? "" : " · " + dy.nickname);
                 r.addView(Ui.text(activity, b.name + "：" + stText, Theme.T_CAP, t.textPrimary),
                         new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-                TextView btn = Ui.button(activity, t, dy.saved ? "立即核验" : "去登录", false);
+                boolean login=!dy.saved || LoginShortcutPolicy.douyin(dy.saved,dy.state).action;
+                TextView btn = Ui.button(activity, t, login ? "去登录" : "立即核验", false);
                 btn.setOnClickListener(v -> {
-                    if (!dy.saved) { shell.pushDouyinPlatform(b.id, "start"); return; }
+                    if (login) { shell.pushDouyinPlatform(b.id, "start"); return; }
                     host().toast("正在只读核验抖音登录态…");
                     new Thread(() -> {
                         RemoteBridge.probeDouyin(activity, b.id);
@@ -288,15 +284,18 @@ final class PlatformMonitorScreen extends Screen {
         HealthArchiveEngine.Summary s = archiveReport.summary;
         if (SCOPE_QQ.equals(scope)) {
             LinearLayout c = Ui.addCard(content, activity, t, Theme.S2);
-            c.addView(Ui.strong(activity, "2. QQ 在线时长台账 · 测试观测 · 静默四象限", Theme.T_BODY, t.textPrimary));
-            kv(c, "双口径在线", "当前 " + (s.currentOnlineMs > 0 ? HealthArchiveEngine.fmtDuration(s.currentOnlineMs) : "未在线")
+            MonitorViews.latest(c,t,archiveReport);
+            TextView detail=Ui.button(activity,t,"查看登录记录",false);
+            detail.setOnClickListener(v -> shell.pushLoginArchive());
+            c.addView(detail,mt(dp(Theme.S2)));
+            kv(c, "观测时长", "当前段 " + (s.currentOnlineMs > 0 ? HealthArchiveEngine.fmtDuration(s.currentOnlineMs) : "未确认")
                     + " · 中位 " + HealthArchiveEngine.fmtDuration(s.medianOnlineMs)
                     + " · 最长 " + HealthArchiveEngine.fmtDuration(s.maxOnlineMs));
             kv(c, "静默四象限", "有来有回 " + s.silenceNoneCount
                     + " · 有入站零出站 " + s.silentNoReplyCount
-                    + " · 疑似停滞 " + s.inboundStallCount
+                    + " · 有出站无入站 " + s.inboundStallCount
                     + " · 安静空闲 " + s.quietIdleCount);
-            kv(c, "测试观测样本", "近 7 天疑似静默下线 " + s.totalSuspectedOffline + " 起 · 已人工标注 " + s.totalAnnotated + " 起");
+            kv(c, "测试观测样本", "近 7 天静默规则命中 " + s.totalSuspectedOffline + " 起 · 已人工标注 " + s.totalAnnotated + " 起");
         }
     }
 
@@ -482,13 +481,13 @@ final class PlatformMonitorScreen extends Screen {
         if (archiveReport == null) return;
         List<HealthArchiveEngine.Incident> matched = new ArrayList<>();
         for (HealthArchiveEngine.Incident it : archiveReport.incidents) {
-            if (matchesScopeArchive(it)) matched.add(it);
+            if (matchesScopeArchive(it) && (it.isOffline || it.isError || !HealthArchiveEngine.SEV_INFO.equals(it.severity))) matched.add(it);
         }
         LinearLayout c = Ui.addCard(content, activity, t, Theme.S2);
-        c.addView(Ui.strong(activity, "4. 本平台底层连接/生命周期事故（近 7 天 " + matched.size() + " 起）",
+        c.addView(Ui.strong(activity, "近 7 天异常与提醒 · 已载入 " + matched.size() + " 组",
                 Theme.T_BODY, t.textPrimary));
         if (matched.isEmpty()) {
-            c.addView(Ui.text(activity, "近 7 天暂无本平台底层下线/进程/状态跃迁事故。", Theme.T_CAP, t.textTertiary), mt(dp(4)));
+            c.addView(Ui.text(activity, "已载入的记录中未见本平台提醒。", Theme.T_CAP, t.textTertiary), mt(dp(4)));
             return;
         }
         for (int i = 0; i < Math.min(matched.size(), 12); i++) {

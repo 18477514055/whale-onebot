@@ -27,7 +27,8 @@ import {
   MonitorEventLog,
   RiskProfileStore,
   EgressIpMonitor,
-  CallbackObserver
+  CallbackObserver,
+  BehaviorForensicsTracker
 } from './protocol/monitor-telemetry.mjs';
 import { createProxiedFetch, resolveConfiguredProxyUrl } from './bridge/proxy-fetch.mjs';
 import { buildDesktopCgiUa } from './bridge/web-cgi.mjs';
@@ -87,7 +88,7 @@ function resolveProtocolVersion() {
       if (v) return String(v);
     }
   } catch {}
-  return '1.1.4';
+  return '1.1.5';
 }
 export const PROTOCOL_VERSION = resolveProtocolVersion();
 
@@ -566,7 +567,7 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
   process.env.WHALE_WRAPPER_PATH = qqInfo.wrapperPath;
   process.env.WHALE_NATIVE_SHIM_DIR = path.join(opts.dataDir, 'native-shim');
 
-  const monitorLog = new MonitorEventLog(stateDir, { botId: 'standalone' });
+  const monitorLog = new MonitorEventLog(stateDir, { botId: 'standalone', bootId: `standalone-${Date.now().toString(36)}-${process.pid}` });
   const riskProfileStore = new RiskProfileStore(stateDir);
   const callbackObserver = new CallbackObserver(monitorLog);
   const egressMonitor = new EgressIpMonitor(stateDir, {
@@ -723,16 +724,19 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
     const dispatcher = { onDispatchCall() {}, onDispatchCallWithJson() {} };
     let readyFired = false;
     let terminalStopping = false;
-    const triggerTerminalStop = async (reason) => {
+    const forensics = new BehaviorForensicsTracker({ stateDir });
+    const triggerTerminalStop = async (reason, source = 'local.lifecycle') => {
       if (terminalStopping) return;
       terminalStopping = true;
-      console.error(`[whale-protocol] 触发终端停机 (${reason})，已暂停自动重连并以退出码 ${TERMINAL_STOP_EXIT_CODE} 退出等待人工介入`);
+      console.error(`[whale-protocol] 触发终端停机 (${reason} · source=${source})，已暂停自动重连并以退出码 ${TERMINAL_STOP_EXIT_CODE} 退出等待人工介入`);
+      try { forensics.flushSnapshot?.({ reason, source }); } catch {}
       try { onebotService?.core?.setRiskDefenseLevel?.('red'); } catch {}
       try { await onebotService?.close?.(); } catch {}
       process.exit(TERMINAL_STOP_EXIT_CODE);
     };
     let ssoInvalidHits = 0;
     let ssoInvalidFirstAt = 0;
+    let ssoInvalidLastAt = 0;
     let lastInboundAt = Date.now();
     const onReady = async () => {
       if (readyFired) return;
@@ -755,29 +759,43 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
           lastInboundAt = Date.now();
           ssoInvalidHits = 0;
           ssoInvalidFirstAt = 0;
+          ssoInvalidLastAt = 0;
         } else if (ev?.post_type === 'meta_event' && ev.meta_event_type === 'lifecycle' && ev.sub_type === 'disable' && ev.reason === 'kicked_offline') {
-          riskProfileStore.recordKick({ code: '1006501', msg: 'kicked_offline' });
-          monitorLog.record({ code: '1006501', message: '独立协议端收到服务器踢下线信号' });
-          void triggerTerminalStop('kicked_offline');
+          riskProfileStore.recordKick({ code: 'KICKED_OFFLINE', msg: 'kicked_offline' });
+          monitorLog.record({ code: 'KICKED_OFFLINE', source: 'native.lifecycle', evidence: 'observed',
+            message: [ev.kick_info?.tipsTitle,ev.kick_info?.tipsDesc].filter(Boolean).join('：') || '收到 QQ 下线通知',
+            unknown: '未确认登录终止的具体原因' });
+          void triggerTerminalStop('kicked_offline', 'native.lifecycle');
         }
       });
       try {
         const msfSvc = session.getMSFService?.();
         msfSvc?.addKernelMSFListener?.({
           onMSFStatusChange(status) {
+            if (terminalStopping) return;
             bridge?.setMsfStatus?.(status);
+            forensics.recordMsf?.('status', status);
             if (status === 2 || status === '2' || status === 'disconnected') {
               console.warn(`[whale-protocol] MSF 状态变更: ${status}`);
             }
           },
           onMSFRecvSsoResp(seq, cmd, errCode) {
+            if (terminalStopping) return;
             const code = Number(errCode);
             if (code === -10003 || code === -10004) {
               const now = Date.now();
-              if (!ssoInvalidFirstAt) ssoInvalidFirstAt = now;
+              forensics.recordMsf?.('sso_err', code);
+              // 对齐 1.3.27~1.3.32：间隔超过 120s 的孤立错误不拼接成连续风暴
+              if (!ssoInvalidFirstAt || (ssoInvalidLastAt && now - ssoInvalidLastAt > 120_000)) {
+                ssoInvalidFirstAt = now;
+                ssoInvalidHits = 0;
+              }
+              ssoInvalidLastAt = now;
               ssoInvalidHits += 1;
               if (ssoInvalidHits >= 3 && now - ssoInvalidFirstAt >= 180_000 && now - lastInboundAt >= 180_000) {
-                void triggerTerminalStop(`sso_ticket_revoked(${code})`);
+                monitorLog.record({ code: 'TOKEN_EXPIRED', source: 'local.ticket_rule', evidence: 'observed',
+                  message: `连续 ${ssoInvalidHits} 次票据错误 (${code}) 且无入站，本地票据规则保护停止（不注销旧凭据）` });
+                void triggerTerminalStop(`sso_ticket_revoked(${code})`, 'local.ticket_rule');
               }
             }
           }
@@ -854,8 +872,10 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
           }
           console.log(`[whale-protocol] 按 --quick-login 发起单次免扫码快登 uin=${picked.uin}...`);
           const res = await login.quickLoginWithUin?.(String(picked.uin));
-          if (res && String(res.result ?? '0') !== '0') {
-            console.error(`[whale-protocol] 免扫码快登被拒绝 result=${res.result} err=${res.errMsg || ''}`);
+          const rc = String(res?.result ?? '0');
+          if (res && rc !== '0') {
+            const hint = rc === '140022015' ? '（当前凭据已被原生拒绝，请勿重复点击快登，改用 --qr 重新扫码）' : '';
+            console.error(`[whale-protocol] 免扫码快登被拒绝 result=${rc} err=${res.errMsg || ''}${hint}`);
           }
         }).catch((err) => {
           console.error('[whale-protocol] 免扫码快登异常:', err?.message || err);
@@ -903,7 +923,7 @@ async function runLiveQqProtocol(opts, token, nativeInfo) {
     onQRCodeSessionFailed(t, c, msg) {
       const errMsg = String(msg ?? '').trim();
       const detail = (t === 1 && c === 5)
-        ? '（服务端风控或设备/协议特征拒签，不一定为版本号过旧；建议核对设备指纹/IP/账号冷却状态）'
+        ? '（未提供可核实的原因时，以原始通知为准）'
         : '';
       console.error(`[whale-protocol] 二维码会话失败 type=${t} code=${c}${errMsg ? ` msg=${errMsg}` : ''}${detail}`);
       if (opts.qrOnceExit) process.exit(2);

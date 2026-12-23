@@ -1,5 +1,6 @@
 import * as nodeFs from 'node:fs/promises';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 
 let tmpSeq = 0;
 
@@ -96,6 +97,7 @@ function normalizeVideoRow(row, now) {
   const out = {
     bvid: String(row.bvid ?? ''),
     title: String(row.title ?? ''),
+    desc: String(row.desc ?? ''),
     authorId: row.authorId != null ? String(row.authorId) : '',
     author: String(row.author ?? ''),
     partition: String(row.partition ?? ''),
@@ -169,7 +171,8 @@ export function createLibrary({ dir, clock = { now: () => Date.now() }, fsOps = 
   async function appendDm(row) {
     const normalized = {
       talker: String(row?.talker ?? ''),
-      kind: row?.kind === 'reply' ? 'reply' : 'in',
+      kind: ['reply', 'unknown'].includes(row?.kind) ? row.kind : 'in',
+      ...(row?.accountId ? { accountId: String(row.accountId) } : {}),
       unread: Number(row?.unread) || 0,
       ts: Number(row?.ts) || clock.now(),
       sessionTs: Number(row?.sessionTs) || 0,
@@ -185,6 +188,20 @@ export function createLibrary({ dir, clock = { now: () => Date.now() }, fsOps = 
   async function readDm(limit = 50) {
     const rows = await readJsonl(files.dm, fsOps);
     return rows.slice(-Math.max(1, limit));
+  }
+
+  // 先排他占位再发，进程中断、未知回执或结果落盘失败都保留占位，等待核对。
+  async function claimDmReply(accountId, talker, msgKey) {
+    const key = createHash('sha256').update(JSON.stringify([accountId, talker, msgKey])).digest('hex');
+    const file = path.join(dir, 'dm-holds', key);
+    await fsOps.mkdir(path.dirname(file), { recursive: true });
+    try {
+      await fsOps.writeFile(file, JSON.stringify({ accountId, talker, msgKey, at: clock.now() }), { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      if (error.code === 'EEXIST') return null;
+      throw error;
+    }
+    return () => fsOps.unlink(file);
   }
 
   async function appendVideo(row) {    const normalized = normalizeVideoRow(row, clock.now());
@@ -423,6 +440,7 @@ export function createLibrary({ dir, clock = { now: () => Date.now() }, fsOps = 
     writePending,
     appendPending,
     appendDm,
+    claimDmReply,
     readDm,
   };
 }

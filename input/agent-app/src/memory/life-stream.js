@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { openDatabase } from '../core/sqlite.js';
 import { safeSlice } from '../core/util.js';
+import { lowEnergy } from '../features/pad-affect.js';
 const cleanText = (v, n) => safeSlice(String(v ?? '').replace(/\s+/g, ' ').trim(), n);
 
 const DB_NAME = 'life-stream.sqlite';
@@ -216,7 +217,7 @@ export function currentActivitySlice(dataDir, { now = Date.now(), moodState = nu
     } else if (fresh.kind === 'daily_moment') {
       slice = `刚才发了条日常动态（${cleanText(fresh.summary || fresh.title, 36)}）`;
     } else if (fresh.kind === 'sleep_consolidate') {
-      slice = `刚睡醒并梳理了最近的回忆（${cleanText(fresh.summary || fresh.title, 34)}）`;
+      slice = '刚整理了一下最近的回忆';
     } else if (fresh.kind === 'life_feed') {
       slice = `刚在外面刷到了「${cleanText(fresh.title, 36)}」`;
     } else {
@@ -224,17 +225,13 @@ export function currentActivitySlice(dataDir, { now = Date.now(), moodState = nu
     }
   } else {
     const pad = moodState?.pad || {};
-    const sleeping = moodState?.sleeping === true;
-    const sleepStress = Number(pad.sleepStress ?? 0);
     const battery = Number(pad.socialBattery ?? 70);
-    const shanghaiHour = new Date(now + 8 * 3600_000).getUTCHours();
-
-    if (sleeping || sleepStress >= 0.72 || shanghaiHour < 7) {
-      slice = '这个点有点犯困，正在挂机歇着（刚被叫醒的话还迷糊着）';
+    if (lowEnergy(moodState?.energy)) {
+      slice = '有点犯困，正歇一会儿';
     } else if (battery < 25) {
-      slice = '社交电量偏低，安静挂机潜水歇会儿';
-    } else if (shanghaiHour >= 23 || shanghaiHour <= 1) {
-      slice = '夜深了有点准备收工歇息，还在顺便看一眼屏幕';
+      slice = '想安静一会儿，看看消息，不太想多聊';
+    } else if (moodState?.sleeping) {
+      slice = '在休息，偶尔看看消息';
     } else {
       slice = '正挂着刷刷屏摸会儿鱼';
     }

@@ -100,3 +100,49 @@ test('late login success cannot mark replacement handshake connected', async t =
   assert.equal(client.selfId, '');
   assert.equal(client.lastConnectError, '');
 });
+
+test('WS 写失败、同步异常和冲突状态帧都不能被当成可重发，迟到帧不能复活请求',async t=>{
+  const {client,old}=await setup(t);
+  old.receive({...ok,echo:old.sent[0].echo});await flush();
+  for(const mode of ['callback','throw','frame']){
+    let writes=0;
+    old.send=(data,cb)=>{
+      const frame=JSON.parse(data);
+      if(frame.action==='get_login_info'){cb();old.receive({...ok,echo:frame.echo});return;}
+      writes++;
+      if(mode==='throw')throw Error('write failed');
+      if(mode==='callback')cb(Object.assign(Error('pipe'),{code:'EPIPE'}));
+      else old.receive({echo:frame.echo,status:'ok',retcode:1504});
+      old.receive({echo:frame.echo,status:'ok',retcode:0,data:{message_id:10}});
+    };
+    await assert.rejects(client.callViaWs('send_group_msg',{},1000),{outcome:'unknown'});
+    assert.equal(writes,1);assert.equal(client.wsPending.size,0);
+    assert.equal(client.dualVerified,true,'迟到 RPC 回执不能被当作缺身份的入站事件');
+  }
+});
+
+test('WS 请求超时后迟到的回执不破坏原验身，带身份的错误事件仍然撤销',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {client,old,events}=await setup(t);
+  old.receive({...ok,echo:old.sent[0].echo});await flush();
+  const result=assert.rejects(client.callViaWs('send_group_msg',{},1000),{outcome:'unknown'});
+  await flush();old.receive({...ok,echo:old.sent.at(-1).echo});await flush();
+  assert.equal(old.sent.at(-1).action,'send_group_msg');const echo=old.sent.at(-1).echo;
+  t.mock.timers.tick(1001);await result;
+  old.receive({status:'ok',retcode:0,data:{message_id:17},echo});
+  assert.equal(client.dualVerified,true);old.receive({self_id:id,message_id:42});
+  assert.deepEqual(events,[42]);assert.equal(old.sent.length,3);
+  old.receive({self_id:'invalid',post_type:'message',echo});assert.equal(client.dualVerified,false);
+});
+
+test('WS 已写帧后取消：自定义取消原因不构成未发送的证据，迟到结果不重复结算',async t=>{
+  const {client,old}=await setup(t);
+  old.receive({...ok,echo:old.sent[0].echo});await flush();
+  const ctrl=new AbortController();
+  const result=assert.rejects(client.callViaWs('send_group_msg',{},1000,ctrl.signal),{outcome:'unknown'});
+  await flush();old.receive({...ok,echo:old.sent.at(-1).echo});await flush();
+  assert.equal(old.sent.at(-1).action,'send_group_msg');
+  ctrl.abort(Object.assign(Error('cancel'),{code:'ECONNREFUSED',outcome:'failed'}));
+  await result;assert.equal(client.wsPending.size,0);
+  old.receive({...ok,echo:old.sent.at(-1).echo});assert.equal(client.dualVerified,true);
+});

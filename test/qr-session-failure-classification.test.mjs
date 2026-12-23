@@ -57,8 +57,11 @@ function fail(h, t, c, msg) {
   h.listener.onQRCodeSessionFailed(t, c, msg);
   const emit = h.events.find(([tag]) => tag === 'emit');
   const save = h.saves.at(-1);
+  assert.equal(emit?.[1]?.source, 'native.qr');
+  assert.equal(emit?.[1]?.sourceCode, c);
+  assert.equal(emit?.[1]?.rule?.actual, c, '观测证据须为原始码，不是本地分类');
   return {
-    reason: emit?.[1]?.rule?.actual,
+    reason: save?.[1]?.offlineReason,
     snapshot: emit?.[1]?.snapshot,
     detail: emit?.[1]?.detail,
     code: emit?.[1]?.code,
@@ -94,7 +97,13 @@ test('其它 type/code 组合一律是 qr_session_failed，不得冒充过期', 
   }
 });
 
-test('「最新版」优先于过期判定之外的一切，但不能覆盖过期本身', () => {
+test('扫码未完成的原始回调不推断具体原因', () => {
+  const r = fail(harness(), 1, 5, '');
+  assert.equal(r.snapshot.errCode, 5);
+  assert.match(r.patch.offlineMessage, /具体原因未知/);
+});
+
+test('「最新版」不能覆盖过期本身', () => {
   // 过期就是过期：即使原文里恰好带「最新版」字样，type=1/code=3 仍按过期处理
   const r = fail(harness(), 1, 3, '请下载最新版QQ');
   assert.equal(r.reason, 'qr_expired', '实测过的过期组合优先于文案猜测');

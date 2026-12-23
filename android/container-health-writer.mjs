@@ -7,8 +7,9 @@
 //   命令行含 `--whale-health-writer`，因此不会被「cmdline 含 container-bot.mjs 就 kill」误杀。
 //   注意：本文件名刻意**不含** container-bot.mjs 字样。
 //
-// 协议：父进程通过 IPC 发送 { t:'lines', lines:[string,...] } 或 { t:'ping' }；
-//       本进程按天分文件 append，永不删除历史文件（用户明确不设上限）。
+// 协议：{ t:'lines'|'traffic', batchId, lines:[string,...] } 每批只回一条同 batchId 的响应。
+//       ack/ack-traffic 表示整批 append 完成（不代表 fsync），失败只回 write-failed。
+//       按天分文件，永不删除历史文件（用户明确不设上限）。
 //
 // 无外部依赖，ESM，Node >= 24。
 
@@ -63,35 +64,42 @@ function ensureTrafficFd() {
   return trafficFd;
 }
 
-function appendLines(lines, track = 'events') {
-  if (!Array.isArray(lines) || lines.length === 0) return;
-  const payload = lines.join('\n') + '\n';
+function appendLines({ t, batchId: id, lines }) {
+  const track = t === 'traffic' ? 'traffic' : 'events';
+  const batchId = typeof id === 'string' || typeof id === 'number' ? id : null;
   try {
-    const target = track === 'traffic' ? ensureTrafficFd() : ensureFd();
-    fs.writeSync(target, payload);
+    if (!Array.isArray(lines) || !lines.every(line => typeof line === 'string')) {
+      throw new TypeError('invalid writer batch');
+    }
+    if (lines.length) {
+      const target = track === 'traffic' ? ensureTrafficFd() : ensureFd();
+      // 短写可能停在 UTF-8 字符中间；只按已写字节推进，零进度不能自旋或报成功。
+      const payload = Buffer.from(lines.join('\n') + '\n');
+      for (let offset = 0; offset < payload.length;) {
+        const n = fs.writeSync(target, payload, offset, payload.length - offset);
+        if (!Number.isInteger(n) || n <= 0 || n > payload.length - offset) throw new Error('invalid write count');
+        offset += n;
+      }
+      writtenBytes += payload.length;
+    }
     if (track === 'traffic') {
       trafficWrittenLines += lines.length;
-    } else {
-      writtenLines += lines.length;
+      return { t: 'ack-traffic', batchId, n: lines.length, trafficWrittenLines, writtenBytes };
     }
-    writtenBytes += Buffer.byteLength(payload);
-  } catch (err) {
+    writtenLines += lines.length;
+    return { t: 'ack', batchId, n: lines.length, writtenLines, writtenBytes };
+  } catch {
     failedWrites += 1;
-    // 写不下去也不许阻塞父进程：只回一条状态，父进程会在下次 flush 重试。
-    process.send?.({ t: 'write-failed', track, detail: String(err?.message || err), failedWrites });
+    // 路径、原文和底层错误信息均不回传。
+    return { t: 'write-failed', batchId, track, failedWrites };
   }
 }
 
 process.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
-  if (msg.t === 'lines') {
-    appendLines(msg.lines, 'events');
-    process.send?.({ t: 'ack', n: msg.lines.length, writtenLines, writtenBytes });
-    return;
-  }
-  if (msg.t === 'traffic') {
-    appendLines(msg.lines, 'traffic');
-    process.send?.({ t: 'ack-traffic', n: msg.lines.length, trafficWrittenLines, writtenBytes });
+  if (msg.t === 'lines' || msg.t === 'traffic') {
+    const reply = appendLines(msg);
+    process.send?.(reply);
     return;
   }
   if (msg.t === 'rotate') {

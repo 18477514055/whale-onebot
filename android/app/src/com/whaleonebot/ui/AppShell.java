@@ -202,6 +202,8 @@ public class AppShell {
     /** 原生高级运营与自有生态工作台（skills / mcp / content-ops / living-memory）。 */
     static final int P_NATIVE_MANAGE = 65;
     static final int P_ADMIN_CANNED = 79;
+    static final int P_ROBOT_CHAT = 80;
+    static final int P_EXTENSION_LIBRARY = 81;
     /** 独立「模型库」：集中管理 OpenAI 兼容服务商与 API Key。 */
     static final int P_MODEL_LIBRARY = 66;
     /** 独立「联网搜索」：高质量 API 搜索引擎与独立 Key。 */
@@ -219,10 +221,18 @@ public class AppShell {
     void pushNativeManage(String mode) { push(P_NATIVE_MANAGE, mode); }
     void pushAdminCanned(String mode) { push(P_ADMIN_CANNED, mode); }
     void pushModelLibrary() { push(P_MODEL_LIBRARY, null); }
+    void pushExtensionLibrary(String kind) {
+        if (RemoteBridge.isRemote() || BotRegistry.isRemoteMode()) {
+            host.toast("请在目标设备的设置中管理扩展库");
+            return;
+        }
+        push(P_EXTENSION_LIBRARY, kind);
+    }
     void pushWebSearch() { push(P_WEB_SEARCH, null); }
     void pushPersonaEdit(String personaId) { push(P_PERSONA_EDIT, personaId); }
     void pushLoginHealth() { push(P_LOGIN_HEALTH, null); }
     void pushHealthArchive() { push(P_HEALTH_ARCHIVE, null); }
+    void pushLoginArchive() { push(P_HEALTH_ARCHIVE, "segments"); }
     void pushPlatformMonitor(String scope) { push(P_PLATFORM_MONITOR, scope); }
     void pushToolsManage() { push(P_TOOLS_MANAGE, null); }
 
@@ -250,6 +260,8 @@ public class AppShell {
      */
     private final java.util.HashMap<Entry, Screen> screenCache = new java.util.HashMap<Entry, Screen>();
     private Screen current;
+
+    boolean isCurrent(Screen screen) { return current == screen; }
 
     /** 认码窗口：用来区分「还没出码」和「码已过期」，绝不拿旧码糊弄。 */
     long qrRequestedAt;
@@ -307,6 +319,24 @@ public class AppShell {
     /** 宿主在 onDestroy 里调用：彻底释放视频解码器与动图资源。 */
     public void onDestroy() {
         if (backdrop != null) backdrop.onHostDestroy();
+    }
+
+    /** 前台服务通知只返回工作台，不代选平台、启动或登录。 */
+    public void openWorkbench() {
+        if (current != null && current.hasUnsavedChanges()) {
+            PromptSheet.confirm(activity, theme, "返回工作台？", "当前页面的修改尚未保存。",
+                    "放弃并返回", this::resetWorkbench, null, null, "留在本页");
+            return;
+        }
+        resetWorkbench();
+    }
+
+    private void resetWorkbench() {
+        screenCache.clear();
+        stack.clear();
+        Entry home = new Entry(P_HOME, null);
+        stack.add(home);
+        showScreen(create(home), MOTION_FADE);
     }
 
     /** 点击系统 QQ 离线高优先级通知后，由 MainActivity 调用：自动切目标设备并直达 QQ 上线页。 */
@@ -526,18 +556,20 @@ public class AppShell {
      * 可以同时压在栈上，返回时各归各位。
      */
     void pushBot(String id) {
-        BotRegistry.Bot b = BotRegistry.get(id);
-        if (b == null) b = BotRegistry.primary();
-        String use = b == null ? "" : b.id;
-        if (use.length() > 0) this.botId = use;
-        push(P_BOT, use);
+        push(P_BOT, id);
+    }
+
+    void pushBotPlatforms(String botId) {
+        push(P_BOT, botId, "platforms");
+    }
+
+    void pushRobotChat(String botId) {
+        push(P_ROBOT_CHAT, botId);
     }
 
     /** 进这个机器人的运行端配置面板（现有 BotConfigScreen）。 */
     void pushBotConfig(String botId) {
-        String use = resolveBotId(botId);
-        if (use.length() > 0) this.botId = use;
-        push(P_BOTCONFIG, use);
+        push(P_BOTCONFIG, botId);
     }
 
     /**
@@ -556,16 +588,12 @@ public class AppShell {
     void pushManagedQqDashboard(String botId){push(P_QQ,botId,"dashboard");}
 
     void pushPlatformBot(String botId) {
-        String use = resolveBotId(botId);
-        if (use.length() > 0) this.botId = use;
-        push(P_PLATFORMBOT, use);
+        push(P_PLATFORMBOT, botId);
     }
 
     /** 进启动页（状态 / 启停 / 二维码 / 日志），也就是 QQ 面板现在承担的角色。 */
     void pushBotStart(String botId) {
-        String use = resolveBotId(botId);
-        if (use.length() > 0) this.botId = use;
-        push(P_QQ, use);
+        push(P_QQ, botId);
     }
 
     /** 进「模型与 Key」页（运行端配置 → 模型与接口 → 入口卡）。 */
@@ -619,11 +647,8 @@ public class AppShell {
                 }
                 BotRegistry.Bot first = BotRegistry.primary();
                 botId = first == null ? "" : first.id;
-                screenCache.clear();
-                stack.clear();
-                Entry home = new Entry(P_HOME, null);
-                stack.add(home);
-                showScreen(create(home), MOTION_FADE);
+                DashApi.setActiveBotId(botId);
+                resetWorkbench();
             }
         };
         if (current != null && current.hasUnsavedChanges()) {
@@ -700,9 +725,7 @@ public class AppShell {
     }
 
     void pushBotConfigGroup(String id, String groupPrefix) {
-        String target = resolveBotId(id);
-        this.botId = target;
-        push(P_BOTCONFIG, target, groupPrefix);
+        push(P_BOTCONFIG, id, groupPrefix);
     }
 
     void pushMemory() {
@@ -784,14 +807,20 @@ public class AppShell {
      * 每个机器人一份 {@code config.json}，见 {@code MainActivity#loadConfigJson}。
      */
     public String currentBotId() {
-        for (int i=stack.size()-1;i>=0;i--) {
-            Entry entry=stack.get(i);
-            if (entry.kind == P_DEPLOY_WIZARD) break;
-            if (entry.arg!=null && (entry.kind==P_BOT || entry.kind==P_PLATFORMBOT || entry.kind==P_BILI_ACCOUNT || entry.kind==P_DOUYIN_ACCOUNT || entry.kind==P_QQ || entry.kind==P_BOTCONFIG)) return entry.arg;
-        }
+        String scoped = stackBotId();
+        if (scoped != null) return scoped;
         if (botId != null && botId.length() > 0) return botId;
         BotRegistry.Bot b = BotRegistry.primary();
         return b == null ? "" : b.id;
+    }
+
+    private String stackBotId() {
+        for (int i=stack.size()-1;i>=0;i--) {
+            Entry entry=stack.get(i);
+            if (entry.kind == P_DEPLOY_WIZARD) break;
+            if (isBotRoute(entry.kind)) return entry.arg;
+        }
+        return null;
     }
 
     /** 显式切换当前配置目标机器人（如向导/新建机器人刚落盘后，避免写入旧机器人 config.json）。 */
@@ -800,11 +829,11 @@ public class AppShell {
         DashApi.setActiveBotId(currentBotId());
     }
 
-    /** 把可能为空 / 失效的机器人 id 收敛成一个能用的 id。 */
-    private String resolveBotId(String want) {
-        BotRegistry.Bot b = BotRegistry.get(want);
-        if (b == null) b = BotRegistry.primary();
-        return b == null ? "" : b.id;
+    /** 这些页面的 arg 必须是明确的机器人 ID，绝不能替换成首台机器人。 */
+    private static boolean isBotRoute(int kind) {
+        return kind == P_BOT || kind == P_PLATFORMBOT || kind == P_BILI_ACCOUNT
+                || kind == P_DOUYIN_ACCOUNT || kind == P_QQ || kind == P_BOTCONFIG
+                || kind == P_EXTERNAL_ACCOUNT || kind == P_ROBOT_CHAT;
     }
 
     /**
@@ -829,6 +858,18 @@ public class AppShell {
     }
 
     private void push(int kind, String arg, String arg2) {
+        if (isBotRoute(kind)) {
+            BotRegistry.Bot owner = BotRegistry.get(arg);
+            if (owner == null || arg.trim().isEmpty()) {
+                host.toast("找不到这台机器人，请返回工作台重新选择");
+                return;
+            }
+            if (kind == P_ROBOT_CHAT && !RuntimeSurfaces.builtin(owner)) {
+                host.toast("自定义运行端请使用作者提供的网页入口");
+                return;
+            }
+            botId = arg;
+        }
         Entry top = stack.isEmpty() ? null : stack.get(stack.size() - 1);
         // 同一页连点两下不重复压栈（否则返回要按两次）；不同页面照常压。
         if (top != null && top.kind == kind && same(top.arg, arg) && same(top.arg2, arg2)) return;
@@ -844,8 +885,19 @@ public class AppShell {
     // ------------------------------------------------------------------ 建页
 
     private Screen create(Entry e) {
+        // 返回和切换主题都会重建，旧栈项可能已被删除；校验早于第三方分流和缓存。
+        String scoped = stackBotId();
+        if (e != null && scoped != null) {
+            BotRegistry.Bot owner = BotRegistry.get(scoped);
+            if (owner == null || (e.kind == P_ROBOT_CHAT && !RuntimeSurfaces.builtin(owner))) {
+                Screen missing = placeholder("机器人不可用", "请返回工作台重新选择机器人。");
+                missing.build();
+                return missing;
+            }
+            DashApi.setActiveBotId(scoped);
+        }
         // 仅拦截自定义第三方外部运行端（不含内置托管核心）：托管核心现已打通看板与知识库面板。
-        if(e!=null && e.kind!=P_HOME && e.kind!=P_SETTINGS && e.kind!=P_THEME && e.kind!=P_ENV && e.kind!=P_VERSION && e.kind!=P_QR_SCAN && e.kind!=P_REMOTE_DEVICES && e.kind!=P_DEPLOY_WIZARD && e.kind!=P_DOUYIN_ACCOUNT && e.kind!=P_LOGIN_HEALTH && e.kind!=P_BOT && e.kind!=P_BOTLIST && e.kind!=P_NEWBOT && e.kind!=P_PLATFORMBOTS && e.kind!=P_CORE_MANAGER) {
+        if(e!=null && e.kind!=P_EXTENSION_LIBRARY && e.kind!=P_HOME && e.kind!=P_SETTINGS && e.kind!=P_THEME && e.kind!=P_ENV && e.kind!=P_VERSION && e.kind!=P_QR_SCAN && e.kind!=P_REMOTE_DEVICES && e.kind!=P_DEPLOY_WIZARD && e.kind!=P_DOUYIN_ACCOUNT && e.kind!=P_LOGIN_HEALTH && e.kind!=P_HEALTH_ARCHIVE && e.kind!=P_PLATFORM_MONITOR && e.kind!=P_BOT && e.kind!=P_BOTLIST && e.kind!=P_NEWBOT && e.kind!=P_PLATFORMBOTS && e.kind!=P_CORE_MANAGER) {
             BotRegistry.Bot owner=BotRegistry.get(currentBotId());
             if(owner!=null && !RuntimeSurfaces.builtin(owner)) {
                 Screen neutral=new CustomRuntimeScreen(this,owner,e.kind==P_BILI_ACCOUNT?BotRegistry.P_BILIBILI:platformOfStack());neutral.build();return neutral;
@@ -880,7 +932,7 @@ public class AppShell {
                     s = new ThemeScreen(this);
                     break;
                 case P_QQ:
-                    BotRegistry.Bot target = BotRegistry.get(arg == null ? currentBotId() : arg);
+                    BotRegistry.Bot target = BotRegistry.get(arg);
                     // ★ 2026-11-24 用户口径：「新登录的账号和已登录的账号是同一个启动页，只要填了 QQ 账号就能发起扫码」。
                     //   以前 legacy 走 QqScreen（有二维码），新核心走 BoundStartScreen（没二维码）⇒ 新号根本没有扫码入口。
                     //   现在两页合一：BoundStartScreen 自带容器启停 + 扫码登录 + QrPanel，legacy 与内置核心看到的是同一页。
@@ -899,9 +951,7 @@ public class AppShell {
                     s = new PlatformBotsScreen(this, arg);
                     break;
                 case P_PLATFORMBOT:
-                    s = new PlatformBotScreen(this,
-                            BotRegistry.get((arg == null || arg.length() == 0) ? currentBotId() : arg),
-                            platformOfStack());
+                    s = new PlatformBotScreen(this, BotRegistry.get(arg), platformOfStack());
                     break;
                 case P_MODELS:
                     s = new ModelsScreen(this);
@@ -955,8 +1005,10 @@ public class AppShell {
                     s = new ReconcileScreen(this);       // 待对账：解锁 / 重试失败
                     break;
                 case P_BOT:
-                    s = new BotDetailScreen(this,
-                            BotRegistry.get((arg == null || arg.length() == 0) ? currentBotId() : arg));
+                    s = new BotDetailScreen(this, BotRegistry.get(arg), null, e.workbench);
+                    break;
+                case P_ROBOT_CHAT:
+                    s = new RobotChatScreen(this, arg);
                     break;
                 case P_BOTCONFIG:
                     s = new BotConfigScreen(activity, this, (BotConfigHost) activity, arg2);
@@ -983,6 +1035,14 @@ public class AppShell {
                 case P_MODEL_LIBRARY:
                     s = new ModelLibraryScreen(this, (BotConfigHost) activity);
                     break;
+                case P_EXTENSION_LIBRARY:
+                    if (RemoteBridge.isRemote() || BotRegistry.isRemoteMode())
+                        s = placeholder("全局扩展库", "请在目标设备的设置中管理扩展库。");
+                    else if ("plugins".equals(arg)) s = new PluginLibraryScreen(this);
+                    else if ("mcp".equals(arg)) s = new McpLibraryScreen(this);
+                    else if ("skills".equals(arg)) s = new SkillLibraryScreen(this);
+                    else s = new ExtensionLibraryScreen(this);
+                    break;
                 case P_WEB_SEARCH:
                     s = new WebSearchScreen(this, (BotConfigHost) activity);
                     break;
@@ -993,7 +1053,7 @@ public class AppShell {
                     s = new LoginHealthScreen(this);
                     break;
                 case P_HEALTH_ARCHIVE:
-                    s = new HealthArchiveScreen(this);
+                    s = new HealthArchiveScreen(this, "segments".equals(arg));
                     break;
                 case P_PLATFORM_MONITOR:
                     s = new PlatformMonitorScreen(this, arg);
@@ -1016,7 +1076,17 @@ public class AppShell {
             if (kind == P_DEPLOY_WIZARD) screenCache.put(e, s);
             Ui.applyFontTree(s.root);
             // 不缓存写配置页与动态状态页，防止子页保存后返回父页用内存旧副本覆写丢失 API Key 或陷入 P_NEWBOT 空态死锁
-            if (e != null && kind != P_BOTLIST && kind != P_NEWBOT && kind != P_ENV && kind != P_PLATFORMBOTS && kind != P_PLATFORMBOT && kind != P_BOT && kind != P_QQ && kind != P_BILI_ACCOUNT && kind != P_DOUYIN_ACCOUNT && kind != P_DEPLOY_WIZARD && kind != P_CORE_MANAGER && kind != P_EXTERNAL_ACCOUNT && kind != P_VERSION && kind != P_MODELS && kind != P_MODELPICK && kind != P_PROVIDER && kind != P_PERGROUP && kind != P_PRIVATE_CHAT && kind != P_PERSONATPL && kind != P_KB && kind != P_NATIVE_MANAGE && kind != P_ADMIN_CANNED && kind != P_MODEL_LIBRARY && kind != P_WEB_SEARCH && kind != P_PERSONA_EDIT && kind != P_LOGIN_HEALTH && kind != P_HEALTH_ARCHIVE && kind != P_PLATFORM_MONITOR && kind != P_PERSON_DOSSIER && kind != P_TOOLS_MANAGE && kind != P_CALLLOG) screenCache.put(e, s);
+            if (e != null && kind != P_ROBOT_CHAT && kind != P_BOTLIST && kind != P_NEWBOT && kind != P_ENV
+                    && kind != P_PLATFORMBOTS && kind != P_PLATFORMBOT && kind != P_BOT && kind != P_QQ
+                    && kind != P_BILI_ACCOUNT && kind != P_DOUYIN_ACCOUNT && kind != P_DEPLOY_WIZARD
+                    && kind != P_CORE_MANAGER && kind != P_EXTERNAL_ACCOUNT && kind != P_VERSION
+                    && kind != P_MODELS && kind != P_MODELPICK && kind != P_PROVIDER && kind != P_PERGROUP
+                    && kind != P_PERSONATPL && kind != P_KB && kind != P_NATIVE_MANAGE
+                    && kind != P_ADMIN_CANNED && kind != P_MODEL_LIBRARY && kind != P_WEB_SEARCH
+                    && kind != P_EXTENSION_LIBRARY && kind != P_PLUGINS
+                    && kind != P_PERSONA_EDIT && kind != P_LOGIN_HEALTH && kind != P_HEALTH_ARCHIVE
+                    && kind != P_PLATFORM_MONITOR && kind != P_PERSON_DOSSIER && kind != P_TOOLS_MANAGE
+                    && kind != P_CALLLOG) screenCache.put(e, s);
             return s;
         } catch (Throwable t) {
             // 兜底：任何一页的构造 / 铺版失败都退成占位页，绝不把整个 App 崩掉。
@@ -1322,6 +1392,7 @@ public class AppShell {
     private static final class Entry {
         final int kind;
         final String arg;
+        final BotDetailScreen.Navigation workbench;
         /** 少数页面需要两个参数（例如「渠道编辑」要同时带 providerId 与预设 id），第二个放这里。 */
         final String arg2;
 
@@ -1333,6 +1404,7 @@ public class AppShell {
             this.kind = kind;
             this.arg = arg;
             this.arg2 = arg2;
+            this.workbench = kind == P_BOT ? new BotDetailScreen.Navigation("platforms".equals(arg2)) : null;
         }
     }
 }

@@ -45,6 +45,7 @@ final class BiliPlatformScreen extends Screen {
     private TextView connectStatus;
     private ScrollView pageScroll;
     private int savedScrollY = 0;
+    private String editingSlot = "";
 
     // 看板动作流水翻页状态
     private int logPage = 0;
@@ -96,18 +97,20 @@ final class BiliPlatformScreen extends Screen {
 
         boolean config = "config".equals(tab);
         boolean dashboard = "dashboard".equals(tab);
-        col.addView(header(bot == null ? "找不到机器人" : bot.name + " · " + (config ? "配置" : dashboard ? "看板" : "启动")));
+        // 登录直达只展示目标托管槽，不进入首次授权流程，也不回退到列表首项。
+        String loginId = tab.startsWith("login:") ? tab.substring(6) : null;
+        col.addView(header(bot == null ? "找不到机器人" : bot.name + " · " + (loginId != null ? "B 站登录" : config ? "配置" : dashboard ? "看板" : "启动")));
         if (bot == null) return;
 
         TextView biliMonBtn = Ui.button(activity, t, "B 站独立检测与报错处置 →", false);
         biliMonBtn.setOnClickListener(v -> shell.pushPlatformMonitor(PlatformMonitorScreen.SCOPE_BILI));
         col.addView(biliMonBtn, pad());
+        note(col, "这里管理独立 B 站账号。QQ 会话里的 B 站插件请到机器人设置 → 插件单独登录。登录核验、行为运行和消息送达是不同状态。");
 
-        String primaryBindingId = "default";
         int count = 0;
         for (BotRegistry.Binding row : bot.bindings) {
             if (!BotRegistry.P_BILIBILI.equals(row.platform)) continue;
-            if (count == 0) primaryBindingId = row.id;
+            if (loginId != null && (!row.hostedBili() || !loginId.equals(row.id))) continue;
             count++;
 
             FrameLayout card = Ui.card(activity, t);
@@ -139,7 +142,13 @@ final class BiliPlatformScreen extends Screen {
                 box.addView(Ui.text(activity, "登录态只在本机有效，换设备需要重新授权。", Theme.T_CAP, t.textTertiary), padTight());
                 TextView line = note(box, "");
                 statuses.put(row, line);
-            } else if (config) {                note(box, "私信对端：" + (row.peerId.isEmpty() ? "未设置" : row.peerId));
+            } else if (config) {
+                note(box, "固定私信对端：" + (row.peerId.isEmpty() ? "未设置" : row.peerId));
+                if (count == 1 && editingSlot.isEmpty()) editingSlot = row.id;
+                if (row.id.equals(editingSlot)) note(box, "正在编辑此账号的行为设置");
+                else button(box, "切换到此账号的行为设置", false, () -> {
+                    PromptSheet.confirm(activity,t,"切换编辑账号？","当前未保存的行为设置将被丢弃。","切换",false,()->{editingSlot=row.id;build();});
+                });
                 note(box, "记忆与知识库：" + ("isolated".equals(row.memoryMode) ? "独立" : "共享"));
                 if (row.hostedBili()) {
                     button(box, "账号操作", false, () -> PromptSheet.choose(
@@ -198,14 +207,7 @@ final class BiliPlatformScreen extends Screen {
             }
         }
 
-        // 每次进这个页都把「当前配置 + 平台开关」同步给容器里的行为层。
-        // 只在保存按钮上写是不够的：用户可能从没点过保存，容器里就永远是空的。
-        if (count > 0) {
-            try {
-                BiliRuntime.publish(activity, bot.id, primaryBindingId);
-            } catch (Exception ignored) {
-            }
-        }
+        // Browsing a dashboard must not republish the first slot to unrelated workers.
 
         if (dashboard) {
             if (count == 0) {
@@ -219,7 +221,7 @@ final class BiliPlatformScreen extends Screen {
                 emptyBox.addView(Ui.text(activity, "登录态只在本机有效，换设备需要重新授权。", Theme.T_CAP, t.textTertiary), padTight());
                 col.addView(emptyCard, pad());
             }
-            buildDashboardCards(col, primaryBindingId);
+            buildDashboardCards(col);
         }
 
         if ("start".equals(tab) && count > 0 && BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind)) {
@@ -230,14 +232,18 @@ final class BiliPlatformScreen extends Screen {
         }
 
         if (!dashboard && count == 0) {
-            note(col, "这台机器人还没有 B 站账号。");
+            note(col, loginId == null ? "这台机器人还没有 B 站账号。" : "此账号绑定已变更，请返回重新选择。");
         }
 
         if ("start".equals(tab) && BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind)
                 && bot.bindings.stream().noneMatch(b -> BotRegistry.P_BILIBILI.equals(b.platform) && b.accountId.isEmpty())) {
             button(col, "添加另一个 B 站账号", false, () -> shell.pushBiliAccounts(bot.id, "new:b-" + UUID.randomUUID()));
         } else if (config) {
-            buildBehaviorSettings(col, primaryBindingId);
+            if (!RemoteBridge.isRemote() && !editingSlot.isEmpty() && !BiliRuntime.ownsBehavior(bot.id,editingSlot))
+                note(col,"此槽位还没有独立行为运行端。旧版共享核心仅首个已绑定账号支持自动巡看和收件箱。");
+            else if (bot.bindings.stream().anyMatch(b -> BotRegistry.P_BILIBILI.equals(b.platform) && b.id.equals(editingSlot)))
+                buildBehaviorSettings(col, editingSlot);
+            else note(col,"请先选择一个 B 站账号再配置行为。");
             button(col, "管理账号绑定", false, () -> shell.pushBot(bot.id));
         }
 
@@ -273,11 +279,9 @@ final class BiliPlatformScreen extends Screen {
                     return;
                 }
                 // 平台一开，行为层就该能读到「已启用」—— 否则用户点了连接，容器里那份配置还写着 enabled=false。
-                String bindingId = "default";
-                for (BotRegistry.Binding row : bot.bindings) {
-                    if (BotRegistry.P_BILIBILI.equals(row.platform)) { bindingId = row.id; break; }
+                if (!RemoteBridge.isRemote()) for (BotRegistry.Binding row : bot.bindings) {
+                    if (row.hostedBili() && BiliRuntime.ownsBehavior(bot.id, row.id)) BiliRuntime.publish(activity, bot.id, row.id);
                 }
-                BiliRuntime.publish(activity, bot.id, bindingId);
             }
             new Thread(() -> {
                 try {
@@ -312,44 +316,47 @@ final class BiliPlatformScreen extends Screen {
         }
         if (connectStatus != null) {
             connectStatus.setVisibility(View.VISIBLE);
-            connectStatus.setText(ok ? "已启动" : "启动失败：" + (error == null ? "未知错误" : error));
+            connectStatus.setText(ok ? "已请求连接，请核对各账号状态" : "启动失败：" + (error == null ? "未知错误" : error));
         }
         refresh();
     }
 
     // ---------------------------------------------------------------- 看板卡片
 
-    private void buildDashboardCards(LinearLayout col, String bindingId) {
+    private void buildDashboardCards(LinearLayout col) {
+        if (RemoteBridge.isRemote()) {
+            note(col, "远端看板只显示目标设备返回的流水。请在账号所在设备核对配额和待审评论。");
+            buildLogOnly(col);
+            return;
+        }
         Map<String, Integer> today = BiliActionLog.todayCounts(activity, bot.id);
-        JSONObject cfg = RemoteBridge.getBiliSettings(activity, bot.id, bindingId);
 
         // 2) 今日统计卡
-        LinearLayout statsBox = addSectionCard(col, "今日统计");
+        LinearLayout statsBox = addSectionCard(col, "今日已确认记录");
         int browseCount = BiliActionLog.countOf(today, "browse");
         int commentCount = BiliActionLog.countOf(today, "comment");
-        int likeCount = BiliActionLog.countOf(today, "like");
-        note(statsBox, "浏览视频：" + browseCount + "  ·  发出评论：" + commentCount + "  ·  点赞：" + likeCount);
+        note(statsBox, "巡看记账：" + browseCount + "  ·  评论受理：" + commentCount + "  ·  私信回复：" + BiliActionLog.countOf(today,"dm"));
+        note(statsBox, "按机器人汇总可读流水，每个运行端最多读末尾 512 KB。不是完整日用量，也不代表对方已看到。");
 
         // 3) 配额卡
-        LinearLayout quotaBox = addSectionCard(col, "今日配额");
-        int coinCount = BiliActionLog.countOf(today, "coin");
-        int followCount = BiliActionLog.countOf(today, "follow");
-        int maxComment = BiliSettings.getInt(cfg, "write.commentPerDay", 10);
-        int maxLike = BiliSettings.getInt(cfg, "write.likePerDay", 50);
-        int maxCoin = BiliSettings.getInt(cfg, "write.coinPerDay", 10);
-        int maxFollow = BiliSettings.getInt(cfg, "write.followPerDay", 5);
-        note(quotaBox, "评论 " + commentCount + "/" + maxComment
-                + "  ·  点赞 " + likeCount + "/" + maxLike
-                + "\n投币 " + coinCount + "/" + maxCoin
-                + "  ·  关注 " + followCount + "/" + maxFollow);
+        LinearLayout quotaBox = addSectionCard(col, "各账号行为设置");
+        for (BotRegistry.Binding slot : bot.bindings) {
+            if (!BotRegistry.P_BILIBILI.equals(slot.platform) || !BiliRuntime.ownsBehavior(bot.id,slot.id)) continue;
+            JSONObject settings = BiliSettings.get(activity,bot.id,slot.id);
+            String dm = settings.optBoolean("dm.enabled") ? settings.optInt("dm.maxPerDay") + " 条/日" : "关闭";
+            String comment = settings.optBoolean("write.enabled") ? settings.optInt("write.commentPerDay") + " 条/日"
+                    + (settings.optBoolean("write.reviewBeforeSend") ? "（逐条审核）" : "（免逐条审核）") : "关闭";
+            note(quotaBox, "UID " + slot.accountId + " · 每小时上限 " + settings.optInt("risk.maxPerHour")
+                    + " 次\n私信回复：" + dm + " · 评论：" + comment);
+        }
+        if (quotaBox.getChildCount() == 0) note(quotaBox, "暂无独立行为账号");
 
         // 3.5) 待审评论卡：只要有草稿就显示（草稿只会在「发送前先审」下产生），
         //      这样即使用户事后把这个开关关了，已经排队的草稿仍然能处理，不会变成谁也看不见的悬案。
-        boolean reviewBeforeSend = BiliSettings.getBool(cfg, "write.reviewBeforeSend", false);
         java.util.List<org.json.JSONObject> pendingRows = BiliRuntime.pendingComments(activity, bot.id);
         if (!pendingRows.isEmpty()) {
             LinearLayout pendingBox = addSectionCard(col, "待审评论 · " + pendingRows.size() + " 条");
-            note(pendingBox, "点「通过」才会真的发出去；「不通过」只丢弃草稿。");
+            note(pendingBox, "通过仅提交发送申请。需在流水中核对是否受理、限额或结果未知。");
             int shown = 0;
             for (final org.json.JSONObject row : pendingRows) {
                 if (shown++ >= 5) break;
@@ -359,9 +366,11 @@ final class BiliPlatformScreen extends Screen {
                 LinearLayout.LayoutParams lp = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
                 if (shown > 1) lp.topMargin = dp(Theme.S2);
                 pendingBox.addView(tv, lp);
-                pendingBox.addView(Ui.text(activity, bvid + "  ·  " + text.length() + " 字", Theme.T_CAP, t.textTertiary), padTight());
+                String account = row.optString("accountId", "");
+                pendingBox.addView(Ui.text(activity, (account.isEmpty() ? "账号未标注" : "UID " + account)
+                        + "  ·  " + bvid + "  ·  " + text.length() + " 字", Theme.T_CAP, t.textTertiary), padTight());
                 LinearLayout row2 = Ui.row(activity);
-                final String pendingId = row.optString("id", "");
+                final String pendingId = row.optString("decisionKey", row.optString("id", ""));
                 TextView approveBtn = Ui.button(activity, t, "通过", true);
                 approveBtn.setOnClickListener(v -> decidePending(bot.id, "approve", pendingId));
                 LinearLayout.LayoutParams lpA = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
@@ -378,11 +387,11 @@ final class BiliPlatformScreen extends Screen {
             if (pendingRows.size() > 5) {
                 note(pendingBox, "还有 " + (pendingRows.size() - 5) + " 条，处理完再刷新。");
             }
-        } else if (!reviewBeforeSend) {
-            // 自动发送模式下给一句状态，免得用户找不到"我的评论去哪了"。
-            note(addSectionCard(col, "待审评论"), "未开启「发送前先审」。生成后直接发。");
-        }
+        } else note(addSectionCard(col, "待审评论"), "当前未读到可处理的待审草稿。各账号授权和审核偏好见上方。");
+        buildLogOnly(col);
+    }
 
+    private void buildLogOnly(LinearLayout col) {
         // 4) 动作流水卡 + B 站诊断黑匣子入口
         LinearLayout logBox = addSectionCard(col, "动作流水");
         logListBox = Ui.column(activity);
@@ -447,9 +456,23 @@ final class BiliPlatformScreen extends Screen {
         browseFree.setOnCheckedChangeListener((view, checked) -> browseZones.setEnabled(!checked));
 
         final CheckBox readEnabled = check(basicBox, "启用评论区读取", BiliSettings.getBool(cfg, "read.enabled", true));
-        final CheckBox writeEnabled = check(basicBox, "启用评论/点赞/投币等写操作（默认关）", BiliSettings.getBool(cfg, "write.enabled", false));
-        final CheckBox writeReview = check(basicBox, "发评论前先由我审核（推荐开启）", BiliSettings.getBool(cfg, "write.reviewBeforeSend", true));
+        final boolean legacyWrites = BiliSettings.legacyWrites(cfg);
+        LinearLayout grantBox = addSectionCard(col, "账号互动授权");
+        if (legacyWrites) note(grantBox, "此账号仍使用旧版总授权。下方已按旧授权预选，确认保存并重连后才改为逐项授权。");
+        note(grantBox, "只授权勾选的动作。授权不代表自动执行；发动态和投稿需要单独审批，此处不开放。");
+        final CheckBox writeEnabled = check(grantBox, "发布或回复视频评论", BiliSettings.getBool(cfg, "write.enabled", false));
+        final CheckBox writeReview = check(grantBox, "评论发送前逐条审核", BiliSettings.getBool(cfg, "write.reviewBeforeSend", false));
+        writeReview.setEnabled(writeEnabled.isChecked());
+        writeEnabled.setOnCheckedChangeListener((view, enabled) -> writeReview.setEnabled(enabled));
+        final CheckBox writeLike = check(grantBox, "给视频或评论点赞", BiliSettings.getBool(cfg, "write.likeEnabled", false));
+        final CheckBox writeFavorite = check(grantBox, "将视频加入收藏夹", BiliSettings.getBool(cfg, "write.favoriteEnabled", false));
+        final CheckBox writeCoin = check(grantBox, "给视频投币（消耗账号硬币）", BiliSettings.getBool(cfg, "write.coinEnabled", false));
+        final CheckBox writeFollow = check(grantBox, "关注 UP 主", BiliSettings.getBool(cfg, "write.followEnabled", false));
+        note(grantBox, "投币时附带点赞需同时授权点赞。以上不含三连、删除、取消操作或拉黑。修改后请重新连接此账号。");
         final CheckBox dmEnabled = check(basicBox, "启用私信自动回复（默认关）", BiliSettings.getBool(cfg, "dm.enabled", false));
+        note(basicBox,"仅处理新来信，不主动私信。黑名单优先，黑白名单各最多 200 个 UID。修改后请重新连接此账号。");
+        final EditText dmAllow = textInput(basicBox, "私信白名单 UID（逗号分隔，空为全部）", BiliSettings.joinCsv(BiliSettings.getStringList(cfg,"dm.allowUids")));
+        final EditText dmDeny = textInput(basicBox, "私信黑名单 UID（逗号分隔）", BiliSettings.joinCsv(BiliSettings.getStringList(cfg,"dm.denyUids")));
         final CheckBox liveEnabled = check(basicBox, "启用直播间互动（默认关）", BiliSettings.getBool(cfg, "live.enabled", false));
         final CheckBox riskStopVerify = check(basicBox, "遇到验证码或风控立即停止（推荐开启）", BiliSettings.getBool(cfg, "risk.stopOnVerify", true));
 
@@ -525,7 +548,7 @@ final class BiliPlatformScreen extends Screen {
         // 进阶：私信与直播
         LinearLayout dmBox = addSectionCard(advWrap, "私信与直播细调");
         final EditText dmMaxPerDay = numInput(dmBox, "每日私信上限（0-100）", BiliSettings.getInt(cfg, "dm.maxPerDay", 20));
-        final EditText dmPollSeconds = numInput(dmBox, "私信轮询间隔秒（5-120）", BiliSettings.getInt(cfg, "dm.pollSeconds", 15));
+        final EditText dmPollSeconds = numInput(dmBox, "私信检查最短间隔（5–120 秒，仍受限额与冷却约束）", BiliSettings.getInt(cfg, "dm.pollSeconds", 15));
         final EditText liveRooms = textInput(dmBox, "直播房间号（逗号分隔）", BiliSettings.joinCsv(BiliSettings.getStringList(cfg, "live.rooms")));
         final EditText liveDanmaku = numInput(dmBox, "每小时弹幕上限（0-120）", BiliSettings.getInt(cfg, "live.danmakuPerHour", 20));
 
@@ -593,8 +616,17 @@ final class BiliPlatformScreen extends Screen {
             Integer vBackoff = parseRange(riskBackoff, 1, 240);
             if (vBackoff == null) return;
 
-            JSONObject next = BiliSettings.defaults();
+            for (EditText input : new EditText[]{dmAllow,dmDeny}) {
+                List<String> ids=BiliSettings.splitCsv(input.getText().toString());
+                if (ids.size()>200 || ids.stream().anyMatch(uid->!validUid(uid)) || (!input.getText().toString().trim().isEmpty() && ids.isEmpty())) {
+                    input.setError("请输入有效 UID，用逗号分隔，最多 200 个");input.requestFocus();return;
+                }
+            }
+            JSONObject next;
             try {
+                next = new JSONObject(cfg.toString());
+                next.put("dm.allowUids", BiliSettings.toJsonArray(BiliSettings.splitCsv(dmAllow.getText().toString())));
+                next.put("dm.denyUids", BiliSettings.toJsonArray(BiliSettings.splitCsv(dmDeny.getText().toString())));
                 next.put("browse.enabled", browseEnabled.isChecked());
                 next.put("browse.sources", BiliSettings.toJsonArray(BiliSettings.splitCsv(browseSources.getText().toString())));
                 next.put("admin.uid", adminUid.getText().toString().trim());
@@ -615,7 +647,12 @@ final class BiliPlatformScreen extends Screen {
                 next.put("read.order", orderVal.isEmpty() ? "hot" : orderVal);
                 next.put("read.storeToLibrary", readStore.isChecked());
 
+                next.put("write.grantsVersion", 1);
                 next.put("write.enabled", writeEnabled.isChecked());
+                next.put("write.likeEnabled", writeLike.isChecked());
+                next.put("write.favoriteEnabled", writeFavorite.isChecked());
+                next.put("write.coinEnabled", writeCoin.isChecked());
+                next.put("write.followEnabled", writeFollow.isChecked());
                 next.put("write.commentPerDay", vCommentDay.intValue());
                 next.put("write.commentPerVideo", vCommentVideo.intValue());
                 next.put("write.likePerDay", vLikeDay.intValue());
@@ -642,11 +679,35 @@ final class BiliPlatformScreen extends Screen {
                 next.put("risk.maxPerHour", vRiskHour.intValue());
                 next.put("risk.backoffMinutes", vBackoff.intValue());
                 next.put("risk.stopOnVerify", riskStopVerify.isChecked());
-            } catch (JSONException ignored) {
-            }
+            } catch (JSONException invalid) { host().toast("配置格式有误，未保存"); return; }
 
-            RemoteBridge.putBiliSettings(activity, bot.id, bindingId, next);
-            host().toast("行为设置已保存");
+            if (RemoteBridge.isRemote() && !cfg.has("write.grantsVersion")) {
+                host().toast("目标设备不支持逐项授权，请先更新目标设备");
+                return;
+            }
+            Runnable save = () -> {
+                try {
+                    if (legacyWrites) next.put("write.confirmMigration", true);
+                    RemoteBridge.putBiliSettings(activity, bot.id, bindingId, next);
+                } catch (JSONException | IllegalArgumentException | IllegalStateException invalid) {
+                    host().toast("保存失败，请重新打开配置核对授权");
+                    return;
+                }
+                host().toast(RemoteBridge.isRemote()?"已请求远端保存，请重新打开核对":"已保存行为设置，连接授权变更需重连");
+                if (legacyWrites && !RemoteBridge.isRemote()) build();
+            };
+            if (legacyWrites) {
+                List<String> kept = new ArrayList<>();
+                if (writeEnabled.isChecked()) kept.add("评论");
+                if (writeLike.isChecked()) kept.add("点赞");
+                if (writeFavorite.isChecked()) kept.add("收藏");
+                if (writeCoin.isChecked()) kept.add("投币");
+                if (writeFollow.isChecked()) kept.add("关注");
+                PromptSheet.confirm(activity, t, "将旧版总授权改为逐项授权？",
+                        "重连后保留的公开互动：" + (kept.isEmpty() ? "无" : BiliSettings.joinCsv(kept))
+                        + "。其他旧写权限将收回，包括动态、投稿、删除和拉黑。私信另按私信设置执行。取消则不保存本次修改。",
+                        "确认迁移并保存", true, save);
+            } else save.run();
         });
     }
 
@@ -803,7 +864,7 @@ final class BiliPlatformScreen extends Screen {
             host().toast("没能把命令交给运行端，请稍后重试");
             return;
         }
-        host().toast("approve".equals(action) ? "已交给运行端发送，稍后看流水" : "已丢弃这条草稿");
+        host().toast("已提交审核决定，稍后请核对流水");
         build();
     }
 
@@ -841,7 +902,8 @@ final class BiliPlatformScreen extends Screen {
             return;
         }
         setRowFeedback(row, "需要授权，已弹出授权窗");
-        String authMsg = (row.peerId.isEmpty() ? "未授权任何私信对端。" : "仅允许配置的私信对端 UID：" + row.peerId)
+        String authMsg = (row.peerId.isEmpty() ? "未指定固定私信对端。" : "固定私信对端 UID：" + row.peerId)
+                + "\n收件箱自动回复、黑白名单及互动权限按此账号的行为设置执行。"
                 + "\n\n登录成功后保存到目标设备，下次可快速登录。";
         PromptSheet.confirm(
                 activity, t,
@@ -944,7 +1006,7 @@ final class BiliPlatformScreen extends Screen {
         form.addView(Ui.strong(activity, bot.name, Theme.T_CARD, t.textPrimary));
         note(form, "B 站账号 UID：" + selected.accountId);
         EditText peer = input(form, "允许私信的对端 UID（选填）", selected.peerId);
-        note(form, "留空不启用私信，仅填写已同意的对端。");
+        note(form, "此栏只指定固定对端。收件箱自动回复和黑白名单在本账号的行为设置中管理。");
         CheckBox isolate = new CheckBox(activity);
         isolate.setText("此账号单独使用记忆和知识库");
         isolate.setTextColor(t.textPrimary);
@@ -1019,6 +1081,9 @@ final class BiliPlatformScreen extends Screen {
                     fb = null;
                 }
                 out = BiliPlatformState.label(state, row.accountId, s == null ? "" : s.optString("selfId"));
+                if ("invalid_configuration".equals(state) && s != null) out += "\n" + s.optString("lastError", "请检查账号授权与私信名单");
+                if ("authorization_failed".equals(state) && s != null && !s.optString("lastError").isEmpty())
+                    out = "授权未完成：" + s.optString("lastError");
                 if (fb != null) {
                     out = fb + "\n" + out;
                 }

@@ -253,6 +253,10 @@ test('M4: 统一工具目录、单工具开关过滤（保护核心工具）与�
   assert.equal(isToolDisabled(cfg, 'dice'), true);
   assert.equal(isToolDisabled(cfg, 'mcp__demo__weather'), true);
   assert.equal(catalog.mcp[0].enabled, false);
+  const poke = catalog.builtin.find(tool => tool.id === 'send_poke');
+  assert.equal(poke.available, false); assert.equal(poke.enabled, false);
+  assert.match(poke.reason, /接收/);
+  assert.equal(buildToolsPromptSnippet(['send_poke'], catalog), '');
 
   // 人设提示词一键填充 + 二次填充不重复
   const snippet1 = buildToolsPromptSnippet(['web_search', 'get_message_images'], catalog);

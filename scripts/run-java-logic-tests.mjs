@@ -29,10 +29,11 @@ const REMOTE_LOGIC = ['RemoteCrypto.java', 'StunClient.java', 'MqttSignaling.jav
 const QRGEN_LOGIC = ['BitBuffer.java', 'DataTooLongException.java', 'QrCode.java', 'QrSegment.java'];
 // P14：v2 部件索引的读取器也刻意不 import Android，所以进纯逻辑测试
 const INSTALL_LOGIC = ['ComponentIndex.java'];
+const SHELL_LOGIC = ['LogSecretRedactor.java','ShellRuntimeGuards.java'];
 const NET_LOGIC = ['MirrorFetch.java'];
 const DOUYIN_LOGIC = ['Desk.java'];
 
-const logicSrcs = LOGIC.map((n) => path.join(UI, n));
+const logicSrcs = [...LOGIC.map((n) => path.join(UI, n)), ...SHELL_LOGIC.map(n => path.join(UI, '..', n))];
 for (const f of logicSrcs) {
   if (!fs.existsSync(f)) {
     console.error('✗ 缺逻辑类：' + f);
@@ -62,6 +63,9 @@ fs.mkdirSync(path.join(stage, 'com/whaleonebot/net'), { recursive: true });
 fs.mkdirSync(path.join(stage, 'com/whaleonebot/douyin/mobile'), { recursive: true });
 fs.mkdirSync(classes, { recursive: true });
 
+for (const n of SHELL_LOGIC) {
+  fs.copyFileSync(path.join(UI, '..', n), path.join(stage, 'com/whaleonebot', n));
+}
 for (const n of LOGIC) {
   fs.copyFileSync(path.join(UI, n), path.join(stage, 'com/whaleonebot/ui', n));
 }
@@ -85,6 +89,7 @@ for (const f of testSrcs) {
 }
 
 const files = [
+  ...SHELL_LOGIC.map(n => path.join(stage, 'com/whaleonebot', n)),
   ...LOGIC.map((n) => path.join(stage, 'com/whaleonebot/ui', n)),
   ...REMOTE_LOGIC.map((n) => path.join(stage, 'com/whaleonebot/remote', n)),
   ...QRGEN_LOGIC.map((n) => path.join(stage, 'io/nayuki/qrcodegen', n)),

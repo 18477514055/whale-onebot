@@ -86,30 +86,29 @@ export function createKnowledgeHub({ dataDir, logger } = {}) {
   }
 
   function searchBili(query, limit) {
-    const q = String(query || '').toLowerCase();
-    if (!q) return [];
+    const q = String(query || '').trim().toLowerCase();
     const hits = [];
     for (const v of readJsonl(path.join(biliDir, 'videos.jsonl'))) {
-      const hay = `${v.title ?? ''} ${v.author ?? ''} ${v.desc ?? ''}`.toLowerCase();
+      const hay = `${v.bvid ?? ''} ${v.title ?? ''} ${v.author ?? ''} ${v.desc ?? ''}`.toLowerCase();
       if (!hay.includes(q)) continue;
       hits.push({
         source: 'bili',
         title: String(v.title ?? '').slice(0, 60),
         text: snippet(`${v.title ?? ''}｜${v.author ?? ''}｜${v.desc ?? ''}`, q),
         ref: String(v.bvid ?? ''),
-        at: Number(v.at) || 0,
+        at: Number(v.lastSeenAt ?? v.firstSeenAt ?? v.at) || 0,
       });
     }
-    for (const c of readJsonl(path.join(biliDir, 'comments.jsonl'))) {
-      const hay = String(c.text ?? '').toLowerCase();
-      if (!hay.includes(q)) continue;
-      hits.push({
-        source: 'bili',
-        title: `评论 · ${String(c.bvid ?? '')}`,
-        text: snippet(c.text, q),
-        ref: String(c.rpid ?? c.bvid ?? ''),
-        at: Number(c.at) || 0,
-      });
+    for (const [file, label] of [['comments','评论'],['replies','回复'],['digest','摘要']]) {
+      for (const c of readJsonl(path.join(biliDir, file + '.jsonl'))) {
+        const text = String(c.text ?? c.summary ?? '').trim();
+        if (!text || !`${c.bvid ?? ''} ${c.title ?? ''} ${text}`.toLowerCase().includes(q)) continue;
+        hits.push({
+          source: 'bili', title: `${label} · ${String(c.title || c.bvid || '')}`,
+          text: snippet(text, q), ref: String(c.rpid || c.bvid || ''),
+          at: Number(c.storedAt ?? c.condensedAt ?? c.at) || 0,
+        });
+      }
     }
     return hits.sort((a, b) => b.at - a.at).slice(0, limit);
   }
@@ -168,7 +167,8 @@ export function createKnowledgeHub({ dataDir, logger } = {}) {
   function search(query, { limit = 6, sources, perSource = 3 } = {}) {
     const want = new Set(listify(sources).length ? sources : ['bili', 'knowledge', 'memory']);
     const out = [];
-    if (want.has('bili')) out.push(...searchBili(query, perSource));
+    // 仅显式请求 B 站来源时允许空查询取最近记录；不混入私信与待审草稿。
+    if (want.has('bili') && (String(query ?? '').trim() || want.size === 1)) out.push(...searchBili(query, perSource));
     if (want.has('knowledge')) out.push(...searchKnowledge(query, perSource));
     if (want.has('memory')) out.push(...searchMemory(query, perSource));
     return out.slice(0, Math.max(1, Number(limit) || 6));

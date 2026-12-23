@@ -47,7 +47,13 @@ public final class BiliSettings {
             o.put("read.order", "hot");
             o.put("read.storeToLibrary", true);
 
+            // v1 的 write.enabled 只控制评论，沿用旧键供行为调度器读取。
+            o.put("write.grantsVersion", 1);
             o.put("write.enabled", false);
+            o.put("write.likeEnabled", false);
+            o.put("write.favoriteEnabled", false);
+            o.put("write.coinEnabled", false);
+            o.put("write.followEnabled", false);
             o.put("write.commentPerDay", 10);
             o.put("write.commentPerVideo", 1);
             o.put("write.likePerDay", 50);
@@ -56,9 +62,11 @@ public final class BiliSettings {
             o.put("write.replyOnly", true);
             o.put("write.minChars", 15);
             o.put("write.maxChars", 80);
-            o.put("write.reviewBeforeSend", true);
+            o.put("write.reviewBeforeSend", false);
 
             o.put("dm.enabled", false);
+            o.put("dm.allowUids", new JSONArray());
+            o.put("dm.denyUids", new JSONArray());
             o.put("dm.maxPerDay", 20);
             o.put("dm.pollSeconds", 15);
 
@@ -94,21 +102,51 @@ public final class BiliSettings {
         if (raw == null || raw.isEmpty()) return out;
         try {
             JSONObject saved = new JSONObject(raw);
+            // Old saves without a review flag inherited the previous conservative default.
+            if (!saved.has("write.reviewBeforeSend")) out.put("write.reviewBeforeSend", true);
             Iterator<String> keys = saved.keys();
             while (keys.hasNext()) {
                 String k = keys.next();
                 out.put(k, saved.get(k));
+            }
+            // 只从本机已保存、确曾放开旧总开关的记录推导。读取时不改写用户配置。
+            boolean legacy = !saved.has("write.grantsVersion") && Boolean.TRUE.equals(saved.opt("write.enabled"))
+                    && !saved.has("write.likeEnabled") && !saved.has("write.favoriteEnabled")
+                    && !saved.has("write.coinEnabled") && !saved.has("write.followEnabled");
+            out.put("write.grantsVersion", legacy ? 0 : 1);
+            if (legacy) {
+                for (String action : new String[]{"like", "favorite", "coin", "follow"}) out.put("write." + action + "Enabled", true);
             }
         } catch (JSONException ignored) {
         }
         return out;
     }
 
+    public static boolean legacyWrites(JSONObject policy) {
+        return policy != null && policy.optInt("write.grantsVersion", -1) == 0 && Boolean.TRUE.equals(policy.opt("write.enabled"));
+    }
+
+    public static JSONObject writeGrants(JSONObject policy) throws JSONException {
+        JSONObject grants = new JSONObject().put("comment", Boolean.TRUE.equals(policy.opt("write.enabled")));
+        for (String action : new String[]{"like", "favorite", "coin", "follow"}) {
+            grants.put(action, Boolean.TRUE.equals(policy.opt("write." + action + "Enabled")));
+        }
+        return grants;
+    }
+
     /** 保存配置对象到 SharedPreferences。 */
     public static void put(Context ctx, String botId, String bindingId, JSONObject value) {
         if (ctx == null || value == null) return;
         SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-        sp.edit().putString(prefKey(botId, bindingId), value.toString()).apply();
+        if (legacyWrites(get(ctx,botId,bindingId)) && !Boolean.TRUE.equals(value.opt("write.confirmMigration"))) {
+            throw new IllegalStateException("请重新打开配置，确认旧版写权限的迁移范围");
+        }
+        try {
+            JSONObject stored = new JSONObject(value.toString());
+            stored.remove("write.confirmMigration");
+            stored.put("write.grantsVersion", 1);
+            sp.edit().putString(prefKey(botId, bindingId), stored.toString()).apply();
+        } catch (JSONException invalid) { throw new IllegalArgumentException("配置格式有误，未保存"); }
         // 配置只在 App 里，行为层在容器里 —— 每次保存顺手把它写进两边共用的数据目录，
         // 否则用户改了半天参数，运行端读到的还是上一份（或者一份都没有）。
         try {

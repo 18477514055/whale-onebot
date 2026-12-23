@@ -1181,6 +1181,16 @@ test('UID-only friend categories reject partial or mismatched profiles and a cha
   await assert.rejects(f.bridge.call('get_friend_list'), { code: 'STALE_SESSION' });
 });
 
+test('grouped friend reads request a native refresh only with no_cache', async t => {
+  const f = fixture(), flags = [];
+  f.buddy.getBuddyListV2 = (_start, refresh) => { flags.push(refresh); return {result:0,data:[]}; };
+  await f.bridge.attach();
+  t.after(() => f.bridge.detach());
+  await f.bridge.call('get_friends_with_category');
+  await f.bridge.call('get_friends_with_category', {no_cache:true});
+  assert.deepEqual(flags,[false,true]);
+});
+
 test('grouped friend action retains category order and resolves shared UIDs once', async t => {
   const f = fixture();
   const member = { uin: '10002', coreInfo: { nick: 'Second friend' } };
@@ -1204,7 +1214,8 @@ test('grouped friend action retains category order and resolves shared UIDs once
   };
   await f.bridge.attach();
   t.after(() => f.bridge.detach());
-  const getGroups = () => f.bridge.call('get_friends_with_category');
+  // This test mutates the second native response, so explicitly bypass both caches.
+  const getGroups = () => f.bridge.call('get_friends_with_category', { no_cache: true });
   assert.deepEqual(await getGroups(), [
     { categoryId: 2, categoryName: 'First category', categoryMbCount: 1,
       buddyList: [{ user_id: Number(FRIEND), nickname: 'First friend', remark: '', category_id: 2 }] },
@@ -1928,7 +1939,7 @@ test('abort before leave is not started; abort after native invocation is unknow
 });
 
 test('poke maps to sendNudge with receiver/caller UID and group confId', async () => {
-  const f = fixture();
+  const f = fixture({bridgeOptions:{experimentalNudge:true}});
   f.msg.sendNudge = param => { f.calls.push(['nudge', param]); return { result: 0 }; };
   f.setIdentity({ user_id: BOT, uid: 'u_bot', online: true, sessionId: 'synthetic-session-A' });
   await f.bridge.attach();
@@ -1943,11 +1954,15 @@ test('poke maps to sendNudge with receiver/caller UID and group confId', async (
 
 test('set_online_status maps to msg.setStatus with NapCat status table', async () => {
   const f = fixture();
+  let transitions=0;
+  f.bridge.session.switchToBackGround=f.bridge.session.switchToFront=()=>{transitions++;};
   f.msg.setStatus = param => { f.calls.push(['status', param]); return { result: 0 }; };
   await f.bridge.attach();
   assert.ok(f.bridge.capabilities().includes('set_online_status'));
   await f.bridge.call('set_online_status', { status: 30, ext_status: 1, battery_status: 80 });
   assert.deepEqual(f.calls.find(x => x[0] === 'status')[1], { status: 30, extStatus: 1, batteryStatus: 80 });
+  await f.bridge.call('set_online_status', { status: 10 });
+  assert.equal(transitions,0);
   await assert.rejects(f.bridge.call('set_online_status', { status: 999 }), { code: 'INVALID_PARAMS' });
   f.bridge.detach();
 });

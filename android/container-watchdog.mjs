@@ -24,6 +24,7 @@ const NON_RESTARTABLE_PHASES = new Set([
 
 const BLOCK_RESTART_REASONS = new Set([
   'kicked_1006501',
+  'native_kicked_offline',
   'token_expired_140022015',
   'manual_logout',
   'switch_account',
@@ -40,7 +41,86 @@ export function extractMsfTicketErrorCode(raw) {
   return m ? m[1] : '';
 }
 
-/** 识别 NTQQ MSF 会话票据失效错误（-10004 A2/D2 失效、-10003 未登录/无 A2）：温和 wake 无法自愈，需靠免扫码快登重建会话。 */
+// Only an explicit first argument can supply a code. Never stringify a native object,
+// invoke its getters or feed the description/reason back into session control.
+export function inspectMsfCallback(args, statusChange = false) {
+  const type = i => i >= args.length ? 'omitted' : args[i] === null ? 'null' : typeof args[i];
+  const [first, second] = args;
+  const fields = {argc:args.length, firstType:type(0), secondType:type(1)};
+  if (typeof second === 'string') {
+    fields.secondContent = second.length === 0 ? 'empty' : !second.trim() ? 'blank' : 'filtered';
+    if (!statusChange && ['InvalidD2','D2Key2NotExisted','登录已过期','登录态失效','连接超时','网络连接失败'].includes(second)) {
+      fields.secondContent = 'literal';
+      fields.msfDescription = second;
+    }
+  } else if (statusChange && Number.isInteger(second) && Math.abs(second) <= 9999) {
+    fields.changeReasonType = second;
+  }
+  const scalar = x => typeof x === 'string' || Number.isSafeInteger(x) ? String(x) : '';
+  let text = scalar(first), field = 'argument';
+  if (statusChange) {
+    const status = text.length <= 32 && /^(?:[0-9]{1,4}|connected|online|offline|disconnected|kdisconnected|login-disconnected|connecting)$/i.test(text.trim()) ? text.trim() : 'unknown';
+    return {fields, status};
+  }
+  if (first && typeof first === 'object') {
+    try {
+      for (const key of ['code','errCode','result']) {
+        const d = Object.getOwnPropertyDescriptor(first,key);
+        if (!d?.enumerable || !('value' in d) || !/^-?\d{1,9}$/.test(scalar(d.value))) continue;
+        field = key;
+        text = scalar(d.value);
+        break;
+      }
+    } catch { /* opaque native object */ }
+  }
+  const sourceCode = /^(?:-\d{1,9}|\d{1,4}|1006501|1006514)$/.test(text) ? text : null;
+  if (sourceCode) fields.codeField = field;
+  const ticketCode = extractMsfTicketErrorCode(text);
+  const kicked = /1006501|kicked/i.test(text);
+  return {fields, sourceCode, ticketCode, kicked, summary:sourceCode || ticketCode || (kicked ? 'kicked' : 'unknown')};
+}
+
+/** [layer: shell-android] Passive evidence only. No network, recovery or authentication decisions.
+ * Local review thresholds, not platform limits. Re-arm only after measured recovery.
+ */
+export function createMinuteObservations() {
+  let segment = '', lastAt = 0;
+  const latched = new Set();
+  const valid = n => Number.isSafeInteger(n) && n >= 0;
+  return ({loginSegmentId, now, intervalMs, ticket, lastInboundAt, lastOutboundOkAt, resource, fdCount}) => {
+    if (!loginSegmentId || !valid(now)) return [];
+    if (loginSegmentId !== segment) { segment = loginSegmentId; lastAt = 0; latched.clear(); }
+    const rows = [];
+    function observe(code, actual, threshold, hit, clear, domain = 'process') {
+      if (clear) latched.delete(code);
+      if (!hit || latched.has(code)) return;
+      latched.add(code);
+      rows.push({kind:'observation',code,domain,source:'local.check',evidence:'observed',
+        rule:{id:code,actual,threshold},snapshot:{intervalMs,lastInboundAt,lastOutboundOkAt}});
+    }
+    const gap = now < lastAt || !Number.isSafeInteger(intervalMs) || intervalMs < 0 || intervalMs > 120000;
+    observe('SESSION_SAMPLE_GAP',Number.isSafeInteger(intervalMs)?intervalMs:null,120000,gap,!gap);
+    lastAt=now;
+    const lastTraffic = Math.max(lastInboundAt || 0,lastOutboundOkAt || 0);
+    const pending = ticket?.count > 0 && valid(ticket.firstErrAt) && ticket.firstErrAt > 0 && now >= ticket.firstErrAt;
+    const age = pending ? now-ticket.firstErrAt : 0;
+    observe('TICKET_TRAFFIC_PENDING',age,60000,pending && lastTraffic < ticket.firstErrAt && age >= 60000,
+      !pending || lastTraffic >= ticket.firstErrAt,'qq_auth');
+    const free = resource?.availableBytes, limit=resource?.fdSoftLimit;
+    if (valid(free)) observe('STORAGE_LOW',Math.floor(free/1048576),256,free<256*1048576,free>=384*1048576);
+    if (valid(limit) && limit>0 && valid(fdCount)) {
+      const pct=Math.floor(fdCount*100/limit);
+      observe('FD_PRESSURE',pct,80,pct>=80,pct<70);
+    }
+    const lag=resource?.loopP95Ms;
+    if (valid(lag)) observe('LOOP_DELAY_HIGH',lag,1000,lag>=1000,lag<500);
+    const queue=resource?.pendingBatches;
+    if (valid(queue)) observe('WRITER_BACKLOG',queue,12,queue>=12,queue<6);
+    return rows;
+  };
+}
+
+/** 识别本地连续错误规则关注的两个码；不推定服务端撤销了票据。 */
 export function isMsfTicketInvalidError(code) {
   const s = extractMsfTicketErrorCode(code);
   return s === '-10003' || s === '-10004';
@@ -54,6 +134,7 @@ export function isMsfTicketInvalidError(code) {
  */
 export function createSsoTicketStormTracker({
   minCount = 3,
+  maxErrorGapMs = 120_000,
   defaultHoldMs = 180_000,
   defaultInboundSilenceMs = 180_000
 } = {}) {
@@ -67,6 +148,11 @@ export function createSsoTicketStormTracker({
     noteError(rawCode, now = Date.now()) {
       const code = extractMsfTicketErrorCode(rawCode);
       if (!code) return false;
+      // 相隔很久的孤立回调不能拼作连续异常；时钟倒退也从新证据起算。
+      if (count && (now < lastErrAt || now - lastErrAt > maxErrorGapMs)) {
+        count = 0;
+        firstErrAt = 0;
+      }
       if (firstErrAt <= 0) firstErrAt = now;
       count += 1;
       lastErrAt = now;
@@ -102,11 +188,14 @@ export function createSsoTicketStormTracker({
       const stormActive = count >= minCount;
       const held = stormActive && activeDurationMs >= holdMs;
       const inboundSilent = Number(inboundSilentMs || 0) >= inboundSilenceNeedMs;
+      // 一小簇错误之后仅有静默，不能靠等待就把旧错误升级为停止依据。
+      const recent = count > 0 && now >= lastErrAt && now - lastErrAt <= maxErrorGapMs;
       return {
         stormActive,
         held,
         inboundSilent,
-        dead: held && inboundSilent,
+        recent,
+        dead: held && inboundSilent && recent,
         count,
         firstErrAt,
         lastErrAt,
@@ -425,7 +514,7 @@ export function classifyLoginError(result, errMsg = '', verifyUrl = '') {
     return {
       code: 'qq_device_ecdh_verify_140022010',
       phase: 'waiting-manual-login',
-      message: '滑块校验已通过，但腾讯触发了手机 QQ 专属 ECDH 设备锁核验（140022010），普通网页无法承接此页（继续打开只会提示升级手机 QQ）。请直接点击上方「扫码登录」完成一次登录即可建立设备信任',
+      message: '收到验证请求（140022010），当前验证入口不支持此请求。可选择扫码登录。',
       verifyUrl: '',
       needsManualLogin: true,
       blockAutoRestart: true
@@ -437,9 +526,7 @@ export function classifyLoginError(result, errMsg = '', verifyUrl = '') {
     return {
       code: isNewDevice ? 'new_device_verify_qr_required' : 'verify_qr_required',
       phase: 'waiting-manual-login',
-      message: (msgStr ? msgStr + '。' : '') + (isNewDevice
-        ? '腾讯安全中心触发新设备/安全校验，请直接点击「扫码登录 / 一键拉起 QQ」完成设备信任'
-        : '腾讯安全中心触发额外安全校验，请直接点击「扫码登录 / 一键拉起 QQ」重新上线'),
+      message: (msgStr ? msgStr + '。' : '') + '收到额外验证请求，可选择扫码登录。',
       verifyUrl: safeVerify,
       needsManualLogin: true,
       blockAutoRestart: true
@@ -459,7 +546,7 @@ export function classifyLoginError(result, errMsg = '', verifyUrl = '') {
     return {
       code: 'token_expired_140022015',
       phase: 'token-expired',
-      message: 'QQ 快登令牌已过期（140022015），请手动通过扫码重新上线',
+      message: (codeStr === '140022015' ? '快登返回 140022015' : '快登未完成') + (msgStr ? '：' + msgStr : '') + '。请核对登录状态。',
       verifyUrl: '',
       needsManualLogin: true,
       blockAutoRestart: true
@@ -469,7 +556,7 @@ export function classifyLoginError(result, errMsg = '', verifyUrl = '') {
     return {
       code: 'kicked_1006501',
       phase: 'kicked-offline',
-      message: msgStr || '账号被 QQ 安全中心或异地登录踢下线（1006501），请核查网络出口是否直连后手动重登',
+      message: msgStr || '登录未继续，请核对 QQ 原始通知。',
       verifyUrl: '',
       needsManualLogin: true,
       blockAutoRestart: true
@@ -501,7 +588,7 @@ export function classifyLoginError(result, errMsg = '', verifyUrl = '') {
       phase: 'waiting-manual-login',
       message: msgStr
         ? ('账密登录被拒（140022008）：' + msgStr + '（建议直接切「扫码登录」一次）')
-        : '账密登录被腾讯拒绝（140022008：当前桌面协议环境或账号被腾讯策略限制仅允许扫码），建议点击上方「扫码登录」一次建立快登票据',
+        : '登录未通过（140022008），可选择扫码登录。',
       verifyUrl: '',
       needsManualLogin: true,
       blockAutoRestart: true
@@ -717,11 +804,44 @@ export function applyResolvedAccountToEnv({ botUin = '', ownerUin = '', botUid =
   if (cleanUid(botUid)) env.QQ_BOT_UID = String(botUid).trim();
 }
 
+// Only bind an independently verified, nonblocking local-only reader. The name
+// getLoginList is not such a guarantee. Never enable extra calls via user config.
+export const verifiedLocalListReader = null;
+
+// List membership is not proof that the native login service will accept a request.
+export function inspectQuickLoginList(list, botUin = '', ownerUin = '') {
+  const rows = Array.isArray(list) ? list : list?.LocalLoginInfoList ?? list?.localLoginInfoList ?? list?.list;
+  const target = String(botUin || '').trim(), owner = String(ownerUin || '').trim();
+  const info = {targetBound:!!target, candidateCount:null, quickFlag:'unknown'};
+  const result = (record, hit = null) => ({record, hit, available: !!hit, count: Array.isArray(rows) ? rows.length : null, ...info});
+  const rc = list?.result;
+  if (typeof rc === 'string' || Number.isSafeInteger(rc)) {
+    if (/^(?:-\d{1,9}|\d{1,4})$/.test(String(rc))) info.listResult = String(rc);
+  }
+  if (!Array.isArray(rows) || (rc != null && info.listResult !== '0')) return result('read_error');
+  info.candidateCount = 0;
+  if (!rows.length) return result('missing');
+  const candidates = rows.filter(row => {
+    const id = cleanUin(row?.uin, PLACEHOLDER_BOT_UINS);
+    return id && id !== owner && (!target || target === id);
+  });
+  info.candidateCount = candidates.length;
+  if (!candidates.length) return result('mismatch');
+  const flags = new Set();
+  const eligible = candidates.filter(row => {
+    const flag = row.isQuickLogin;
+    flags.add(flag === true ? 'enabled' : flag === false ? 'disabled' :
+      flag === undefined && !('isQuickLogin' in row) ? 'absent' : 'non_boolean');
+    return flag === true;
+  });
+  info.quickFlag = flags.size === 1 ? [...flags][0] : 'mixed';
+  if (!eligible.length) return result('not_eligible');
+  if (eligible.length !== 1 || (!target && !owner)) return result('ambiguous');
+  return result('eligible', eligible[0]);
+}
+
 export function pickQuickLoginEntry(entries, botUin = '', ownerUin = '') {
-  const arr = Array.isArray(entries) ? entries.filter((x) => x && x.isQuickLogin === true && cleanUin(x.uin, PLACEHOLDER_BOT_UINS)) : [];
-  if (botUin) return arr.find((x) => String(x.uin).trim() === botUin) || null;
-  const nonOwner = arr.filter((x) => !ownerUin || String(x.uin).trim() !== ownerUin);
-  return nonOwner.length === 1 ? nonOwner[0] : null;
+  return inspectQuickLoginList(entries, botUin, ownerUin).hit;
 }
 
 export function isAcceptableLoginIdentity(value, { expectedBotUin = '', ownerUin = '' } = {}) {

@@ -166,6 +166,8 @@ public final class BotConfigJson {
         // 非密钥白名单：路径字面含 "token" 但属于普通数值/省费策略配置，不能误吞。
         if ("tokenSaver.mode".equals(path)
                 || "conversation.lifecycleRolloverInputTokens".equals(path)
+                || "workingMemory.groupMaxTokens".equals(path)
+                || "workingMemory.privateMaxTokens".equals(path)
                 || "api.maxRunTokens".equals(path)
                 || "api.contextWindowTokens".equals(path)) {
             return false;
@@ -184,6 +186,234 @@ public final class BotConfigJson {
             }
         }
         return false;
+    }
+
+    // 不在载入或保存无关字段时迁移旧数据。第一列优先回显，第二列保留兼容。
+    private static final String[][] ALIASES = {
+            {"groupDefaults.randomPercent", "groupDefaults.replySliderPos", "群默认回复概率"},
+            {"privateChat.replyCooldownSec", "privateChat.cooldownSec", "私聊回复冷却"},
+            {"privateChat.maxBubbles", "privateChat.maxMessagesPerRun", "私聊气泡数"}
+    };
+
+    private static String[] alias(String path) {
+        for (String[] pair : ALIASES) if (path.equals(pair[0]) || path.equals(pair[1])) return pair;
+        return null;
+    }
+
+    static Object displayValue(Object doc, String path) {
+        String[] pair = alias(path);
+        if (pair == null) return get(doc, path);
+        Object primary = get(doc, pair[0]);
+        return Double.isNaN(numOf(primary)) ? get(doc, pair[1]) : primary;
+    }
+
+    static String aliasNotice(Object doc, String path) {
+        String[] pair = alias(path);
+        if (pair == null) return "";
+        Object a = get(doc, pair[0]), b = get(doc, pair[1]);
+        if (a != MISSING && b != MISSING && Double.compare(numOf(a), numOf(b)) != 0) {
+            return pair[2] + "存在冲突：" + pair[0] + " = " + numericLabel(a) + "，" + pair[1] + " = " + numericLabel(b) + "。优先显示 "
+                    + (Double.isNaN(numOf(a)) ? pair[1] : pair[0]) + "；不修改则保留两值。";
+        }
+        if (pair == ALIASES[0] && a == MISSING && b != MISSING) {
+            return "这里显示旧值 replySliderPos。未设置 randomPercent 时核心回退到 store；修改本项后同步两键。";
+        }
+        return "";
+    }
+
+    private static String numericLabel(Object value) {
+        double n = numOf(value);
+        return Double.isFinite(n) ? pretty(n, 3) : "无效";
+    }
+
+    /** 仅用于明确编辑的叶子；不要把缺省 UI 值整批传入。 */
+    static void setEdited(Object draft, String path, Object value) {
+        for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', dot + 1)) {
+            Object parent = get(draft, path.substring(0, dot));
+            if (parent != MISSING && !isObject(parent)) throw new IllegalArgumentException("原配置结构异常，已停止写入：" + path);
+        }
+        String[] pair = alias(path);
+        set(draft, path, value);
+        if (pair != null) set(draft, path.equals(pair[0]) ? pair[1] : pair[0], value);
+    }
+
+    static String conflictingAliases(Object base, Object draft) {
+        StringBuilder conflicts = new StringBuilder();
+        for (String[] pair : ALIASES) {
+            if (!aliasChanged(pair, base, draft)) continue;
+            Object a = get(base, pair[0]), b = get(base, pair[1]);
+            if (a != MISSING && b != MISSING && Double.compare(numOf(a), numOf(b)) != 0) {
+                conflicts.append(pair[2]).append("：").append(pair[0]).append(" = ").append(numericLabel(a))
+                        .append("，").append(pair[1]).append(" = ").append(numericLabel(b))
+                        .append("。将统一为 ").append(numericLabel(get(draft, pair[0]))).append('\n');
+            }
+        }
+        return conflicts.toString();
+    }
+
+    private static boolean aliasChanged(String[] pair, Object base, Object draft) {
+        return !same(get(base, pair[0]), get(draft, pair[0])) || !same(get(base, pair[1]), get(draft, pair[1]));
+    }
+
+    /** 同步旧预设内单边给出的值；同一预设明确携带不同值时不猜测。 */
+    static void syncPresetAliases(Object draft, Object patch) {
+        for (String[] pair : ALIASES) {
+            Object a = get(patch, pair[0]), b = get(patch, pair[1]);
+            if (a == MISSING && b == MISSING) continue;
+            if (a != MISSING && b != MISSING && Double.compare(numOf(a), numOf(b)) != 0)
+                throw new IllegalArgumentException("预设中的" + pair[2] + "存在冲突，请先统一新旧键");
+            Object value = a == MISSING ? b : a;
+            if ((!(value instanceof Num) && !(value instanceof String)) || !Double.isFinite(numOf(value)))
+                throw new IllegalArgumentException("预设中的" + pair[2] + "不是有效数字");
+            setEdited(draft, pair[0], value);
+        }
+    }
+
+    /** 只把 base → draft 的实际变化合入最新快照。映射逐键，数组整体；失败不改变任何入参。 */
+    static Object mergeEdits(Object base, Object draft, String latestJson) {
+        return mergeInto(base, draft, parse(latestJson, true));
+    }
+
+    private static Object mergeInto(Object base, Object draft, Object latest) {
+        if (!isObject(base) || !isObject(draft) || !isObject(latest))
+            throw new IllegalArgumentException("配置根节点不是对象，未写入");
+        for (String[] pair : ALIASES) {
+            if (!aliasChanged(pair, base, draft)) continue;
+            // 别名是一项逻辑设置；即使一个键恰好等于初值，也不能吞掉它的并发修改。
+            for (int i = 0; i < 2; i++) {
+                Object now = get(latest, pair[i]);
+                if (!same(now, get(base, pair[i])) && !same(now, get(draft, pair[i]))) throw conflict(pair[2]);
+            }
+        }
+        return mergeNode(base, draft, latest, "");
+    }
+
+    private static IllegalArgumentException conflict(String path) {
+        // 映射键可能是账号、群号或用户自定义文本，错误提示不拼路径。
+        return new IllegalArgumentException("配置冲突：同一项已在别处修改，未写入。请核对后重新载入。");
+    }
+
+    /** 保存时才从真正的写前值计算逆操作；历史仅保留发生改变的分支，不留整份配置。 */
+    static final class Change {
+        private final Object before, after;
+        private final Map<String, Change> children = new LinkedHashMap<>();
+
+        Change(Object before, Object after) {
+            if (isObject(after) && (isObject(before) || before == MISSING)) {
+                this.before = before == MISSING ? MISSING : null;
+                this.after = null;
+                Map<String, Object> left = before == MISSING ? java.util.Collections.emptyMap() : asObject(before);
+                Map<String, Object> right = asObject(after);
+                java.util.Set<String> keys = new java.util.LinkedHashSet<>(left.keySet());
+                keys.addAll(right.keySet());
+                for (String key : keys) {
+                    Object a = left.getOrDefault(key, MISSING), b = right.getOrDefault(key, MISSING);
+                    if (!same(a, b)) children.put(key, new Change(a, b));
+                }
+            } else {
+                this.before = deepCopy(before);
+                this.after = deepCopy(after);
+            }
+        }
+
+        boolean empty() { return children.isEmpty() && before == null && after == null; }
+
+        /** 仅通过固定 schema 路径询问修改范围，不对外提供原值、任意键名或映射内容。 */
+        boolean touches(String path) {
+            Change current = this;
+            for (String name : path.split("\\.")) {
+                current = current.children.get(name);
+                if (current == null) return false;
+            }
+            return true;
+        }
+
+        private Object restore(Object now) {
+            if (after != null) {
+                // 原对象被删后别人重新加了兄弟键：恢复已删除的键，不替换新对象。
+                if (after == MISSING && isObject(before) && isObject(now)) {
+                    return new Change(before, java.util.Collections.emptyMap()).restore(now);
+                }
+                if (!same(after, now)) throw conflict("");
+                return deepCopy(before);
+            }
+            Map<String, Object> target = asObject(now);
+            if (target == null) throw conflict("");
+            for (Map.Entry<String, Change> entry : children.entrySet()) {
+                String key = entry.getKey();
+                Object value = entry.getValue().restore(target.getOrDefault(key, MISSING));
+                if (value == MISSING) target.remove(key);
+                else target.put(key, value);
+            }
+            // 仅当这个对象是本次新增且没有别人的新键时才清理空壳。
+            return before == MISSING && target.isEmpty() ? MISSING : now;
+        }
+    }
+
+    static final class Undo {
+        final Change changes;
+        private final Map<String, Object> aliasGuard = new LinkedHashMap<>();
+
+        private Undo(Object previous, Object written) {
+            changes = new Change(previous, written);
+            for (String[] pair : ALIASES) if (aliasChanged(pair, previous, written)) {
+                for (int i = 0; i < 2; i++) aliasGuard.put(pair[i], deepCopy(get(written, pair[i])));
+            }
+        }
+
+        Object apply(String latestJson) {
+            Object now = parse(latestJson, true);
+            for (String path : aliasGuard.keySet()) if (!same(get(now, path), aliasGuard.get(path))) throw conflict(path);
+            return changes.restore(now);
+        }
+    }
+
+    static final class Prepared {
+        final Object result;
+        final Undo undo;
+
+        Prepared(Object base, Object draft, String latestJson) {
+            Object previous = parse(latestJson, true);
+            result = mergeInto(base, draft, deepCopy(previous));
+            undo = new Undo(previous, result);
+        }
+    }
+
+    private static boolean same(Object a, Object b) {
+        if (a == b) return true;
+        if ((a instanceof Num || a instanceof Number) && (b instanceof Num || b instanceof Number)) {
+            return a.toString().equals(b.toString());
+        }
+        if (isArray(a) && isArray(b)) {
+            List<Object> left = asArray(a), right = asArray(b);
+            if (left.size() != right.size()) return false;
+            for (int i = 0; i < left.size(); i++) if (!same(left.get(i), right.get(i))) return false;
+            return true;
+        }
+        if (isObject(a) && isObject(b)) {
+            Map<String, Object> left = asObject(a), right = asObject(b);
+            if (!left.keySet().equals(right.keySet())) return false;
+            for (String key : left.keySet()) if (!same(left.get(key), right.get(key))) return false;
+            return true;
+        }
+        return a != null && a.equals(b);
+    }
+
+    private static Object mergeNode(Object base, Object draft, Object now, String path) {
+        if (same(base, draft) || same(draft, now)) return now;
+        if (same(base, now)) return deepCopy(draft);
+        if (!isObject(draft) || !isObject(now) || !(isObject(base) || base == MISSING)) throw conflict(path);
+        Map<String, Object> old = base == MISSING ? java.util.Collections.emptyMap() : asObject(base);
+        Map<String, Object> edits = asObject(draft), result = asObject(now);
+        java.util.Set<String> keys = new java.util.LinkedHashSet<>(old.keySet());
+        keys.addAll(edits.keySet());
+        for (String key : keys) {
+            Object value = mergeNode(old.getOrDefault(key, MISSING), edits.getOrDefault(key, MISSING),
+                    result.getOrDefault(key, MISSING), path.isEmpty() ? key : path + "." + key);
+            if (value == MISSING) result.remove(key);
+            else result.put(key, value);
+        }
+        return now;
     }
 
     // ---------------------------------------------------------------- 深拷贝
@@ -209,10 +439,14 @@ public final class BotConfigJson {
     // ---------------------------------------------------------------- 解析
 
     public static Object parse(String text) {
+        return parse(text, false);
+    }
+
+    private static Object parse(String text, boolean strict) {
         if (text == null) throw new IllegalArgumentException("配置文本是空的");
         String s = text;
         if (s.length() > 0 && s.charAt(0) == '\uFEFF') s = s.substring(1); // 去掉 BOM
-        Reader r = new Reader(s);
+        Reader r = new Reader(s, strict);
         Object v = r.readValue();
         r.skipWs();
         if (r.i != s.length()) throw r.error("JSON 结束后还有多余内容");
@@ -221,10 +455,14 @@ public final class BotConfigJson {
 
     private static final class Reader {
         private final String s;
+        private final boolean strict;
+        private static final java.util.regex.Pattern NUMBER = java.util.regex.Pattern.compile(
+                "-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?");
         private int i;
 
-        Reader(String s) {
+        Reader(String s, boolean strict) {
             this.s = s;
+            this.strict = strict;
         }
 
         IllegalArgumentException error(String msg) {
@@ -290,6 +528,7 @@ public final class BotConfigJson {
                 skipWs();
                 if (i >= s.length() || s.charAt(i) != '"') throw error("对象的键必须是带引号的字符串");
                 String key = readString();
+                if (strict && out.containsKey(key)) throw error("配置包含重复键，未写入");
                 skipWs();
                 if (i >= s.length() || s.charAt(i) != ':') throw error("键后面缺少冒号");
                 i++;
@@ -341,6 +580,7 @@ public final class BotConfigJson {
                 if (i >= s.length()) throw error("字符串没有闭合");
                 char c = s.charAt(i++);
                 if (c == '"') return sb.toString();
+                if (strict && c < 0x20) throw error("字符串含未转义的控制字符");
                 if (c != '\\') {
                     sb.append(c);
                     continue;
@@ -403,7 +643,9 @@ public final class BotConfigJson {
                 }
             }
             if (!digit) throw error("这里应该是一个数字");
-            return new Num(s.substring(start, i));
+            String literal = s.substring(start, i);
+            if (strict && !NUMBER.matcher(literal).matches()) throw error("数字格式不正确");
+            return new Num(literal);
         }
 
         private void expect(String word) {

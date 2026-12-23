@@ -96,7 +96,7 @@ export function describeRoute(route = { page: 'home' }) {
     case 'new-bot':
       return { title: '一键部署机器人', icon: '✨' };
     case 'bot-detail':
-      return { title: route.botName ? `${route.botName}` : '机器人详情', icon: '🤖' };
+      return { title: route.botName ? `${route.botName}` : '机器人工作台', icon: '🤖' };
     case 'platform-detail': {
       const pMap = { qq: 'QQ', bilibili: 'bilibili', douyin: '抖音' };
       const pLabel = pMap[route.platform] || route.platform || '平台';
@@ -104,6 +104,8 @@ export function describeRoute(route = { page: 'home' }) {
     }
     case 'models':
       return { title: '模型库', icon: '🧩' };
+    case 'extensions':
+      return { title: '扩展库', icon: '📦' };
     case 'split-gui-screen':
       return { title: route.botName ? `${route.botName} · 模拟屏` : '模拟屏', icon: '🖥️' };
     case 'llm-gateway':

@@ -71,6 +71,12 @@ export function registerConfigRoutes(router, deps = {}) {
     // 快照必须取在读完之后：下面 tts/imageGen/asr 的 keys、voices 都是"服务端维护的映射"，
     // 用旧快照重建会把并发请求刚写进去的 Key 静默抹掉。
     const cfgNow = getConfig();
+    if (patch && Object.hasOwn(patch, '__expectedMcp')) {
+      if (!patch.mcp || stableJson(patch.__expectedMcp) !== stableJson(safeConfigWithAsrStatus(cfgNow).mcp)) {
+        return json(res, 409, {ok:false,error:'MCP 已变化，请刷新后再操作'});
+      }
+      delete patch.__expectedMcp;
+    }
     // 审计（#5）：getConfig() 返回引用，patch 应用后会被就地改写 —— 必须先拍快照，
     // 否则 before 会被写成 after（等于没记；方案附录 J.2）。与合并用同一份快照，
     // 避免把并发请求的改动算到本次请求头上。

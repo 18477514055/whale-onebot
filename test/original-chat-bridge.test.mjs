@@ -18,7 +18,7 @@ function message(id, extra = {}) {
   return { chatType: 2, peerUid: '20001', senderUin: MAIN, senderUid: 'u_main', msgId: String(id), msgSeq: String(id),
     msgTime: '4102444800', elements: [{ elementType: 1, textElement: { content: 'synthetic' } }], ...extra };
 }
-function fixture(t, { handle = 1, weak = false, registrationThrows = false } = {}) {
+function fixture(t, { handle = 1, weak = false, registrationThrows = false, stateDir = '' } = {}) {
   let listener, current = true, sid = identity.sessionId, sequence = 800;
   const raw = new Map(), sent = [], updates = [], diagnostics = [], unknown = [];
   let adds = 0, removes = 0, hints = 0, reads = 0;
@@ -47,7 +47,7 @@ function fixture(t, { handle = 1, weak = false, registrationThrows = false } = {
   };
   const session = { getSessionId: () => sid, getMsgService: () => msg, getGroupService: () => group,
     getBuddyService: () => ({ isBuddy: () => true }) };
-  const bridge = createOriginalChatBridge({ session, identity, isCurrent: () => current,
+  const bridge = createOriginalChatBridge({ session, identity, stateDir, isCurrent: () => current,
     onUpdate: value => updates.push(value), onDiagnostics: value => diagnostics.push(value), onUnknown: value => unknown.push(value) });
   const core = new OneBotCore({ bridge, authorizationPolicy: 'native-session', conversationPolicy: 'original', minimumWriteIntervalMs: 0 });
   t.after(() => { core.close(); bridge.close(); });
@@ -60,6 +60,39 @@ function fixture(t, { handle = 1, weak = false, registrationThrows = false } = {
   };
 }
 const call = (f, action, params = {}) => f.core.dispatch({ action, params });
+
+test('整合宿主显式回读保留本槽缓存，普通事件不泄露路径，过期链接不遮蔽本地原图', async t => {
+  const stateDir=fs.mkdtempSync(path.join((await import('node:os')).tmpdir(),'whale-cache-'));
+  t.after(()=>fs.rmSync(stateDir,{recursive:true,force:true}));
+  const f=fixture(t,{stateDir});let calls=0;
+  f.msg.downloadRichMedia=()=>{calls++;throw Error('unexpected');};
+  const media=path.join(stateDir,'global','fixture','nt_data');
+  const local=(type,name,bytes)=>{const dest=path.join(media,type,'2026-12','Ori',name);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,bytes);return dest;};
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64');
+  const file=local('Pic','test.png',png),video=local('Video','clip.mp4',Buffer.from('video fixture'));
+  const pic={elementType:2,elementId:'2',picElement:{fileName:'test.png',picUrl:'https://gchat.qpic.cn/stale',sourcePath:file}};
+  const events=[];f.core.on('event',v=>events.push(v));await f.start();
+  f.receive(message(981,{elements:[pic,{elementType:5,elementId:'3',videoElement:{fileName:'clip.mp4',filePath:video}}]}));await nextTurn();
+  assert.doesNotMatch(JSON.stringify(events),/nt_data|base64:/);
+  const message_id=events.at(-1).message_id;
+  const images=await call(f,'get_message_images',{message_id});
+  assert.equal(images.data?.[0].data.url,'base64://'+png.toString('base64'));
+  const videos=await call(f,'get_message_videos',{message_id});assert.equal(videos.data?.videos[0].path,video);assert.equal(calls,0);
+});
+
+test('显式取图只使用本槽有效图片，拒绝越界路径和非图片；保留原生备用地址',async t=>{
+  const stateDir=fs.mkdtempSync(path.join((await import('node:os')).tmpdir(),'whale-bounds-'));
+  t.after(()=>fs.rmSync(stateDir,{recursive:true,force:true}));
+  const f=fixture(t,{stateDir});await f.start();const events=[];f.core.on('event',v=>events.push(v));
+  const pic=path.join(stateDir,'global','fixture','nt_data','Pic','2026-12','Ori','bad.png');
+  fs.mkdirSync(path.dirname(pic),{recursive:true});fs.writeFileSync(pic,'not an image');
+  const outside=path.join(stateDir,'not-media.png');fs.writeFileSync(outside,Buffer.from('89504e470d0a1a0a','hex'));
+  const url='https://gchat.qpic.cn/old',alt='https://c2cpicdw.qpic.cn/replacement';
+  f.receive(message(982,{elements:[outside,pic].map((sourcePath,i)=>({elementType:2,elementId:String(i+1),picElement:{fileName:'i.png',sourcePath,picUrl:url,originImageUrl:alt}}))}));await nextTurn();
+  const images=await call(f,'get_message_images',{message_id:events.at(-1).message_id});
+  assert.equal(images.data.length,2);
+  for (const seg of images.data) assert.deepEqual(seg.data,{file:'i.png',url,alternate_url:alt});
+});
 
 test('original binding receives all group senders and private MAIN, preserving native future time and self semantics', async t => {
   const f = fixture(t); await f.start();

@@ -476,9 +476,10 @@ export function buildLocalToolDefs() {
           if (!args.lib || /^bili/i.test(String(args.lib).trim())) {
             try {
               const hub = createKnowledgeHub({ dataDir });
-              if (hub?.availability?.()?.bili) {
-                biliHits = (hub.search(query, 3) || [])
-                  .filter((x) => x?.source === 'bilibili' && (x?.summary || x?.snippet || x?.title))
+              if (hub) {
+                biliHits = (hub.search(query, {sources:['bili'],limit:3,perSource:3}) || [])
+                  .filter((x) => x?.source === 'bili' && typeof x.text === 'string' && x.text.trim())
+                  .map(x=>({title:x.title,summary:x.text}))
                   .slice(0, 3);
               }
             } catch { /* 只读失败不影响主查库 */ }

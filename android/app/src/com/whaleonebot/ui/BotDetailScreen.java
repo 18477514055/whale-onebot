@@ -12,29 +12,48 @@ import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
 /**
- * [layer: shell-android] 机器人中心页（三组清晰切换：全局设置 / 三平台设置 / 三平台运行看板）。
+ * [layer: shell-android] 机器人工作台。聊天是独立栈页，返回时恢复工作台位置。
  *
  * <p>同时保留对外部 OneBot 账号绑定编辑器（{@code editorId != null}）的兼容入口。
  */
 final class BotDetailScreen extends Screen {
-    private static final int TAB_GLOBAL = 0;
-    private static final int TAB_PLATFORMS = 1;
-    private static final int TAB_DASHBOARD = 2;
+    private static final int TAB_OVERVIEW = 0;
+    private static final int TAB_CHAT = 1;
+    private static final int TAB_SETTINGS = 2;
+    private static final int TAB_PLATFORMS = 3;
+    private static final int TAB_DASHBOARD = 4;
+    private static final String[] LABELS = {"概览", "聊天", "设置", "平台", "看板"};
+    private static final int[] ICONS = {IconView.CPU, IconView.CHAT, IconView.TUNE, IconView.GLOBE, IconView.TV};
+
+    // 只把位置留在各自的栈项里。平台、账号、配置仍在返回时重新读取。
+    static final class Navigation {
+        int tab;
+        int dashboard;
+        int scrollY;
+
+        Navigation(boolean platforms) { tab = platforms ? TAB_PLATFORMS : TAB_OVERVIEW; }
+    }
 
     private final BotRegistry.Bot bot;
     private final String editorId;
 
-    private int activeTab = TAB_GLOBAL;
-    private int dashPlatform = 0; // 0 = 本体看板, 1 = QQ, 2 = bilibili, 3 = 抖音
+    private final Navigation nav;
     private boolean renaming = false;
+    private boolean displayedCoreUp;
+    private boolean displayedGatewayUp;
     private org.json.JSONObject coreOverviewCache = null;
     private boolean coreOverviewLoading = false;
+    private boolean coreOverviewFailed = false;
 
     BotDetailScreen(AppShell shell, BotRegistry.Bot bot) { this(shell, bot, null); }
     BotDetailScreen(AppShell shell, BotRegistry.Bot bot, String editorId) {
+        this(shell, bot, editorId, new Navigation(false));
+    }
+    BotDetailScreen(AppShell shell, BotRegistry.Bot bot, String editorId, Navigation nav) {
         super(shell);
         this.bot = bot;
         this.editorId = editorId;
+        this.nav = nav;
     }
 
     @Override
@@ -51,38 +70,116 @@ final class BotDetailScreen extends Screen {
             return;
         }
 
+        LinearLayout page = Ui.column(activity);
+        root.addView(page, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
         ScrollView scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
-        root.addView(scroll, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
+        page.addView(scroll, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f));
         LinearLayout col = Ui.column(activity);
         col.setPadding(dp(Theme.S4), dp(Theme.S3 + 4), dp(Theme.S4), dp(Theme.S4));
         scroll.addView(col, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
-        col.addView(header(bot == null ? "找不到机器人" : bot.name));
-        if (bot == null) return;
-        // Q13 多机器人端口路由：进入该机器人详情页立即绑定当前 botId
-        DashApi.setActiveBotId(bot.id);
-
-        // 顶部紧凑机器人身份条
-        buildIdentityCard(col);
-
-        // 三大主分组切换：全局设置 / 平台 / 运行看板
-        col.addView(DashKit.facets(activity, t,
-                new String[]{"全局设置", "平台（3）", "运行看板"},
-                activeTab,
-                idx -> {
-                    if (idx == activeTab) return;
-                    activeTab = idx;
-                    build();
-                }), topMargin(Theme.S3));
-
-        if (activeTab == TAB_GLOBAL) {
-            buildGlobalTab(col);
-        } else if (activeTab == TAB_PLATFORMS) {
+        if (bot == null || BotRegistry.get(bot.id) == null) {
+            col.addView(header("找不到机器人"));
+            return;
+        }
+        col.addView(header(bot.name));
+        if (!RuntimeSurfaces.builtin(bot)) {
+            buildIdentityCard(col);
+            buildExternalLinks(col);
+            return;
+        }
+        if (nav.tab == TAB_OVERVIEW) {
+            buildOverviewTab(col);
+        } else if (nav.tab == TAB_SETTINGS) {
+            buildSettingsTab(col);
+        } else if (nav.tab == TAB_PLATFORMS) {
             buildPlatformsTab(col);
         } else {
             buildDashboardTab(col);
         }
+        page.addView(bottomNavigation(), Ui.llp(MATCH_PARENT, WRAP_CONTENT));
+        scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
+            if (shell.isCurrent(this) && page.getParent() == root) nav.scrollY = y;
+        });
+        int position = nav.scrollY;
+        if (position > 0) scroll.post(() -> scroll.scrollTo(0, position));
+    }
+
+    private LinearLayout bottomNavigation() {
+        LinearLayout bar = Ui.row(activity);
+        bar.setBackgroundColor(t.g0);
+        bar.setPadding(dp(Theme.S1), dp(Theme.S1), dp(Theme.S1), dp(Theme.S1));
+        for (int i = 0; i < LABELS.length; i++) {
+            final int index = i;
+            boolean selected = index == nav.tab;
+            LinearLayout item = Ui.column(activity);
+            item.setGravity(Gravity.CENTER);
+            item.setMinimumHeight(dp(Theme.TOUCH));
+            item.setPadding(0, dp(Theme.S1 / 2), 0, dp(Theme.S1 / 2));
+            item.setSelected(selected);
+            item.setFocusable(true);
+            item.setContentDescription(LABELS[i]);
+            int ink = selected ? t.onAccent : t.textSecondary;
+            int fill = selected ? t.accent : t.g0;
+            android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
+            states.addState(new int[]{android.R.attr.state_pressed},
+                    Drawables.round(Ui.pressedOf(t, fill), 0, 0, dp(Theme.R_BTN)));
+            states.addState(new int[]{android.R.attr.state_focused},
+                    Drawables.round(fill, ink, dp(2), dp(Theme.R_BTN)));
+            states.addState(new int[0], Drawables.round(fill, 0, 0, dp(Theme.R_BTN)));
+            item.setBackground(states);
+            item.addView(new IconView(activity, ICONS[index], ink), Ui.llp(dp(Theme.S4), dp(Theme.S4)));
+            // A vertical LinearLayout gives an unqualified TextView MATCH_PARENT width.
+            // Center its text as well as the view, including the selected (bold) state.
+            TextView label = selected ? Ui.strong(activity, LABELS[i], Theme.T_CAP, ink)
+                    : Ui.text(activity, LABELS[i], Theme.T_CAP, ink);
+            label.setGravity(Gravity.CENTER);
+            label.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
+            label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams caption = Ui.llp(MATCH_PARENT, WRAP_CONTENT);
+            caption.topMargin = dp(Theme.S1 / 2);
+            item.addView(label, caption);
+            Ui.press(item, 0.97f);
+            item.setOnClickListener(v -> selectTab(index));
+            bar.addView(item, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+        }
+        return bar;
+    }
+
+    private void selectTab(int index) {
+        if (index == TAB_CHAT) {
+            shell.pushRobotChat(bot.id);
+            return;
+        }
+        if (index == nav.tab) return;
+        nav.tab = index;
+        nav.scrollY = 0;
+        renaming = false;
+        build();
+    }
+
+    private void buildOverviewTab(LinearLayout col) {
+        buildIdentityCard(col);
+        buildCoreControlCard(col);
+        col.addView(sectionLabel("快捷入口"));
+        LinearLayout quick = Ui.addCard(col, activity, t, 0);
+        addUnifiedRow(quick, IconView.CHAT, "和机器人聊天", "使用本体，不向平台账号发消息", null,
+                v -> selectTab(TAB_CHAT));
+        quick.addView(Ui.divider(activity, t));
+        addUnifiedRow(quick, IconView.TUNE, "全部设置", "查找配置、调整行为预设", null,
+                v -> shell.pushBotConfig(bot.id));
+        quick.addView(Ui.divider(activity, t));
+        addUnifiedRow(quick, IconView.GLOBE, "平台账号", "登录、管理账号和互动设置", null,
+                v -> selectTab(TAB_PLATFORMS));
+    }
+
+    private void buildExternalLinks(LinearLayout col) {
+        LinearLayout customCard = Ui.addCard(col, activity, t, Theme.S3);
+        customCard.addView(Ui.strong(activity, "自定义外部运行端", Theme.T_BODY, t.textPrimary));
+        customCard.addView(Ui.text(activity, "通过作者提供的网页管理运行端。",
+                Theme.T_CAP, t.textSecondary), topMargin(Theme.S1));
+        cardButton(customCard, "管理外部网页入口", true, v -> new RuntimeUiEditor(this, bot).show());
     }
 
     private void buildIdentityCard(LinearLayout col) {
@@ -91,14 +188,16 @@ final class BotDetailScreen extends Screen {
         LinearLayout head = Ui.row(activity);
         head.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout left = Ui.column(activity);
-        left.addView(Ui.strong(activity, bot.name, Theme.T_CARD, t.textPrimary));
         String meta = core != null ? Ui.coreMetaLine(core)
                 : (BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind) ? "内置运行端" : "自定义运行端");
-        left.addView(Ui.text(activity, meta, Theme.T_CAP, t.textSecondary));
+        left.addView(Ui.strong(activity, meta, Theme.T_BODY, t.textPrimary));
         head.addView(left, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
 
         TextView renameBtn = Ui.pill(activity, t, renaming ? "取消" : "改名", Ui.TONE_NEUTRAL);
-        renameBtn.setClickable(true);
+        renameBtn.setMinimumHeight(dp(Theme.TOUCH));
+        renameBtn.setMinimumWidth(dp(Theme.TOUCH));
+        renameBtn.setFocusable(true);
+        Ui.press(renameBtn, 0.97f);
         renameBtn.setOnClickListener(v -> {
             renaming = !renaming;
             build();
@@ -127,20 +226,8 @@ final class BotDetailScreen extends Screen {
         }
     }
 
-    // ---------------------------------------------------------------- Tab 1：机器人全局设置
-
-    private void buildGlobalTab(LinearLayout col) {
-        if (!BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind)) {
-            LinearLayout customCard = Ui.addCard(col, activity, t, Theme.S3);
-            customCard.addView(Ui.strong(activity, "自定义外部运行端", Theme.T_BODY, t.textPrimary));
-            customCard.addView(Ui.text(activity, "该机器人使用外部运行端，可通过下方按钮管理外部网页入口。",
-                    Theme.T_CAP, t.textSecondary), topMargin(Theme.S1));
-            cardButton(customCard, "管理外部网页入口", true, v -> new RuntimeUiEditor(this, bot).show());
-            return;
-        }
-
-        // 读取当前生效预设名
-        String activePreset = "日常群友（默认）";
+    private void buildSettingsTab(LinearLayout col) {
+        String activePreset = null;
         try {
             if (activity instanceof BotConfigHost) {
                 String raw = ((BotConfigHost) activity).loadConfigJson();
@@ -150,15 +237,28 @@ final class BotDetailScreen extends Screen {
             }
         } catch (Throwable ignored) {}
 
-        // 全局设置第一项（Q3 + Q10 + Q11）：机器人本体运行开关、核心设置、本体看板直达与手机 41929 网关
-        buildCoreControlCard(col);
+        LinearLayout all = Ui.addCard(col, activity, t, Theme.S2);
+        addUnifiedRow(all, IconView.TUNE, "全部设置",
+                activePreset == null ? "搜索配置项，管理行为场景预设" : "行为场景预设：" + activePreset,
+                null, v -> shell.pushBotConfig(bot.id));
+
+        col.addView(sectionLabel(RemoteBridge.isRemote() ? "扩展管理（选用请到本机）" : "扩展选用"));
+        LinearLayout extensions = Ui.addCard(col, activity, t, 0);
+        addUnifiedRow(extensions, IconView.BOX, "插件", "从扩展库选用，QQ 专属插件只在 QQ 账号下生效",
+                null, v -> shell.pushPlugins());
+        extensions.addView(Ui.divider(activity, t));
+        addUnifiedRow(extensions, IconView.GLOBE, "MCP", "选用服务模板，为本机器人设置凭据与开关",
+                null, v -> shell.pushNativeManage("mcp"));
+        extensions.addView(Ui.divider(activity, t));
+        addUnifiedRow(extensions, IconView.CPU, "技能中心", "选择本体技能，设置工具授权与会话范围",
+                null, v -> shell.pushNativeManage("skills"));
+        col.addView(sectionLabel("工具权限"));
+        LinearLayout tools = Ui.addCard(col, activity, t, 0);
+        addUnifiedRow(tools, IconView.TUNE, "工具管理", "逐项管理内置、插件和 MCP 工具",
+                null, v -> shell.pushToolsManage());
 
         col.addView(sectionLabel("核心能力（跨平台共享）"));
         LinearLayout coreCard = Ui.addCard(col, activity, t, 0);
-        addUnifiedRow(coreCard, IconView.WIZARD, "行为场景预设与完整配置",
-                "当前：" + activePreset + " · 支持一键切换与详细微调",
-                "进入", v -> shell.pushBotConfig(bot.id));
-        coreCard.addView(Ui.divider(activity, t));
         addUnifiedRow(coreCard, IconView.TUNE, "模型分配与参数",
                 "聊天、记忆、看图、语音模型与思考强度（从全局模型库选取）",
                 null, v -> shell.pushModels());
@@ -175,11 +275,14 @@ final class BotDetailScreen extends Screen {
                 "多库文档资料、检索测试与共享向量模型",
                 null, v -> shell.pushKnowledge());
 
-        col.addView(sectionLabel("全局模型库与维护"));
+        col.addView(sectionLabel("全局资源与维护"));
         LinearLayout utilCard = Ui.addCard(col, activity, t, 0);
         addUnifiedRow(utilCard, IconView.CPU, "APK 全局模型库",
                 "管理全部服务商与 API Key（全 App 机器人共用）",
                 "全局", v -> shell.pushModelLibrary());
+        utilCard.addView(Ui.divider(activity, t));
+        addUnifiedRow(utilCard, IconView.BOX, "全局扩展库", "整理可供机器人选用的插件、MCP 和技能",
+                "全局", v -> shell.pushExtensionLibrary(null));
 
         CoreInventory.Instance core = BotRegistry.coreForBot(bot.id);
         if (core != null && CoreManagerScreen.managed(core)) {
@@ -190,30 +293,66 @@ final class BotDetailScreen extends Screen {
         }
     }
 
-    // ---------------------------------------------------------------- Tab 2：三个平台（QQ / bilibili / 抖音）
-
     private void buildPlatformsTab(LinearLayout col) {
         CoreInventory.Instance core = BotRegistry.coreForBot(bot.id);
+        col.addView(sectionLabel("平台账号"));
+        LinearLayout accounts = Ui.addCard(col, activity, t, 0);
+        boolean hasQq = bot.platforms.contains(BotRegistry.P_QQ);
+        if (hasQq) {
+            addUnifiedRow(accounts, IconView.CHAT, "QQ", "账号登录、启停与连接状态",
+                    null, v -> shell.pushBotStart(bot.id));
+        } else {
+            addPlatformRow(accounts, core, IconView.CHAT, BotRegistry.P_QQ);
+        }
+        accounts.addView(Ui.divider(activity, t));
+        if (bot.platforms.contains(BotRegistry.P_BILIBILI)) {
+            addUnifiedRow(accounts, IconView.TV, "bilibili", "账号登录、启停与连接状态",
+                    null, v -> shell.pushBiliAccounts(bot.id, "start"));
+        } else {
+            addPlatformRow(accounts, core, IconView.TV, BotRegistry.P_BILIBILI);
+        }
+        accounts.addView(Ui.divider(activity, t));
+        if (bot.platforms.contains(BotRegistry.P_DOUYIN)) {
+            addUnifiedRow(accounts, IconView.MUSIC, "抖音（测试版）", "账号登录、会话与作品队列",
+                    null, v -> shell.pushDouyinPlatform(bot.id, "start"));
+        } else {
+            addPlatformRow(accounts, core, IconView.MUSIC, BotRegistry.P_DOUYIN);
+        }
+        if (bot.platforms.contains(BotRegistry.P_BILIBILI) || bot.platforms.contains(BotRegistry.P_DOUYIN)) {
+            col.addView(sectionLabel("内容平台互动设置"));
+            LinearLayout settings = Ui.addCard(col, activity, t, 0);
+            if (bot.platforms.contains(BotRegistry.P_BILIBILI)) {
+                addUnifiedRow(settings, IconView.TV, "bilibili 设置", "巡看、评论、私信与配额",
+                        null, v -> shell.pushBiliAccounts(bot.id, "config"));
+            }
+            if (bot.platforms.contains(BotRegistry.P_DOUYIN)) {
+                if (settings.getChildCount() > 0) settings.addView(Ui.divider(activity, t));
+                addUnifiedRow(settings, IconView.MUSIC, "抖音设置", "只读准备 · 浏览与授权偏好，不启动互动",
+                        null, v -> shell.pushDouyinPlatform(bot.id, "config"));
+            }
+        }
+        if (hasQq) buildQqOptions(col);
 
-        // ① QQ 平台卡
-        col.addView(sectionLabel("QQ 平台"));
+        col.addView(sectionLabel("外部接入"));
+        LinearLayout external = Ui.addCard(col, activity, t, 0);
+        for (BotRegistry.Binding binding : bot.bindings) {
+            if (BotRegistry.P_DOUYIN.equals(binding.platform)
+                    || (binding.httpUrl.isEmpty() && binding.wsUrl.isEmpty())) continue;
+            addUnifiedRow(external, IconView.GLOBE, binding.label(), binding.detail(), null, v -> edit(binding));
+            external.addView(Ui.divider(activity, t));
+        }
+        addUnifiedRow(external, IconView.GLOBE, "添加外部 OneBot 服务",
+                "配置外部协议端 HTTP / WebSocket 地址", null, v -> edit(null));
+    }
+
+    private void buildQqOptions(LinearLayout col) {
+        col.addView(sectionLabel("QQ 互动设置"));
         LinearLayout qqCard = Ui.addCard(col, activity, t, 0);
-        boolean contRun = host().containerRunning();
-        BotRegistry.Bot primaryBot = BotRegistry.primary();
-        boolean isPrimaryBot = primaryBot == null || bot.id.equals(primaryBot.id);
-        QqAuthState qqState = host().qqAuthState();
-        String qqSub = !isPrimaryBot ? "独立机器人实例 · 点击管理账号绑定与启停"
-                : (!contRun ? "容器未启动 · 点击进入扫码或免扫码上线"
-                : (qqState.isOnline() ? ("在线 · QQ " + host().loginUin()) : ("容器运行中 · " + qqState.shortBadge(true))));
-        addUnifiedRow(qqCard, IconView.PLAY, "QQ 登录与启停", qqSub,
-                isPrimaryBot && qqState.isOnline() && contRun ? "在线" : "管理",
-                v -> shell.pushBotStart(bot.id));
-        qqCard.addView(Ui.divider(activity, t));
         addUnifiedRow(qqCard, IconView.CHECK, "白名单与黑名单",
                 "支持拉取全部已加群与好友（含群名与昵称）",
                 null, v -> shell.pushBotConfigGroup(bot.id, "白名单"));
         qqCard.addView(Ui.divider(activity, t));
-        addUnifiedRow(qqCard, IconView.CHAT, "全部群全局默认与按群设置",
+        addUnifiedRow(qqCard, IconView.CHAT, "群聊默认值与按群设置",
                 "一键配置全群回复概率与冷却，单群可选跟随全局或独立覆盖",
                 null, v -> shell.pushPerGroup());
         qqCard.addView(Ui.divider(activity, t));
@@ -225,62 +364,42 @@ final class BotDetailScreen extends Screen {
                 "限频、发信间隔、夜间作息、48h 冷启动预热与去重",
                 null, v -> shell.pushBotConfigGroup(bot.id, "回复与发送"));
         qqCard.addView(Ui.divider(activity, t));
-        addUnifiedRow(qqCard, IconView.GLOBE, "高级接入 · 外部 OneBot 服务",
-                "接入外部协议端 HTTP / WebSocket 地址",
-                null, v -> edit(null));
-
-        // ② bilibili 平台卡
-        col.addView(sectionLabel("bilibili 平台"));
-        LinearLayout biliCard = Ui.addCard(col, activity, t, 0);
-        boolean hasBili = bot.platforms != null && bot.platforms.contains(BotRegistry.P_BILIBILI);
-        if (hasBili) {
-            int bound = 0;
-            for (BotRegistry.Binding b : bot.bindings) if (b.hostedBili()) bound++;
-            addUnifiedRow(biliCard, IconView.TV, "bilibili 登录与平台设置",
-                    bound > 0 ? ("已绑定 " + bound + " 个 B 站账号 · 巡看、评论、私信与配额")
-                            : "尚未扫码登录 B 站账号 · 点击绑定与配置",
-                    bound > 0 ? "已绑" : "去绑定",
-                    v -> shell.pushBiliAccounts(bot.id, "config"));
-        } else {
-            addUnifiedRow(biliCard, IconView.TV, "启用 bilibili 平台",
-                    "为本机器人添加 B 站账号绑定与互动配置",
-                    "启用", v -> enablePlatform(core, BotRegistry.P_BILIBILI));
-        }
-
-        // ③ 抖音平台卡
-        col.addView(sectionLabel("抖音平台（测试版）"));
-        LinearLayout dyCard = Ui.addCard(col, activity, t, 0);
-        boolean hasDy = bot.platforms != null && bot.platforms.contains(BotRegistry.P_DOUYIN);
-        if (hasDy) {
-            DouyinSettings.SessionSummary dy = RemoteBridge.douyinSummary(activity, bot.id);
-            String dySub = dy.saved ? ("状态：" + dy.state + " · 浏览、授权策略与队列") : "尚未登录抖音 · 点击进入实验性工作台";
-            addUnifiedRow(dyCard, IconView.MUSIC, "抖音登录与平台设置", dySub,
-                    dy.saved ? "已保存" : "测试版",
-                    v -> shell.pushDouyinPlatform(bot.id, "config"));
-        } else {
-            addUnifiedRow(dyCard, IconView.MUSIC, "启用抖音平台（测试版）",
-                    "为本机器人添加抖音互动与作品队列管理",
-                    "启用", v -> enablePlatform(core, BotRegistry.P_DOUYIN));
-        }
+        addUnifiedRow(qqCard, IconView.BOX, "内容运营", "群梗库、表情包与动态草稿",
+                null, v -> shell.pushNativeManage("content-ops"));
     }
 
-    // ---------------------------------------------------------------- Tab 3：分三平台运行看板
-
     private void buildDashboardTab(LinearLayout col) {
-        col.addView(DashKit.facets(activity, t,
-                new String[]{"本体看板", "QQ 看板", "bilibili", "抖音"},
-                dashPlatform,
+        LinearLayout scopes = DashKit.facets(activity, t,
+                new String[]{"本体", "QQ", "B 站", "抖音"}, nav.dashboard,
                 idx -> {
-                    if (idx == dashPlatform) return;
-                    dashPlatform = idx;
+                    if (idx == nav.dashboard) return;
+                    nav.dashboard = idx;
+                    nav.scrollY = 0;
                     build();
-                }), topMargin(Theme.S2));
+                });
+        for (int i = 0; i < scopes.getChildCount(); i++) {
+            View scope = scopes.getChildAt(i);
+            scope.setSelected(i == nav.dashboard);
+            scope.setMinimumHeight(dp(Theme.TOUCH));
+            scope.setPadding(0, dp(Theme.S1), 0, dp(Theme.S1));
+        }
+        col.addView(scopes, topMargin(Theme.S2));
 
-        if (dashPlatform == 0) {
+        if (nav.dashboard == 0) {
             buildCoreDashboardSection(col);
+            col.addView(sectionLabel("核心与设备"));
+            LinearLayout system = Ui.addCard(col, activity, t, 0);
+            addUnifiedRow(system, IconView.SHIELD, "本体专项监控", "模型、工具、记忆与容器错误",
+                    null, v -> shell.pushPlatformMonitor("ai_system"));
+            system.addView(Ui.divider(activity, t));
+            addUnifiedRow(system, IconView.CPU, "运行状态与主机资源", "协议连接、进程、存储与健康检查",
+                    null, v -> shell.pushControl());
+            system.addView(Ui.divider(activity, t));
+            addUnifiedRow(system, IconView.TUNE, "用量统计与运维日志", "费用、模型用量、技能与观测日志",
+                    null, v -> shell.pushOps());
             return;
         }
-        if (dashPlatform == 1) {
+        if (nav.dashboard == 1) {
             col.addView(sectionLabel("QQ 实时观测与档案"));
             LinearLayout c1 = Ui.addCard(col, activity, t, 0);
             addUnifiedRow(c1, IconView.DOT, "总览、心情与精力",
@@ -305,18 +424,10 @@ final class BotDetailScreen extends Screen {
                     "解锁卡住的会话、重发失败消息",
                     null, v -> shell.pushReconcile());
             c2.addView(Ui.divider(activity, t));
-            addUnifiedRow(c2, IconView.TUNE, "用量统计与运维日志",
-                    "7 日费用分布、模型命中率、技能与观测日志",
-                    null, v -> shell.pushOps());
-            c2.addView(Ui.divider(activity, t));
-            addUnifiedRow(c2, IconView.CPU, "运行状态与主机资源",
-                    "协议连接、内存/磁盘/进程、时间控制与健康自检",
-                    null, v -> shell.pushControl());
-            c2.addView(Ui.divider(activity, t));
             addUnifiedRow(c2, IconView.SHIELD, "QQ 专项监控与黑匣子",
                     "掉线档案、防风控灯态与实时自检",
                     null, v -> shell.pushPlatformMonitor("qq"));
-        } else if (dashPlatform == 2) {
+        } else if (nav.dashboard == 2) {
             col.addView(sectionLabel("bilibili 运行看板"));
             LinearLayout cb = Ui.addCard(col, activity, t, 0);
             addUnifiedRow(cb, IconView.WIZARD, "B 站调用与思考追踪",
@@ -335,10 +446,10 @@ final class BotDetailScreen extends Screen {
                     "风控事件、凭证有效性与故障档案",
                     null, v -> shell.pushPlatformMonitor("bilibili"));
         } else {
-            col.addView(sectionLabel("抖音运行看板（测试版）"));
+            col.addView(sectionLabel("抖音看板（只读准备）"));
             LinearLayout cd = Ui.addCard(col, activity, t, 0);
             addUnifiedRow(cd, IconView.MUSIC, "抖音工作台与候选队列",
-                    "登录态、定时浏览状态、待审作品队列与写授权日志",
+                    "核对登录状态、公开作品链接和当前支持的能力",
                     null, v -> shell.pushDouyinPlatform(bot.id, "dashboard"));
             cd.addView(Ui.divider(activity, t));
             addUnifiedRow(cd, IconView.WIZARD, "抖音调用与思考追踪",
@@ -356,12 +467,8 @@ final class BotDetailScreen extends Screen {
     }
 
     private boolean isPrimaryBot() {
-        try {
-            BotRegistry.Bot primary = BotRegistry.primary();
-            return primary == null || bot.id.equals(primary.id) || "whale-1".equals(bot.id);
-        } catch (Throwable ignored) {
-            return true;
-        }
+        BotRegistry.Bot primary = BotRegistry.primary();
+        return primary != null && bot.id.equals(primary.id);
     }
 
     private boolean isThisCoreRunning() {
@@ -370,95 +477,120 @@ final class BotDetailScreen extends Screen {
                 : com.whaleonebot.ContainerService.isExtraBotAgentRunning(bot.id);
     }
 
+    private static int extraPort(BotRegistry.Bot bot) {
+        return 41930 + Math.abs(bot.id.hashCode() % 400);
+    }
+
+    @Override void refresh() {
+        super.refresh();
+        if (editorId != null || !RuntimeSurfaces.builtin(bot) || nav.tab != TAB_OVERVIEW
+                || renaming || RemoteBridge.isRemote() || BotRegistry.get(bot.id) != bot) return;
+        if (displayedCoreUp != isThisCoreRunning()
+                || (isPrimaryBot() && displayedGatewayUp != com.whaleonebot.ContainerService.isMobileGatewayRunning())) {
+            coreOverviewCache = null;
+            coreOverviewFailed = false;
+            build();
+        }
+    }
+
+    private boolean canControlCore() {
+        if (shell.isCurrent(this) && !RemoteBridge.isRemote() && BotRegistry.get(bot.id) == bot) return true;
+        host().toast("目标已变化，请返回工作台重新选择机器人");
+        return false;
+    }
+
     private void buildCoreControlCard(LinearLayout col) {
-        col.addView(sectionLabel("机器人本体运行与开关（独立于任何平台）"));
-        LinearLayout card = Ui.addCard(col, activity, t, Theme.S3);
-        boolean coreUp = isThisCoreRunning();
+        LinearLayout card = Ui.addCard(col, activity, t, Theme.S2);
+        if (RemoteBridge.isRemote()) {
+            card.addView(Ui.text(activity, "正在控制远端设备。请在目标设备上启停本体核心。",
+                    Theme.T_BODY, t.textSecondary));
+            return;
+        }
+        displayedCoreUp = isThisCoreRunning();
 
         LinearLayout head = Ui.row(activity);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = Ui.strong(activity, "机器人本体核心", Theme.T_BODY, t.textPrimary);
+        TextView title = Ui.strong(activity, "机器人本体", Theme.T_CARD, t.textPrimary);
         head.addView(title, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
-        head.addView(Ui.pill(activity, t, coreUp ? "核心运行中" : "核心未启动", coreUp ? Ui.TONE_OK : Ui.TONE_NEUTRAL));
+        head.addView(Ui.pill(activity, t, displayedCoreUp ? "核心运行中" : "核心未启动", displayedCoreUp ? Ui.TONE_OK : Ui.TONE_NEUTRAL));
         card.addView(head, Ui.llp(MATCH_PARENT, WRAP_CONTENT));
 
         card.addView(Ui.text(activity,
-                "完全解耦 QQ 等任何社交平台：未登录 QQ 时开启核心即可看心情、记记忆、查知识库并使用本地模型网关。",
+                "无需登录平台即可与本体聊天、查看记忆和知识库。平台账号单独管理。",
                 Theme.T_CAP, t.textSecondary), topMargin(Theme.S1));
 
         LinearLayout btnRow = Ui.row(activity);
-        if (!coreUp) {
-            TextView startBtn = Ui.button(activity, t, "启动核心（不拉起 QQ）", true);
+        if (!displayedCoreUp) {
+            TextView startBtn = Ui.button(activity, t, "启动核心", true);
             startBtn.setOnClickListener(v -> {
+                if (!canControlCore()) return;
                 if (isPrimaryBot()) {
                     com.whaleonebot.ContainerService.startAgent(activity);
                 } else {
-                    int port = 41930 + Math.abs(bot.id.hashCode() % 400);
-                    com.whaleonebot.ContainerService.startExtraBotAgent(activity, bot.id, bot.coreInstanceId, port);
+                    com.whaleonebot.ContainerService.startExtraBotAgent(activity, bot.id, bot.coreInstanceId, extraPort(bot));
                 }
                 host().toast("正在启动机器人本体核心…");
-                root.postDelayed(this::build, 900L);
             });
-            btnRow.addView(startBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
+            btnRow.addView(startBtn, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
         } else {
             TextView restartBtn = Ui.button(activity, t, "重启核心", false);
             restartBtn.setOnClickListener(v -> {
+                if (!canControlCore()) return;
                 if (isPrimaryBot()) com.whaleonebot.ContainerService.restartAgent(activity);
                 else {
                     com.whaleonebot.ContainerService.stopExtraBotAgent(bot.id);
-                    int port = 41930 + Math.abs(bot.id.hashCode() % 400);
-                    com.whaleonebot.ContainerService.startExtraBotAgent(activity, bot.id, bot.coreInstanceId, port);
+                    com.whaleonebot.ContainerService.startExtraBotAgent(activity, bot.id, bot.coreInstanceId, extraPort(bot));
                 }
                 host().toast("已触发重启机器人核心");
-                root.postDelayed(this::build, 1000L);
             });
             TextView stopBtn = Ui.button(activity, t, "停止核心", false);
             stopBtn.setOnClickListener(v -> {
+                if (!canControlCore()) return;
+                final boolean primary = isPrimaryBot();
                 PromptSheet.confirm(
                         activity, t,
                         "停止机器人核心？",
-                        "停止核心后，已在线的社交平台将暂时失去 AI 回复能力。请选择：\n• 主按钮：仅停核心（QQ/B站平台保持挂机）\n• 次按钮：核心与已运行平台全部停止",
+                        "停止后，本体聊天和依赖该核心的回复将暂停。仅停止核心不会主动断开平台。",
                         "仅停核心",
                         () -> {
-                            if (isPrimaryBot()) com.whaleonebot.ContainerService.stopAgent(activity);
+                            if (!canControlCore() || isPrimaryBot() != primary) return;
+                            if (primary) com.whaleonebot.ContainerService.stopAgent(activity);
                             else com.whaleonebot.ContainerService.stopExtraBotAgent(bot.id);
-                            host().toast("已仅停止机器人核心（平台保持挂机）");
-                            root.postDelayed(this::build, 600L);
+                            host().toast("已请求停止核心");
                         },
-                        "核心与平台全停",
+                        primary ? "同时停止 QQ" : "同时停止绑定服务",
                         () -> {
-                            if (isPrimaryBot()) {
+                            if (!canControlCore() || isPrimaryBot() != primary) return;
+                            if (primary) {
                                 com.whaleonebot.ContainerService.stopAgent(activity);
                                 com.whaleonebot.ContainerService.stopQqOnly(activity);
                             } else {
                                 com.whaleonebot.ContainerService.stopExtraBotAgent(bot.id);
                                 com.whaleonebot.ContainerService.stopBoundBot(bot.id);
                             }
-                            host().toast("已停止核心与平台");
-                            root.postDelayed(this::build, 600L);
+                            host().toast(primary ? "已请求停止核心和 QQ" : "已请求停止核心和绑定服务");
                         },
                         "取消");
             });
-            btnRow.addView(restartBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+            btnRow.addView(restartBtn, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
             slp.leftMargin = dp(8);
             btnRow.addView(stopBtn, slp);
         }
         card.addView(btnRow, topMargin(Theme.S2));
 
         LinearLayout subRow = Ui.row(activity);
-        TextView dashBtn = Ui.button(activity, t, "打开本体运行看板", false);
+        TextView dashBtn = Ui.button(activity, t, "本体看板", false);
         dashBtn.setOnClickListener(v -> {
-            activeTab = TAB_DASHBOARD;
-            dashPlatform = 0;
-            build();
+            nav.dashboard = 0;
+            selectTab(TAB_DASHBOARD);
         });
-        subRow.addView(dashBtn, new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f));
+        subRow.addView(dashBtn, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
         if (isPrimaryBot()) {
-            boolean gwOn = com.whaleonebot.ContainerService.isMobileGatewayRunning();
-            TextView gwBtn = Ui.button(activity, t, gwOn ? "模型网关(41929)·运行中" : "手机本地模型网关(41929)", gwOn);
-            gwBtn.setOnClickListener(v -> showMobileGatewayDialog());
-            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(0, dp(Theme.TOUCH), 1f);
+            displayedGatewayUp = com.whaleonebot.ContainerService.isMobileGatewayRunning();
+            TextView gwBtn = Ui.button(activity, t, displayedGatewayUp ? "网关运行中" : "模型网关", false);
+            gwBtn.setOnClickListener(v -> { if (canControlCore()) showMobileGatewayDialog(); });
+            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f);
             glp.leftMargin = dp(8);
             subRow.addView(gwBtn, glp);
         }
@@ -493,7 +625,7 @@ final class BotDetailScreen extends Screen {
         int pad = dp(16);
         box.setPadding(pad, dp(10), pad, dp(4));
         box.addView(Ui.text(activity,
-                "开启后可将手机内置机器人作为标准 OpenAI 模型提供方（无需登录 QQ）。\nBase URL：http://127.0.0.1:" + finalPort + "/v1",
+                "开启后可通过 OpenAI 兼容接口调用手机内置机器人。\nBase URL：http://127.0.0.1:" + finalPort + "/v1",
                 Theme.T_CAP, t.textSecondary));
 
         final android.widget.Switch enSw = new android.widget.Switch(activity);
@@ -522,6 +654,7 @@ final class BotDetailScreen extends Screen {
                     host().toast("已复制手机网关 API Key");
                 })
                 .setPositiveButton("保存并应用", (d, w) -> {
+                    if (!canControlCore() || !isPrimaryBot()) return;
                     try {
                         org.json.JSONObject obj = new org.json.JSONObject();
                         obj.put("enabled", enSw.isChecked());
@@ -540,7 +673,6 @@ final class BotDetailScreen extends Screen {
                             com.whaleonebot.ContainerService.stopMobileGateway(activity);
                             host().toast("已停止手机端模型网关");
                         }
-                        root.postDelayed(this::build, 600L);
                     } catch (Throwable ex) {
                         host().toast("保存网关配置失败：" + ex.getMessage());
                     }
@@ -549,13 +681,33 @@ final class BotDetailScreen extends Screen {
                 .show();
     }
 
+    private String readCoreOverview() {
+        // 本体不借用 DashApi.localPort 的“任一活跃绑定”兜底。非主实例端口由启动入口指定。
+        if (BotRegistry.get(bot.id) == null || !bot.id.equals(DashApi.activeBotId())) return null;
+        if (RemoteBridge.isRemote()) {
+            return isPrimaryBot() ? DashApi.text(activity, "api/core/overview", 5000) : null;
+        }
+        if (!isThisCoreRunning()) return null;
+        java.io.File primaryConfig = new java.io.File(activity.getFilesDir(), "rootfs/agent/data/config.json");
+        int primaryPort = ModelsScreen.U.consolePortOf(DashApi.readText(primaryConfig));
+        if (primaryPort == 0) primaryPort = 41907;
+        boolean primary = isPrimaryBot();
+        int port = primary ? primaryPort : extraPort(bot);
+        if (!primary && port == primaryPort) return null;
+        for (BotRegistry.Bot other : BotRegistry.list()) {
+            if (!bot.id.equals(other.id) && extraPort(other) == port
+                    && com.whaleonebot.ContainerService.isExtraBotAgentRunning(other.id)) return null;
+        }
+        return DashApi.get(port, "api/core/overview", 5000);
+    }
+
     private void buildCoreDashboardSection(LinearLayout col) {
-        if (coreOverviewCache == null && !coreOverviewLoading) {
+        if (coreOverviewCache == null && !coreOverviewLoading && !coreOverviewFailed) {
             coreOverviewLoading = true;
             new Thread(() -> {
                 org.json.JSONObject loaded = null;
                 try {
-                    String raw = DashApi.text(activity, "api/core/overview", 5000);
+                    String raw = readCoreOverview();
                     if (raw != null && !raw.trim().isEmpty()) {
                         org.json.JSONObject obj = new org.json.JSONObject(raw);
                         if (obj.optBoolean("ok", false)) loaded = obj;
@@ -565,20 +717,25 @@ final class BotDetailScreen extends Screen {
                 activity.runOnUiThread(() -> {
                     coreOverviewLoading = false;
                     coreOverviewCache = fin;
-                    if (activeTab == TAB_DASHBOARD && dashPlatform == 0) build();
+                    coreOverviewFailed = fin == null;
+                    if (shell.isCurrent(this) && nav.tab == TAB_DASHBOARD && nav.dashboard == 0) build();
                 });
             }, "whale-core-ov").start();
         }
 
         LinearLayout refreshRow = Ui.row(activity);
         refreshRow.setGravity(Gravity.CENTER_VERTICAL);
-        refreshRow.addView(Ui.strong(activity, "机器人本体 6 项独立看板（无需登录 QQ）", Theme.T_BODY, t.textPrimary),
+        refreshRow.addView(Ui.strong(activity, "本体运行状态", Theme.T_BODY, t.textPrimary),
                 new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f));
         TextView refBtn = Ui.pill(activity, t, coreOverviewLoading ? "加载中…" : "刷新", Ui.TONE_NEUTRAL);
-        refBtn.setClickable(true);
+        refBtn.setMinimumHeight(dp(Theme.TOUCH));
+        refBtn.setMinimumWidth(dp(Theme.TOUCH));
+        refBtn.setFocusable(true);
+        refBtn.setEnabled(!coreOverviewLoading);
+        Ui.press(refBtn, 0.97f);
         refBtn.setOnClickListener(v -> {
             coreOverviewCache = null;
-            coreOverviewLoading = false;
+            coreOverviewFailed = false;
             build();
         });
         refreshRow.addView(refBtn);
@@ -590,7 +747,8 @@ final class BotDetailScreen extends Screen {
             empty.addView(Ui.text(activity,
                     coreOverviewLoading
                             ? "正在读取内置机器人核心实时状态…"
-                            : "尚未连上机器人本体核心（可切回「全局设置」第一项点击「启动核心」，无需登录 QQ）。",
+                            : (RemoteBridge.isRemote() ? "未能核实远端本体状态，请在目标设备查看。"
+                            : "未连接到本体。请在「概览」确认核心已启动，再点刷新。"),
                     Theme.T_CAP, t.textSecondary));
             return;
         }
@@ -606,7 +764,7 @@ final class BotDetailScreen extends Screen {
         c1.addView(Ui.text(activity,
                 "核心运行中（已运行 " + (ov.optInt("uptimeSec", 0) / 60) + " 分钟） · 模式："
                         + ("observe".equals(ov.optString("runtimeMode")) ? "仅观察" : "主动")
-                        + "\n心情：" + mLabel + " (" + mVal + ") · 精力：" + eVal + " · 作息：" + (sleeping ? "休眠时段" : "清醒活跃"),
+                        + (mg == null ? "\n暂无心情与精力记录" : "\n心情：" + mLabel + " (" + mVal + ") · 精力：" + eVal + " · 作息：" + (sleeping ? "休眠时段" : "清醒活跃")),
                 Theme.T_CAP, t.textSecondary), topMargin(Theme.S1));
         cardButton(c1, "进入心情与亲密度调节", false, v -> shell.pushIntimacy());
 
@@ -632,28 +790,20 @@ final class BotDetailScreen extends Screen {
         c3.addView(Ui.text(activity,
                 "PID：" + ov.optInt("pid", 0) + " · 端口：" + ov.optInt("port", 41907)
                         + " · 未处置异常：" + ov.optInt("openIncidents", 0) + " 组"
-                        + "\nMCP 服务：" + ov.optInt("mcpCount", 0) + " 个 · 已禁用工具：" + ov.optInt("disabledToolsCount", 0) + " 项"
-                        + " · QQ 通道：" + (ov.optBoolean("onebotEnabled", true) ? (ov.optBoolean("onebotConnected", false) ? "已挂载在线" : "待登录（不影响本体）") : "纯本体模式"),
+                        + "\nMCP 服务：" + ov.optInt("mcpCount", 0) + " 个 · 已禁用工具：" + ov.optInt("disabledToolsCount", 0) + " 项",
                 Theme.T_CAP, t.textSecondary), topMargin(Theme.S1));
-        cardButton(c3, "查看全栈运维日志与主机资源", false, v -> shell.pushOps());
     }
 
-    private void enablePlatform(CoreInventory.Instance core, String platform) {
+    private void addPlatformRow(LinearLayout accounts, CoreInventory.Instance core, int icon, String platform) {
         final String label = BotRegistry.PLATFORM_LABEL(platform);
-        if (core != null && BotRegistry.addPlatform(bot.id, core.id, platform)) {
-            host().toast("已为机器人启用 " + label + " 平台");
+        addUnifiedRow(accounts, icon, label, "添加平台后可登录账号", "添加", v -> {
+            if (core == null || !BotRegistry.addPlatform(bot.id, core.id, platform)) {
+                host().toast("未能添加 " + label + "，请检查核心支持和账号数量");
+                return;
+            }
+            host().toast("已添加 " + label + "，请继续登录账号");
             build();
-            return;
-        }
-        // 兜底直接追加至本机器人平台列表
-        if (bot.platforms != null && !bot.platforms.contains(platform)) {
-            bot.platforms.add(platform);
-            BotRegistry.syncPlatforms(bot);
-            host().toast("已开启 " + label + " 平台");
-            build();
-        } else {
-            host().toast("请先检查核心是否支持 " + label);
-        }
+        });
     }
 
     private void addUnifiedRow(LinearLayout parent, int icon, String title, String desc,

@@ -1,5 +1,4 @@
-// 「补课」回复窗口：重连/重启后从历史里补回的消息，窗口内的按新消息处理（进队列、唤醒模型），
-// 更早的**不再补进库**（2026-11-23 改：补进库会让同一条历史被反复入库、反复回复）。
+// 主动补历史和连接推送分开。生命周期主动补拉在窗口内只补记录，超窗不入库。
 //
 // 为什么单独成模块（Issue #22）：报告人指出"超窗消息被静默吞掉"——bot 在历史里看得到、
 // 群里却像没收到。窗口现在是配置项，日志也要把"其中 N 条只补记录"写出来，
@@ -7,6 +6,38 @@
 export const DEFAULT_CATCHUP_REPLY_WINDOW_MS = 30 * 60 * 1000;
 // 上限一天：再长就等于"什么都回"，那种需求应该显式关掉补课，而不是把窗口开到无限。
 export const MAX_CATCHUP_REPLY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+// 仅用于 QQ 实时入口。以到达这一帧时的连接为准，不使用随排队增长的 age、
+// 监测的 60 秒刻度或第二次“已验身”通知。未知时间/身份、未解析的引用维持旧策略。
+export function earlierDelivery(event, openedAt, selfId, findReply) {
+  if (event?.post_type !== 'message' || !Number.isSafeInteger(openedAt) || openedAt <= 0) return '';
+  const secs = typeof event.time === 'string' && /^\d+$/.test(event.time) ? Number(event.time) : event.time;
+  if (!Number.isSafeInteger(secs) || secs <= 0 || secs >= Math.floor(openedAt / 1000)) return '';
+  const self = String(selfId ?? '');
+  const sender = String(event.sender?.user_id ?? event.user_id ?? '');
+  if (!/^[1-9]\d*$/.test(self) || !/^[1-9]\d*$/.test(sender) || sender === self) return '';
+  if (event.message_type === 'private') return 'earlierDirect';
+  if (event.message_type !== 'group') return '';
+  const segments = Array.isArray(event.message) ? event.message : [];
+  if (segments.some(s => s?.type === 'at' && String(s.data?.qq) === self)) return 'earlierDirect';
+  const replies = segments.filter(s => s?.type === 'reply');
+  if (!Array.isArray(event.message)) {
+    const text = String(event.raw_message ?? event.message ?? '');
+    for (const m of text.matchAll(/\[CQ:(at|reply),([^\]]*)\]/g)) {
+      const kv = new URLSearchParams(m[2].replaceAll(',', '&'));
+      if (m[1] === 'at' && kv.get('qq') === self) return 'earlierDirect';
+      if (m[1] === 'reply') replies.push({ data: { id: kv.get('id') } });
+    }
+  }
+  let unknown = false;
+  for (const { data } of replies) {
+    const local = data?.id != null ? findReply?.(data.id) : null;
+    const author = String(local?.senderId || data?.user_id || data?.qq || '');
+    if (local?.self || author === self) return 'earlierDirect';
+    if (!/^[1-9]\d*$/.test(author)) unknown = true;
+  }
+  return unknown ? '' : 'earlierGroupRecordOnly';
+}
 
 /** 读配置里的补课窗口（毫秒）。非法值一律回落默认值（与配置里别的数值字段同一口径）。 */
 export function catchupReplyWindowMs(cfg) {

@@ -34,7 +34,7 @@ function stabilize(config, { persist = false } = {}) {
   const mig = migrateConfigToCoreNamespace(config, { configPath: cfgPath, createBackup: persist || Boolean(cfgPath) });
   applyStableFeaturePolicy(config);
   if (persist && (mig.migrated || before !== stableFeatureFingerprint(config))) {
-    legacy.scheduleConfigSave();
+    legacy.scheduleConfigSave({ automatic: true });
   }
   return config;
 }

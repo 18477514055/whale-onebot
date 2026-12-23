@@ -44,22 +44,24 @@ final class ToolsManageScreen extends Screen {
         final String summary;
         final String when;
         final boolean coreProtected;
+        final boolean receiveOnly;
         boolean enabled;
 
         ToolItem(String id, String source, String group, String zhName, String summary, String when, boolean coreProtected, boolean enabled) {
             this.id = id;
             this.source = source;
             this.group = group;
-            this.zhName = zhName;
-            this.summary = summary;
-            this.when = when;
+            this.receiveOnly = "builtin".equals(source) && "send_poke".equals(id);
+            this.zhName = receiveOnly ? "拍一拍" : zhName;
+            this.summary = receiveOnly ? "可接收通知，发送不可用。" : summary;
+            this.when = receiveOnly ? "" : when;
             this.coreProtected = coreProtected;
-            this.enabled = enabled;
+            this.enabled = !receiveOnly && enabled;
         }
     }
 
     static final String[] QUICK_TOOL_IDS = {
-            "send_message", "send_sticker", "react_to_message", "send_poke",
+            "send_message", "send_sticker", "react_to_message",
             "get_message_images", "read_forward", "get_recent_messages",
             "memory_append", "memory_query", "meme_remember",
             "web_search", "web_fetch", "kb_search", "generate_image", "remind"
@@ -78,7 +80,7 @@ final class ToolsManageScreen extends Screen {
         list.add(new ToolItem("send_sticker", "builtin", "聊天表达", "发表情包", "从收藏中挑选并单独发送一张表情包图片", "斗图、被逗笑、无语或需要调节气氛时", false, true));
         list.add(new ToolItem("send_face", "builtin", "聊天表达", "发 QQ 系统表情", "发送 QQ 内置小黄脸系统表情", "想轻度附和或表达情绪时", false, true));
         list.add(new ToolItem("react_to_message", "builtin", "聊天表达", "给消息贴表情回应", "给群友某条消息点一个 Emoji / QQ 表情回应", "不想刷屏但想表示看到了、赞同或觉得好笑时", false, true));
-        list.add(new ToolItem("send_poke", "builtin", "聊天表达", "拍一拍群友", "戳一戳 / 拍一拍指定群友或好友", "被拍后回拍、或偶尔轻戳熟人打招呼时", false, true));
+        list.add(new ToolItem("send_poke", "builtin", "聊天表达", "拍一拍", "仅接收通知", "", false, false));
         list.add(new ToolItem("send_voice", "builtin", "聊天表达", "发语音消息（TTS）", "把文字合成为语音条发送出去", "群友点名想听语音或特定撒娇/播报场景", false, true));
         list.add(new ToolItem("send_qq_voice", "builtin", "聊天表达", "发 QQ 原生 AI 声色语音", "调用 QQ 原生 AI 声色下发语音消息", "需要用 QQ 内置音色发语音时", false, true));
         list.add(new ToolItem("recall_message", "builtin", "聊天表达", "撤回自己发的消息", "撤回机器人刚刚发出的一条消息", "发现发错内容或群友要求撤回时", false, true));
@@ -91,9 +93,9 @@ final class ToolsManageScreen extends Screen {
         list.add(new ToolItem("collect_sticker", "builtin", "表情包", "收藏群友的表情包", "把群聊中群友发的好玩图片/表情收藏进自己的库", "遇到搞笑、好用的新表情想留着以后接梗时", false, true));
         // 多模态与阅读
         list.add(new ToolItem("get_message_images", "builtin", "多模态与阅读", "查看消息里的图片/视频帧", "读取聊天消息中的图片或视频抽帧进行视觉理解", "群友发了图、截图、表情包或短视频时必用", false, true));
-        list.add(new ToolItem("read_image_text", "builtin", "多模态与阅读", "识别图片文字（OCR）", "提取图片里的清晰文字内容", "群友发了长文字截图或代码报错截图时", false, true));
+        list.add(new ToolItem("read_image_text", "builtin", "多模态与阅读", "识别图片文字（OCR）", "提取消息中第一张图片的文字", "群友发了长文字截图或代码报错截图时", false, true));
         list.add(new ToolItem("get_message_audio", "builtin", "多模态与阅读", "听取语音消息（转文字）", "把群友发来的语音消息转写为文字", "群友发了语音条需要听懂内容时", false, true));
-        list.add(new ToolItem("read_forward", "builtin", "多模态与阅读", "展开合并转发聊天记录", "读取 QQ 合并转发卡片里的完整对话内容", "群友丢来一条合并转发记录让你看或评价时", false, true));
+        list.add(new ToolItem("read_forward", "builtin", "多模态与阅读", "尝试展开合并记录", "卡片预览不等于全文。", "按需读取可获取的节点", false, true));
         list.add(new ToolItem("get_recent_messages", "builtin", "多模态与阅读", "翻看更早的聊天记录", "拉取本群或私聊更早一段时间的历史消息", "刚加入话题或没看懂上下文前因后果时", false, true));
         list.add(new ToolItem("get_message_detail", "builtin", "多模态与阅读", "查看单条消息详情", "按消息 ID 读取某条被引用消息的完整内容", "想确认被回复的原话到底说了什么时", false, true));
         list.add(new ToolItem("get_message_reactions", "builtin", "多模态与阅读", "查看消息贴表情统计", "查看某条消息收到了哪些人的贴表情互动", "想了解大家对某条消息的反响时", false, true));
@@ -433,7 +435,7 @@ final class ToolsManageScreen extends Screen {
                 isOffline = true;
                 readLocalDisabled(dis);
                 for (ToolItem fb : builtinFallbackSpecs()) {
-                    fb.enabled = fb.coreProtected || !dis.contains(fb.id);
+                    fb.enabled = !fb.receiveOnly && (fb.coreProtected || !dis.contains(fb.id));
                     loaded.add(fb);
                 }
             }
@@ -495,6 +497,7 @@ final class ToolsManageScreen extends Screen {
     }
 
     private void toggleItem(final ToolItem item) {
+        if (item.receiveOnly) return;
         if (item.coreProtected) {
             ModelsScreen.W.toast(activity, "核心工具不可关闭");
             return;
@@ -547,7 +550,7 @@ final class ToolsManageScreen extends Screen {
         // 顶部说明 + 来源筛选
         LinearLayout topCard = Ui.addCard(col, activity, t, Theme.S2);
         topCard.addView(Ui.text(activity,
-                "独立于 MCP / 插件服务器配置，在此可逐个自由开关任意内置工具、MCP 单个工具或插件单个工具。"
+                "点按工具可单独开关。核心工具和仅接收通知的项目不能切换。"
                         + (offlineMode ? "（当前核心离线，显示内置工具清单）" : ""),
                 Theme.T_CAP, t.textSecondary));
         if (!statusMsg.isEmpty()) {
@@ -638,17 +641,17 @@ final class ToolsManageScreen extends Screen {
         }
         for (Map.Entry<String, List<ToolItem>> entry : groups.entrySet()) {
             List<ToolItem> items = entry.getValue();
-            int onCnt = 0;
-            for (ToolItem it : items) if (it.enabled) onCnt++;
-            DashKit.Card card = DashKit.card(activity, t, entry.getKey(), onCnt + "/" + items.size() + " 开");
+            int onCnt = 0, available = 0;
+            for (ToolItem it : items) if (!it.receiveOnly) { available++; if (it.enabled) onCnt++; }
+            DashKit.Card card = DashKit.card(activity, t, entry.getKey(), available == 0 ? "仅接收" : onCnt + "/" + available + " 开");
             for (int i = 0; i < items.size(); i++) {
                 if (i > 0) DashKit.divider(activity, t, card.body);
                 final ToolItem item = items.get(i);
                 String title = item.zhName + "（" + item.id + "）";
                 String sub = item.summary + (item.when != null && !item.when.isEmpty() ? "\n场景：" + item.when : "");
-                String btn = item.coreProtected ? "核心必开" : (item.enabled ? "已开启" : "已关闭");
+                String btn = item.receiveOnly ? "仅接收" : item.coreProtected ? "核心必开" : (item.enabled ? "已开启" : "已关闭");
                 DashKit.row(activity, t, card.body, title, sub, btn, !item.coreProtected && item.enabled,
-                        item.coreProtected ? null : v -> toggleItem(item));
+                        item.coreProtected || item.receiveOnly ? null : v -> toggleItem(item));
             }
             host.addView(card.view, DashKit.mt(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
         }

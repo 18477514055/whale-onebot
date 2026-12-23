@@ -527,15 +527,23 @@ export class BotSupervisor {
           return;
         }
         if (code === MANUAL_QR_HANDOFF_EXIT) {
-          // 退出码 43：单 QR 跨代交接——校验仍存在未提交的有效手动扫码意图后拉起新一代 --manual-qr
+          // 退出码 43：单 QR / 快登跨代交接——校验仍存在未提交的有效手动意图后拉起干净代次
           const bot = this.getBot(botId);
           if (bot) {
             const bp = this.botPaths(bot);
-            const pending = openManualQrRequests(bp.stateDir, Date.now, 'qr').pending();
-            if (pending) {
+            const pendingQr = openManualQrRequests(bp.stateDir, Date.now, 'qr').pending();
+            if (pendingQr) {
               this.onEvent({ type: 'qq-handoff', botId, role, code, mode: 'manual-qr' });
               setTimeout(() => {
                 try { this.startQq(botId, { manualQr: true }); } catch {}
+              }, 200).unref?.();
+              return;
+            }
+            const pendingQuick = openManualQrRequests(bp.stateDir, Date.now, 'quick').pending();
+            if (pendingQuick) {
+              this.onEvent({ type: 'qq-handoff', botId, role, code, mode: 'manual-quick' });
+              setTimeout(() => {
+                try { this.startQq(botId, { manualQuickId: pendingQuick.id }); } catch {}
               }, 200).unref?.();
               return;
             }
@@ -665,7 +673,7 @@ export class BotSupervisor {
 
   /** 启动 QQ 协议端（复用共享 android/container-bot.mjs；Linux 下附加 LD_PRELOAD=libwhale-device.so，严禁全机 /proc 扫杀）。 */
   /** 启动 QQ 协议端。只启动进程，不发起登录：登录由用户在界面点击后经手动请求触发。 */
-  startQq(botId, { staggerDelayMs = 0, manualQr = false, autoStagger = false } = {}) {
+  startQq(botId, { staggerDelayMs = 0, manualQr = false, manualQuickId = '', autoStagger = false } = {}) {
     const bot = this.getBot(botId);
     if (!bot) throw new Error(`Bot not found: ${botId}`);
     const sharedToken = this.ensureOnebotToken(bot.id);
@@ -756,7 +764,9 @@ export class BotSupervisor {
     const script = (useSplitGui && fs.existsSync(splitGuiHostScript))
       ? splitGuiHostScript
       : path.join(this.repoRoot, 'android', 'container-bot.mjs');
-    const spawnArgs = manualQr ? [script, '--manual-qr'] : [script];
+    const spawnArgs = manualQr
+      ? [script, '--manual-qr']
+      : (manualQuickId ? [script, `--manual-quick=${manualQuickId}`] : [script]);
     if (effectiveStaggerMs > 0) {
       const clampedDelay = Math.min(120_000, Math.max(0, Math.round(Number(effectiveStaggerMs) || 0)));
       const timer = setTimeout(() => {
@@ -769,19 +779,175 @@ export class BotSupervisor {
     return { ...spawned, concurrentQq, ...(densityWarning ? { densityWarning } : {}) };
   }
 
-  startBili(botId) {
+  /**
+   * 发起单次不可重放的手动登录意图（对齐 Android 1.3.25~1.3.32 manual-qr.json / manual-quick.json 协议）。
+   * 严禁自动循环重试、严禁抹除旧登录凭据。
+   */
+  async requestManualLogin(botId, { kind = 'qr', force = false } = {}) {
+    if (kind !== 'qr' && kind !== 'quick') throw new Error(`Unsupported manual login kind: ${kind}`);
     const bot = this.getBot(botId);
     if (!bot) throw new Error(`Bot not found: ${botId}`);
     const bp = this.botPaths(bot);
+    const intent = { id: crypto.randomUUID(), at: Date.now(), force: Boolean(force) };
+    const intentFile = path.join(bp.stateDir, `manual-${kind}.json`);
+    const tmp = `${intentFile}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(intent), { mode: 0o600 });
+    fs.renameSync(tmp, intentFile);
+
+    const running = this._isRunning(bot.id, 'qq');
+    if (!running) {
+      const started = this.startQq(bot.id, kind === 'qr' ? { manualQr: true } : { manualQuickId: intent.id });
+      return { ok: true, mode: `started-${kind}`, intentId: intent.id, ...started };
+    }
+    if (kind === 'quick') {
+      await this.sendQqCommand(bot.id, { action: 'manual_quick_login', intent });
+      return { ok: true, mode: 'cmd-quick', intentId: intent.id };
+    }
+    await this.sendQqCommand(bot.id, { action: 'request_qr', force: Boolean(force), intent });
+    return { ok: true, mode: 'cmd-qr', intentId: intent.id };
+  }
+
+  startBili(botId, { bindingId = 'initial-bilibili' } = {}) {
+    const bot = this.getBot(botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+    const bp = this.botPaths(bot);
+    const runtimeKind = process.platform === 'win32' ? 'windows' : 'linux';
     const env = {
       ...process.env,
-      WHALE_RUNTIME: 'linux',
+      WHALE_RUNTIME: runtimeKind,
       WHALE_HOME: this.paths.home,
+      WHALE_PROJECT_DIR: this.repoRoot,
       WHALE_STATE_DIR: bp.stateDir,
+      WHALE_BOT_ID: bot.id,
+      WHALE_BILI_BINDING_ID: String(bindingId || 'initial-bilibili'),
+      WHALE_AGENT_DATA_DIR: bp.dataDir,
       WHALE_BILI_PORT: String(bot.biliPort)
     };
     const script = path.join(this.repoRoot, 'android', 'bili-protocol-host.mjs');
     return this._spawnManaged(bot.id, 'bili', this.nodeBin, [script], env, bp.biliLog);
+  }
+
+  /** B 站五类分权与行为参数默认值（与 Android BiliSettings.java 100% 同键同默认值）。 */
+  biliSettingsDefaults() {
+    return {
+      'admin.uid': '',
+      'browse.enabled': true,
+      'browse.sources': ['recommend', 'follow'],
+      'browse.freeBrowse': true,
+      'browse.partitions': [],
+      'browse.keywords': [],
+      'browse.maxPerRun': 3,
+      'browse.maxPerDay': 20,
+      'browse.maxMinutesPerVideo': 3,
+      'browse.gapMinutes': 45,
+      'browse.jitterPercent': 40,
+      'browse.windows': ['09:00-12:00', '14:00-23:00'],
+      'browse.skipPercent': 70,
+      'read.enabled': true,
+      'read.maxPerVideo': 20,
+      'read.order': 'hot',
+      'read.storeToLibrary': true,
+      'write.grantsVersion': 1,
+      'write.enabled': false,
+      'write.likeEnabled': false,
+      'write.favoriteEnabled': false,
+      'write.coinEnabled': false,
+      'write.followEnabled': false,
+      'write.commentPerDay': 10,
+      'write.commentPerVideo': 1,
+      'write.likePerDay': 50,
+      'write.coinPerDay': 10,
+      'write.followPerDay': 5,
+      'write.replyOnly': true,
+      'write.minChars': 15,
+      'write.maxChars': 80,
+      'write.reviewBeforeSend': false,
+      'dm.enabled': false,
+      'dm.allowUids': [],
+      'dm.denyUids': [],
+      'dm.maxPerDay': 20,
+      'dm.pollSeconds': 15,
+      'live.enabled': false,
+      'live.rooms': [],
+      'live.danmakuPerHour': 20,
+      'lib.retentionDays': 30,
+      'lib.condenseEnabled': true,
+      'lib.condenseAfterDays': 7,
+      'lib.condenseModel': '',
+      'risk.maxPerHour': 30,
+      'risk.backoffMinutes': 15,
+      'risk.stopOnVerify': true
+    };
+  }
+
+  _biliSettingsFile(bot, bindingId = 'initial-bilibili') {
+    const safeBind = String(bindingId || 'initial-bilibili').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'initial-bilibili';
+    return path.join(this.botPaths(bot).stateDir, `bili-settings-${safeBind}.json`);
+  }
+
+  getBiliSettings(botId, bindingId = 'initial-bilibili') {
+    const bot = this.getBot(botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+    const out = this.biliSettingsDefaults();
+    const saved = readJsonSafe(this._biliSettingsFile(bot, bindingId), null);
+    if (saved && typeof saved === 'object') {
+      if (!Object.hasOwn(saved, 'write.reviewBeforeSend')) out['write.reviewBeforeSend'] = true;
+      Object.assign(out, saved);
+      const legacy = !Object.hasOwn(saved, 'write.grantsVersion') && saved['write.enabled'] === true
+        && !Object.hasOwn(saved, 'write.likeEnabled') && !Object.hasOwn(saved, 'write.favoriteEnabled')
+        && !Object.hasOwn(saved, 'write.coinEnabled') && !Object.hasOwn(saved, 'write.followEnabled');
+      out['write.grantsVersion'] = legacy ? 0 : 1;
+      if (legacy) {
+        for (const a of ['like', 'favorite', 'coin', 'follow']) out[`write.${a}Enabled`] = true;
+      }
+    }
+    return out;
+  }
+
+  saveBiliSettings(botId, bindingId = 'initial-bilibili', nextObj = {}) {
+    const bot = this.getBot(botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+    const current = this.getBiliSettings(botId, bindingId);
+    if (current['write.grantsVersion'] === 0 && current['write.enabled'] === true && nextObj['write.confirmMigration'] !== true) {
+      throw new Error('请重新打开配置，确认旧版写权限的迁移范围');
+    }
+    const merged = { ...current, ...(nextObj && typeof nextObj === 'object' ? nextObj : {}) };
+    delete merged['write.confirmMigration'];
+    merged['write.grantsVersion'] = 1;
+    writeJsonAtomic(this._biliSettingsFile(bot, bindingId), merged);
+    // 同步发布到核心数据目录 bili-behavior-policy.json，与 Android BiliRuntime.publish 保持同构
+    try {
+      const bp = this.botPaths(bot);
+      writeJsonAtomic(path.join(bp.dataDir, 'bili-behavior-policy.json'), {
+        bindingId,
+        updatedAt: Date.now(),
+        settings: merged,
+        writeGrants: {
+          comment: merged['write.enabled'] === true,
+          like: merged['write.likeEnabled'] === true,
+          favorite: merged['write.favoriteEnabled'] === true,
+          coin: merged['write.coinEnabled'] === true,
+          follow: merged['write.followEnabled'] === true
+        }
+      });
+    } catch {}
+    return merged;
+  }
+
+  getBiliActionLog(botId, bindingId = 'initial-bilibili', limit = 100) {
+    const bot = this.getBot(botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+    const bp = this.botPaths(bot);
+    const logFile = path.join(bp.stateDir, 'bili-action-log.jsonl');
+    const lines = tailLines(logFile, Math.max(10, Math.min(500, Number(limit) || 100)));
+    const items = [];
+    for (const line of lines) {
+      try {
+        const row = JSON.parse(line);
+        if (!bindingId || !row.bindingId || row.bindingId === bindingId) items.push(row);
+      } catch {}
+    }
+    return items.reverse();
   }
 
   async stopRole(botId, role, timeoutMs = 7000) {
@@ -876,9 +1042,17 @@ export class BotSupervisor {
       || String(qqState.offlineReason || '').startsWith('msf_zero_')
     );
     const qqOnlinePhases = new Set(['onebot-ready', 'agent-started', 'agent-running']);
+    const nativeOfflineNotice = qqPhase === 'kicked-offline'
+      && qqState.terminalEvidence?.source === 'native.lifecycle'
+      && Number(qqState.terminalEvidence?.observedAt || 0) > 0;
+    const localTicketStop = (qqPhase === 'token-expired'
+      && qqState.terminalEvidence?.source === 'local.ticket_rule'
+      && Number(qqState.terminalEvidence?.observedAt || 0) > 0)
+      || (Boolean(qqState.needsManualLogin) && (qqPhase === 'token-expired' || qqPhase === 'recovering')
+        && (qqState.offlineReason === 'sso_ticket_revoked_-10003' || qqState.offlineReason === 'sso_ticket_revoked_-10004'));
     // 必须同时满足：QQ 进程真实存活 + 快照未超 120s 过期 + 在线阶段 + 无断链/风暴/异常，彻底杜绝尸体绿灯
     const qqLoggedIn = qqRunning && !snapshotStale && Boolean(qqUin) && qqOnlinePhases.has(qqPhase)
-      && !msfDisconnected && !ssoTicketInvalid && !anomalyDegraded;
+      && !msfDisconnected && !ssoTicketInvalid && !anomalyDegraded && !nativeOfflineNotice && !localTicketStop;
 
     return {
       ...bot,
@@ -893,6 +1067,28 @@ export class BotSupervisor {
           snapshotStale,
           uin: qqUin,
           nick: qqState.nick || '',
+          canQuickLogin: Boolean(qqState.canQuickLogin),
+          needsManualLogin: Boolean(qqState.needsManualLogin),
+          nativeOfflineNotice,
+          localTicketStop,
+          quickRecord: String(qqState.quickRecord || 'unknown'),
+          quickFlag: String(qqState.quickFlag || 'unknown'),
+          quickStage: String(qqState.quickStage || 'idle'),
+          quickLoginResultCode: qqState.quickLoginResultCode ?? null,
+          restoredPrompt: Boolean(qqState.restoredPrompt),
+          unconfirmedSinceTraffic: Number(qqState.unconfirmedSinceTraffic || 0),
+          loginSegmentId: String(qqState.loginSegmentId || ''),
+          bootId: String(qqState.bootId || ''),
+          terminalEvidence: qqState.terminalEvidence || null,
+          silenceVerdict: String(qqState.health?.silence?.lastVerdict || ''),
+          onlineMs: Number(qqState.health?.silence?.onlineMs || 0),
+          inboundMessages: Number(qqState.health?.silence?.counts?.inboundMessages || 0),
+          outboundOk: Number(qqState.health?.silence?.counts?.outboundOk || 0),
+          outboundFail: Number(qqState.health?.silence?.counts?.outboundFail || 0),
+          lastInboundAt: Number(qqState.health?.lastInboundAt || 0),
+          lastOutboundOkAt: Number(qqState.health?.lastOutboundOkAt || 0),
+          riskDefenseLevel: String(qqState.riskDefense?.level || 'unknown'),
+          coldStartActive: Boolean(qqState.coldStartWarmup?.active),
           qrUrl,
           qrBase64,
           qrLive,
@@ -923,7 +1119,8 @@ export class BotSupervisor {
       paths: {
         stateDir: bp.stateDir,
         dataDir: bp.dataDir,
-        logDir: bp.logDir
+        logDir: bp.logDir,
+        healthDir: path.join(bp.stateDir, 'health')
       }
     };
   }

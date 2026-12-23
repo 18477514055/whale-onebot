@@ -62,6 +62,27 @@ Get-ChildItem -File -Filter *.mjs -Path $healthSrc | ForEach-Object {
   $healthCount++
 }
 Write-Host ("[0/6] bundled android/health/ ({0} files -> assets/health)" -f $healthCount)
+
+# Offline, device-wide extension catalogs. Never ship plugin binaries, installed
+# servers, private configuration or user-created skills from the build machine.
+$market = Join-Path $PSScriptRoot '../market'
+$catalog = Join-Path $assetsDir 'extension-catalog'
+if (Test-Path $catalog) { Remove-Item -LiteralPath $catalog -Recurse -Force }
+New-Item -ItemType Directory -Path $catalog -Force | Out-Null
+foreach ($kind in @('plugins','mcp','skills')) {
+  Copy-Item -LiteralPath (Join-Path $market "$kind/index.json") -Destination (Join-Path $catalog "$kind.json")
+}
+$skills = (Get-Content -LiteralPath (Join-Path $catalog 'skills.json') -Raw -Encoding UTF8 | ConvertFrom-Json).skills
+foreach ($skill in $skills) {
+  if ($skill.id -cnotmatch '^[a-z0-9][a-z0-9_-]{0,63}$') { throw 'Invalid bundled skill id' }
+  $pack = Join-Path $catalog "packs/$($skill.id)"
+  New-Item -ItemType Directory -Path $pack -Force | Out-Null
+  foreach ($name in @('skill.json','SKILL.md')) {
+    $from = Join-Path $market "skills/packs/$($skill.id)/$name"
+    if ((Get-FileHash -LiteralPath $from -Algorithm SHA256).Hash -ne $skill.files.$name.sha256) { throw "Bundled skill digest mismatch: $($skill.id)/$name" }
+    Copy-Item -LiteralPath $from -Destination (Join-Path $pack $name)
+  }
+}
 # [layer: shell-android] 协议端胶水随 APK 分发（真源 = src/bridge/，assets 只是派生物）：
 #   container-bot.mjs 会 import /qq-onebot/src/bridge/native-bridge.mjs（原生收发/看图/看视频/戳一戳全在那），
 #   但这棵树以前不在任何发布产物里 —— 真机那份是手工塞进 rootfs 的，于是「改了 bridge 也发不出去」。
@@ -96,6 +117,17 @@ Write-Host ("[0/6] bundled src/ protocol tree ({0} files -> assets/qq-protocol)"
 Copy-Item (Join-Path $PSScriptRoot '../src/platforms/bilibili/client.mjs') (Join-Path $assetsDir 'bili-client.mjs') -Force
 Copy-Item (Join-Path $PSScriptRoot '../src/platforms/bilibili/authorized-client.mjs') (Join-Path $assetsDir 'authorized-client.mjs') -Force
 Copy-Item (Join-Path $PSScriptRoot '../src/platforms/bilibili/passport.mjs') (Join-Path $assetsDir 'bili-passport.mjs') -Force
+# Keep the current Bilibili action registry, bridge and handlers together. The
+# verified core environment stays immutable: these APK assets are mounted per run.
+$biliSource = Join-Path $protoSrcRoot 'platforms/bilibili'
+$biliTree = Join-Path $assetsDir 'bili-runtime'
+if (Test-Path $biliTree) { Remove-Item -LiteralPath $biliTree -Recurse -Force }
+Get-ChildItem -File -Recurse -Filter *.mjs -Path $biliSource | Where-Object { $_.Name -ne 'cli.mjs' -and $_.Name -notlike '*.test.mjs' } | ForEach-Object {
+  $rel = [IO.Path]::GetRelativePath($biliSource, $_.FullName)
+  $dst = Join-Path $biliTree $rel
+  New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+  Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
+}
 
 # [layer: shell-android] 内置核心 core.zip 陈旧检测。
 #   ★ 2026-12-04 补：assets/bundled/ 被 .gitignore（二进制不进仓库，这是对的），

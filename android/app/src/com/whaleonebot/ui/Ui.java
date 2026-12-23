@@ -131,8 +131,45 @@ final class Ui {
     static LinearLayout row(Context c) {
         LinearLayout l = new LinearLayout(c);
         l.setOrientation(LinearLayout.HORIZONTAL);
+        l.setBaselineAligned(false);
         l.setGravity(Gravity.CENTER_VERTICAL);
         return l;
+    }
+
+    /** Keep paired actions equal; stack whole labels instead of orphaning a character at large font scales. */
+    static LinearLayout actionPair(Context c, TextView first, TextView second) {
+        final int gap = dp(c, Theme.S2);
+        LinearLayout pair = new LinearLayout(c) {
+            private int required(TextView label) {
+                return (int) Math.ceil(android.text.Layout.getDesiredWidth(label.getText(), label.getPaint()))
+                        + label.getCompoundPaddingLeft() + label.getCompoundPaddingRight();
+            }
+            @Override protected void onMeasure(int w, int h) {
+                boolean stack = MeasureSpec.getMode(w) != MeasureSpec.UNSPECIFIED
+                        && MeasureSpec.getSize(w) - getPaddingLeft() - getPaddingRight()
+                        < 2 * Math.max(required(first), required(second)) + gap;
+                int direction = stack ? VERTICAL : HORIZONTAL;
+                if (getOrientation() != direction) {
+                    setOrientation(direction);
+                    for (int i = 0; i < 2; i++) {
+                        LayoutParams p = (LayoutParams) getChildAt(i).getLayoutParams();
+                        p.width = stack ? MATCH_PARENT : 0;
+                        p.height = stack ? WRAP_CONTENT : MATCH_PARENT;
+                        p.weight = stack ? 0f : 1f;
+                        p.leftMargin = !stack && i == 1 ? gap : 0;
+                        p.topMargin = stack && i == 1 ? gap : 0;
+                    }
+                }
+                super.onMeasure(w, h);
+            }
+        };
+        pair.setBaselineAligned(false);
+        pair.setGravity(Gravity.CENTER_VERTICAL);
+        pair.addView(first, new LinearLayout.LayoutParams(0, MATCH_PARENT, 1f));
+        LinearLayout.LayoutParams end = new LinearLayout.LayoutParams(0, MATCH_PARENT, 1f);
+        end.leftMargin = gap;
+        pair.addView(second, end);
+        return pair;
     }
 
     /** 玻璃卡片：半透明填充 + 极淡描边 + 一点点 elevation；启用自定义背景时按用户调节的不透明度着色。 */
@@ -179,10 +216,7 @@ final class Ui {
      * 两态背景（常态 / 按下）保证按下 100ms 内就有视觉反馈。
      */
     static TextView button(Context c, Theme t, CharSequence label, boolean primary) {
-        TextView v = new TextView(c);
-        v.setText(label);
-        v.setTextSize(Theme.T_BODY);
-        v.setTypeface(Typeface.DEFAULT_BOLD);
+        TextView v = strong(c, label, Theme.T_BODY, primary ? t.onAccent : t.ghostText);
         v.setLetterSpacing(0.03f);
         v.setGravity(Gravity.CENTER);
         v.setMinHeight(dp(c, Theme.TOUCH));
@@ -192,7 +226,6 @@ final class Ui {
 
         int fill = primary ? t.accent : t.ghostFill;
         int strokeColor = primary ? 0 : t.ghostStroke;
-        v.setTextColor(primary ? t.onAccent : t.ghostText);
 
         v.setBackground(Drawables.stateful(
                 Drawables.round(fill, strokeColor, dp(c, 1), dp(c, Theme.R_BTN)),
@@ -274,8 +307,9 @@ final class Ui {
             stroke = t.ghostStroke;
             fg = t.textSecondary;
         }
-        TextView v = text(c, label, Theme.T_CAP, fg);
-        v.setTypeface(Typeface.DEFAULT_BOLD);
+        TextView v = strong(c, label, Theme.T_CAP, fg);
+        // A pill can grow into a touch target (rename, refresh, etc.). Do not pin its text to the top.
+        v.setGravity(Gravity.CENTER);
         v.setLetterSpacing(0.02f);
         v.setPadding(dp(c, 9), dp(c, 4), dp(c, 9), dp(c, 4));
         v.setBackground(Drawables.round(bg, stroke, dp(c, 1), dp(c, Theme.R_PILL)));

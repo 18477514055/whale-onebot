@@ -260,22 +260,20 @@ final class BotConfigSchema {
                                                 "默认 3。拆太多像刷屏，建议 2~4。", 1, 8, 1),
                                         i("humanize.shape.maxChars", "单条气泡最大字数",
                                                 "默认 60。超过就断到下一条；设太小会让一句话被切碎。", 20, 2000, 1)),
-                                sec("拟人化·小动作（表情 / 拍一拍 / 语音 / 回应）",
+                                sec("拟人化·小动作（表情 / 语音 / 回应）",
                                         "这是「动作」的独立闸门与冷却，只在闲聊场景用；技术、严肃话题不动。要先把上面的「启用拟人化表达」打开。",
                                         b("humanize.actions.enabled", "允许主动做小动作",
                                                 "默认开。关掉后只发文字。", true),
                                         i("humanize.actions.maxPerRun", "每轮最多做几次动作",
-                                                "默认 4。一轮回复里最多发几个表情/拍几下。", 0, 10, 1),
+                                                "默认 4。限制一轮回复中表情、语音等动作的总次数。", 0, 10, 1),
                                         i("humanize.actions.stickerCooldownMs", "两次发表情的间隔（秒）",
                                                 "默认 60 秒。同一会话里的最短间隔，防连发。", 0, 3600, 1000),
-                                        i("humanize.actions.pokeCooldownMs", "两次拍一拍的间隔（秒）",
-                                                "默认 300 秒（5 分钟）。", 0, 3600, 1000),
                                         i("humanize.actions.voiceCooldownMs", "两次发语音的间隔（秒）",
                                                 "默认 600 秒（10 分钟）。要先在「语音（ASR / TTS）」里配好语音合成。", 0, 3600, 1000),
                                         i("humanize.actions.reactCooldownMs", "两次贴表情回应的间隔（秒）",
                                                 "默认 30 秒。指给别人消息贴 👍 这类回应，不是发图。", 0, 3600, 1000)),
                                 sec("作息时段",
-                                        "「休息时段」喂给心情/状态链路：到点它显得更疲惫、话更短，不是停机。跨夜照写，例如 23:30 ~ 07:00。",
+                                        "休息时段减少打扰，不等于犯困或停机。跨夜照写，例如 23:30 ~ 07:00。",
                                         s("humanize.personaState.sleepStart", "休息开始（HH:MM）",
                                                 "24 小时制，例如 23:30。默认 00:00。", "23:30"),
                                         s("humanize.personaState.sleepEnd", "休息结束（HH:MM）",
@@ -339,22 +337,22 @@ final class BotConfigSchema {
                                                 "排队超时就不再发，避免回十分钟前的话。", 0, 600000, 1)),
                                 sec("全部群默认策略",
                                         "一键配置全部群的默认回复概率与冷却；进到单个群里可选择「跟随全局」或「本群独立覆盖」。",
-                                        i("groupDefaults.replySliderPos", "全部群默认回复概率（%）", "未单独覆盖的群统一按此概率插话（0=只回 @ 与关键词，默认 5）。", 0, 100, 1),
+                                        i("groupDefaults.randomPercent", "全部群默认回复概率（%）", "未单独覆盖的群使用此概率。修改后同步旧键 groupDefaults.replySliderPos，不改私聊共用的 store。", 0, 100, 1),
                                         i("groupDefaults.mentionCooldownSec", "全部群默认 @ 冷却（秒）", "同一群内连续被 @ 时的最小响应间隔（0=不限制，默认 60）。", 0, 3600, 1),
                                         i("groupDefaults.pokeCooldownSec", "全部群默认拍一拍冷却（秒）", "同一群内连续被拍一拍时的最小响应间隔（0=不限制，默认 60）。", 0, 3600, 1),
                                         b("groupDefaults.proactiveEnabled", "全部群默认允许冷场主动发言", "未单独覆盖的群默认是否允许主动开话题。", true)),
                                 sec("私聊专属设置",
                                         "单独微调私聊的响应方式、气泡数、冷却与主动私聊，不干扰群聊策略。",
                                         b("privateChat.enabled", "允许回复私聊消息", "总开关：关闭后私聊仅存档不回复。", true),
-                                        e("privateChat.replyMode", "私聊触发方式",
-                                                "私聊默认每条都回，也可切换为仅命中关键词才回。",
+                                        e("privateChat.replyMode", "私聊触发方式（兼容项）",
+                                                "保留旧配置；当前核心未确认按此项过滤私聊。",
                                                 new String[] { "always", "keyword" },
                                                 new String[] { "每条都回（默认）", "仅关键词触发" }),
-                                        i("privateChat.directWakeDelayMs", "私聊短聚批等待（毫秒）", "连发多句时短暂等待合并再统一回复（默认 300）。", 0, 10000, 1),
-                                        i("privateChat.cooldownSec", "私聊回复冷却（秒）", "私聊两次回复之间的最小间隔（0=不限制）。", 0, 600, 1),
-                                        i("privateChat.maxBubbles", "私聊单次最大气泡数", "私聊一次回复最多拆成几条短消息（默认 3）。", 1, 8, 1),
-                                        b("privateChat.proactiveEnabled", "允许主动发私聊消息", "冷场或关心提醒时是否主动给白名单好友发私聊（默认关）。", false),
-                                        b("privateChat.autoReadReceipt", "私聊自动发送已读回执", "收到白名单私聊后模拟真人延迟标为已读。", true)),
+                                        i("privateChat.directWakeDelayMs", "私聊短聚批等待（毫秒，兼容项）", "保留旧配置；当前核心未确认使用此等待时长。", 0, 10000, 1),
+                                        i("privateChat.cooldownSec", "私聊回复冷却（秒，兼容项）", "同步 privateChat.replyCooldownSec，未确认私聊入站执行此冷却。", 0, 3600, 1),
+                                        i("privateChat.maxBubbles", "私聊单次最大气泡数（兼容项）", "同步 privateChat.maxMessagesPerRun，当前核心未确认按此拆分。", 1, 10, 1),
+                                        b("privateChat.proactiveEnabled", "允许主动发私聊消息（兼容项）", "保留旧配置；当前核心未确认使用此开关。", false),
+                                        b("privateChat.autoReadReceipt", "私聊自动发送已读回执（兼容项）", "保留旧配置；不代表当前核心会发送回执。", true)),
                                 sec("QQ 防风控行为闭环（P1/P2）",
                                         "模拟真人逐群依次已读、夜间模式自动压低频次到安全线、新设备 48h 冷启动预热与高危群管写动作节流（仅作新默认与一键恢复基准，绝不覆写已有设置）。",
                                         b("antiRisk.enabled", "启用 QQ 防风控行为闭环", "总开关：关闭后停止自动延迟标已读、夜间模式与作息切换。", true),
@@ -378,7 +376,7 @@ final class BotConfigSchema {
                                         b("conversation.replyGuardEnabled", "该回却没发时自动纠正一次",
                                                 "只在模型写了正文却没调用发送工具时触发，会多跑一次模型。私聊 / 被 @ / 引用 / 点名。", true),
                                         b("conversation.pokeReplyEnabled", "拍一拍机器人时按直接互动回复",
-                                                "必回、即时处理（跳过随机概率）。要么这个开，要么「戳一戳」那一组的反拍开。", true),
+                                                "收到拍一拍通知时按直接互动处理，仍受群聊冷却限制。内置 QQ 不会回拍。", true),
                                         i("conversation.mentionCooldownSec", "群聊被 @ 最小回复间隔（秒，0 = 不限制）",
                                                 "仅对群聊生效（不影响私聊），按群独立计时。默认 60 秒：窗口内只回复第 1 次 @，其余 @ 照常完整入库供机器人知晓，可在「按群设置」里逐群覆盖。",
                                                 0, 3600, 1),
@@ -612,12 +610,15 @@ final class BotConfigSchema {
                                         i("sticker.promptMaxStickers", "系统提示里的表情清单条数",
                                                 "列给模型看的表情条数，1–60；条数越多越费 token。", 1, 60, 1),
                                         e("sticker.encourage", "发表情包的积极程度",
-                                                "这是「引导」不是「强制」，模型仍会自行判断时机。",
+                                                "只看机器人自己发的闲聊气泡。比例是偏好，不是配额；贴切时一张图就能顶一句。0 档仍可偶尔用，彻底停用请关闭表情包。",
                                                 arr("0", "1", "2", "3"),
-                                                arr("0 · 不鼓励（只在很贴切时偶尔用）",
-                                                        "1 · 偶尔（合适时配一张）",
-                                                        "2 · 较积极（优先考虑配图）",
-                                                        "3 · 很积极（表情包爱好者）"))),
+                                                arr("0 · 不鼓励", "1 · 偶尔（约 1/4）",
+                                                        "2 · 较积极（约 1/3 或略多）", "3 · 很积极（约 1/2）")),
+                                        e("sticker.kaomojiEncourage", "用颜文字的积极程度",
+                                                "只看机器人自己发的闲聊气泡，默认 2 档。颜文字是文字，不受表情包开关影响；两项独立引导，不凑数、不补发。",
+                                                arr("0", "1", "2", "3"),
+                                                arr("0 · 不鼓励", "1 · 偶尔（约 1/10）",
+                                                        "2 · 较积极（约 1/5）", "3 · 很积极（约 1/3）"))),
                                 sec("PAD 情绪向量检索与防复读",
                                         "后台使用关闭思考的主模型给表情库标定 PAD 情感坐标，聊天时本地 5ms 匹配并按近用衰减防复读。",
                                         b("sticker.vectorSearchEnabled", "启用 PAD 情绪向量选图（[sticker: 意图]）",
@@ -792,10 +793,10 @@ final class BotConfigSchema {
                                                 "仅作息模式=按累计在线时长时生效，默认 16 小时进入休眠。", 2, 48, 1),
                                         i("moodEngine.sleepHours", "累计在线休眠时长（小时）",
                                                 "仅作息模式=按累计在线时长时生效，默认休眠 7 小时后自然醒来。", 1, 24, 1),
-                                        b("moodEngine.drowsyReplyEnabled", "休眠期被 @ / 私聊走半梦半醒模式",
-                                                "开启后休眠期被叫醒会拉长 15~45 秒延迟并用简短困倦口吻回应。", true),
+                                        b("moodEngine.drowsyReplyEnabled", "休息时段被 @ 或私聊时延迟回应",
+                                                "开启后延迟 15~45 秒简短回应。只有精力低于 40 才表现困意。", true),
                                         i("moodEngine.lowBatteryReplyPercent", "低社交电量时群聊回复概率倍率（%）",
-                                                "按你设定的群回复概率乘算，默认 50%（可设 0–100%）；同时说话变短略懒散。", 0, 100, 1),
+                                                "按你设定的群回复概率乘算，默认 50%（可设 0–100%）；少插话、简短回应，不代表犯困。", 0, 100, 1),
                                         d("moodEngine.padVolatility", "PAD 情绪波动敏感度（0.2–2.5）",
                                                 "默认 1.0；调小更稳重，调大更容易被群聊氛围带动。", 0.2, 2.5, 1),
                                         b("moodEngine.hardModulateLength", "情绪联动回复气泡数与字数上限",
@@ -844,9 +845,11 @@ final class BotConfigSchema {
                         IconView.IMAGE,
                         new Section[]{
                                 sec("入站内容",
-                                        "这些开关叠加在「模型能不能看图」之上：模型本身不支持图片时，开了也没意义。",
+                                        "合并记录按需读取；图片和视频画面还需要模型支持图片输入。",
                                         b("messageTypes.expandForward", "自动展开合并转发 / 聊天记录卡片",
-                                                "关掉后正文只留一行占位符；被 @ 的那条仍然自动展开。", true),
+                                                "默认只尝试展开私聊和 @ 机器人的新消息。关掉后只留卡片，仍可按需读取。预览不是全文。", true),
+                                        b("messageTypes.expandForwardPassiveGroup", "普通群消息也自动展开",
+                                                "默认关。需先开启上方自动展开；打开会增加群聊读取请求，原生拒绝时仍可能只有预览。", false),
                                         b("messageTypes.videoFrames", "查看视频画面（抽 4 帧拼 2×2）",
                                                 "关掉后视频只剩声音。", true),
                                         b("messageTypes.images", "查看消息里的图片与表情包",
@@ -996,7 +999,7 @@ final class BotConfigSchema {
                                         b("platform.readReceipts", "发已读回执",
                                                 "让对方看到「已读」。默认关：开了更像真人，也更容易让人发现是机器人。", false),
                                         b("platform.forwardCards", "允许发合并转发 / 聊天记录卡片",
-                                                "默认开。关掉后只能一条条发。", true)),
+                                                "只控制发送，不影响读取。开启不代表对方已收到。", true)),
                                 sec("资料与说说",
                                         "改资料、改备注、换头像是风控最敏感的一类动作，默认全部偏保守。",
                                         b("platform.profileWrites", "允许改自己的资料（签名等）", "默认开。", true),
@@ -1361,7 +1364,7 @@ final class BotConfigSchema {
             case "deny.groups":
             case "deny.private":
             case "allowAllWhenEmpty":
-            case "groupDefaults.replySliderPos":
+            case "groupDefaults.randomPercent":
             case "groupDefaults.mentionCooldownSec":
             case "groupDefaults.pokeCooldownSec":
             case "groupDefaults.proactiveEnabled":
@@ -1410,9 +1413,11 @@ final class BotConfigSchema {
             case "proactive.dailyCapPerChat":
             case "sticker.enabled":
             case "sticker.encourage":
+            case "sticker.kaomojiEncourage":
             case "messageTypes.images":
             case "messageTypes.videoFrames":
             case "messageTypes.expandForward":
+            case "messageTypes.expandForwardPassiveGroup":
             case "memory.consolidateEnabled":
             case "memory.useChatModel":
             case "memory.visibility.mode":
@@ -1425,6 +1430,10 @@ final class BotConfigSchema {
             default:
                 return false;
         }
+    }
+
+    static boolean isExpressionLevel(String path) {
+        return "sticker.encourage".equals(path) || "sticker.kaomojiEncourage".equals(path);
     }
 
     private static Group[] visible(Group[] all) {
@@ -1450,6 +1459,81 @@ final class BotConfigSchema {
             out.add(new Group(all[i].title, null, all[i].icon, all[i].sections));
         }
         return out.toArray(new Group[0]);
+    }
+
+    /** 只索引静态标题和用途，不读取当前配置值。专页入口与字段分开计数。 */
+    enum Destination {
+        PRESET(IconView.WIZARD, "行为场景预设", "切换、导入或导出行为配置", "日常群友 安静助手 活跃群宠 极简省流 behaviorPreset"),
+        MODELS(IconView.TUNE, "模型分配与参数", "聊天、记忆、看图、语音模型与预算", "模型与接口 接口地址 备用模型 思考强度 随机性 超时 api.baseUrl api.model api.provider api.temperature api.maxRounds api.vision api.timeoutMs api.budget.enabled api.budget.dailyYuan api.budget.onExceed api.fallback.baseUrl api.fallback.model"),
+        ACCESS(IconView.CHECK, "白名单与黑名单", "从会话选择群和好友，也可手填", "QQ白名单 QQ黑名单 会话放行 允许 禁止"),
+        GROUP(IconView.CHAT, "按群设置", "群默认值、单群回复概率、冷却、人设和记忆隔离", "QQ群 全部群全局默认 groupDefaults store.groupSliderPos personaPerChat memoryPerChat"),
+        PRIVATE(IconView.DOT, "私聊设置", "私聊总开关、好友名单和兼容项", "QQ 私聊白名单 主动关怀 多模态 图片 语音 人设 冷却 气泡 privateChat.enabled privateChat.replyCooldownSec privateChat.proactiveEnabled privateChat.allowImage privateChat.allowVoice privateChat.maxMessagesPerRun privateChat.personaId"),
+        SAFETY(IconView.SHIELD, "安全与防风控设置", "发信限频、跨群防重和作息", "QQ 发送保护 冷启动"),
+        PERSONAS(IconView.PALETTE, "人设管理", "内置模板与自定义角色卡", "人格 customPersonas"),
+        MEMORY(IconView.CHAT, "记忆库", "群印象、事件和长期语义记忆", "向量模型 livingMemory"),
+        KNOWLEDGE(IconView.BOX, "知识库", "文档导入、检索测试与共享语义模型", "知识书架 knowledge"),
+        LIBRARY(IconView.CPU, "全局模型库", "管理全 App 共享的服务商、渠道与 API Key", "供应商 密钥 providers"),
+        EXTENSIONS(IconView.BOX, "全局扩展库", "设备设置 · 配置插件、MCP 和技能中心", "拓展库 扩展中心 插件市场 技能市场 extensions"),
+        TOOLS(IconView.TUNE, "工具管理", "内置工具、MCP 和插件工具的单项开关", "工具列表与自由开关 扩展中心"),
+        SKILLS(IconView.BOX, "本体技能", "为当前机器人选用技能并授权", "skills skill 扩展中心"),
+        PLUGINS(IconView.BOX, "机器人插件", "为指定账号选用插件，管理插件权限", "QQ 插件市场 拓展 扩展中心 plugins"),
+        MCP(IconView.TUNE, "MCP 服务", "为当前机器人选用服务模板", "扩展中心 MCP"),
+        WEB(IconView.GLOBE, "联网搜索", "搜索引擎、结果条数与聚合来源", "Web 搜索 Web搜索 免密 免费 Tavily 秘塔 博查 智谱 豆包 DeepSeek webSearch.enabled webSearch.provider webSearch.maxResults webSearch.aggregate.sources"),
+        ADMIN(IconView.SHIELD, "管理员与报错", "管理员账号和报错通知", "admin"),
+        CANNED(IconView.WIZARD, "固定回复", "配置关键词回复与试跑", "canned"),
+        PLATFORMS(IconView.GLOBE, "平台接入", "当前机器人的平台与账号", "平台设置 多平台 绑定"),
+        QQ(IconView.CHAT, "QQ 平台", "登录、启动与账号状态", "QQ平台 QQ登录 QQ账号 扫码 OneBot"),
+        BILI(IconView.TV, "B 站平台配置", "账号、浏览、私信、评论审核、直播与配额", "B站平台配置 B站配置 B站设置 B站私信 B站评论 B站直播 哔哩哔哩 bilibili 点赞 投币 关注 dm.enabled write.enabled write.reviewBeforeSend read.enabled live.enabled"),
+        DOUYIN(IconView.PLAY, "抖音平台配置", "写操作权限、授权、定时浏览与配额", "douyin 抖音设置 抖音权限 抖音配置 自主操作 每日预算 browseEnabled browseIntervalMin dailyBrowseBudget dailyWriteBudget"),
+        CHAT(IconView.CHAT, "机器人聊天室", "与当前机器人聊天", "本体聊天 任务卡"),
+        RESET(IconView.POWER, "恢复默认行为预设", "恢复日常群友行为参数，操作前需确认", "重置");
+
+        final int icon;
+        final String title, desc, keywords;
+        Destination(int icon, String title, String desc, String keywords) {
+            this.icon = icon;
+            this.title = title;
+            this.desc = desc;
+            this.keywords = keywords;
+        }
+    }
+
+    static final class Hit {
+        final Destination destination;
+        final int group;
+        final Section section;
+        final Field field;
+        Hit(Destination destination, int group, Section section, Field field) {
+            this.destination = destination;
+            this.group = group;
+            this.section = section;
+            this.field = field;
+        }
+    }
+
+    private static boolean matches(String[] terms, String haystack) {
+        String text = haystack.toLowerCase(java.util.Locale.ROOT);
+        for (String term : terms) if (!text.contains(term)) return false;
+        return true;
+    }
+
+    // 导出工具只编译 schema 和图标常量，密钥过滤器由界面传入。
+    static java.util.List<Hit> search(String query, boolean shortcuts, java.util.function.Predicate<String> isSecret) {
+        java.util.List<Hit> hits = new java.util.ArrayList<>();
+        String[] terms = query.trim().toLowerCase(java.util.Locale.ROOT).split("\\s+");
+        if (!shortcuts) for (Destination d : Destination.values()) {
+            if (matches(terms, d.title + " " + d.desc + " " + d.keywords)) hits.add(new Hit(d, -1, null, null));
+        }
+        for (int gi = 0; gi < GROUPS.length; gi++) {
+            Group group = GROUPS[gi];
+            for (Section section : group.sections) for (Field f : section.fields) {
+                if (f == null || isSecret.test(f.path) || (shortcuts && !isBasicField(f.path))) continue;
+                String text = group.title + " " + section.title + " " + f.label + " " + f.path
+                        + " " + (f.hint == null ? "" : f.hint) + " " + (f.placeholder == null ? "" : f.placeholder);
+                if (matches(terms, text)) hits.add(new Hit(null, gi, section, f));
+            }
+        }
+        return hits;
     }
 
     /** 面板上一共能编辑多少项（用于列表页与报告）。 */

@@ -3,13 +3,12 @@ import { apiJson, callPeerConsole, callPeerRpc, osBadge } from '../api.js';
 import ConfigEditor from './ConfigEditor.jsx';
 import MarketPage from './MarketPage.jsx';
 import BotCoreDashboardPanel from './BotCoreDashboardPanel.jsx';
+import DesktopChat from './DesktopChat.jsx';
 import ToolsManagePanel, { ToolQuickInsertBar, insertTextAtCursor } from './ToolsManagePanel.jsx';
 import { parseQqHealth } from '../utils/qqHealth.js';
 import { emitSettingSaved, subscribeSettingSaved } from '../utils/tabSync.js';
 
-const CROSS_PLATFORM_GROUPS = [
-  'group-1', 'group-7', 'group-8', 'group-9', 'group-11', 'group-16', 'group-20'
-];
+import { readBotConfig } from '../utils/configIndex.js';
 
 const ALL_PLATFORMS = [
   { id: 'qq', label: 'QQ', icon: '💬', desc: '原生 NTQQ 协议与扫码 / 本机免扫码快登', soon: false },
@@ -45,11 +44,14 @@ export default function BotDetailPage({
   botId,
   botName,
   origin = 'bots',
+  initialSection = 'overview',
+  initialQuery = '',
   schema,
   tabId,
   onBack,
   onOpenPlatform,
   onOpenModels,
+  onOpenExtensions,
   onDeleted
 }) {
   const peerId = peer?.peerId || 'local';
@@ -59,10 +61,11 @@ export default function BotDetailPage({
   const [consoleStatus, setConsoleStatus] = useState(null);
   const [biliInfo, setBiliInfo] = useState(null);
   const [douyinInfo, setDouyinInfo] = useState(null);
-  const [config, setConfig] = useState({});
+  const [config, setConfig] = useState(null);
+  const [loadError, setLoadError] = useState('');
   const [dirty, setDirty] = useState(false);
   const [conflictNotice, setConflictNotice] = useState(null);
-  const [sectionTab, setSectionTab] = useState('overview'); // 'overview' | 'core-dashboard' | 'models' | 'admin' | 'canned' | 'work-partition' | 'global-config'
+  const [sectionTab, setSectionTab] = useState(initialSection);
   const [stopCoreModalOpen, setStopCoreModalOpen] = useState(false);
   const roleTextRef = useRef(null);
   const customRulesRef = useRef(null);
@@ -116,7 +119,8 @@ export default function BotDetailPage({
 
   const refresh = useCallback(async (forceReloadConfig = false) => {
     try {
-      const snap = await callPeerRpc(peerId, 'system.snapshot', {});
+      setLoadError('');
+      const snap = await callPeerRpc(peerId, 'system.snapshot', { botId });
       setSnapshot(snap);
       const [bRes, dRes, stRes] = await Promise.allSettled([
         callPeerRpc(peerId, 'bili.status', { botId, bindingId: 'initial-bilibili' }),
@@ -129,15 +133,14 @@ export default function BotDetailPage({
 
       if (!dirty || forceReloadConfig) {
         const cfgRes = await callPeerRpc(peerId, 'config.load', { botId });
-        const loaded = cfgRes?.config || (cfgRes?.json ? JSON.parse(cfgRes.json) : {});
-        setConfig(loaded);
+        setConfig(readBotConfig(cfgRes));
         if (forceReloadConfig) {
           setDirty(false);
           setConflictNotice(null);
         }
       }
     } catch (err) {
-      notify(`加载机器人详情失败：${err.message}`);
+      setLoadError(`加载机器人工作台失败：${err.message}`);
     }
   }, [peerId, botId, dirty]);
 
@@ -174,8 +177,22 @@ export default function BotDetailPage({
 
   const parsedDoc = (() => { try { return JSON.parse(snapshot?.botsJson || '{}') || {}; } catch { return {}; } })();
   const botsList = Array.isArray(snapshot?.bots) && snapshot.bots.length ? snapshot.bots : (parsedDoc.bots || []);
-  const bot = botsList.find((b) => b.id === botId) || botsList[0] || { id: botId, name: botName || botId, platforms: ['qq'] };
-  const connectedPlatforms = [...new Set([...(bot.platforms || []), ...(bot.bindings || []).map((x) => x.platform)].map(normPlatform))];
+  const bot = botsList.find((b) => b.id === botId);
+  const localBuiltin = peer?.peerId === 'local' && peer.isLocal === true && peer.controlMode === 'local'
+    && peer.transport === 'local' && peer.connected === true && bot?.id === botId
+    && (bot?.coreMode === undefined || bot.coreMode === 'builtin');
+  const openPlatform = (platform, subTab = 'config') => {
+    if (dirty && !window.confirm('当前工作台有未保存的配置，放弃草稿并进入平台专页？')) return;
+    onOpenPlatform({ peerId, peerName: peer?.name || peerId, botId, botName: bot.name || botId,
+      platform, subTab, origin, originPeerId: peerId });
+  };
+  const navigateSetting = (page) => {
+    if (!page.platform) return setSectionTab(page.id);
+    if (connectedPlatforms.includes(page.id)) return openPlatform(page.id);
+    setSectionTab('overview');
+    notify(`尚未添加 ${page.title}，请在下方选择「添加平台」。`);
+  };
+  const connectedPlatforms = [...new Set([...(bot?.platforms || []), ...(bot?.bindings || []).map((x) => x.platform)].map(normPlatform))];
   const qqHealth = parseQqHealth(snapshot);
 
   const runAction = async (label, fn) => {
@@ -194,15 +211,17 @@ export default function BotDetailPage({
   const handleSaveConfig = async (cfgToSave = config, summary = '更新跨平台全局配置') => {
     setBusy(true);
     try {
-      await callPeerRpc(peerId, 'config.save', {
-        botId: bot.id,
+      const result = await callPeerRpc(peerId, 'config.save', {
+        botId,
         config: cfgToSave,
         json: JSON.stringify(cfgToSave, null, 2)
       });
+      if (result?.ok === false) throw new Error(result.error || '运行端未接受配置');
+      setConfig(cfgToSave);
       setDirty(false);
       setConflictNotice(null);
       emitSettingSaved({ scope: 'bot-config', peerId, botId: bot.id, tabId, summary, updatedAt: Date.now() });
-      notify(`已保存：${summary}`);
+      notify(`已保存：${summary}${result?.reloaded === false ? '（未热重载）' : ''}`);
     } catch (err) {
       notify(`保存失败：${err.message}`);
     } finally {
@@ -320,13 +339,21 @@ export default function BotDetailPage({
 
   const originLabel = origin === 'device' ? `机器详情 (${peer?.name || peerId})` : '全部机器人';
 
+  if (!bot || !config || loadError) {
+    return <div className="f-card row-between" role="status">
+      {loadError || (snapshot && !bot ? `当前设备没有机器人「${botName || botId}」` : '正在加载机器人工作台…')}
+      <button className="f-btn" onClick={onBack}>返回</button>
+      <button className="f-btn" onClick={() => refresh(false)}>重试</button>
+    </div>;
+  }
+
   return (
     <div className="col" style={{ gap: 'var(--spacingVerticalL)' }}>
       {/* 面包屑与顶部操作栏 */}
       <header className="command-bar">
         <div>
           <div className="command-breadcrumb">
-            <button className="crumb-link" onClick={onBack}>{originLabel}</button> / 机器人详情 / {bot.name || bot.id}
+            <button className="crumb-link" onClick={onBack}>{originLabel}</button> / 机器人工作台 / {bot.name || bot.id}
           </div>
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
             {renaming ? (
@@ -370,10 +397,22 @@ export default function BotDetailPage({
       {/* 子视图切换：总览与平台卡片 / 模型分配 / 管理员与报错分流 / 固定回复 / 工作分区 / 跨平台全局配置 */}
       <div className="segmented" role="tablist" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
         <button role="tab" aria-selected={sectionTab === 'overview'} className={`segmented-btn ${sectionTab === 'overview' ? 'active' : ''}`} onClick={() => setSectionTab('overview')}>
-          📊 总览与平台
+          📊 工作台总览
         </button>
+        <button role="tab" aria-selected={sectionTab === 'global-config'} className={`segmented-btn ${sectionTab === 'global-config' ? 'active' : ''}`} onClick={() => setSectionTab('global-config')}>
+          全部配置
+        </button>
+        <button role="tab" aria-selected={sectionTab === 'core-settings'} className={`segmented-btn ${sectionTab === 'core-settings' ? 'active' : ''}`} onClick={() => setSectionTab('core-settings')}>
+          本体设置
+        </button>
+        {ALL_PLATFORMS.filter(pl => connectedPlatforms.includes(pl.id)).map(pl => (
+          <button key={pl.id} className="segmented-btn" onClick={() => openPlatform(pl.id)}>{pl.label} 设置</button>
+        ))}
         <button role="tab" aria-selected={sectionTab === 'core-dashboard'} className={`segmented-btn ${sectionTab === 'core-dashboard' ? 'active' : ''}`} onClick={() => setSectionTab('core-dashboard')}>
           🧠 本体运行看板
+        </button>
+        <button role="tab" aria-selected={sectionTab === 'chat'} className={`segmented-btn ${sectionTab === 'chat' ? 'active' : ''}`} onClick={() => setSectionTab('chat')}>
+          本体聊天
         </button>
         <button role="tab" aria-selected={sectionTab === 'models'} className={`segmented-btn ${sectionTab === 'models' ? 'active' : ''}`} onClick={() => setSectionTab('models')}>
           🧩 模型分配与预算
@@ -394,13 +433,10 @@ export default function BotDetailPage({
           💼 工作分区
         </button>
         <button role="tab" aria-selected={sectionTab === 'market'} className={`segmented-btn ${sectionTab === 'market' ? 'active' : ''}`} onClick={() => setSectionTab('market')}>
-          📦 插件/技能/MCP 市场
+          📦 选用与管理扩展
         </button>
         <button role="tab" aria-selected={sectionTab === 'tools'} className={`segmented-btn ${sectionTab === 'tools' ? 'active' : ''}`} onClick={() => setSectionTab('tools')}>
           🧰 工具列表与开关
-        </button>
-        <button role="tab" aria-selected={sectionTab === 'global-config'} className={`segmented-btn ${sectionTab === 'global-config' ? 'active' : ''}`} onClick={() => setSectionTab('global-config')}>
-          ⚙️ 全局设置
         </button>
       </div>
 
@@ -409,7 +445,7 @@ export default function BotDetailPage({
         <>
           <div className="grid-4">
             <section className="f-card">
-              <div className="caption">已连接平台</div>
+              <div className="caption">已添加平台</div>
               <div className="metric-val">{connectedPlatforms.length} 个</div>
             </section>
             <section className="f-card">
@@ -455,8 +491,8 @@ export default function BotDetailPage({
 
           <section className="f-card col">
             <div className="f-card-header">
-              <h2 className="f-card-title">🌐 已连接平台卡片（点击进入该平台专属「启动 / 配置 / 看板」）</h2>
-              <span className="caption">跨平台共享人设与记忆，各平台独立上线、权限与日志</span>
+              <h2 className="f-card-title">平台账号</h2>
+              <span className="caption">本体可独立运行。各平台分别登录、设置权限和查看日志。</span>
             </div>
             <div className="grid-2 f-stagger">
               {ALL_PLATFORMS.filter((pl) => connectedPlatforms.includes(pl.id)).map((pl) => {
@@ -470,16 +506,7 @@ export default function BotDetailPage({
                     key={pl.id}
                     className="f-card f-card-interactive"
                     style={{ textAlign: 'left' }}
-                    onClick={() => onOpenPlatform({
-                      peerId,
-                      peerName: peer?.name || peerId,
-                      botId: bot.id,
-                      botName: bot.name || bot.id,
-                      platform: pl.id,
-                      subTab: 'start',
-                      origin,
-                      originPeerId: peerId
-                    })}
+                    onClick={() => openPlatform(pl.id, 'start')}
                   >
                     <div className="row-between" style={{ marginBottom: 8 }}>
                       <div className="row" style={{ gap: 12 }}>
@@ -503,7 +530,7 @@ export default function BotDetailPage({
             {/* 未连接的可添加平台 */}
             {ALL_PLATFORMS.some((pl) => !connectedPlatforms.includes(pl.id)) && (
               <div className="row" style={{ flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
-                <span className="caption">+ 添加更多平台：</span>
+                <span className="caption">添加平台：</span>
                 {ALL_PLATFORMS.filter((pl) => !connectedPlatforms.includes(pl.id)).map((pl) => (
                   <button
                     key={pl.id}
@@ -758,10 +785,11 @@ export default function BotDetailPage({
           peerId={peerId}
           botId={botId}
           config={config}
-          onSaveDisabled={async (nextDisabled) => {
+          onSaveDisabled={async (nextDisabled, { persisted = false } = {}) => {
             const nextCfg = { ...config, tools: { ...(config?.tools || {}), disabled: nextDisabled } };
             setConfig(nextCfg);
-            await handleSaveConfig(nextCfg, '更新工具开关');
+            if (persisted) emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: '更新工具开关', updatedAt: Date.now() });
+            else await handleSaveConfig(nextCfg, '更新工具开关');
           }}
         />
       )}
@@ -998,7 +1026,7 @@ export default function BotDetailPage({
           try {
             const res = await callPeerConsole(peerId, `api/canned-replies/test?botId=${encodeURIComponent(bot.id)}`, {
               method: 'POST',
-              body: JSON.stringify(testInput)
+              body: testInput
             });
             setTestResult(res);
           } catch (err) {
@@ -1228,10 +1256,18 @@ export default function BotDetailPage({
 
       {/* 子视图 6：插件 / 技能 / MCP 市场（Q17 / Q18） */}
       {sectionTab === 'market' && (
-        <MarketPage peerId={peerId} botId={bot.id} botName={bot.name || bot.id} />
+        <MarketPage peerId={peerId} botId={bot.id} botName={bot.name || bot.id} hasDraft={dirty}
+          localCoreId={localBuiltin ? bot.coreId : ''} onOpenExtensions={onOpenExtensions} tabId={tabId} onChanged={() => {
+          emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: '更新扩展', updatedAt: Date.now() });
+          return refresh(false);
+        }} />
       )}
 
       {/* 子视图 1.5：机器人本体 6 卡独立运行看板（零 QQ 登录依赖，Q9） */}
+      {sectionTab === 'chat' && (localBuiltin ? (
+        <DesktopChat key={JSON.stringify([botId, bot.coreId, bot.runtime?.agent?.pid])} botId={botId} name={bot.name || botId} />
+      ) : <div className="f-card" role="status">请切回本机的内置机器人。远控配对、WSL 转发和外部核心不提供本机主人聊天权限。</div>)}
+
       {sectionTab === 'core-dashboard' && (
         <BotCoreDashboardPanel
           peerId={peerId}
@@ -1243,8 +1279,16 @@ export default function BotDetailPage({
         />
       )}
 
-      {/* 子视图 6：跨平台全局设置（影响该机器人所有平台） */}
-      {sectionTab === 'global-config' && (() => {
+      {sectionTab === 'global-config' && <ConfigEditor
+        schema={schema} config={config} peerId={peerId} botId={botId}
+        title="全部配置" initialQuery={initialQuery} onNavigate={navigateSetting}
+        subtitle="按分组浏览，或按 Ctrl+F 跨组查找。平台账号、模型和知识库在各自专页管理。"
+        onChange={(next) => { setConfig(next); setDirty(true); }}
+        saving={busy}
+        onSave={() => handleSaveConfig(config, '保存机器人配置')}
+      />}
+
+      {sectionTab === 'core-settings' && (() => {
         const coreRt = config?.core?.runtime || config?.runtime || {};
         const rtMode = coreRt.mode || config?.runtime?.mode || 'active';
         const autoStartCore = coreRt.autoStart !== false;
@@ -1260,7 +1304,7 @@ export default function BotDetailPage({
               <div>
                 <h2 className="f-card-title">🧠 机器人本体运行开关与核心设置</h2>
                 <div className="caption">
-                  机器人本体完全独立于 QQ 等任何社交平台运行——即使未登录 QQ，开启核心即可查看心情、记忆、知识库与使用本地模型网关。
+                  本体可独立运行，无需登录任何平台。启动后可查看心情、记忆和知识库，使用本地模型网关。
                 </div>
               </div>
               <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
@@ -1374,7 +1418,7 @@ export default function BotDetailPage({
                 try {
                   await callPeerConsole(peerId, `api/config/reset-defaults?botId=${encodeURIComponent(botId)}`, {
                     method: 'POST',
-                    body: JSON.stringify({ scope: 'behavior' })
+                    body: { scope: 'behavior' }
                   });
                   await refresh(true);
                   notify('已恢复推荐默认行为设置（已完整保留模型 Key / 白名单 / 人设 / 管理员库）');
@@ -1388,16 +1432,6 @@ export default function BotDetailPage({
               ↺ 一键恢复默认设置
             </button>
           </section>
-          <ConfigEditor
-            schema={schema}
-            config={config}
-            groupFilter={CROSS_PLATFORM_GROUPS}
-            title="跨平台全局设置（作用于该机器人所有已连接平台）"
-            subtitle="包含人格与角色、记忆、情绪与亲密度、插件与 MCP、语音行为等跨平台通用项（QQ 专属群管/说说/好友申请请进入 QQ 专属页；按 Ctrl+S 保存）"
-            onChange={(next) => { setConfig(next); setDirty(true); }}
-            saving={busy}
-            onSave={() => handleSaveConfig(config, '保存跨平台全局设置')}
-          />
         </div>
         );
       })()}

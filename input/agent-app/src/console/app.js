@@ -13,7 +13,9 @@ import { registerStorageRoutes } from './storage.js';
 import { asrApiKey, asrAvailable, asrConfigured, asrKeyHost, asrKeySlots, asrKeySource, asrLocalBin, asrLocalModel, asrSecretId, asrSecretKey, conversationConfigForChat, findWhisperBinSync, getConfig, getConfigConflict, identityPilotEnabled, imageGenAvailable, imageGenKeyHosts, incidentPilotEnabled, slangPilotEnabled, storeConfigForChat, updateConfig, onTimeControlChange, DATA_DIR, ROOT } from '../core/config.js';
 import { redactText } from '../core/redact.js';
 import { warmMarketIndex } from '../skills/market.js';
-import { catchupReplyWindowMs, catchupLogLine, isFreshForReply } from '../core/catchup-policy.js';
+import { catchupReplyWindowMs, catchupLogLine, isFreshForReply, earlierDelivery } from '../core/catchup-policy.js';
+import { createIngressScheduler } from '../core/ingress-scheduler.js';
+import { createHistoryGate } from '../core/history-gate.js';
 import { sanitizeConfigSecrets } from '../core/secret-keys.js';
 import { acceptOneBotHandoff } from '../core/config.js';
 import { appendAudit, queryAudit } from '../core/audit-log.js';
@@ -22,7 +24,7 @@ import { createTimeBudget } from '../core/time-budget.js';
 import { createGroupCooldownTracker } from '../core/group-cooldown.js';
 import { createAgentOneBotClient, segmentsToText, extractMediaFromSegments, expandForwardNodes } from '../onebot/onebot.js';
 import { faceNameOf } from '../onebot/face-catalog.js';
-import { readForwardMessages, readForwardNodesById, forwardResIdFromSegment } from '../onebot/forward-reader.js';
+import { readForwardMessages, readForwardNodesById, forwardResIdFromSegment, forwardFailureReason } from '../onebot/forward-reader.js';
 import { ChatStore } from '../core/store.js';
 import { EffectLedger } from '../core/effects.js';
 import { MemoryStore } from '../memory/memory.js';
@@ -36,12 +38,14 @@ import { getPersonIntimacyFused } from '../features/intimacy-fused.js';
 
 import { SessionRegistry, personaLabelOfPrompt, listSessionFiles, readSessionFile } from '../core/sessions.js';
 import { Orchestrator } from '../core/orchestrator.js';
+import { groupAddress } from '../llm/prompt.js';
 import { DailyMomentsManager } from '../features/daily-moments.js';
 import { LifeFeedManager } from '../features/life-feed.js';
 import { QzoneInteractionManager } from '../features/qzone-interactions.js';
 import { GroupDigestManager } from '../features/group-digest.js';
 import { AdminBriefingManager } from '../features/admin-briefing.js';
 import { GroupGameManager } from '../features/group-game.js';
+import { moodSnapshot } from '../features/mood-engine.js';
 import { ReminderStore } from '../core/reminders.js';
 import { PluginRegistry } from '../plugins/registry.js';
 import { McpManager } from '../mcp/manager.js';
@@ -69,6 +73,7 @@ import { registerOnebotRoutes } from './routes/onebot.js';
 import { registerPersonaRoutes } from './routes/persona.js';
 import { registerSearchRoutes } from './routes/search.js';
 import { registerOpenAiCompatRoutes } from './routes/openai-compat.js';
+import { registerRoomRoutes } from './routes/rooms.js';
 import { registerPersonDossierRoutes } from './routes/person-dossier.js';
 import { chatCompletion, cachedTokensOfUsage, llmRuntimeStats, addUsage, emptyUsage } from '../llm/llm.js';
 import { matchesBlacklistKeyword } from '../core/keyword-rules.js';
@@ -105,6 +110,7 @@ import { createIndexTextFetcher } from '../plugins/index-fetch.js';
 import { readOwnerUin, readErrorReceiver, sendPlatformErrorNotice } from '../core/notify-owner.js';
 import { isAdminAccount, isAnyPlatformAdmin } from '../core/admin-registry.js';
 import { setPrimaryIncidentSink } from '../core/health-reporter.js';
+import { createFlowEvidence } from '../core/flow-evidence.js';
 // 平台能力门控的元数据（键→标签/工具/默认取向/配额默认）：控制台不手抄第二份，防漂移
 import {
   PLATFORM_DEFAULT_OFF, PLATFORM_GATE_LABELS, PLATFORM_QUOTA_DEFAULTS, PLATFORM_TOOL_GATES,
@@ -364,6 +370,7 @@ function buildApp({
   log = defaultConsoleLog,
   autoUpdateOptions = {},
   asrInstaller = null,
+  ingressYieldEvery,
   // 事件流的两个阈值只在测试里改（见 test/sse-stream.test.mjs）：默认值就是生产口径
   sseBacklogLimit = 1 << 20,
   sseHeartbeatMs = 20_000
@@ -679,6 +686,18 @@ function buildApp({
       } catch { /* 记账失败不影响主流程 */ }
     }
   });
+  const platform = PLATFORM_INSTANCE?.platform ?? (PLATFORM_INSTANCE ? 'bilibili' : 'qq');
+  const flow = createFlowEvidence({ platform, sample: () => {
+    const queue = store.queueStats();
+    const load = ingress.stats();
+    return { ...queue.byState, ...queue.ageByState, oldestAgeMs: queue.oldestAgeMs,
+      runActive: orchestrator.runningChats.size, wakePending: orchestrator.pendingWake.size,
+      ingressChats: ingress.size, ingressPending: load.ingressWaiting, ingressRunning: load.ingressRunning,
+      ingressPeak: load.ingressPeakWaiting, ingressOldestMs: load.ingressOldestWaitMs,
+      ingressPeakWaitMs: load.ingressPeakWaitMs, deferredTasks: deferredIngestTasks.size,
+      readPending: sender._readQueue.size,
+      modelAttempts: llmRuntimeStats.attempts, modelRetries: llmRuntimeStats.retries, modelFailures: llmRuntimeStats.failures };
+  } });
   const onebot = createAgentOneBotClient(PLATFORM_INSTANCE, {
     wsUrl: cfg.onebot?.wsUrl,
     httpUrl: cfg.onebot?.httpUrl || process.env.WHALE_ONEBOT_HTTP_URL || '',
@@ -686,8 +705,10 @@ function buildApp({
     httpToken: cfg.onebot?.httpAccessToken || cfg.onebot?.accessToken || process.env.WHALE_ONEBOT_TOKEN || '',
     heartbeat: cfg.onebot?.wsHeartbeat,
     onEvent: (event) => handleOneBotEvent(event).catch((error) => {
+      flow?.mark('ingressError');
       incidentPilot?.capture(error, {
         source: 'onebot-ingress',
+        platform,
         category: 'ingress',
         severity: 'error',
         chatKey: event?.group_id
@@ -705,9 +726,9 @@ function buildApp({
     })
   });
   if (PLATFORM_INSTANCE?.id && process.send) monitorBinding(onebot);
-  const stickers = new StickerManager(onebot);
+  const stickers = new StickerManager(onebot, { flow });
   const sender = new SendQueue({
-    onebot, store,
+    onebot, store, flow, platform,
     onSent: ({ chatKey, text }) => log(`[发送 -> ${chatKey}] ${String(text).slice(0, 60)}`),
     onIncident: (error, context) => incidentPilot?.capture(error, context)
   });
@@ -765,8 +786,15 @@ function buildApp({
   // 插件宿主是否已经起过。索引加载晚于 start（启动时那 5 秒竞速输了，但请求还在后台跑）
   // 时，拿到的新撤回名单要能触发一次重排 —— 否则被撤回的插件会一直跑到进程结束。
   let pluginsStarted = false;
+  const pluginAccount = () => {
+    if (!onebot.connected || onebot.dualVerified === false) return '';
+    const actual = String(onebot.selfId || '');
+    return PLATFORM_INSTANCE?.selfId && actual !== String(PLATFORM_INSTANCE.selfId) ? '' : actual;
+  };
+  let pluginAccountSeen = '';
   const indexRevokedRules = () => indexRevokedCache.rules();
   const pluginRegistry = new PluginRegistry({
+    platform, getAccountId: pluginAccount,
     root: path.join(DATA_DIR, 'plugins'),   // 约定目录：数据目录不会被版本更新覆盖（见 docs/PLUGINS.md）
     dataDir: DATA_DIR,
     log: moduleLog('plugins'),
@@ -776,60 +804,9 @@ function buildApp({
     // 插件声明 send 能力后，发言走机器人自己那条发送队列（禁言/限频/白名单/记账全在里面）
     getSender: () => sender
   });
-  // OneBot 入站新鲜度告警：连接还在但 10 分钟没有任何事件/心跳（半开连接/上游卡死）——
-  // 只在主进程里看着，一次发作只通知一次，恢复后复位。
+  // 2026-12-18（P0-1 / Q3）：彻底移除空闲主动联网探活（原每 10 分钟调用 get_stranger_info / get_robot_uin_range），
+  // 避免空闲时无故向协议端发探测包暴露机器人特征；保留变量占位兼容 stop() 清理。
   let freshnessTimer = null;
-  {
-    let staleNotified = false;
-    freshnessTimer = setInterval(async () => {
-      try {
-        const last = Number(onebot.lastEventAt) || 0;
-        if (!onebot.connected || !last) { staleNotified = false; return; }
-        const staleMs = Date.now() - last;
-        if (staleMs > 10 * 60_000 && !staleNotified) {
-          // 必须用真实联网探活（get_stranger_info / get_robot_uin_range）而非纯内存 get_status：
-          // 实测通道半死时 get_status 仍秒回 online:true，只有联网查询才会超时暴露半死。
-          let alive = false;
-          try {
-            const probeUid = /^\d{5,15}$/.test(String(onebot.selfId || '')) ? Number(onebot.selfId) : 0;
-            if (probeUid > 0) {
-              const info = await onebot.call('get_stranger_info', { user_id: probeUid }, 8000);
-              if (info && (info.user_id || info.uid || info.nickname !== undefined)) {
-                onebot.lastEventAt = Date.now();
-                alive = true;
-              }
-            } else {
-              const range = await onebot.call('get_robot_uin_range', {}, 8000).catch(() => null);
-              if (Array.isArray(range)) {
-                onebot.lastEventAt = Date.now();
-                alive = true;
-              } else {
-                const st = await onebot.call('get_status', {}, 5000);
-                if (st && (st.online === true || st.good === true)) {
-                  onebot.lastEventAt = Date.now();
-                  alive = true;
-                }
-              }
-            }
-          } catch {}
-          if (alive) { staleNotified = false; return; }
-          staleNotified = true;
-          const cfgNow = getConfig();
-          const receiver = readErrorReceiver(cfgNow, PLATFORM_INSTANCE?.platform || 'qq');
-          const text = `OneBot 连接显示在线，但已经 ${Math.round(staleMs / 60_000)} 分钟无事件且真实联网探活超时，可能处于半死休眠状态。`;
-          log(`[onebot-freshness] ${text}`);
-          if (receiver?.platform === 'qq' && /^\d{5,15}$/.test(receiver.accountId)) {
-            await sender.sendTextBatch(`private:${receiver.accountId}`, [text], {}).catch(() => {});
-          } else if (receiver?.accountId) {
-            await sendPlatformErrorNotice({ receiver, config: cfgNow, text }).catch(() => {});
-          }
-        } else if (staleMs < 60_000) {
-          staleNotified = false;
-        }
-      } catch { /* 告警自身失败不影响主流程 */ }
-    }, 60_000);
-    freshnessTimer.unref?.();
-  }
   const mcpManager = new McpManager({ log: moduleLog('mcp') });
   if (getConfig().mcp?.enabled === true) {
     void mcpManager.start().catch((error) => moduleLog('mcp')('启动失败:', error));
@@ -842,6 +819,7 @@ function buildApp({
     log: moduleLog('life-feed')
   });
   const orchestrator = new Orchestrator({
+    flow,
     store,
     memory,
     livingMemory,
@@ -857,7 +835,8 @@ function buildApp({
     getLifeFeed: () => lifeFeed,
     emit,
     getIdentityPilot: () => identityPilot,
-    getIncidentPilot: () => incidentPilot
+    getIncidentPilot: () => incidentPilot,
+    ensureChatHistoryOnCycleStart: (kind, chatId, chatKey) => catchUpChatOnLifecycleStart(kind, chatId, chatKey)
   });
   const dailyMoments = new DailyMomentsManager({
     store,
@@ -972,6 +951,7 @@ function buildApp({
       incidentPilot.resumeNotifications();
       incidentPilotError = '';
       setPrimaryIncidentSink((payload) => {
+        if (payload?.code !== 'AGENT_SEND_BLOCKED') flow?.mark('incident');
         if (!incidentPilot?.active) return false;
         const code = String(payload?.code || '');
         const snap = payload?.snapshot || {};
@@ -985,7 +965,11 @@ function buildApp({
         const sev = code === 'AGENT_SEND_BLOCKED' ? 'warning' : 'error';
         const captured = incidentPilot.capture(new Error(String(payload?.detail || code)), {
           code,
-          source,
+          source: payload.source || source,
+          platform: payload.platform || (code.startsWith('AGENT_SEND') ? platform : undefined),
+          stage: payload.stage, evidence: payload.evidence, evidenceRef: payload.evidenceRef,
+          ruleId: payload.ruleId, bootId: payload.bootId, eventId: payload.id,
+          tsWall: payload.tsWall, tsMono: payload.tsMono, healthObservation: payload,
           category,
           severity: sev,
           chatKey: String(snap.chatKey || ''),
@@ -1273,14 +1257,62 @@ function buildApp({
     }).catch(() => { /* 内部已吞，这里是第二道保险 */ });
   }
 
+  let friendSyncTimer = null;
+  let groupNameWarmTimer = null;
+  let onebotConnectedAt = 0;
+  let socketOpenedAt = 0;
+  const historyGate = createHistoryGate({
+    flow, connectedAt: () => onebotConnectedAt,
+    isReady: () => !ingestStopping && onebot.connected && onebotConnectedAt > 0 && !!onebot.selfId && onebot.dualVerified !== false
+      && getConfig().onebot?.lifecycleHistoryCatchup !== false
+  });
+
   // OneBot 连接状态推送
   onebot.onStatus((status) => {
+    if (ingestStopping) return;
+    const account = pluginAccount();
+    if (pluginsStarted && pluginAccountSeen !== account) {
+      pluginAccountSeen = account;
+      void pluginRegistry.reconfigure().catch(() => log('[plugins] 账号切换后更新插件范围失败'));
+    }
+    if (!status.connected) socketOpenedAt = 0;
+    else if (!socketOpenedAt) socketOpenedAt = Date.now();
+    if (!status.connected || !onebot.selfId || onebot.dualVerified === false) {
+      onebotConnectedAt = 0;
+      historyGate.cancel();
+      clearTimeout(friendSyncTimer);
+      clearTimeout(groupNameWarmTimer);
+    }
+    flow?.connection(Boolean(status.connected), Boolean(onebot.selfId && onebot.dualVerified !== false));
     emit('onebot-status', status);
-    if (status.connected && onebot.selfId && onebot.dualVerified !== false) {
-      identityPilot?.syncFriendsWhenReady?.().catch(() => {});
+    if (status.connected && onebot.selfId && onebot.dualVerified !== false && !onebotConnectedAt) {
+      onebotConnectedAt = Date.now();
+      orchestrator.noteOnebotConnected?.(onebotConnectedAt);
       incidentPilot?.resumeNotifications();
       autoUpdate?.resumeNotifications();
-      scheduleCatchUp();
+      // 2026-12-18（P0-1 / Q1 & Q4）：上线不再 0 秒扫 12 群历史或立即拉好友列表，避开首分钟握手窗口。
+      // 1) 好友同步延后 45 秒错峰；
+      // 2) 仅当本地持久群名缓存为空时，上线 35 秒后温和拉一次轻量 get_group_list 批量补全；
+      // 3) 历史补拉改为「进入正常活跃生命周期开头」按需单群拉取（见 catchUpChatOnLifecycleStart）。
+      clearTimeout(friendSyncTimer);
+      friendSyncTimer = setTimeout(() => {
+        friendSyncTimer = null;
+        if (!ingestStopping && onebot.connected) {
+          identityPilot?.syncFriendsWhenReady?.().catch(() => {});
+        }
+      }, 45_000);
+      friendSyncTimer.unref?.();
+
+      clearTimeout(groupNameWarmTimer);
+      if (orchestrator.chatNameCache?.size === 0) {
+        groupNameWarmTimer = setTimeout(() => {
+          groupNameWarmTimer = null;
+          if (!ingestStopping && onebot.connected) {
+            orchestrator.warmGroupNamesFromList?.({ force: false }).catch(() => {});
+          }
+        }, 35_000);
+        groupNameWarmTimer.unref?.();
+      }
       // 只有在确实完成身份验身（selfId 非空）后才自动收敛历史守卫/鉴权/断连事故
       if (onebot.selfId) {
         try {
@@ -1294,20 +1326,111 @@ function buildApp({
   });
 
   // ── 入站事件处理 ──
-  let atNameCache = new Map(); // groupId:userId -> name
-  async function resolveAtName(groupId, userId) {
-    const key = `${groupId}:${userId}`;
-    if (atNameCache.has(key)) return atNameCache.get(key);
-    try {
-      const info = await onebot.getGroupMemberInfo(groupId, userId);
-      const name = info?.card || info?.nickname || null;
-      if (name) {
-        atNameCache.set(key, String(name));
-        if (atNameCache.size > 500) atNameCache.clear(); // 简单防膨胀
-        return String(name);
+  // 2026-12-18（P0-1 / Q2）：群成员 @ 昵称持久化缓存 + 本地 SQLite 优先 + 旁听零联网。
+  const MEMBER_NAMES_CACHE_FILE = path.join(DATA_DIR, 'member-names-cache.json');
+  const AT_NAME_CACHE_MAX = 5000;
+  const AT_NAME_NEG_TTL_MS = 6 * 60 * 60 * 1000;
+  const AT_NAME_REMOTE_MIN_GAP_MS = 3000;
+  const AT_NAME_GLOBAL_COOLDOWN_MS = 30 * 60 * 1000;
+  const atNameCache = new Map();       // "groupId:userId" -> name
+  const atNameNegCache = new Map();    // "groupId:userId" -> expiry ms
+  const atNameInFlight = new Map();    // "groupId:userId" -> Promise<string|null>
+  let atNamePersistTimer = null;
+  let atNameLastRemoteAt = 0;
+  let atNameGlobalCooldownUntil = 0;
+
+  try {
+    if (fs.existsSync(MEMBER_NAMES_CACHE_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(MEMBER_NAMES_CACHE_FILE, 'utf8'));
+      const entries = raw && typeof raw === 'object' ? (raw.names && typeof raw.names === 'object' ? raw.names : raw) : null;
+      if (entries) {
+        for (const [k, v] of Object.entries(entries)) {
+          const name = String(v || '').trim();
+          if (k && name) atNameCache.set(k, name);
+          if (atNameCache.size >= AT_NAME_CACHE_MAX) break;
+        }
       }
-    } catch { /* ignore */ }
-    return null;
+    }
+  } catch { /* 损坏缓存忽略 */ }
+
+  function schedulePersistAtNames() {
+    if (atNamePersistTimer) return;
+    atNamePersistTimer = setTimeout(() => {
+      atNamePersistTimer = null;
+      try {
+        const obj = {};
+        for (const [k, v] of atNameCache.entries()) obj[k] = v;
+        const dir = path.dirname(MEMBER_NAMES_CACHE_FILE);
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const tmp = `${MEMBER_NAMES_CACHE_FILE}.tmp.${process.pid}`;
+        fs.writeFileSync(tmp, JSON.stringify({ updatedAt: Date.now(), names: obj }, null, 2), { mode: 0o600 });
+        fs.renameSync(tmp, MEMBER_NAMES_CACHE_FILE);
+      } catch { /* 落盘失败不影响主流程 */ }
+    }, 3000);
+    atNamePersistTimer.unref?.();
+  }
+
+  function rememberAtName(groupId, userId, name) {
+    const gid = String(groupId ?? '').trim();
+    const uid = String(userId ?? '').trim();
+    const cleaned = String(name ?? '').trim();
+    if (!gid || !uid || !cleaned || cleaned === uid) return;
+    const key = `${gid}:${uid}`;
+    if (atNameCache.get(key) === cleaned) return;
+    if (atNameCache.size >= AT_NAME_CACHE_MAX) {
+      const oldest = atNameCache.keys().next().value;
+      if (oldest !== undefined) atNameCache.delete(oldest);
+    }
+    atNameCache.set(key, cleaned);
+    atNameNegCache.delete(key);
+    schedulePersistAtNames();
+  }
+
+  async function resolveAtName(groupId, userId, { allowRemote = false } = {}) {
+    const gid = String(groupId ?? '').trim();
+    const uid = String(userId ?? '').trim();
+    if (!gid || !uid) return null;
+    const key = `${gid}:${uid}`;
+    if (atNameCache.has(key)) return atNameCache.get(key);
+    // 优先毫秒级直查本地 SQLite（0 网络）
+    const localName = typeof store.findMemberName === 'function'
+      ? store.findMemberName(`group:${gid}`, uid)
+      : null;
+    if (localName) {
+      rememberAtName(gid, uid, localName);
+      return localName;
+    }
+    // 旁听消息绝不联网打 get_group_member_info，保留 @QQ号
+    if (!allowRemote) return null;
+    const now = Date.now();
+    if (now < atNameGlobalCooldownUntil) return null;
+    if (now < (atNameNegCache.get(key) || 0)) return null;
+    if (now - atNameLastRemoteAt < AT_NAME_REMOTE_MIN_GAP_MS) return null;
+    if (atNameInFlight.has(key)) return atNameInFlight.get(key);
+    const task = (async () => {
+      atNameLastRemoteAt = Date.now();
+      try {
+        const info = await onebot.getGroupMemberInfo(gid, uid);
+        const name = String(info?.card || info?.nickname || '').trim();
+        if (name && name !== uid) {
+          rememberAtName(gid, uid, name);
+          return name;
+        }
+        atNameNegCache.set(key, Date.now() + AT_NAME_NEG_TTL_MS);
+      } catch (error) {
+        const msg = String(error?.message ?? error);
+        atNameNegCache.set(key, Date.now() + AT_NAME_NEG_TTL_MS);
+        if (/retcode=1500|retcode=1502|1006507|Native query|timeout/i.test(msg)) {
+          atNameGlobalCooldownUntil = Date.now() + AT_NAME_GLOBAL_COOLDOWN_MS;
+          log(`[at-name] get_group_member_info 原生异常（${msg}），进入 30 分钟全局冷却`);
+        }
+      } finally {
+        atNameInFlight.delete(key);
+      }
+      return null;
+    })();
+    atNameInFlight.set(key, task);
+    return task;
   }
 
   async function resolveReply(messageId) {
@@ -1360,18 +1483,20 @@ function buildApp({
     task.then(cleanup, cleanup);
   }
 
-  async function resolveReplyWithLocal(chatKey, mid, budget, cfgNow) {
-    const remote = await budget.run(resolveReply(mid), null);
-    if (remote) return remote;
+  async function resolveReplyWithLocal(chatKey, mid, budget, cfgNow, { allowRemote = true } = {}) {
+    // 2026-12-18（P0-1）：本地 SQLite 优先命中（0 网络），本地查不到且允许联网时再调 get_msg
     const local = store.findByMid(chatKey, mid);
-    if (!local) return null;
-    return {
-      messageId: String(mid),
-      sender: local.self ? (onebot.selfNickname || cfgNow.persona?.botName || '我') : local.senderName,
-      senderId: local.self ? String(onebot.selfId || '') : String(local.senderId || ''),
-      self: Boolean(local.self),
-      text: safeSlice(String(local.text || ''), 120)
-    };
+    if (local) {
+      return {
+        messageId: String(mid),
+        sender: local.self ? (onebot.selfNickname || cfgNow.persona?.botName || '我') : local.senderName,
+        senderId: local.self ? String(onebot.selfId || '') : String(local.senderId || ''),
+        self: Boolean(local.self),
+        text: safeSlice(String(local.text || ''), 120)
+      };
+    }
+    if (!allowRemote) return null;
+    return await budget.run(resolveReply(mid), null);
   }
 
   /**
@@ -1380,20 +1505,21 @@ function buildApp({
    * 黑名单不在里面做：调用方拿到最终正文后再判，避免把未展开的内容喂给模型。
    */
   async function enrichIncomingMessage({
-    chatKey, kind, id, segments, replySegment, looksForward, autoExpand, forwardResId, event, media, budget, cfgNow
+    chatKey, kind, id, segments, replySegment, looksForward, autoExpand, forwardResId, event, media, budget, cfgNow,
+    allowRemoteLookup = false
   }) {
     const replyCache = new Map();
     const getReply = (mid) => {
       const key = String(mid);
       if (!replyCache.has(key)) {
-        replyCache.set(key, resolveReplyWithLocal(chatKey, key, budget, cfgNow));
+        replyCache.set(key, resolveReplyWithLocal(chatKey, key, budget, cfgNow, { allowRemote: allowRemoteLookup }));
       }
       return replyCache.get(key);
     };
     let text = await segmentsToText(segments, {
       selfId: String(onebot.selfId || ''),
       resolveReply: getReply,
-      resolveAtName: (qq) => (kind === 'group' ? budget.run(resolveAtName(id, qq), null) : null)
+      resolveAtName: (qq) => (kind === 'group' ? budget.run(resolveAtName(id, qq, { allowRemote: allowRemoteLookup }), null) : null)
     });
     let reply = replySegment ? await getReply(replySegment.data.id) : null;
     let nextMedia = media;
@@ -1404,7 +1530,7 @@ function buildApp({
       } else {
         const work = (async () => {
           try {
-            const nodes = await readForwardMessages(onebot, event.message_id, segments);
+            const nodes = await readForwardMessages(onebot, event.message_id, segments, {strict:true});
             const ex = await expandForwardNodes(nodes, {
               fetchNested: (rid) => readForwardNodesById(onebot, rid)
             });
@@ -1420,10 +1546,11 @@ function buildApp({
           // 诊断（每张卡片一行，低噪音）：卡片能不能读，靠这行下结论
           if (isCard) log(`[ingest] 聊天记录卡片：resid ${forwardResId ? '有' : '无'}，取回 ${result.nodes?.length ?? 0} 条`);
         } else if (result?.error) {
-          if (isCard) log(`[ingest] 聊天记录卡片展开失败（resid ${forwardResId ? '有' : '无'}）: ${result.error?.message ?? result.error}`);
-          else log(`[ingest] 展开合并转发失败（保留占位符）: ${result.error?.message ?? result.error}`);
+          log(`[ingest] 合并转发未展开（保留原卡片）：${forwardFailureReason(result.error)}`);
+        } else if (result?.nodes) {
+          log(result.nodes.length ? '[ingest] 合并转发节点无可读正文' : '[ingest] 合并转发节点列表为空');
         } else {
-          log(`[ingest] ${chatKey} 合并转发展开超时（保留占位符，可用 read_forward 重试）`);
+          log('[ingest] 合并转发展开超时（保留原卡片）');
         }
       }
     }
@@ -1436,8 +1563,18 @@ function buildApp({
    */
   async function dispatchStoredIncoming(options) {
     const { chatKey, kind, id, stored, isSelf } = options;
+    flow?.finish(options.ticket, 'stored');
     const finalize = options.finalize || null;
     const recordOnly = Boolean(options.recordOnly);
+    if (options.earlier) flow?.mark(options.earlier, options);
+    // 仅补上下文的推送不触发观察插件、收藏、pilot、指令或模型。落库时已经指定 acked；
+    // 延迟富化失败/重启后也按 release_state=acked 恢复，不能被未读扫描重新唤醒。
+    if (options.earlier === 'earlierGroupRecordOnly') {
+      flow?.mark('recordOnly', options);
+      flow?.mark('skipped', options);
+      if (finalize) await finalize('handled');
+      return;
+    }
     if (!isSelf) identityPilot?.observeMessage(chatKey, stored);
     if (!isSelf) slangPilot?.observeMessage(chatKey, stored);
     // 插件只读观察：给的是**已去重、已过 sanitizeUserText** 的正文与最小元信息（不给 media 等内部字段），
@@ -1461,10 +1598,18 @@ function buildApp({
     //   于是每次重连补齐都会把历史里那两句「亲密度」再答一遍 —— 群里每隔几分钟刷一对，
     //   一晚上 680 条。观察类副作用（插件/pilot/贴纸）照常，回复/指令执行一律不放行。
     if (recordOnly) {
+      // [layer: core] 仅允许实时、通过富化与黑名单检查的第二位 @ 者加入已有批次，不调用 onIncoming 或启动新定时器。
+      if (options.joinMention && isTimeActive(chatKey) && orchestrator.joinPendingMention?.(chatKey, stored)) {
+        emit('chat-update',chatKey);
+        return;
+      }
+      flow?.mark('recordOnly', options);
+      flow?.mark('skipped', options);
       if (finalize) await options.finalize('handled');
       return;
     }
     const ackHandled = async () => {
+      flow?.mark('handled', options);
       if (finalize) {
         await options.finalize('handled');
         return;
@@ -1503,6 +1648,7 @@ function buildApp({
     //   · 有 stored.id 才能把这条标已读，避免模型之后又拿它当上下文答一遍；
     //   · return 掉就不再 onIncoming，模型这一轮根本不会启动。
     if (!isSelf && __localCannedResponder && stored?.id != null
+      && (kind !== 'group' || !groupAddress(stored,{...resolvePersona(getConfig(),chatKey),selfId:onebot.selfId}).aside)
       && isTimeActive(chatKey)) {
       try {
         const __canned = await __localCannedResponder.maybeRespond({
@@ -1514,6 +1660,7 @@ function buildApp({
           selfNames: [onebot.selfNickname, getConfig().persona?.botName]
         });
         if (__canned.handled) {
+          flow?.mark('handled', options);
           // Q13：双库落盘 —— 除 messages.sqlite 外同步写入 living-memory 记忆表，
           // 后续聊天问及固定回复相关话题时机器人可见，且发送过程零同步模型唤醒。
           if (__canned.sent > 0 && Array.isArray(__canned.replies) && __canned.replies.length) {
@@ -1539,12 +1686,19 @@ function buildApp({
         log('[canned] 处理失败，交由模型正常回复:', error?.message ?? error);
       }
     }
-    if (!isSelf) orchestrator.onIncoming(chatKey, stored);
+    if (!isSelf) {
+      flow?.mark('forwarded', options);
+      orchestrator.onIncoming(chatKey, stored);
+    }
   }
 
-  async function ingestMessage(kind, id, event, arrivedInactive = false) {
+  async function ingestMessage(kind, id, event, arrivedInactive = false, ticket = null, arrival = null, historyCurrent = null) {
     const cfgNow = getConfig();
-    if (!allowed(kind, id, cfgNow)) { log(`[ingest] 丢弃 ${kind}:${id}（不在 allow 白名单）`); return; } // 白名单外的聊天完全不记录
+    if (!allowed(kind, id, cfgNow)) {
+      flow?.finish(ticket, 'denied');
+      log(`[ingest] 丢弃 ${kind}:${id}（不在 allow 白名单）`); return;
+    }
+    flow?.mark('allowed', { ticket });
     const chatKey = `${kind}:${id}`;
 
     const segments = Array.isArray(event.message) ? event.message : null;
@@ -1554,17 +1708,26 @@ function buildApp({
 
     // 屏蔽名单：被屏蔽群员的消息直接丢弃 —— 不存档、不触发会话、不进提示词背景。
     // 放在最前面：连合并转发展开这种网络请求都不值得为它做。
-    if (kind === 'group' && senderId && (cfgNow.blocklist?.[id] || []).map(String).includes(senderId)) return;
+    if (kind === 'group' && senderId && (cfgNow.blocklist?.[id] || []).map(String).includes(senderId)) {
+      flow?.finish(ticket, 'blocked');
+      return;
+    }
+    const earlier = arrival && platform === 'qq' && !isSelf
+      ? earlierDelivery(event, arrival.openedAt, arrival.selfId, mid => store.findByMid(chatKey, mid)) : '';
+    const archiveOnly = earlier === 'earlierGroupRecordOnly';
+    // 不用连接前的普通群消息覆盖较新的名片和群名。
+    if (kind === 'group' && !archiveOnly) {
+      if (!isSelf && senderId && senderName) rememberAtName(id, senderId, senderName);
+      if (event.group_name) orchestrator.recordChatName?.(id, event.group_name);
+    }
     const media = segments ? extractMediaFromSegments(segments) : [];
-    const mentionsSelf = Boolean(segments?.some((segment) =>
-      segment?.type === 'at'
-      && String(segment?.data?.qq ?? '') === String(onebot.selfId || '')));
+    // [layer: core] 只在恰好一个实际对象时沿用现有目标列，供同群对话关系展示。多对象不能压成第一个人。
+    const atIds = new Set((segments || []).filter(s => s?.type === 'at')
+      .map(s => String(s.data?.qq ?? '').trim()).filter(id => id && id !== 'all'));
+    const mentionsSelf = atIds.has(String(onebot.selfId || ''));
     // 明确 @ 了别人（不是自己、不是全体）：群里有别的机器人/别的成员时，
     // 「@别人」的话不该被当成叫我们自己 —— 这条标志让触发判定和提示词都能看见。
-    const mentionsOther = !mentionsSelf && Boolean(segments?.some((segment) =>
-      segment?.type === 'at'
-      && String(segment?.data?.qq ?? '') !== String(onebot.selfId || '')
-      && String(segment?.data?.qq ?? '') !== 'all'));
+    const mentionsOther = !mentionsSelf && atIds.size > 0;
 
     const replySegment = segments?.find((segment) => segment?.type === 'reply' && segment?.data?.id != null) || null;
     let text;
@@ -1579,6 +1742,7 @@ function buildApp({
     }
 
     if (!isSelf && matchesBlacklistKeyword(text, cfgNow.store?.blacklistKeywords)) {
+      flow?.finish(ticket, 'blocked');
       log(`[ingest] ${chatKey} 命中消息关键词黑名单，已丢弃`);
       return;
     }
@@ -1593,14 +1757,14 @@ function buildApp({
     const looksForward = Boolean(forwardResId)
       || text.includes('[合并转发') || text.includes('[转发消息') || text.includes('[卡片聊天记录');
     // 「消息类型」页可以关掉自动展开（一条 20 条的记录展开后是几千字符，还要跟着进存档与
-    // 后续每一轮的上下文）。**被 @ 的那条仍然展开** —— 用户点名要看的东西不该再多花一轮
+    // 后续每一轮的上下文）。关闭总开关后，私聊和被 @ 的消息也不自动展开。
     // 2026-12-18：合并转发卡片收敛为「仅私聊或明确 @ 机器人时自动展开」；
     // 普通群聊旁听消息不再在收到瞬间无差别调 getMultiMsg（避免一天打爆数十次 result=5 服务端拒绝），
     // 仍保留占位符与 resId，模型决定要回复且需要查看内容时可调用 read_forward 工具按需展开。
     const expandAllowed = cfgNow.messageTypes?.expandForward !== false;
-    const autoExpand = expandAllowed && (kind === 'private' || mentionsSelf || cfgNow.messageTypes?.expandForwardPassiveGroup === true);
+    const autoExpand = !archiveOnly && !historyCurrent && expandAllowed && (kind === 'private' || mentionsSelf || (kind === 'group' && cfgNow.messageTypes?.expandForwardPassiveGroup === true));
     if (!isSelf && segments && looksForward && event.message_id != null && !autoExpand) {
-      log('[ingest] 群聊旁听合并转发按需延迟展开：已留占位符，回复需要时模型可调 read_forward');
+      log('[ingest] 合并转发未自动展开，保留卡片供按需读取');
     }
     const hasAtName = Boolean(segments?.some((segment) =>
       segment?.type === 'at' && String(segment?.data?.qq ?? '') !== 'all'));
@@ -1610,21 +1774,28 @@ function buildApp({
     );
     const enrichTimeoutMs = Math.max(200, Math.min(15000,
       Number(cfgNow.messageTypes?.enrichTimeoutMs) || 5000));
+    // 2026-12-18（P0-1 / Q2）：仅当消息可能触发回复（私聊 / @机器人 / 当前群处于活跃对话期）且非补课回放时，
+    // 才允许低频联网补查本地缺失的 @昵称 或引用消息；普通群聊旁听与历史补拉一律只查本地，0 额外联网请求。
+    const activeThreadNow = kind === 'group'
+      ? store.getConversationThread?.(chatKey)
+      : null;
+    const groupEngagedNow = Boolean(activeThreadNow && (Number(activeThreadNow.engagedUntil) || 0) > Date.now());
+    const allowRemoteLookup = !isSelf && !arrivedInactive && (kind === 'private' || mentionsSelf || groupEngagedNow);
 
-    // 自己的回显没有唤醒需求；富化仍按原有语义同步做完（有预算），避免正文退化成占位符。
+    // 自己的回显没有唤醒需求；富化只走本地缓存/数据库，绝不额外联网。
     let initialReply = null;
     if (isSelf && needsEnrichment) {
       const budget = createTimeBudget(enrichTimeoutMs, { signal: ingestAbort.signal });
       const enriched = await enrichIncomingMessage({
         chatKey, kind, id, segments, replySegment, looksForward, autoExpand, forwardResId,
-        event, media, budget, cfgNow
+        event, media, budget, cfgNow, allowRemoteLookup: false
       });
       text = enriched.text || text;
       initialReply = enriched.reply;
     }
 
-    if (!text && !media.length) return;
-    const baseRecordOnly = arrivedInactive || !isTimeActive(chatKey);
+    if (!text && !media.length) { flow?.finish(ticket, 'empty'); return; }
+    const baseRecordOnly = archiveOnly || arrivedInactive || !isTimeActive(chatKey);
     // [layer: core] 群聊被 @ 最小回复间隔：仅群聊生效（私聊不限）。
     // 窗口内只有第 1 次 @ 唤醒回复；后续 @ 照常带完整发件人、正文与 mentionsSelf:true 入库（recordOnly:true），
     // 让机器人下次醒来能看到所有 @ 过它的人，但不重复刷屏回复。
@@ -1632,6 +1803,7 @@ function buildApp({
     if (kind === 'group' && !isSelf && mentionsSelf && !baseRecordOnly) {
       const check = groupCooldown.checkMention(chatKey, cfgNow);
       if (check.throttled) {
+        flow?.mark('throttled', { ticket });
         mentionThrottled = true;
         log(`[ingest] ${chatKey} ${check.cooldownSec}s 内重复被 @（来自 ${senderId}），已完整入库留痕但不重复唤醒回复`);
       }
@@ -1649,21 +1821,27 @@ function buildApp({
       media,
       mentionsSelf,
       mentionsOther,
+      ...(kind === 'group' && atIds.size === 1 ? {targetUserId:[...atIds][0]} : {}),
       ...(mentionThrottled ? { replyThrottled: true } : {}),
       // 引擎发的游戏私聊（身份/查验结果/行动回执）标成 game-secret：提示词构建时会过滤掉，
       // 模型在私聊里不该是上帝视角（2026-09-29 审查 P2）
       eventKind: isSelf && groupGame?.isSecretSelfMessage?.(chatKey, event.message_id) ? 'game-secret' : 'message'
     };
+    // 补历史的格式化可能跨 await；在写库之前再次核对代次和取消信号。
+    if (historyCurrent && !historyCurrent()) return;
     const deferred = !isSelf && needsEnrichment;
     const stored = isSelf ? store.appendSelf(chatKey, message) : store.appendIncoming(chatKey, message, {
       recordOnly,
       deferred
     });
-    if (stored.duplicate) return;
+    if (stored.duplicate) { flow?.finish(ticket, 'duplicate'); return; }
+    if (platform === 'qq' && kind === 'group' && arrival && !isSelf && event.post_type === 'message') {
+      historyGate.noteLive(chatKey, arrival.login, Number(event.time) * 1000);
+    }
     emit('chat-update', chatKey);
 
     if (!deferred) {
-      await dispatchStoredIncoming({ chatKey, kind, id, stored, isSelf, recordOnly });
+      await dispatchStoredIncoming({ chatKey, kind, id, stored, isSelf, recordOnly, ticket, earlier });
       return;
     }
 
@@ -1694,7 +1872,7 @@ function buildApp({
       const current = store.getMessage(chatKey, stored.id);
       if (!current) return;
       await dispatchStoredIncoming({
-        chatKey, kind, id, stored: current, isSelf: false, finalize: finalizeDeferred, recordOnly
+        chatKey, kind, id, stored: current, isSelf: false, finalize: finalizeDeferred, recordOnly, ticket, earlier
       });
     };
     // recordOnly（静默段/重连补课）走单独队列：不能让一大批历史富化把实时消息的
@@ -1710,7 +1888,7 @@ function buildApp({
         try {
           enriched = await enrichIncomingMessage({
             chatKey, kind, id, segments, replySegment, looksForward, autoExpand, forwardResId,
-            event, media, budget, cfgNow
+            event, media, budget, cfgNow, allowRemoteLookup: allowRemoteLookup && !recordOnly
           });
         } catch (error) {
           log(`[ingest] ${chatKey} 延迟富化异常，按占位符处理：${error?.message ?? error}`);
@@ -1719,6 +1897,7 @@ function buildApp({
         const finalText = enriched.text || text;
         // 黑名单必须看到展开后的正文再判：先落库/先唤醒会让转发里的广告在检查前进入模型。
         if (finalText && matchesBlacklistKeyword(finalText, cfgNow.store?.blacklistKeywords)) {
+          flow?.finish(ticket, 'blocked');
           blocked = true;
           const dropped = store.dropDeferredMessage(chatKey, stored.id);
           if (dropped) {
@@ -1737,7 +1916,8 @@ function buildApp({
         const current = store.getMessage(chatKey, stored.id);
         if (!current) return;
         await dispatchStoredIncoming({
-          chatKey, kind, id, stored: current, isSelf: false, finalize: finalizeDeferred, recordOnly
+          chatKey, kind, id, stored: current, isSelf: false, finalize: finalizeDeferred, recordOnly, ticket, earlier,
+          joinMention: mentionThrottled && !baseRecordOnly && !historyCurrent && !earlier
         });
       },
       fallback: finishWithFallback
@@ -1771,96 +1951,40 @@ function buildApp({
     return readColdStartAgeHours(cfgNow).active;
   }
 
-  let lastCatchUpAt = 0;
-  let catchUpTimer = null;
-  function scheduleCatchUp() {
-    if (ingestStopping) return;
-    if (Date.now() - lastCatchUpAt < 120000) return;  // 2 分钟内只补一次，防频繁重连重复轰炸
-    lastCatchUpAt = Date.now();
-    clearTimeout(catchUpTimer);
-    // 延迟 60 秒冷静期再启动补收：让 QQ MSF 通道完成完整握手并避开登录后首分钟拉取风暴
-    catchUpTimer = setTimeout(() => {
-      catchUpTimer = null;
-      catchUpMissedMessages().catch(() => {});
-    }, 60000);
-    catchUpTimer.unref?.();
-  }
-  async function catchUpMissedMessages() {
-    if (ingestStopping) return;
-    const cfgNow = getConfig();
-    const coldState = readColdStartAgeHours(cfgNow);
-    // Q4 防风控：新设备/新号冷启动首 24 小时完全跳过全量群历史补课，避免刚上线连扫几十个群历史
-    if (coldState.firstDay) {
-      log(`[catchup] 冷启动首 24 小时（当前 ${coldState.ageHours.toFixed(1)}h）已跳过全量历史补课，仅接收实时消息`);
-      return;
-    }
-    const windowMs = catchupReplyWindowMs(cfgNow);
-    const coldStartRecordOnly = coldState.active;
-    const targetMap = new Map();
-    for (const g of idList(cfgNow.allow?.groups)) targetMap.set(`group:${g}`, { kind: 'group', id: g });
-    for (const p of idList(cfgNow.allow?.private)) targetMap.set(`private:${p}`, { kind: 'private', id: p });
-    // allowAllWhenEmpty 时 allow 名单是空的，旧逻辑一个群都不补；从已入库会话补，
-    // 仍过一遍 chatAllowed（deny / 移出白名单的会话不会被补回来）。
-    if (cfgNow.allowAllWhenEmpty) {
-      for (const chatKey of store.listChats()) {
-        if (!chatAllowed(chatKey, cfgNow)) continue;
-        const m = /^(group|private):(\d+)$/.exec(chatKey);
-        if (m) targetMap.set(chatKey, { kind: m[1], id: m[2] });
+  // 2026-12-18（P0-1 / Q1）：取消登录/重连时批量扫 12 个群历史记录（实测 T+60s~68s 直接诱发 1502/1006507）；
+  // 改为在「某个会话进入正常活跃回复生命周期开头」时，只针对当前这一个活跃会话按需轻量补拉最近历史，
+  // 补齐结果全部以 arrivedInactive=true（recordOnly）落库，绝不引发二次唤醒或旁听查昵称风暴。
+  async function catchUpChatOnLifecycleStart(kind, id, chatKeyArg = '') {
+    if (kind !== 'group' && kind !== 'private') return 0;
+    const chatKey = chatKeyArg || `${kind}:${id}`;
+    return historyGate.run(chatKey, async ({ signal, isCurrent, notePage }) => {
+      const cfgNow = getConfig();
+      const rawCount = Number(cfgNow.onebot?.catchupHistoryCount);
+      const count = Math.max(1, Math.min(30, Number.isFinite(rawCount) && rawCount > 0 ? Math.round(rawCount) : 20));
+      const windowMs = catchupReplyWindowMs(cfgNow);
+      const data = kind === 'group'
+        ? await onebot.call('get_group_msg_history', { group_id: Number(id), count }, 10000, signal)
+        : await onebot.call('get_friend_msg_history', { user_id: Number(id), count }, 10000, signal);
+      if (!isCurrent()) return 0;
+      const list = Array.isArray(data?.messages) ? data.messages : [];
+      let added = 0, skippedOld = 0, duplicates = 0;
+      for (const item of list) {
+        if (!isCurrent()) break;
+        const ticket = flow?.inbound(item, onebot.selfId, kind, id);
+        const mid = item?.message_id;
+        if (mid == null) { flow?.mark('skipped', { ticket }); continue; }
+        if (store.findByMid(chatKey, mid)) { duplicates++; flow?.finish(ticket, 'duplicate'); continue; }
+        const ts = Math.round(Number(item?.time || 0) * 1000) || Date.now();
+        if (!isFreshForReply(ts, Date.now(), windowMs)) { flow?.mark('skipped', { ticket }); skippedOld++; continue; }
+        await ingestMessage(kind, id, item, true, ticket, null, isCurrent);
+        if (!isCurrent()) return 0;
+        added++;
       }
-    }
-    const allTargets = [...targetMap.values()];
-    // 防风控读风暴：单次重登最多错峰补课 12 个会话，优先覆盖群聊且拉长间隔（2.5~4s 随机抖动）
-    const targets = allTargets.slice(0, 12);
-    const rawCount = Number(cfgNow.onebot?.catchupHistoryCount);
-    // 默认 40 条与配置对齐，尊重显式调优上限（1~200），防刚上线拉爆 MSF
-    const count = Math.max(1, Math.min(200, Number.isFinite(rawCount) && rawCount > 0 ? Math.round(rawCount) : 40));
-    let consecutiveNativeRejects = 0;
-    for (let idx = 0; idx < targets.length; idx += 1) {
-      const { kind, id } = targets[idx];
-      if (ingestStopping) break;
-      if (idx > 0) {
-        // 严格串行 + 2.5~4.0s 随机错峰间隔，避免短时间密集查询触发 1502/风控
-        const jitterGap = 2500 + Math.floor(Math.random() * 1500);
-        await new Promise((r) => setTimeout(r, jitterGap));
-        if (ingestStopping) break;
-      }
-      const chatKey = `${kind}:${id}`;
-      try {
-        const data = kind === 'group'
-          ? await onebot.call('get_group_msg_history', { group_id: Number(id), count }, 15000, null)
-          : await onebot.call('get_friend_msg_history', { user_id: Number(id), count }, 15000, null);
-        consecutiveNativeRejects = 0;
-        const list = Array.isArray(data?.messages) ? data.messages : [];
-        if (list.length >= count) {
-          console.log(`[catchup] ${chatKey} 已拉满 ${count} 条，更早的消息可能未补（可调大 onebot.catchupHistoryCount）`);
-        }
-        let added = 0;
-        let skippedOld = 0;
-        for (const item of list) {
-          if (ingestStopping) break;
-          const mid = item?.message_id;
-          if (mid === undefined || mid === null) continue;
-          if (store.findByMid(chatKey, mid)) continue;         // 库里已有（含自己发的），跳过
-          const ts = Math.round(Number(item?.time || 0) * 1000) || Date.now();
-          const fresh = isFreshForReply(ts, Date.now(), windowMs);
-          if (!fresh) { skippedOld += 1; continue; }
-          await ingestMessage(kind, id, item, coldStartRecordOnly);
-          added += 1;
-        }
-        const line = catchupLogLine(chatKey, added, skippedOld);
-        if (line) console.log(line);
-      } catch (error) {
-        const msg = String(error?.message ?? error);
-        console.log(`[catchup] ${chatKey} 补齐失败：${msg}`);
-        if (/retcode=1500|retcode=1502|Native query/i.test(msg)) {
-          consecutiveNativeRejects += 1;
-          if (consecutiveNativeRejects >= 3) {
-            console.log('[catchup] 连续 3 次原生查询被拒/超时，主动中止本轮剩余补齐以保护 QQ 长连接');
-            break;
-          }
-        }
-      }
-    }
+      if (platform === 'qq' && kind === 'group') notePage(list.length, duplicates);
+      const line = catchupLogLine(chatKey, added, skippedOld);
+      if (line) console.log(`[lifecycle-catchup] ${line}`);
+      return added;
+    });
   }
 
   async function handleFriendProposalAdminCommand(kind, id, text) {
@@ -1989,7 +2113,7 @@ function buildApp({
     if (!allowed(isGroup ? 'group' : 'private', id, cfgNow)) return;
 
     const operatorId = String(event.user_id ?? '');
-    // 自己拍的拍（send_poke 的 OneBot 回显）不触发处理——与 message_sent 同理，发送时已留档
+    // 自己的拍一拍通知不触发机器人；入站通知与出站能力独立。
     if (operatorId && operatorId === onebot.selfId) return;
     // 屏蔽名单对拍一拍同样生效（操作者是被屏蔽群员则丢弃）
     if (isGroup && operatorId && (cfgNow.blocklist?.[id] || []).map(String).includes(operatorId)) return;
@@ -2103,26 +2227,27 @@ function buildApp({
     if (wakeSelf) orchestrator.onIncoming(chatKeyNow);
   }
 
-  const ingress = new Map();
+  const ingress = createIngressScheduler({
+    // 只在 QQ 业务入口分片；WS 响应仍原路立即结算。显式传 0 可回到连续调度。
+    yieldEvery: ingressYieldEvery ?? (platform === 'qq' ? 16 : 0),
+    onError: error => log('[ingest]', error?.message ?? error)
+  });
   function handleOneBotEvent(event) {
     if (ingestStopping) return Promise.resolve();
     const key = event?.group_id ? `group:${event.group_id}` : `private:${event?.user_id}`;
     const arrivedInactive = !isTimeActive(key);
-    const task = (ingress.get(key) || Promise.resolve()).then(() => ingestOneBotEvent(event, arrivedInactive));
-    const tail = task.catch((error) => log('[ingest]', error?.message ?? error)).finally(() => {
-      if (ingress.get(key) === tail) ingress.delete(key);
-    });
-    ingress.set(key, tail);
-    return task;
+    const ticket = flow?.inbound(event, onebot.selfId);
+    const arrival = { openedAt: socketOpenedAt, selfId: onebot.selfId, login: onebotConnectedAt };
+    return ingress.enqueue(key, () => ingestOneBotEvent(event, arrivedInactive, ticket, arrival));
   }
 
-  async function ingestOneBotEvent(event, arrivedInactive) {
+  async function ingestOneBotEvent(event, arrivedInactive, ticket, arrival) {
     if (!event || typeof event !== 'object') return;
     // 诊断：任何一条进到 App 的事件都留一行，用来区分「事件没到 App」与「到了被挡掉」。
     log(`[ingest] 收到 ${event.post_type}/${event.message_type ?? event.notice_type ?? '-'} chat=${event.group_id ?? event.user_id ?? '-'}`);
     if (event.post_type === 'message' || event.post_type === 'message_sent') {
       // Echoes are deduplicated by message ID; shared-protocol observe mode also records old-instance replies.
-      if (event.message_type === 'group' && event.group_id != null) return ingestMessage('group', String(event.group_id), event, arrivedInactive);
+      if (event.message_type === 'group' && event.group_id != null) return ingestMessage('group', String(event.group_id), event, arrivedInactive, ticket, arrival);
       if (event.message_type === 'private' && event.user_id != null) {
         // 管理员私聊回「同意/拒绝」＝ 批准插件的写操作：这类消息不该再进模型
         //（模型只会把它当普通聊天内容，批了也白批）。
@@ -2131,13 +2256,14 @@ function buildApp({
         if (event.post_type === 'message') {
           const approval = pluginRegistry?.handleOwnerApprovalText?.(String(event.raw_message || ''), String(event.user_id));
           if (approval?.handled) {
+            flow?.mark('handled', { ticket });
             if (approval.reply) {
               void sender.sendTextBatch(`private:${event.user_id}`, [approval.reply], {}).catch(() => {});
             }
             return;
           }
         }
-        return ingestMessage('private', String(event.user_id), event, arrivedInactive);
+        return ingestMessage('private', String(event.user_id), event, arrivedInactive, ticket, arrival);
       }
       return;
     }
@@ -2530,6 +2656,8 @@ function buildApp({
   // 存储占用接口（/api/storage、/api/storage/compress）。按领域拆在 console/storage.js，
   // 这里只注册，不再往本文件里加 handler。
   registerStorageRoutes(router, { json, sessions });
+  const roomService=registerRoomRoutes(router,{json,readBody,getConfig,dataDir:DATA_DIR,
+    complete:chatCompletion,isLoopbackRemote,binding:!!PLATFORM_INSTANCE,audit:auditWrite});
 
   router.add('GET', '/healthz', async (req, res) => {
     // 给拨测/uptime 监控用：无鉴权，但只含版本与连接状态，不带任何配置
@@ -2537,6 +2665,8 @@ function buildApp({
       ok: true,
       name: PKG.name,
       version: PKG.version,
+      ...(isLoopbackRemote(req) && roomService.scope() ? {roomScopeId:roomService.scope()} : {}),
+      ...(isLoopbackRemote(req) && !PLATFORM_INSTANCE && instanceLock?.runId ? {consoleRunId:instanceLock.runId} : {}),
       uptimeSeconds: Math.round(process.uptime()),
       onebotConnected: Boolean(onebot?.connected),
       timestamp: Date.now()
@@ -2602,6 +2732,7 @@ function buildApp({
       },
       outbox,
       queues,
+      ingress: { ...ingress.stats(), deferredTasks: deferredIngestTasks.size },
       llm,
       plugins
     };
@@ -2620,6 +2751,12 @@ function buildApp({
         `qqagent_inbound_pending ${Number(queues?.byState?.pending) || 0}`,
         '# TYPE qqagent_inbound_oldest_age_seconds gauge',
         `qqagent_inbound_oldest_age_seconds ${Math.round((Number(queues?.oldestAgeMs) || 0) / 1000)}`,
+        '# TYPE qqagent_ingress_waiting gauge',
+        `qqagent_ingress_waiting ${snapshot.ingress.ingressWaiting}`,
+        '# TYPE qqagent_ingress_running gauge',
+        `qqagent_ingress_running ${snapshot.ingress.ingressRunning}`,
+        '# TYPE qqagent_ingress_oldest_wait_seconds gauge',
+        `qqagent_ingress_oldest_wait_seconds ${snapshot.ingress.ingressOldestWaitMs / 1000}`,
         '# TYPE qqagent_llm_requests_total counter',
         `qqagent_llm_requests_total ${llm.requests}`,
         '# TYPE qqagent_llm_failures_total counter',
@@ -2641,6 +2778,8 @@ function buildApp({
       }
       for (const [state, count] of Object.entries(queues?.byState || {})) {
         lines.push(`qqagent_inbound_queue{state="${state}"} ${count}`);
+        const age = queues.ageByState?.[`${state}AgeMs`];
+        if (Number.isFinite(age)) lines.push(`qqagent_inbound_oldest_by_state_seconds{state="${state}"} ${age / 1000}`);
       }
       for (const plugin of plugins) {
         lines.push(`qqagent_plugin_up{id="${plugin.id}"} ${plugin.state === 'running' ? 1 : 0}`);
@@ -3004,7 +3143,7 @@ function buildApp({
   // 知识库 / 梗库 / MCP 路由（按域拆到 routes/；注册位置保持原顺序）
   registerKnowledgeRoutes(router, { json, readBody, getConfig });
   registerMemeRoutes(router, { json, readBody });
-  registerMcpRoutes(router, { json, readBody, mcpManager });
+  registerMcpRoutes(router, { json, readBody, mcpManager, isLoopbackRemote });
 
   // ── 独立「工具列表与自由开关」+「人设内置工具填充」API（与 MCP/插件配置页解耦） ──
   router.add('GET', '/api/tools/catalog', async (req, res) => {
@@ -3030,6 +3169,8 @@ function buildApp({
       } else if (body?.tool) {
         const k = String(body.tool).trim();
         if (!k) return json(res, 400, { ok: false, error: 'tool 不能为空' });
+        if (k === 'send_poke' && body.enabled !== false)
+          return json(res, 409, { ok: false, error: '内置 QQ 仅接收拍一拍通知，发送不可用。' });
         if (PROTECTED_TOOLS.has(k) && body.enabled === false) {
           return json(res, 400, { ok: false, error: `核心工具 ${k} 不可关闭` });
         }
@@ -3196,8 +3337,8 @@ function buildApp({
     moodEngine: {
       getMood: () => {
         try {
-          const ov = orchestrator?.getMoodOverview?.();
-          if (ov) return ov;
+          const state = moodSnapshot(DATA_DIR);
+          if (state.enabled) return { ...state, label: state.toneNote, energy: state.energy / 100 };
         } catch {}
         return null;
       }
@@ -3822,6 +3963,7 @@ function buildApp({
       }
     }
     if (port == null) throw lastError ?? new Error('无法监听端口');
+    try { roomService.start(port); } catch { log('[rooms] 无法初始化本机聊天室，本次不开放'); }
     // 抢到端口才说明是唯一在跑的本实例：此时上一条命留下的 planned 不可能还在执行。
     // 不等 15 分钟 TTL，否则重启落在发送窗口内会让日报/游戏播报被当成 in-flight 跳过当天。
     // 这些都是一次性清扫：瞬时 SQLITE_BUSY/磁盘抖动只应推迟清扫，不能阻止服务启动。
@@ -3845,6 +3987,7 @@ function buildApp({
 
     // Q5 静默护航：仅在显式启用 QQ 协议通道且配置了 wsUrl 时才连接 OneBot（0 平台纯本体零连接零日志）
     const startCfg = getConfig();
+    flow?.start();
     if (startCfg.onebot?.enabled !== false && String(startCfg.onebot?.wsUrl || '').trim()) {
       await onebot.connect();
     } else {
@@ -3898,12 +4041,14 @@ function buildApp({
     }
     try {
       const rulesBeforeStart = [...indexRevokedRules()].sort().join('\n');
+      const accountBeforeStart = pluginAccount();
       await pluginRegistry.start();
       pluginsStarted = true;
+      pluginAccountSeen = pluginAccount();
       // 暖加载可能恰好在 start 期间完成（pluginsStarted 还是 false，那次没有触发重排）：
       // 启动完成后再比一次，名单变了就按新名单重排
       const rulesAfterStart = [...indexRevokedRules()].sort().join('\n');
-      if (rulesAfterStart !== rulesBeforeStart) {
+      if (rulesAfterStart !== rulesBeforeStart || pluginAccountSeen !== accountBeforeStart) {
         await pluginRegistry.reconfigure().catch(() => {});
       }
     } catch (error) {
@@ -3925,11 +4070,15 @@ function buildApp({
   }
 
   async function stop() {
+    roomService.stop();
+    let flowDrain;
     try {
       pluginsStarted = false;
       // 先关闭入站入口，再 abort：否则停服过程中到达的事件会在等待快照之后
       // 再入队，store.close() 时撞上已关闭的数据库。
       ingestStopping = true;
+      historyGate.cancel();
+      socketOpenedAt = onebotConnectedAt = 0;
       // 先中止入站富化：还在等协议端下载的后台任务应立即按占位符收尾，
       // 否则 stop 会陪它们等完整个预算（Issue #85）。
       ingestAbort.abort();
@@ -3944,8 +4093,12 @@ function buildApp({
       killTreeOf(child);
     }
     clearTimeout(timeControlTimer);
-    clearTimeout(catchUpTimer);
-    catchUpTimer = null;
+    clearTimeout(friendSyncTimer);
+    friendSyncTimer = null;
+    clearTimeout(groupNameWarmTimer);
+    groupNameWarmTimer = null;
+    clearTimeout(atNamePersistTimer);
+    atNamePersistTimer = null;
     clearInterval(freshnessTimer);
     clearInterval(sseHeartbeat);
     stopPluginIndexRefresh();
@@ -3973,6 +4126,7 @@ function buildApp({
     livingMemory.stop();
     onebot.close();
     await orchestrator.abortAll();
+    await historyGate.drain();
     // 等待所有在途入站/富化收尾。用循环重新取集合而不是一次快照：正在收尾的 ingress
     // 任务可能在 await 期间又入队一条 deferred（Issue #85 停服竞态）。
     for (let round = 0; round < 100; round += 1) {
@@ -3998,10 +4152,12 @@ function buildApp({
       server.close(done);
       server.closeIdleConnections?.();
     });
+    flowDrain = flow?.stop();
     memory.close();
       store.close();
     } finally {
       // 锁释放放到最后：store/session/插件都收尾完，新实例才能起来写同一目录。
+      await (flowDrain ?? flow?.stop());
       instanceLock?.release();
       instanceLock = null;
     }

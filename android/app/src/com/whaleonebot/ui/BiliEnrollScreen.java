@@ -39,7 +39,7 @@ final class BiliEnrollScreen extends Screen {
     }
     private void showImportDialog(){
         LinearLayout box=Ui.column(activity);
-        box.addView(Ui.text(activity,"粘贴含 SESSDATA=...; bili_jct=... 的完整 Cookie（附带 ac_time_value 可开启永久自动续期；仅密文存本机 Keystore）。",Theme.T_CAP,t.textSecondary));
+        box.addView(Ui.text(activity,"粘贴含 SESSDATA=...; bili_jct=... 的完整 Cookie（附带 ac_time_value 可尝试自动续期；仅加密保存在本机）。",Theme.T_CAP,t.textSecondary));
         final EditText etCookie=new EditText(activity);
         etCookie.setHint("SESSDATA=...; bili_jct=...; ac_time_value=...");
         etCookie.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE);
@@ -75,5 +75,8 @@ final class BiliEnrollScreen extends Screen {
         if(!pending){shown="";code.removeAllViews();}else if(!url.equals(shown)){code.removeAllViews();code.addView(BiliAuthorizationDialog.image(activity,url),new LinearLayout.LayoutParams(-1,dp(260)));shown=url;}
         web.setVisibility(pending?View.VISIBLE:View.GONE);begin.setVisibility("starting".equals(s)||pending||"enrolled".equals(s)?View.GONE:View.VISIBLE);
         status.setText(pending?"请用哔哩哔哩官方 App 扫码并确认。":"starting".equals(s)?"正在准备登录…":"enrolled".equals(s)?"登录成功，账号已添加。返回启动页即可连接机器人。":"already_bound".equals(s)?"这个账号已绑定，未更改原来的连接。":"runtime_missing".equals(s)||"container_required".equals(s)?"本机登录环境尚未就绪，请先检查核心和运行环境。":"本次登录未完成。可返回或重新获取二维码。");
+        if("authorization_failed".equals(s)&&!stObj.optString("lastError").isEmpty())status.setText("授权未完成："+stObj.optString("lastError"));
+        if("session_save_failed".equals(s))status.setText("本机未能安全保存登录信息，请检查存储和系统密钥服务。");
+        if("expired".equals(s))status.setText("本次二维码已过期，请手动重新获取。");
     }
 }

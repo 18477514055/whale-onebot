@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * [layer: shell-android] 全栈故障、下线档案与错误码观测台纯逻辑引擎（v1.2.26）。
@@ -30,8 +31,8 @@ import java.util.Set;
  * <ul>
  *   <li>向下兼容旧版 {@code events-*.jsonl}：自动跳过高频收发与心跳采样噪音行；</li>
  *   <li>测试观测（Q2/Q7）：未定案错误码打标 {@code experimental=true}，汇总 5 分钟伴随现象与人工校准统计，绝不擅自编造归因；</li>
- *   <li>双口径在线台账（Q14）：以登录/真实离线为主轴，同时标示期间疑似/人工确认的静默下线与估算有效在线时长；</li>
- *   <li>人工标注（Q16）：4 档快速标签 + 备注持久化至 {@code annotations.jsonl}，并实时反哺错误码观测榜与归属三分类。</li>
+ *   <li>原生登录与业务就绪分列，记录跨度不等同于持续在线；</li>
+ *   <li>人工标注独立追加，不改变机器记录或时长。</li>
  * </ul>
  */
 public final class HealthArchiveEngine {
@@ -40,6 +41,8 @@ public final class HealthArchiveEngine {
     public static final String LABEL_SILENT_NO_REPLY = "silent_no_reply";
     public static final String LABEL_FALSE_ALARM = "false_alarm";
     public static final String LABEL_MANUAL_OP = "manual_op";
+    public static final String LABEL_DELIVERY_OBSERVED = "delivery_observed";
+    public static final String LABEL_DELIVERY_NOT_SEEN = "delivery_not_seen";
 
     public static final String DOMAIN_QQ_AUTH = "qq_auth";
     public static final String DOMAIN_QQ_CHAT = "qq_chat";
@@ -58,13 +61,12 @@ public final class HealthArchiveEngine {
     public static final String SEV_OBSERVE = "observe";
     public static final String SEV_INFO = "info";
 
-    private static final long MERGE_WINDOW_MS = 15L * 60_000L;
     private static final long DAY_MS = 24L * 3600_000L;
 
     private static final Set<String> NOISE_CODES = new HashSet<String>(Arrays.asList(
             "INBOUND_BATCH", "INBOUND_MESSAGE", "INBOUND_PROCESSED",
             "OUTBOUND_ATTEMPT", "OUTBOUND_OK", "PROBE_OK",
-            "EVENT_DROPPED_SAMPLE", "SELFCHECK_SAMPLE", "TRAFFIC_MINUTE"
+            "SELFCHECK_SAMPLE", "TRAFFIC_MINUTE"
     ));
 
     private HealthArchiveEngine() { }
@@ -96,100 +98,134 @@ public final class HealthArchiveEngine {
 
     public static Meta metaOf(String code, String rawDetail, String src) {
         String c = nz(code);
+        switch(c) {
+            case "SESSION_SAMPLE_GAP":return review("登录采样间隔异常",DOMAIN_PROCESS,"检查休眠、进程停顿或时钟变化，不计作下线。");
+            case "TICKET_TRAFFIC_PENDING":return review("票据报错后尚未见收发恢复",DOMAIN_QQ_AUTH,"请对照同段后续入站与发送记录。这个提醒不会结束会话。");
+            case "TICKET_INBOUND_RESUMED": case "TICKET_OUTBOUND_RESUMED":
+                return new Meta(c.contains("INBOUND")?"票据异常后收到消息":"票据异常后有成功出站记录",DOMAIN_QQ_CHAT,SEV_INFO,ATTR_UNKNOWN,false,false,false,"单条收发不能证明持续在线或对端送达。");
+            case "FD_PRESSURE":return review("文件描述符占用偏高",DOMAIN_PROCESS,"查看登录详情中的 FD 峰值与进程上限，单个高点不能证明泄漏。");
+            case "LOOP_DELAY_HIGH":return review("协议事件循环采样延迟偏高",DOMAIN_PROCESS,"比较同段队列积压与采样时间，不能当作网络延迟。");
+            case "STORAGE_LOW":return review("可用存储空间偏低",DOMAIN_PROCESS,"先备份资料并检查设备剩余空间，不要清除应用数据。");
+            case "WRITER_BACKLOG":case "WRITER_DEGRADED":case "EVENT_DROPPED_SAMPLE":case "PLATFORM_SAMPLE_MISSING":
+                return review("监测写入或采样需要核对",DOMAIN_PROCESS,"检查存储空间、未确认批次和缺失时段。缺测不是零流量。");
+            case "MSF_FLAP_STORM_OBSERVED":case "MSF_ZERO_SUSTAINED":case "PROBE_FAIL":case "PROBE_FAIL_SUPPRESSED":
+                return review("QQ 连接波动或探测异常",DOMAIN_QQ_AUTH,"请对照实际收发和后续状态，单次探测不能确认下线。");
+            case "EGRESS_IP_CHANGED":case "EGRESS_IP_FLAP":case "EGRESS_PROBE_FAILED":
+                return review("网络出口观测变化",DOMAIN_SYSTEM,"检查网络切换或探测服务。出口探测不等同于 QQ 的连接路径。");
+            case "QQ_REPLY_PATH_SUSPECTED":case "OUTBOUND_FAIL_STREAK":case "POST_WAKE_SILENT_OFFLINE":
+                return review("收发链路待核对",DOMAIN_QQ_CHAT,"分别核对消息触发、模型调用、发送返回和对端是否收到。不要盲目补发。");
+            case "COMPONENT_RESTART_SKIPPED":case "COMPONENT_HANG_SKIPPED":case "LOCAL_FREEZE_AWAITING_USER":
+                return review("组件恢复未执行",DOMAIN_PROCESS,"查看对应组件、保活配置与最近心跳。不要重复重启。");
+            case "APPID_VERSION_MISMATCH":case "CONSISTENCY_WARN":case "ONEBOT_AUTH_FAILED":
+                return review("运行环境或接入校验异常",DOMAIN_PROCESS,"对照组件版本、身份校验和本地交接记录，不要在反馈中附凭据。");
+            case "BILI_CONNECTION_CHANGED":case "DOUYIN_CONNECTION_CHANGED":
+                return review(c.startsWith("BILI")?"B 站连接或授权待核对":"抖音连接或授权待核对",DOMAIN_PLATFORM,"在平台页核对账号和网络，断开不等于凭据失效。");
+            case "BILI_VERIFIED_AGAIN":case "DOUYIN_VERIFIED_AGAIN":
+                return new Meta(c.startsWith("BILI")?"B 站再次通过核验":"抖音再次通过核验",DOMAIN_PLATFORM,SEV_INFO,ATTR_UNKNOWN,false,false,false,"只表示本次采样状态。");
+            case "LOGIN_FAILURE_UNATTRIBUTED":return review("未归属的登录失败回调",DOMAIN_QQ_AUTH,"没有本次操作标识，不能计作新的快登尝试。");
+            case "AGENT_PLUGIN_FAIL":case "AGENT_INCIDENT":return review("核心运行记录待核对",DOMAIN_AGENT,"在平台与核心中按模型、工具或插件查看详情。");
+        }
         if ("KICKED_OFFLINE".equals(c)) {
-            return new Meta("收到 QQ 平台下线通知", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_EXTERNAL,
+            return new Meta("QQ 下线记录", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_UNKNOWN,
                     false, true, true, "请核对原始平台通知；此处不推断触发原因，需要时手动获取二维码。");
         }
         if ("TOKEN_EXPIRED".equals(c)) {
-            return new Meta("QQ 会话或快登票据失效（待人工登录）", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_UNKNOWN,
-                    false, true, true, "票据失败不等同于收到平台踢线通知。请按需手动获取二维码。");
+            return new Meta("QQ 会话失效记录", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_UNKNOWN,
+                    false, true, true, "请核对登录状态和原始通知。");
         }
         if ("SSO_TICKET_STORM_OFFLINE".equals(c)) {
             return new Meta("QQ 连续票据错误达到会话停止条件", DOMAIN_QQ_AUTH, SEV_WARN, ATTR_UNKNOWN,
                     false, false, true, "见连续票据错误和最后收发时间；平台原因待核对。");
         }
         if ("QR_SESSION_FAILED".equals(c)) {
-            return new Meta("扫码授权未完成", DOMAIN_QQ_AUTH, SEV_WARN, ATTR_EXTERNAL,
-                    false, false, true, "详情含错误类型、错误码与腾讯返回的原文；请核对 QQ 客户端版本后手动重试。");
+            return new Meta("扫码授权未完成", DOMAIN_QQ_AUTH, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, true, "请核对扫码结果和客户端提示。");
         }
         if ("QQ_PROCESS_STOPPED_AWAITING_USER".equals(c)) {
             return new Meta("QQ 进程按设计停止，等待人工登录", DOMAIN_PROCESS, SEV_INFO, ATTR_INTERNAL,
                     false, false, false, "这是对本次会话故障的本地处理动作；不是新增的一次异常崩溃或掉线。");
         }
         if ("VERIFY_REQUIRED".equals(c)) {
-            return new Meta("QQ 登录触发安全验证/滑块", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_EXTERNAL,
-                    false, true, true, "请打开 QQ 页完成安全验证或改用扫码登录。");
+            return new Meta("QQ 登录待验证", DOMAIN_QQ_AUTH, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, false, "请打开 QQ 页核对验证提示。");
         }
         if ("MANUAL_LOGIN_REQUIRED".equals(c)) {
-            return new Meta("QQ 需要人工登录恢复", DOMAIN_QQ_AUTH, SEV_WARN, ATTR_EXTERNAL,
-                    false, true, false, "当前无可用快登入口，请在启动页选择扫码或账密登录。");
+            return new Meta("QQ 等待人工登录", DOMAIN_QQ_AUTH, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, false, "请在启动页核对登录选项。");
+        }
+        if ("QUICK_LOGIN_OBSERVATION".equals(c)) {
+            return new Meta("QQ 快登记录观测", DOMAIN_QQ_AUTH, SEV_INFO, ATTR_UNKNOWN,
+                    false, false, false, "列表只反映读取时的本机记录。未读取不代表不可快登，匹配也不代表登录成功。");
+        }
+        if ("QUICK_LOGIN_STAGE".equals(c)) {
+            return new Meta("QQ 手动快登进度", DOMAIN_QQ_AUTH, SEV_INFO, ATTR_UNKNOWN,
+                    false, false, false, "受理不代表上线，请核对同次登录的身份确认结果。");
         }
         if ("QUICK_LOGIN_FAILED".equals(c) || "PASSWORD_LOGIN_FAILED".equals(c)) {
             return new Meta("QUICK_LOGIN_FAILED".equals(c) ? "QQ 免扫码快登失败" : "QQ 账密登录失败",
-                    DOMAIN_QQ_AUTH, SEV_WARN, ATTR_EXTERNAL, false, true, true,
-                    "可改用二维码扫码登录；避免短时间连续重试触发风控。");
+                    DOMAIN_QQ_AUTH, SEV_WARN, ATTR_UNKNOWN, false, false, true,
+                    "请核对本次登录返回和当前登录状态。");
         }
         if ("SSO_ANOMALY_OBSERVED".equals(c)) {
             return new Meta("[测试观测] 捕获底层 SSO 异常码", DOMAIN_QQ_AUTH, SEV_OBSERVE, ATTR_UNKNOWN,
-                    true, false, true, "测试功能：未擅自改动在线状态，系统正追踪后续 5 分钟伴随现象；若确已掉线请点击下方人工标注。");
+                    true, false, true, "请核对同一次观测的后续收发记录。");
         }
         if ("SSO_ANOMALY_FOLLOWUP".equals(c)) {
             return new Meta("[测试观测] 5 分钟伴随现象汇总", DOMAIN_QQ_AUTH, SEV_OBSERVE, ATTR_UNKNOWN,
-                    true, false, false, "请结合 5 分钟内 -10003 频次与入站增量手工标注，帮助后续正式定案该错误码。");
+                    true, false, false, "请对照观测窗口内的收发计数。");
         }
         if ("MSF_SSO_ERR".equals(c)) {
-            boolean is4 = rawDetail != null && rawDetail.contains("-10004");
-            return new Meta(is4 ? "[测试观测] MSF 底层错码 -10004" : "[测试观测] MSF 底层会话错误",
-                    DOMAIN_QQ_AUTH, is4 ? SEV_OBSERVE : SEV_WARN, ATTR_UNKNOWN,
+            return new Meta("[测试观测] MSF 会话错误记录",
+                    DOMAIN_QQ_AUTH, SEV_OBSERVE, ATTR_UNKNOWN,
                     true, false, true, "测试观测阶段不强行归因；请结合伴随现象与实际收发状态按需人工标注。");
         }
         if ("MSF_STATUS_CHANGE".equals(c)) {
-            return new Meta("MSF 长连接状态变化", DOMAIN_QQ_AUTH, SEV_INFO, ATTR_EXTERNAL,
-                    false, false, false, "偶发短时断链属网络波动；若持续断开且无入站，将由有限模式克制处理。");
+            return new Meta("MSF 长连接状态变化", DOMAIN_QQ_AUTH, SEV_INFO, ATTR_UNKNOWN,
+                    false, false, false, "请核对连接状态和消息时间线。");
         }
         if ("SILENT_NO_REPLY".equals(c)) {
-            return new Meta("60 分钟有入站零出站（静默不说话）", DOMAIN_QQ_CHAT, SEV_WARN, ATTR_INTERNAL,
-                    false, false, true, "请下钻查看归类（未尝试/发送失败/被限流/已处理但跳过）及近期 AI 核心错误。");
+            return new Meta("本窗口有入站、无成功出站记录", DOMAIN_QQ_CHAT, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, false, "请分开核对处理、提交和协议返回记录。");
         }
         if ("INBOUND_STALL_SUSPECT".equals(c)) {
-            return new Meta("疑似入站消息停滞（推断）", DOMAIN_QQ_CHAT, SEV_WARN, ATTR_UNKNOWN,
-                    false, false, true, "本机无法直接证实远端群聊有无新消息，请结合手机 QQ 对照确认。");
+            return new Meta("本窗口无入站记录", DOMAIN_QQ_CHAT, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, false, "请与手机 QQ 的同期消息对照。");
         }
         if ("SILENCE_NONE".equals(c)) {
-            return new Meta("周期结算正常（有来有回）", DOMAIN_QQ_CHAT, SEV_INFO, ATTR_UNKNOWN,
-                    false, false, false, "在线收发均正常。");
+            return new Meta("本窗口有入站和出站记录", DOMAIN_QQ_CHAT, SEV_INFO, ATTR_UNKNOWN,
+                    false, false, false, "送达情况需另行核对。");
         }
         if ("QUIET_IDLE".equals(c)) {
-            return new Meta("周期安静空闲（无入站无出站）", DOMAIN_QQ_CHAT, SEV_INFO, ATTR_UNKNOWN,
-                    false, false, false, "通常对应半夜无人发言时段，属正常静默记录。");
+            return new Meta("本窗口无入站和出站记录", DOMAIN_QQ_CHAT, SEV_INFO, ATTR_UNKNOWN,
+                    false, false, false, "请核对记录覆盖范围。");
         }
         if ("OUTBOUND_FAIL".equals(c)) {
-            return new Meta("QQ 消息发送失败", DOMAIN_QQ_CHAT, SEV_WARN, ATTR_EXTERNAL,
-                    false, false, true, "请查看错误码（1400/1504/超时/媒体路径）确认是否为群禁言、风控或图片异常。");
+            return new Meta("QQ 发送调用报错", DOMAIN_QQ_CHAT, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, true, "请核对本次提交、协议返回、消息 ID 和回显。送达情况另查。");
         }
         if ("OUTBOUND_BLOCKED".equals(c)) {
-            return new Meta("QQ 消息发送被限流/拦截", DOMAIN_QQ_CHAT, SEV_WARN, ATTR_INTERNAL,
-                    false, false, true, "触发了防刷屏限流或权限拦截，可在配置页调整发送保护参数。");
+            return new Meta("QQ 出站拦截记录", DOMAIN_QQ_CHAT, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, true, "请核对本次出站操作与拦截记录。");
         }
         if ("LOCAL_FREEZE".equals(c)) {
-            return new Meta("容器心跳停更（本地进程假死）", DOMAIN_PROCESS, SEV_FATAL, ATTR_INTERNAL,
-                    false, true, true, "进程可能卡死或被系统冻结；请检查电池白名单或手动「关闭 QQ → 打开 QQ」。");
+            return new Meta("容器心跳停更", DOMAIN_PROCESS, SEV_FATAL, ATTR_UNKNOWN,
+                    false, false, true, "请查看最后心跳时间与进程记录。");
         }
         if ("LOCAL_FREEZE_CLEARED".equals(c)) {
-            return new Meta("容器心跳已恢复正常", DOMAIN_PROCESS, SEV_INFO, ATTR_INTERNAL,
+            return new Meta("容器心跳恢复更新", DOMAIN_PROCESS, SEV_INFO, ATTR_UNKNOWN,
                     false, false, false, "本地心跳恢复更新。");
         }
         if ("BOT_EXIT_ABNORMAL".equals(c)) {
-            return new Meta("QQ 容器进程异常退出", DOMAIN_PROCESS, SEV_FATAL, ATTR_INTERNAL,
-                    false, true, true, "rc=137 通常为系统杀后台或 OOM；请检查省电白名单与内存占用。");
+            return new Meta("QQ 进程异常退出", DOMAIN_PROCESS, SEV_FATAL, ATTR_UNKNOWN,
+                    false, false, true, "请核对退出码和系统进程记录。");
         }
         if ("AGENT_EXIT_ABNORMAL".equals(c)) {
-            return new Meta("主 Agent 运行端异常退出", DOMAIN_PROCESS, SEV_WARN, ATTR_INTERNAL,
-                    false, false, true, "容器已自动尝试 5 秒后拉起 Agent；若反复崩溃请导出诊断包排查。");
+            return new Meta("主 Agent 运行端异常退出", DOMAIN_PROCESS, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, true, "请核对退出码及后续启动记录。");
         }
         if ("WATCHDOG_FUSE_TRIPPED".equals(c)) {
             return new Meta("保活闹钟触发当日熔断", DOMAIN_PROCESS, SEV_FATAL, ATTR_INTERNAL,
-                    false, true, true, "当日被系统频繁杀后台已达上限，已停止自动拉起，请检查电池与后台保活设置。");
+                    false, false, true, "请核对当日拉起次数及配置上限。");
         }
         if ("WATCHDOG_QUICK_RESTART".equals(c) || "WATCHDOG_WAKE".equals(c)
                 || "WATCHDOG_NOTIFY_OFFLINE".equals(c) || "CONSOLE_WATCHDOG_RESTART".equals(c)) {
@@ -197,57 +233,65 @@ public final class HealthArchiveEngine {
                     : ("WATCHDOG_WAKE".equals(c) ? "触发温和唤醒会话"
                     : ("CONSOLE_WATCHDOG_RESTART".equals(c) ? "控制台看门狗重启 Agent" : "看门狗放弃自愈并通知人工"));
             return new Meta(t, DOMAIN_PROCESS, "WATCHDOG_NOTIFY_OFFLINE".equals(c) ? SEV_FATAL : SEV_WARN,
-                    ATTR_INTERNAL, false, "WATCHDOG_NOTIFY_OFFLINE".equals(c), !"WATCHDOG_WAKE".equals(c),
-                    "属于保活机制留痕；可展开前后 5 分钟上下文确认触发原因。");
+                    ATTR_INTERNAL, false, false, !"WATCHDOG_WAKE".equals(c),
+                    "可展开前后 5 分钟的伴随记录。");
         }
         if ("USER_STOP_QQ".equals(c) || "USER_START_QQ".equals(c)) {
             return new Meta("USER_STOP_QQ".equals(c) ? "用户手动关闭 QQ" : "用户手动打开 QQ",
-                    DOMAIN_PROCESS, SEV_INFO, ATTR_MANUAL, false, "USER_STOP_QQ".equals(c), false,
+                    DOMAIN_PROCESS, SEV_INFO, ATTR_MANUAL, false, false, false,
                     "属于人工主动操作记录，已归入「人工操作」分类。");
         }
         if ("BILI_SESSION_EXPIRED".equals(c) || "BILI_ERROR".equals(c)) {
-            return new Meta("BILI_SESSION_EXPIRED".equals(c) ? "B 站登录态已失效" : "B 站协议运行异常",
-                    DOMAIN_PLATFORM, SEV_WARN, ATTR_EXTERNAL, false, "BILI_SESSION_EXPIRED".equals(c), true,
-                    "请前往 B 站账号页重新扫码、官网登录或导入有效 Cookie。");
+            return new Meta("BILI_SESSION_EXPIRED".equals(c) ? "B 站登录状态待核对" : "B 站运行报错",
+                    DOMAIN_PLATFORM, SEV_WARN, ATTR_UNKNOWN, false, false, true, "请前往 B 站账号页核对登录状态。");
         }
         if ("DOUYIN_SESSION_EXPIRED".equals(c) || "DOUYIN_ERROR".equals(c)) {
-            return new Meta("DOUYIN_SESSION_EXPIRED".equals(c) ? "抖音登录态已失效" : "抖音协议运行异常",
-                    DOMAIN_PLATFORM, SEV_WARN, ATTR_EXTERNAL, false, "DOUYIN_SESSION_EXPIRED".equals(c), true,
-                    "请前往抖音页重新登录或核验 Cookie。");
+            return new Meta("DOUYIN_SESSION_EXPIRED".equals(c) ? "抖音登录状态待核对" : "抖音运行报错",
+                    DOMAIN_PLATFORM, SEV_WARN, ATTR_UNKNOWN, false, false, true, "请前往抖音页核对登录状态。");
         }
         if ("AGENT_LLM_FAIL".equals(c)) {
-            return new Meta("AI 大模型调用失败（重试/兜底耗尽）", DOMAIN_AGENT, SEV_WARN, ATTR_EXTERNAL,
-                    false, false, true, "请检查模型渠道余额/限流/网络或配置备用兜底模型。");
+            return new Meta("AI 模型调用报错", DOMAIN_AGENT, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, true, "请核对模型调用记录与原始返回。");
         }
         if ("AGENT_TOOL_FAIL".equals(c)) {
-            return new Meta("AI 工具执行抛错", DOMAIN_AGENT, SEV_WARN, ATTR_INTERNAL,
+            return new Meta("AI 工具执行报错", DOMAIN_AGENT, SEV_WARN, ATTR_UNKNOWN,
                     false, false, true, "请展开详情查看具体工具名与报错信息。");
         }
         if ("AGENT_MEMORY_ERR".equals(c)) {
-            return new Meta("长期记忆召回或提炼异常", DOMAIN_AGENT, SEV_WARN, ATTR_INTERNAL,
-                    false, false, true, "不影响正常聊天，可排查向量模型配置或 SQLite 权限。");
+            return new Meta("长期记忆处理报错", DOMAIN_AGENT, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, true, "请核对本次记忆操作及返回记录。");
         }
         if ("AGENT_SEND_BLOCKED".equals(c) || "AGENT_SEND_FAIL".equals(c)) {
-            return new Meta("AGENT_SEND_BLOCKED".equals(c) ? "Agent 发送频率触达保护上限" : "Agent 出站消息最终发送失败",
-                    DOMAIN_AGENT, SEV_WARN, "AGENT_SEND_BLOCKED".equals(c) ? ATTR_INTERNAL : ATTR_EXTERNAL,
-                    false, false, true, "若频发请检查发送间隔/限流阈值或底层协议通道状态。");
+            return new Meta("AGENT_SEND_BLOCKED".equals(c) ? "Agent 出站拦截记录" : "Agent 发送调用报错",
+                    DOMAIN_AGENT, SEV_WARN, ATTR_UNKNOWN, false, false, true, "请分别核对提交与协议返回记录。");
         }
         if ("CONFIG_CHANGED".equals(c)) {
-            return new Meta("保活/监测配置参数已变更", DOMAIN_SYSTEM, SEV_INFO, ATTR_MANUAL,
+            return new Meta("保活/监测配置参数已变更", DOMAIN_SYSTEM, SEV_INFO, ATTR_UNKNOWN,
                     false, false, false, "参数变更已留痕，历史对比请以此时间点为界。");
         }
         if ("SELFCHECK_FLIP".equals(c)) {
-            return new Meta("系统保活自检项状态变化", DOMAIN_SYSTEM, SEV_WARN, ATTR_INTERNAL,
-                    false, false, false, "手机省电/网络/权限等保活项发生变动，建议回健康中心一键修复。");
+            return new Meta("系统保活自检项状态变化", DOMAIN_SYSTEM, SEV_WARN, ATTR_UNKNOWN,
+                    false, false, false, "请查看自检项的前后状态。");
+        }
+        if ("LOGIN_OK".equals(c) || "LOGIN_OBSERVATION_END".equals(c)) {
+            return new Meta("LOGIN_OK".equals(c) ? "QQ 原生登录成功" : "本次登录观测结束",
+                    DOMAIN_QQ_AUTH, SEV_INFO, ATTR_UNKNOWN, false, false, false, "请另查协议和业务就绪记录。");
+        }
+        if ("HISTORICAL_RECORD".equals(c)) {
+            return new Meta("历史摘要记录", DOMAIN_SYSTEM, SEV_INFO, ATTR_UNKNOWN, false, false, false, "请核对原事件及来源。");
         }
         if ("ONLINE_SEGMENT_START".equals(c) || "ONLINE_SEGMENT_END".equals(c) || "BOOT".equals(c)) {
-            String t = "ONLINE_SEGMENT_START".equals(c) ? "进入在线会话段"
-                    : ("ONLINE_SEGMENT_END".equals(c) ? "结束在线会话段" : "容器健康基座启动");
+            String t = "ONLINE_SEGMENT_START".equals(c) ? "业务就绪段开始"
+                    : ("ONLINE_SEGMENT_END".equals(c) ? "业务就绪段结束" : "容器健康基座启动");
             return new Meta(t, DOMAIN_SYSTEM, SEV_INFO, ATTR_UNKNOWN, false, false, false, "生命周期基线记录。");
         }
         String fallbackDomain = "agent".equals(src) ? DOMAIN_AGENT : DOMAIN_SYSTEM;
         return new Meta(c.isEmpty() ? "未命名事件" : ("观测事件 · " + c), fallbackDomain, SEV_INFO, ATTR_UNKNOWN,
                 false, false, false, "可展开原始参数或导出诊断包供 AI 进一步排查。");
+    }
+
+    private static Meta review(String title,String domain,String action) {
+        return new Meta(title,domain,SEV_WARN,ATTR_UNKNOWN,false,false,false,action);
     }
 
     public static String domainLabel(String domain) {
@@ -264,6 +308,8 @@ public final class HealthArchiveEngine {
         if (LABEL_SILENT_NO_REPLY.equals(label)) return "静默不说话";
         if (LABEL_FALSE_ALARM.equals(label)) return "虚惊/偶发波动";
         if (LABEL_MANUAL_OP.equals(label)) return "人工操作";
+        if (LABEL_DELIVERY_OBSERVED.equals(label)) return "确认已收到";
+        if (LABEL_DELIVERY_NOT_SEEN.equals(label)) return "未见送达";
         return "";
     }
 
@@ -271,7 +317,7 @@ public final class HealthArchiveEngine {
         if (ATTR_EXTERNAL.equals(attr)) return "外部平台/网络";
         if (ATTR_INTERNAL.equals(attr)) return "自家程序/保活";
         if (ATTR_MANUAL.equals(attr)) return "人工操作";
-        return "待定/观测中";
+        return "未知";
     }
 
     public static String severityLabelZh(String sev) {
@@ -285,21 +331,43 @@ public final class HealthArchiveEngine {
 
     public static final class RawEvent {
         public long tsWall;
+        public long observedAt;
+        public long tsMono;
         public long seq;
         public String id = "";
         public String bootId = "";
-        public String src = "";
+        public String relatedBootId = "";
+        public String src = "unknown";
+        public String source = "unknown";
+        public String loginSegmentId = "";
+        public String incidentId = "";
+        public String operationId = "";
+        public String obsId = "";
+        public String sourceCode = "";
+        public String botId = "";
+        public String platform = "";
+        public String deviceId = "";
+        public String legacyCode = "";
+        public boolean legacySummary;
         public String domain = "";
         public String kind = "";
         public String code = "";
         public String fp = "";
-        public String evidence = "";
+        public String evidence = "unknown";
         public String evidenceRef = "";
         public String unknown = "";
         public String reasonClass = "";
         public String decision = "";
         public String ruleId = "";
         public String ruleActual = "";
+        long lastInboundAt, lastOutboundOkAt;
+        boolean ticketPending;
+        boolean closing;
+        // [layer: shell-android] Keep only bounded observations; never retain the complete snapshot.
+        String previousSegment = "", previousIncident = "", point = "", quickFlag = "", quickStage = "";
+        long previousEnd, nativeMs = -1, silentMs = -1, silenceLimit = -1;
+        int consecutive = -1;
+        boolean noReceipt, readIssue;
         public long threshold;
         public long actualNum;
         public String phase = "";
@@ -308,9 +376,9 @@ public final class HealthArchiveEngine {
         public boolean experimental;
         // 测试伴随观测字段
         public String obsErrCode = "";
-        public int delta10003;
-        public int deltaIn;
-        public int deltaOutOk;
+        public int delta10003 = -1;
+        public int deltaIn = -1;
+        public int deltaOutOk = -1;
         public boolean suspectedSilentOffline;
         public long onlineMsSnap;
     }
@@ -326,6 +394,12 @@ public final class HealthArchiveEngine {
 
     public static final class Incident {
         public String incidentKey = "";
+        public String src = "unknown";
+        public String source = "unknown";
+        public String sourceCode = "";
+        public String incidentId = "";
+        public String loginSegmentId = "";
+        public String bootId = "";
         public String code = "";
         public String rawCodeKey = ""; // 错误码维度键（如 MSF_SSO_ERR:-10004 或 AGENT_LLM_FAIL）
         public String titleZh = "";
@@ -346,12 +420,35 @@ public final class HealthArchiveEngine {
         public String followupSummary = "";
         public boolean suspectedSilentOffline;
         public Annotation annotation;
+        public final List<Annotation> annotations = new ArrayList<Annotation>();
         public final List<RawEvent> rawEvents = new ArrayList<RawEvent>();
     }
 
     public static final class OnlineSegment {
+        public String loginSegmentId = "";
+        public String bootId = "";
+        public String status = "unknown";
+        public String startCode = "";
+        public long lastObservedAt;
+        public long protocolReadyAt;
+        public long businessReadyAt;
+        public long businessEndAt;
+        public int sampleCount;
+        public int sampleGaps;
+        public long firstTicketErrorAt, lastInboundAt, lastOutboundOkAt;
+        public int ticketPendingSamples;
+        public int terminalWindowErrors;
+        public String endSource = "";
+        public int errors03 = -1, errors04 = -1, missingReceipts = -1, consecutive = -1;
+        public long heldMs = -1, holdLimit = -1, silentMs = -1, silenceLimit = -1;
+        public long quickAt, nativeMs = -1;
+        public String quickStage = "", quickCode = "";
+        public final String[] points = {"", "", "", "", "", ""};
+        private String endIncident = "", lastOperation = "";
+        private long previousSampleAt;
+        private long previousSampleMono;
         public long startAt;
-        public long endAt; // 0 表示仍在当前段
+        public long endAt; // 0 = 没有证据给出结束时刻
         public boolean active;
         public long mainDurationMs;
         public String endReason = "";
@@ -380,6 +477,9 @@ public final class HealthArchiveEngine {
     }
 
     public static final class Summary {
+        public int totalEvents;
+        public int unreadableRecords;
+        public boolean partial;
         public int todayOffline;
         public int todayErrors;
         public int todayFatal;
@@ -409,6 +509,7 @@ public final class HealthArchiveEngine {
         public long generatedAt;
         public int rangeDays;
         public final Summary summary = new Summary();
+        public final List<Annotation> unmatchedAnnotations = new ArrayList<Annotation>();
         public final List<Incident> incidents = new ArrayList<Incident>(); // 最新在前
         public final List<OnlineSegment> segments = new ArrayList<OnlineSegment>(); // 最新在前
         public final List<CodeStat> codeStats = new ArrayList<CodeStat>(); // 按出现次数降序
@@ -419,8 +520,9 @@ public final class HealthArchiveEngine {
 
     /** 从 healthDir 加载最近 rangeDays 天（<=0 表示全部历史）的高价值事故与人工标注。 */
     public static Report loadFromDir(File healthDir, int rangeDays, long nowMs) {
-        List<String> eventLines = new ArrayList<String>();
-        List<String> annLines = new ArrayList<String>();
+        Report r = newReport(rangeDays, nowMs);
+        List<Annotation> annotations = new ArrayList<Annotation>();
+        Set<String> monitorIds = new HashSet<String>();
         int trafficCount = 0;
         long trafficBytes = 0L;
         int sourceFiles = 0;
@@ -433,7 +535,8 @@ public final class HealthArchiveEngine {
                         return a.getName().compareTo(b.getName());
                     }
                 });
-                String minDay = rangeDays > 0 ? dayKeyOf(nowMs - (long) (rangeDays - 1) * DAY_MS) : "";
+                // 文件可能按 UTC 或设备本地日分卷；实际范围按每条记录的时间判断。
+                String minDay = rangeDays > 0 ? dayKeyOf(nowMs - (rangeDays + 1L) * DAY_MS) : "";
                 for (int i = 0; i < files.length; i++) {
                     File f = files[i];
                     if (f == null || !f.isFile()) continue;
@@ -444,10 +547,11 @@ public final class HealthArchiveEngine {
                         continue;
                     }
                     if ("annotations.jsonl".equals(name)) {
-                        readLinesSafe(f, annLines, 2000);
+                        readArchiveFile(f, r, annotations, null);
                         continue;
                     }
-                    boolean isHighValue = (name.startsWith("events-")
+                    boolean monitor = name.matches("monitor-[0-9]{8}\\.jsonl");
+                    boolean isHighValue = (monitor || name.startsWith("events-")
                             || name.startsWith("android-events-")
                             || name.startsWith("agent-events-")) && name.endsWith(".jsonl");
                     if (!isHighValue) continue;
@@ -456,12 +560,19 @@ public final class HealthArchiveEngine {
                         if (!dk.isEmpty() && dk.compareTo(minDay) < 0) continue;
                     }
                     sourceFiles++;
-                    readHighValueLinesFiltered(f, eventLines, 8000);
+                    readArchiveFile(f, r, null, monitor ? monitorIds : null);
                 }
+            } else r.summary.partial = true;
+        } else r.summary.partial = true;
+        // 旧版可能只有兼容摘要，尚未创建 health 目录。
+        if (healthDir != null && "health".equals(healthDir.getName())) {
+            File cache = new File(healthDir.getParentFile(), "monitor-events.jsonl");
+            if (cache.isFile()) {
+                sourceFiles++;
+                readArchiveFile(cache, r, null, monitorIds);
             }
         }
-
-        Report r = parseRecords(eventLines, annLines, rangeDays, nowMs);
+        finishReport(r, annotations);
         r.summary.trafficFileCount = trafficCount;
         r.summary.trafficTotalBytes = trafficBytes;
         r.summary.sourceFileCount = sourceFiles;
@@ -517,33 +628,24 @@ public final class HealthArchiveEngine {
     // ================================================================ 4. 纯内存核心聚合引擎
 
     public static Report parseRecords(List<String> eventLines, List<String> annotationLines, int rangeDays, long nowMs) {
+        Report report = newReport(rangeDays, nowMs);
+        List<Annotation> annotations = new ArrayList<Annotation>();
+        if (annotationLines != null) for (String line : annotationLines) addRecord(line, report, annotations, null);
+        if (eventLines != null) for (String line : eventLines) addRecord(line, report, null, null);
+        finishReport(report, annotations);
+        return report;
+    }
+
+    private static Report newReport(int rangeDays, long nowMs) {
         Report report = new Report();
         report.generatedAt = nowMs;
         report.rangeDays = rangeDays;
         initBuckets(report.summary);
 
-        // 1) 解析人工标注（按 incidentKey 取最新生效）
-        Map<String, Annotation> annMap = new HashMap<String, Annotation>();
-        if (annotationLines != null) {
-            for (int i = 0; i < annotationLines.size(); i++) {
-                Annotation a = parseAnnotation(annotationLines.get(i));
-                if (a == null || a.incidentKey.isEmpty()) continue;
-                Annotation old = annMap.get(a.incidentKey);
-                if (old == null || a.at >= old.at) annMap.put(a.incidentKey, a);
-            }
-        }
+        return report;
+    }
 
-        // 2) 解析全部高价值事件
-        long minTs = rangeDays > 0 ? (nowMs - (long) rangeDays * DAY_MS) : 0L;
-        if (eventLines != null) {
-            for (int i = 0; i < eventLines.size(); i++) {
-                RawEvent ev = parseEvent(eventLines.get(i));
-                if (ev == null) continue;
-                if (NOISE_CODES.contains(ev.code)) continue;
-                if (minTs > 0 && ev.tsWall > 0 && ev.tsWall < minTs) continue;
-                report.allEvents.add(ev);
-            }
-        }
+    private static void finishReport(Report report, List<Annotation> annotations) {
         Collections.sort(report.allEvents, new Comparator<RawEvent>() {
             @Override public int compare(RawEvent a, RawEvent b) {
                 if (a.tsWall != b.tsWall) return a.tsWall < b.tsWall ? -1 : 1;
@@ -552,213 +654,410 @@ public final class HealthArchiveEngine {
             }
         });
 
-        // 3) 聚合为事故卡片（连环报错在 15m 窗口内自动归并，Q4）
-        List<Incident> ascIncidents = aggregateIncidents(report.allEvents, annMap);
-
-        // 4) 构建双口径在线时长台账（Q14）
-        List<OnlineSegment> ascSegments = buildOnlineSegments(report.allEvents, ascIncidents, nowMs);
-
-        // 5) 汇总错误码观测榜（Q7 + Q16）
-        List<CodeStat> stats = buildCodeStats(report.allEvents, ascIncidents);
-
-        // 6) 统计总览（Q8）
-        computeSummary(report.summary, report.allEvents, ascIncidents, ascSegments, nowMs);
+        List<OnlineSegment> ascSegments = buildOnlineSegments(report.allEvents);
+        List<Incident> ascIncidents = aggregateIncidents(report, annotations);
+        List<CodeStat> stats = buildCodeStats(ascIncidents);
+        computeSummary(report.summary, report.allEvents, ascIncidents, ascSegments, report.generatedAt);
 
         // 最新在前输出
         for (int i = ascIncidents.size() - 1; i >= 0; i--) report.incidents.add(ascIncidents.get(i));
         for (int i = ascSegments.size() - 1; i >= 0; i--) report.segments.add(ascSegments.get(i));
         report.codeStats.addAll(stats);
-        return report;
     }
 
-    private static List<Incident> aggregateIncidents(List<RawEvent> ascEvents, Map<String, Annotation> annMap) {
-        List<Incident> out = new ArrayList<Incident>();
-        // 把 SSO_ANOMALY_FOLLOWUP 关联回前面最近的 SSO_ANOMALY_OBSERVED / MSF_SSO_ERR 事故卡
-        for (int i = 0; i < ascEvents.size(); i++) {
-            RawEvent ev = ascEvents.get(i);
-            // 纯在线段边界和启动事件进入在线台账，不污染事故列表（除非需要单独审计）
-            if ("ONLINE_SEGMENT_START".equals(ev.code) || "ONLINE_SEGMENT_END".equals(ev.code)
-                    || "BOOT".equals(ev.code) || "SILENCE_NONE".equals(ev.code) || "QUIET_IDLE".equals(ev.code)) {
-                continue;
-            }
-            if ("SSO_ANOMALY_FOLLOWUP".equals(ev.code)) {
-                Incident target = findRecentObservationIncident(out, ev.obsErrCode, ev.tsWall);
-                if (target != null) {
-                    target.rawEvents.add(ev);
-                    target.lastAt = Math.max(target.lastAt, ev.tsWall);
-                    target.followupSummary = ev.detail;
-                    if (ev.suspectedSilentOffline) target.suspectedSilentOffline = true;
-                    continue;
-                }
-            }
+    private static boolean isBoundary(String code) {
+        return "LOGIN_OK".equals(code) || "LOGIN_OBSERVATION_END".equals(code)
+                || "LOGIN_SAMPLE".equals(code) || "ONEBOT_READY".equals(code)
+                || "ONLINE_SEGMENT_START".equals(code) || "ONLINE_SEGMENT_END".equals(code)
+                || "BOOT".equals(code) || "SILENCE_NONE".equals(code) || "QUIET_IDLE".equals(code);
+    }
 
-            Meta meta = metaOf(ev.code, ev.detail, ev.src);
-            String domain = !ev.domain.isEmpty() ? ev.domain : meta.domain;
-            String codeKey = rawCodeKeyOf(ev);
-            Incident mergeInto = findMergeTarget(out, ev, codeKey);
-            if (mergeInto != null) {
-                mergeInto.count += 1;
-                mergeInto.lastAt = Math.max(mergeInto.lastAt, ev.tsWall);
-                if (mergeInto.rawEvents.size() < 40) mergeInto.rawEvents.add(ev);
-                if (!ev.detail.isEmpty() && mergeInto.summaryDetail.isEmpty()) mergeInto.summaryDetail = ev.detail;
-                if (ev.experimental) mergeInto.experimental = true;
-                continue;
-            }
+    private static boolean terminal(String code) {
+        return "KICKED_OFFLINE".equals(code) || "TOKEN_EXPIRED".equals(code);
+    }
 
-            Incident inc = new Incident();
-            inc.code = ev.code;
-            inc.rawCodeKey = codeKey;
-            inc.incidentKey = codeKey + "@" + (ev.tsWall / 60_000L);
-            inc.titleZh = meta.titleZh;
-            inc.domain = domain;
-            inc.severity = meta.severity;
-            inc.attribution = meta.attribution;
-            inc.experimental = ev.experimental || meta.experimental;
-            inc.isOffline = meta.isOfflineEvent;
-            inc.isError = meta.isErrorEvent;
-            inc.firstAt = ev.tsWall;
-            inc.lastAt = ev.tsWall;
-            inc.count = 1;
-            inc.evidence = ev.evidence.isEmpty() ? "observed" : ev.evidence;
-            inc.evidenceRef = ev.evidenceRef;
-            inc.unknown = ev.unknown;
-            inc.adviceZh = meta.adviceZh;
-            inc.summaryDetail = ev.detail;
-            inc.suspectedSilentOffline = ev.suspectedSilentOffline || ("SSO_ANOMALY_OBSERVED".equals(ev.code) && "-10004".equals(ev.ruleActual));
-            inc.rawEvents.add(ev);
+    // 长度前缀避免字段中的分隔符造成不同元组同键；不把实例或人员标识写进标注键。
+    private static String tuple(String... parts) {
+        StringBuilder key = new StringBuilder();
+        for (String p : parts) key.append(p.length()).append(':').append(p);
+        return key.toString();
+    }
 
-            Annotation ann = annMap.get(inc.incidentKey);
-            if (ann != null) {
-                inc.annotation = ann;
-                applyAnnotationOverride(inc, ann);
-            }
-            out.add(inc);
+    private static String directLink(RawEvent e) {
+        if (e.bootId.isEmpty() || "unknown".equals(e.src)) return "";
+        if (!e.incidentId.isEmpty()) return tuple("incident", e.loginSegmentId, e.incidentId);
+        if (!e.obsId.isEmpty() && ("SSO_ANOMALY_OBSERVED".equals(e.code) || "SSO_ANOMALY_FOLLOWUP".equals(e.code)))
+            return tuple("obs", e.bootId, e.src, e.loginSegmentId, e.obsId);
+        if (!e.loginSegmentId.isEmpty() && !e.operationId.isEmpty())
+            return tuple("operation", e.loginSegmentId, e.operationId);
+        return "";
+    }
+
+    private static boolean conflict(String a, String b) {
+        return !a.isEmpty() && !b.isEmpty() && !a.equals(b);
+    }
+
+    // 进程代次只在同一个来源内有意义。跨进程须同登录段、同直接引用。
+    private static final class Group {
+        final Incident incident = new Incident();
+        final Map<String, String> boots = new HashMap<String, String>();
+        String bot = "", platform = "", device = "", containerBoot = "";
+
+        boolean accepts(RawEvent e) {
+            if (conflict(bot, e.botId) || conflict(platform, e.platform) || conflict(device, e.deviceId)) return false;
+            if (conflict(containerBoot, e.relatedBootId) || (containerTrack(e) && conflict(containerBoot, e.bootId))) return false;
+            String boot = boots.get(e.src);
+            return boot != null ? boot.equals(e.bootId) : !e.loginSegmentId.isEmpty();
         }
+
+        void add(RawEvent e) {
+            boots.put(e.src, e.bootId);
+            if (containerTrack(e)) containerBoot = e.bootId;
+            else if (!e.relatedBootId.isEmpty()) containerBoot = e.relatedBootId;
+            if (!e.botId.isEmpty()) bot = e.botId;
+            if (!e.platform.isEmpty()) platform = e.platform;
+            if (!e.deviceId.isEmpty()) device = e.deviceId;
+            Incident i = incident;
+            Meta meta = eventMeta(e);
+            if (i.count == 0) i.firstAt = e.tsWall;
+            // 同事故不同阶段：优先显示明确终态，不把本地收尾动作写成前一事件的原因。
+            if (i.count == 0 || (terminal(e.code) && !terminal(i.code)) || (confirmedOffline(e) && !i.isOffline)) {
+                i.src = e.src;
+                i.source = e.source;
+                i.bootId = e.bootId;
+                i.sourceCode = e.sourceCode;
+                i.loginSegmentId = e.loginSegmentId;
+                i.incidentId = e.incidentId;
+                i.code = e.code;
+                i.rawCodeKey = rawCodeKeyOf(e);
+                i.titleZh = "observed".equals(e.evidence) ? meta.titleZh : "记录待核对 · " + e.code;
+                i.domain = e.domain.isEmpty() ? meta.domain : e.domain;
+                i.severity = meta.severity;
+                i.attribution = "observed".equals(e.evidence) && !"unknown".equals(e.src) ? meta.attribution : ATTR_UNKNOWN;
+                i.evidence = e.evidence;
+                i.evidenceRef = e.evidenceRef;
+                i.unknown = e.legacySummary ? "旧记录缺少可核对的来源或证据" : e.unknown;
+                i.adviceZh = meta.adviceZh;
+                i.summaryDetail = "来源：" + ("unknown".equals(e.source) ? "未知" : e.source)
+                        + ("unknown".equals(e.src) || e.src.equals(e.source) ? "" : " · 记录端：" + e.src)
+                        + (e.sourceCode.isEmpty() ? "" : " · 来源码：" + e.sourceCode);
+            }
+            if ("SSO_ANOMALY_FOLLOWUP".equals(e.code)) {
+                i.followupSummary = "5 分钟伴随记录"
+                        + (e.deltaIn >= 0 ? " · 入站 +" + e.deltaIn : "")
+                        + (e.deltaOutOk >= 0 ? " · 出站成功记录 +" + e.deltaOutOk : "")
+                        + (e.delta10003 >= 0 ? " · -10003 计数 +" + e.delta10003 : "");
+            }
+            i.isOffline |= confirmedOffline(e);
+            i.isError |= meta.isErrorEvent;
+            i.experimental |= e.experimental || meta.experimental;
+            i.lastAt = e.tsWall;
+            i.count++;
+            i.rawEvents.add(e);
+        }
+    }
+
+    private static boolean containerTrack(RawEvent e) {
+        return "container".equals(e.src) || "native.lifecycle".equals(e.src) || "local.forensics".equals(e.src);
+    }
+
+    private static Meta eventMeta(RawEvent e) {
+        if (e.readIssue && ("MEDIA_READ_RESULT".equals(e.code) || "FORWARD_READ_RESULT".equals(e.code)))
+            return review("MEDIA_READ_RESULT".equals(e.code)?"图片或视频读取未完成":"合并转发未读到完整内容",DOMAIN_QQ_CHAT,"对照读取阶段、原生返回及主机文件状态，不要根据链接推断下载成功。");
+        if ("OUTBOUND_RESULT".equals(e.code) && e.noReceipt)
+            return review("已提交，未获回执",DOMAIN_QQ_CHAT,"核对对端是否收到，不要按失败自动补发。");
+        if ("KICKED_OFFLINE".equals(e.code) && "native.lifecycle".equals(e.source) && "observed".equals(e.evidence))
+            return new Meta("收到 QQ 原生下线通知", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_UNKNOWN,
+                    false, true, true, "以通知时间为准，具体原因见原文；不计作本地保护停止。");
+        if ("MSF_SSO_ERR".equals(e.code) && e.closing)
+            return new Meta("终止时或之后的 MSF 回调", DOMAIN_QQ_AUTH, SEV_INFO, ATTR_UNKNOWN,
+                    true, false, false, "保留原始记录，不计作本次下线先兆。");
+        if ("TOKEN_EXPIRED".equals(e.code) && "local.ticket_rule".equals(e.source) && "observed".equals(e.evidence))
+            return new Meta("连续会话错误 · 本地保护停止", DOMAIN_QQ_AUTH, SEV_FATAL, ATTR_UNKNOWN,
+                    false, true, true, "本地停止不证明平台撤销了登录凭据。请单独核对后续手动登录结果。");
+        return metaOf(e.code, "", e.src);
+    }
+
+    private static boolean confirmedOffline(RawEvent e) {
+        return terminal(e.code) && "observed".equals(e.evidence) && "container".equals(e.src)
+                && !e.bootId.isEmpty() && !e.loginSegmentId.isEmpty();
+    }
+
+    private static List<Incident> aggregateIncidents(Report report, List<Annotation> annotations) {
+        List<Incident> out = new ArrayList<Incident>();
+        Map<String, List<Group>> linked = new HashMap<String, List<Group>>();
+        Map<String, Group> directRefs = new HashMap<String, Group>();
+        Set<String> ids = new HashSet<String>();
+        Set<String> ambiguousIds = new HashSet<String>();
+        for (RawEvent e : report.allEvents) if (!e.id.isEmpty() && !ids.add(e.id)) ambiguousIds.add(e.id);
+        Map<String, Incident> keys = new HashMap<String, Incident>();
+        Map<String, Integer> occurrences = new HashMap<String, Integer>();
+        for (RawEvent e : report.allEvents) {
+            if (isBoundary(e.code)) continue;
+            String link = directLink(e);
+            List<Group> candidates = link.isEmpty() ? null : linked.get(link);
+            Group selected = null;
+            // evidenceRef 也可能是文件和行号；只接受唯一、完整匹配的已有事件 ID。
+            if (link.isEmpty() && !e.evidenceRef.isEmpty() && !e.bootId.isEmpty() && !"unknown".equals(e.src)) {
+                Group target = directRefs.get(e.evidenceRef);
+                if (target != null && target.incident.loginSegmentId.equals(e.loginSegmentId) && target.accepts(e)) selected = target;
+            }
+            if (candidates != null) for (Group g : candidates) {
+                if (!g.accepts(e)) continue;
+                if (selected != null) { selected = null; break; } // 引用歧义，保持独立
+                selected = g;
+            }
+            if (selected == null) {
+                selected = new Group();
+                if (!link.isEmpty()) {
+                    if (candidates == null) linked.put(link, candidates = new ArrayList<Group>());
+                    candidates.add(selected);
+                }
+                String identity = link.isEmpty() ? tuple(e.id, e.code, String.valueOf(e.tsWall), String.valueOf(e.seq), e.loginSegmentId) : link;
+                String seed = tuple(e.deviceId, e.platform, e.botId, e.src, e.bootId, identity);
+                String key = "v2:" + UUID.nameUUIDFromBytes(seed.getBytes(StandardCharsets.UTF_8));
+                incMap(occurrences, key);
+                if (occurrences.get(key) > 1) key += ":" + occurrences.get(key);
+                selected.incident.incidentKey = key;
+                keys.put(key, selected.incident);
+                out.add(selected.incident);
+            }
+            selected.add(e);
+            if (!e.id.isEmpty() && !ambiguousIds.contains(e.id) && !e.bootId.isEmpty() && !"unknown".equals(e.src))
+                directRefs.put(e.id, selected);
+            // 旧分钟键只用来读历史标注，绝不作为归并依据；撞键时人证单列。
+            String oldKey = rawCodeKeyOf(e) + "@" + (e.tsWall / 60_000L);
+            if (!keys.containsKey(oldKey)) keys.put(oldKey, selected.incident);
+            else if (keys.get(oldKey) != selected.incident) keys.put(oldKey, null);
+        }
+        for (Annotation a : annotations) {
+            Incident i = keys.get(a.incidentKey);
+            if (i == null) report.unmatchedAnnotations.add(a);
+            else attach(i, a);
+        }
+        Collections.sort(out, new Comparator<Incident>() {
+            @Override public int compare(Incident a, Incident b) { return Long.compare(a.lastAt, b.lastAt); }
+        });
         return out;
     }
 
-    private static void applyAnnotationOverride(Incident inc, Annotation ann) {
-        if (LABEL_MANUAL_OP.equals(ann.label)) {
-            inc.attribution = ATTR_MANUAL;
-        } else if (LABEL_TRUE_OFFLINE.equals(ann.label)) {
-            inc.suspectedSilentOffline = true;
-            inc.attribution = ATTR_EXTERNAL;
-        } else if (LABEL_SILENT_NO_REPLY.equals(ann.label)) {
-            inc.attribution = ATTR_INTERNAL;
-        } else if (LABEL_FALSE_ALARM.equals(ann.label)) {
-            inc.suspectedSilentOffline = false;
-        }
+    private static void attach(Incident i, Annotation a) {
+        i.annotations.add(a);
+        if (i.annotation == null || i.annotation.at <= a.at) i.annotation = a;
     }
 
-    private static Incident findRecentObservationIncident(List<Incident> list, String errCode, long tsWall) {
-        for (int i = list.size() - 1; i >= 0; i--) {
-            Incident inc = list.get(i);
-            if (tsWall - inc.firstAt > 10L * 60_000L) break;
-            if ("SSO_ANOMALY_OBSERVED".equals(inc.code)
-                    || ("MSF_SSO_ERR".equals(inc.code) && (errCode.isEmpty() || inc.rawCodeKey.endsWith(errCode)))) {
-                return inc;
-            }
-        }
-        return null;
-    }
-
-    private static Incident findMergeTarget(List<Incident> list, RawEvent ev, String codeKey) {
-        for (int i = list.size() - 1; i >= 0; i--) {
-            Incident prev = list.get(i);
-            if (ev.tsWall - prev.lastAt > MERGE_WINDOW_MS) break;
-            if (codeKey.equals(prev.rawCodeKey)) return prev;
-            // 把紧跟在 -10004 测试观测后的连环 -10003 自动折叠到同一张观测事故卡
-            if ("MSF_SSO_ERR".equals(ev.code) && "-10003".equals(extractErrToken(ev))
-                    && ("SSO_ANOMALY_OBSERVED".equals(prev.code) || "MSF_SSO_ERR:-10004".equals(prev.rawCodeKey))) {
-                return prev;
-            }
-        }
-        return null;
-    }
-
-    private static List<OnlineSegment> buildOnlineSegments(List<RawEvent> ascEvents, List<Incident> ascIncidents, long nowMs) {
+    private static List<OnlineSegment> buildOnlineSegments(List<RawEvent> ascEvents) {
         List<OnlineSegment> segs = new ArrayList<OnlineSegment>();
-        OnlineSegment cur = null;
-
-        for (int i = 0; i < ascEvents.size(); i++) {
-            RawEvent ev = ascEvents.get(i);
-            if ("ONLINE_SEGMENT_START".equals(ev.code)) {
-                if (cur != null && cur.active) {
-                    cur.endAt = ev.tsWall;
-                    cur.active = false;
-                    cur.mainDurationMs = Math.max(0L, cur.endAt - cur.startAt);
-                    if (cur.endReason.isEmpty()) cur.endReason = "新会话启动/前段未正常闭合";
+        Map<String, OnlineSegment> current = new HashMap<String, OnlineSegment>();
+        Map<String, OnlineSegment> legacy = new HashMap<String, OnlineSegment>();
+        // Old writers flushed the terminal row after shutdown. Use its occurrence time,
+        // never a nearby event or another login's timestamp. Raw record order stays intact.
+        Map<String, OnlineSegment> bySegment = new HashMap<String, OnlineSegment>();
+        Map<String, OnlineSegment> endings = new HashMap<>();
+        Set<String> ambiguous = new HashSet<>();
+        for (RawEvent e : ascEvents) {
+            String instance = tuple(e.deviceId, e.botId, e.platform);
+            boolean start = "LOGIN_OK".equals(e.code);
+            boolean ready = "ONLINE_SEGMENT_START".equals(e.code);
+            boolean end = "ONLINE_SEGMENT_END".equals(e.code);
+            boolean observed = "container".equals(e.src) && "observed".equals(e.evidence)
+                    && !e.bootId.isEmpty() && e.tsWall > 0;
+            if (start || (ready && e.loginSegmentId.isEmpty())) {
+                OnlineSegment s = new OnlineSegment();
+                s.startCode = e.code;
+                s.bootId = e.bootId;
+                s.loginSegmentId = e.loginSegmentId;
+                s.startAt = s.lastObservedAt = e.tsWall;
+                segs.add(s);
+                if (ready) {
+                    s.businessReadyAt = e.tsWall;
+                    s.endReason = "仅有业务段记录，原生登录时间未知";
+                    if (observed) legacy.put(tuple(instance, e.bootId), s);
+                } else if (observed && !e.loginSegmentId.isEmpty()) {
+                    s.errors03 = s.errors04 = s.missingReceipts = 0;
+                    bySegment.put(tuple(instance, e.bootId, e.loginSegmentId), s);
+                    OnlineSegment prior = current.put(instance, s);
+                    if (prior != null) {
+                        prior.active = false;
+                        prior.status = "unknown";
+                        prior.endReason = "已出现新的登录记录，前段结束时间未知";
+                    }
+                    s.active = true;
+                    s.status = "pending";
+                    s.previousSampleAt = e.tsWall;
+                    s.previousSampleMono = e.tsMono;
+                } else s.endReason = "缺少登录段、代次、来源或实测时间";
+                continue;
+            }
+            if (!observed) continue;
+            if (end && e.loginSegmentId.isEmpty()) {
+                OnlineSegment s = legacy.remove(tuple(instance, e.bootId));
+                if (s != null) {
+                    s.businessEndAt = s.lastObservedAt = e.tsWall;
+                    s.mainDurationMs = e.tsWall - s.startAt;
                 }
-                cur = new OnlineSegment();
-                cur.startAt = ev.tsWall;
-                cur.active = true;
-                segs.add(cur);
-            } else if ("ONLINE_SEGMENT_END".equals(ev.code) || "KICKED_OFFLINE".equals(ev.code)
-                    || "TOKEN_EXPIRED".equals(ev.code) || "BOT_EXIT_ABNORMAL".equals(ev.code)
-                    || "USER_STOP_QQ".equals(ev.code)) {
-                if (cur != null && cur.active) {
-                    cur.endAt = ev.tsWall;
-                    cur.active = false;
-                    cur.mainDurationMs = Math.max(0L, cur.endAt - cur.startAt);
-                    cur.endReason = metaOf(ev.code, ev.detail, ev.src).titleZh;
+                continue;
+            }
+            OnlineSegment s = current.get(instance);
+            if (s == null || !e.bootId.equals(s.bootId) || !e.loginSegmentId.equals(s.loginSegmentId)) continue;
+            if ("ONEBOT_READY".equals(e.code) && s.protocolReadyAt == 0) s.protocolReadyAt = e.tsWall;
+            if (ready && s.businessReadyAt == 0) s.businessReadyAt = e.tsWall;
+            if (end) s.businessEndAt = e.tsWall;
+            if ("LOGIN_SAMPLE".equals(e.code) || "SSO_TICKET_STORM_OFFLINE".equals(e.code)) {
+                if (e.lastInboundAt >= s.startAt && e.lastInboundAt <= e.tsWall) s.lastInboundAt = Math.max(s.lastInboundAt, e.lastInboundAt);
+                if (e.lastOutboundOkAt >= s.startAt && e.lastOutboundOkAt <= e.tsWall) s.lastOutboundOkAt = Math.max(s.lastOutboundOkAt, e.lastOutboundOkAt);
+                if ("LOGIN_SAMPLE".equals(e.code) && e.ticketPending) s.ticketPendingSamples++;
+            }
+            if ("LOGIN_SAMPLE".equals(e.code) || terminal(e.code) || "LOGIN_OBSERVATION_END".equals(e.code)) {
+                boolean sample = "LOGIN_SAMPLE".equals(e.code);
+                long delta = (e.observedAt > 0 ? e.observedAt : e.tsWall) - s.previousSampleAt;
+                long monoDelta = e.tsMono > 0 && s.previousSampleMono > 0 && (sample || e.observedAt == e.tsWall)
+                        ? e.tsMono - s.previousSampleMono : delta;
+                if (delta > 120_000L || delta < 0 || monoDelta > 120_000L || monoDelta < 0) s.sampleGaps++;
+                if (sample) {
+                    s.sampleCount++;
+                    s.previousSampleAt = e.tsWall;
+                    s.previousSampleMono = e.tsMono;
                 }
             }
-        }
-        if (cur != null && cur.active) {
-            cur.mainDurationMs = Math.max(0L, nowMs - cur.startAt);
-        }
-
-        // Q14 双口径叠加：把期间出现的「测试观测疑似静默下线」或人工标注「确系真下线」标到所属在线段上
-        for (int s = 0; s < segs.size(); s++) {
-            OnlineSegment seg = segs.get(s);
-            long segEnd = seg.active ? nowMs : seg.endAt;
-            for (int j = 0; j < ascIncidents.size(); j++) {
-                Incident inc = ascIncidents.get(j);
-                if (inc.firstAt < seg.startAt || inc.firstAt > segEnd) continue;
-                boolean userConfirmed = inc.annotation != null && LABEL_TRUE_OFFLINE.equals(inc.annotation.label);
-                boolean userFalseAlarm = inc.annotation != null && LABEL_FALSE_ALARM.equals(inc.annotation.label);
-                if (userFalseAlarm) continue;
-                if (userConfirmed || inc.suspectedSilentOffline) {
-                    if (!seg.hasSuspectedOffline || inc.firstAt < seg.suspectedAt) {
-                        seg.hasSuspectedOffline = true;
-                        seg.suspectedAt = inc.firstAt;
-                        seg.effectiveDurationMs = Math.max(0L, inc.firstAt - seg.startAt);
-                        seg.suspectedLabel = userConfirmed
-                                ? ("人工确认真下线(" + inc.rawCodeKey + ")")
-                                : ("测试观测疑似静默下线(" + inc.rawCodeKey + ")");
+            if (terminal(e.code) || "LOGIN_OBSERVATION_END".equals(e.code)) {
+                current.remove(instance);
+                s.active = false;
+                long at = e.observedAt > 0 ? e.observedAt : e.tsWall;
+                if (at < s.startAt || at > e.tsWall) {
+                    s.status = "unknown";
+                    s.endReason = "终止时间与登录或记录时间冲突";
+                    continue;
+                }
+                s.endAt = at;
+                s.status = terminal(e.code) ? "closed" : "unknown";
+                s.endReason = eventMeta(e).titleZh;
+                if (terminal(e.code)) {
+                    if ("native.lifecycle".equals(e.source) || ("TOKEN_EXPIRED".equals(e.code) && "local.ticket_rule".equals(e.source)))
+                        s.endSource = e.source;
+                    s.endIncident = e.incidentId;
+                    if (!e.incidentId.isEmpty()) {
+                        String ref = tuple(instance, s.loginSegmentId, e.incidentId, Long.toString(at));
+                        if (endings.put(ref, s) != null) ambiguous.add(ref);
                     }
                 }
+            }
+            // 不把最后记录到当前时间之间的缺测自动计为在线。
+            s.lastObservedAt = s.active ? e.tsWall : s.endAt;
+            s.mainDurationMs = s.lastObservedAt - s.startAt;
+        }
+        for (RawEvent e : ascEvents) {
+            if (!"container".equals(e.src) || e.bootId.isEmpty() || e.legacySummary) continue;
+            boolean measured = "observed".equals(e.evidence);
+            String instance = tuple(e.deviceId, e.botId, e.platform);
+            // A manual attempt normally has a new boot and no active segment. Never join by proximity.
+            if (!e.previousSegment.isEmpty() && !e.previousIncident.isEmpty() && !e.operationId.isEmpty()
+                    && e.previousEnd > 0 && e.tsWall >= e.previousEnd && e.tsWall - e.previousEnd <= DAY_MS
+                    && ("QUICK_LOGIN_STAGE".equals(e.code) || "QUICK_LOGIN_FAILED".equals(e.code)
+                        || "QUICK_LOGIN_OBSERVATION".equals(e.code))) {
+                String ref = tuple(instance, e.previousSegment, e.previousIncident, Long.toString(e.previousEnd));
+                OnlineSegment prev = endings.get(ref);
+                if (prev == null || ambiguous.contains(ref)) continue;
+                String op = tuple(e.bootId,e.operationId);
+                if (!op.equals(prev.lastOperation)) {
+                    if (!measured || !("local.lifecycle".equals(e.source) || "native.quick_login".equals(e.source)
+                            || "native.login_list".equals(e.source))) continue;
+                    prev.lastOperation = op;
+                    prev.quickAt = 0;
+                    prev.points[4] = prev.points[5] = prev.quickCode = prev.quickStage = "";
+                    prev.nativeMs = -1;
+                }
+                if ("QUICK_LOGIN_OBSERVATION".equals(e.code)) {
+                    recordPoint(prev,e,4,5);
+                } else if (measured && ("native.quick_login".equals(e.source) || "local.lifecycle".equals(e.source))) {
+                    prev.quickAt = e.tsWall;
+                    prev.quickStage = e.quickStage;
+                    prev.quickCode = "native.quick_login".equals(e.source) && e.sourceCode.matches("-?[0-9]{1,9}") ? e.sourceCode : "";
+                    prev.nativeMs = e.nativeMs;
+                }
+                continue;
+            }
+            OnlineSegment s = bySegment.get(tuple(instance, e.bootId, e.loginSegmentId));
+            if (s == null || e.tsWall < s.startAt) continue;
+            if ("QUICK_LOGIN_OBSERVATION".equals(e.code) && (s.endAt == 0 || e.tsWall <= s.endAt
+                    || (!s.endIncident.isEmpty() && s.endIncident.equals(e.incidentId)))) recordPoint(s,e,0,3);
+            if (!measured) continue;
+            if ("SSO_TICKET_STORM_OFFLINE".equals(e.code) && "local.ticket_rule".equals(e.source)
+                    && !s.endIncident.isEmpty() && s.endIncident.equals(e.incidentId) && e.source.equals(s.endSource)) {
+                s.consecutive = e.consecutive;
+                s.heldMs = e.ruleActual.isEmpty() ? -1 : e.actualNum;
+                s.holdLimit = e.threshold > 0 ? e.threshold : -1;
+                s.silentMs = e.silentMs;
+                s.silenceLimit = e.silenceLimit;
+            }
+            if (e.noReceipt && "OUTBOUND_RESULT".equals(e.code) && "local.protocol".equals(e.source)
+                    && (s.endAt == 0 || e.tsWall < s.endAt)) s.missingReceipts++;
+            if (!"MSF_SSO_ERR".equals(e.code) || !"native.msf".equals(e.source)) continue;
+            e.closing |= s.endAt > 0 && e.tsWall >= s.endAt;
+            String number = e.sourceCode.isEmpty() ? e.ruleActual : e.sourceCode;
+            if (!"-10003".equals(number) && !"-10004".equals(number)) continue;
+            if (e.closing) s.terminalWindowErrors++;
+            else {
+                // [layer: shell-android] 先用原生观察时刻排除清理回调，再补齐两次采样间的收发时钟。
+                if (e.lastInboundAt >= s.startAt && e.lastInboundAt <= e.tsWall) s.lastInboundAt = Math.max(s.lastInboundAt, e.lastInboundAt);
+                if (e.lastOutboundOkAt >= s.startAt && e.lastOutboundOkAt <= e.tsWall) s.lastOutboundOkAt = Math.max(s.lastOutboundOkAt, e.lastOutboundOkAt);
+                if (s.firstTicketErrorAt == 0) s.firstTicketErrorAt = e.tsWall;
+                if ("-10003".equals(number)) s.errors03++; else s.errors04++;
             }
         }
         return segs;
     }
 
-    private static List<CodeStat> buildCodeStats(List<RawEvent> ascEvents, List<Incident> ascIncidents) {
+    private static void recordPoint(OnlineSegment s, RawEvent e, int from, int to) {
+        if (!e.point.matches("T[0-5]")) return;
+        int i = e.point.charAt(1) - '0';
+        if (i < from || i > to) return;
+        s.points[i] = "native.login_list".equals(e.source) && "observed".equals(e.evidence)
+                ? e.quickFlag.isEmpty() ? "unknown" : e.quickFlag : "unread";
+    }
+
+    private static String flag(Object v) {
+        String value = strOf(v);
+        return value.matches("enabled|disabled|absent|non_boolean|mixed|unread|unknown") ? value : "";
+    }
+
+    private static String stage(Object v) {
+        String value = strOf(v);
+        return value.matches("submitted|waiting_channel|reading_list|rejected|not_submitted|accepted|authenticated|verification|channel_timeout|exception|unconfirmed|cancelled|identity_rejected") ? value : "";
+    }
+
+    private static int metric(Map<String,Object> m,String k) {
+        return m.get(k) instanceof BotConfigJson.Num ? countOf(m.get(k)) : -1;
+    }
+
+    private static List<CodeStat> buildCodeStats(List<Incident> ascIncidents) {
         Map<String, CodeStat> map = new LinkedHashMap<String, CodeStat>();
-        for (int i = 0; i < ascIncidents.size(); i++) {
-            Incident inc = ascIncidents.get(i);
+        for (Incident inc : ascIncidents) {
+            Set<String> counted = new HashSet<String>();
+            for (RawEvent e : inc.rawEvents) {
+                String key = rawCodeKeyOf(e);
+                CodeStat cs = map.get(key);
+                if (cs == null) {
+                    Meta meta = eventMeta(e);
+                    cs = new CodeStat();
+                    cs.codeKey = key;
+                    cs.code = e.code;
+                    cs.titleZh = meta.titleZh;
+                    cs.domain = e.domain.isEmpty() ? meta.domain : e.domain;
+                    cs.experimental = e.experimental || meta.experimental;
+                    map.put(key, cs);
+                }
+                if (counted.add(key)) cs.incidentCount++;
+                cs.totalHits++;
+                cs.lastAt = Math.max(cs.lastAt, e.tsWall);
+            }
             CodeStat cs = map.get(inc.rawCodeKey);
-            if (cs == null) {
-                cs = new CodeStat();
-                cs.codeKey = inc.rawCodeKey;
-                cs.code = inc.code;
-                cs.titleZh = inc.titleZh;
-                cs.domain = inc.domain;
-                cs.experimental = inc.experimental;
-                map.put(inc.rawCodeKey, cs);
-            }
-            cs.incidentCount += 1;
-            cs.totalHits += inc.count;
-            cs.lastAt = Math.max(cs.lastAt, inc.lastAt);
-            if (!inc.followupSummary.isEmpty()) {
-                cs.followupChecked += 1;
-                if (inc.suspectedSilentOffline) cs.followupSuspectedOffline += 1;
-            }
-            if (inc.annotation != null) {
-                if (LABEL_TRUE_OFFLINE.equals(inc.annotation.label)) cs.markedTrueOffline += 1;
-                else if (LABEL_SILENT_NO_REPLY.equals(inc.annotation.label)) cs.markedSilent += 1;
-                else if (LABEL_FALSE_ALARM.equals(inc.annotation.label)) cs.markedFalseAlarm += 1;
-                else if (LABEL_MANUAL_OP.equals(inc.annotation.label)) cs.markedManual += 1;
+            if (!inc.followupSummary.isEmpty()) cs.followupChecked++;
+            for (Annotation a : inc.annotations) {
+                if (LABEL_TRUE_OFFLINE.equals(a.label)) cs.markedTrueOffline++;
+                else if (LABEL_SILENT_NO_REPLY.equals(a.label)) cs.markedSilent++;
+                else if (LABEL_FALSE_ALARM.equals(a.label)) cs.markedFalseAlarm++;
+                else if (LABEL_MANUAL_OP.equals(a.label)) cs.markedManual++;
             }
         }
         List<CodeStat> list = new ArrayList<CodeStat>(map.values());
@@ -773,8 +1072,15 @@ public final class HealthArchiveEngine {
 
     private static void computeSummary(Summary sum, List<RawEvent> ascEvents,
                                        List<Incident> ascIncidents, List<OnlineSegment> ascSegments, long nowMs) {
-        String todayDay = dayKeyOf(nowMs);
+        java.util.Calendar today = java.util.Calendar.getInstance();
+        today.setTimeInMillis(nowMs);
+        today.set(java.util.Calendar.HOUR_OF_DAY, 0);
+        today.set(java.util.Calendar.MINUTE, 0);
+        today.set(java.util.Calendar.SECOND, 0);
+        today.set(java.util.Calendar.MILLISECOND, 0);
+        long dayStart = today.getTimeInMillis();
         long weekStart = nowMs - 7L * DAY_MS;
+        sum.totalEvents = ascEvents.size();
 
         for (int i = 0; i < ascEvents.size(); i++) {
             String c = ascEvents.get(i).code;
@@ -787,23 +1093,25 @@ public final class HealthArchiveEngine {
         for (int i = 0; i < ascIncidents.size(); i++) {
             Incident inc = ascIncidents.get(i);
             sum.totalIncidents++;
-            boolean inToday = todayDay.equals(dayKeyOf(inc.lastAt));
-            boolean inWeek = inc.lastAt >= weekStart;
-            boolean countsOffline = inc.isOffline
-                    || (inc.annotation != null && LABEL_TRUE_OFFLINE.equals(inc.annotation.label));
-            if (countsOffline) {
-                sum.totalOffline++;
-                if (inToday) sum.todayOffline++;
-                if (inWeek) sum.weekOffline++;
+            boolean offline = false;
+            for (RawEvent e : inc.rawEvents) {
+                boolean inToday = e.tsWall >= dayStart;
+                boolean inWeek = e.tsWall >= weekStart;
+                Meta meta = eventMeta(e);
+                if (!offline && confirmedOffline(e)) {
+                    sum.totalOffline++;
+                    if (inToday) sum.todayOffline++;
+                    if (inWeek) sum.weekOffline++;
+                    offline = true;
+                }
+                if (meta.isErrorEvent) {
+                    sum.totalErrors++;
+                    if (inToday) sum.todayErrors++;
+                    if (inWeek) sum.weekErrors++;
+                }
+                if (inToday && SEV_FATAL.equals(meta.severity)) sum.todayFatal++;
+                if (inToday && (meta.experimental || e.experimental)) sum.todayObserved++;
             }
-            if (inc.isError) {
-                sum.totalErrors += inc.count;
-                if (inToday) sum.todayErrors += inc.count;
-                if (inWeek) sum.weekErrors += inc.count;
-            }
-            if (inToday && SEV_FATAL.equals(inc.severity)) sum.todayFatal++;
-            if (inToday && inc.experimental) sum.todayObserved++;
-            if (inc.suspectedSilentOffline) sum.totalSuspectedOffline++;
             if (inc.annotation != null) sum.totalAnnotated++;
 
             incMap(sum.byDomain, inc.domain);
@@ -811,12 +1119,17 @@ public final class HealthArchiveEngine {
         }
 
         List<Long> durations = new ArrayList<Long>();
+        int pending = 0;
         for (int i = 0; i < ascSegments.size(); i++) {
             OnlineSegment seg = ascSegments.get(i);
-            long eff = seg.hasSuspectedOffline ? seg.effectiveDurationMs : seg.mainDurationMs;
             if (seg.active) {
-                sum.currentOnlineMs = eff;
+                pending++;
+                // 仅供“未闭合段跨度”展示；多个实例或缺测时不挑一个冒充当前值。
+                sum.currentOnlineMs = pending == 1 && seg.sampleCount > 0 && seg.sampleGaps == 0
+                        && nowMs - seg.previousSampleAt <= 120_000L ? seg.previousSampleAt - seg.startAt : 0;
             }
+            if (!"closed".equals(seg.status)) continue;
+            long eff = seg.mainDurationMs;
             if (eff > 0L) {
                 durations.add(eff);
                 if (eff > sum.maxOnlineMs) sum.maxOnlineMs = eff;
@@ -824,7 +1137,8 @@ public final class HealthArchiveEngine {
         }
         if (!durations.isEmpty()) {
             Collections.sort(durations);
-            sum.medianOnlineMs = durations.get(durations.size() / 2);
+            long low = durations.get((durations.size() - 1) / 2);
+            sum.medianOnlineMs = low + (durations.get(durations.size() / 2) - low) / 2;
         }
     }
 
@@ -849,13 +1163,36 @@ public final class HealthArchiveEngine {
 
     // ================================================================ 5. 远程 P2P JSON 序列化（Q10）
 
+    private static Map<String, Object> annotationJson(Annotation a) {
+        Map<String, Object> m = new LinkedHashMap<String, Object>();
+        m.put("incidentKey", a.incidentKey);
+        m.put("code", a.code);
+        m.put("label", a.label);
+        m.put("note", a.note);
+        m.put("at", a.at);
+        m.put("by", a.by);
+        return m;
+    }
+
+    private static List<Object> annotationsJson(List<Annotation> annotations) {
+        List<Object> data = new ArrayList<Object>();
+        for (Annotation a : annotations) data.add(annotationJson(a));
+        return data;
+    }
+
     /** 将聚合报告序列化为紧凑 JSON（供远程 P2P health.archive RPC 传输，零 org.json 依赖）。 */
     public static String toCompactJson(Report r, int maxIncidents, int maxSegments, int maxCodeStats) {
         Map<String, Object> root = new LinkedHashMap<String, Object>();
+        root.put("archiveVersion", 2);
+        root.put("unmatchedAnnotations", annotationsJson(r.unmatchedAnnotations));
         root.put("generatedAt", r.generatedAt);
         root.put("rangeDays", r.rangeDays);
 
         Map<String, Object> s = new LinkedHashMap<String, Object>();
+        s.put("totalEvents", r.summary.totalEvents);
+        s.put("unreadableRecords", r.summary.unreadableRecords);
+        s.put("partial", r.summary.partial || r.incidents.size() > maxIncidents || r.segments.size() > maxSegments
+                || r.codeStats.size() > maxCodeStats);
         s.put("todayOffline", r.summary.todayOffline);
         s.put("todayErrors", r.summary.todayErrors);
         s.put("todayFatal", r.summary.todayFatal);
@@ -887,6 +1224,12 @@ public final class HealthArchiveEngine {
             Incident it = r.incidents.get(i);
             Map<String, Object> m = new LinkedHashMap<String, Object>();
             m.put("incidentKey", it.incidentKey);
+            m.put("src", it.src);
+            m.put("source", it.source);
+            m.put("sourceCode", it.sourceCode);
+            m.put("bootId", it.bootId);
+            m.put("incidentId", it.incidentId);
+            m.put("loginSegmentId", it.loginSegmentId);
             m.put("code", it.code);
             m.put("rawCodeKey", it.rawCodeKey);
             m.put("titleZh", it.titleZh);
@@ -906,25 +1249,36 @@ public final class HealthArchiveEngine {
             m.put("summaryDetail", it.summaryDetail);
             m.put("followupSummary", it.followupSummary);
             m.put("suspectedSilentOffline", it.suspectedSilentOffline);
-            if (it.annotation != null) {
-                Map<String, Object> am = new LinkedHashMap<String, Object>();
-                am.put("label", it.annotation.label);
-                am.put("note", it.annotation.note);
-                am.put("at", it.annotation.at);
-                am.put("by", it.annotation.by);
-                m.put("annotation", am);
-            }
+            if (it.annotation != null) m.put("annotation", annotationJson(it.annotation));
+            m.put("annotations", annotationsJson(it.annotations));
             List<Object> sub = new ArrayList<Object>();
             int subMax = Math.min(it.rawEvents.size(), 10);
+            if (subMax < it.count) s.put("partial", true);
             for (int k = 0; k < subMax; k++) {
                 RawEvent re = it.rawEvents.get(k);
                 Map<String, Object> rm = new LinkedHashMap<String, Object>();
                 rm.put("tsWall", re.tsWall);
+                rm.put("observedAt", re.observedAt);
+                rm.put("tsMono", re.tsMono);
+                rm.put("id", re.id);
+                rm.put("seq", re.seq);
+                rm.put("src", re.src);
+                rm.put("source", re.source);
+                rm.put("sourceCode", re.sourceCode);
+                rm.put("bootId", re.bootId);
+                rm.put("relatedBootId", re.relatedBootId);
+                rm.put("incidentId", re.incidentId);
+                rm.put("loginSegmentId", re.loginSegmentId);
+                rm.put("operationId", re.operationId);
+                rm.put("legacyCode", re.legacyCode);
+                rm.put("legacySummary", re.legacySummary);
+                rm.put("evidenceRef", re.evidenceRef);
                 rm.put("code", re.code);
                 rm.put("evidence", re.evidence);
                 rm.put("phase", re.phase);
                 rm.put("msfStatus", re.msfStatus);
                 rm.put("detail", cut(re.detail, 140));
+                if (re.detail.length() > 140) s.put("partial", true);
                 sub.add(rm);
             }
             m.put("rawEvents", sub);
@@ -938,6 +1292,29 @@ public final class HealthArchiveEngine {
             OnlineSegment sg = r.segments.get(i);
             Map<String, Object> m = new LinkedHashMap<String, Object>();
             m.put("startAt", sg.startAt);
+            m.put("status", sg.status);
+            m.put("loginSegmentId", sg.loginSegmentId);
+            m.put("bootId", sg.bootId);
+            m.put("startCode", sg.startCode);
+            m.put("businessReadyAt", sg.businessReadyAt);
+            m.put("protocolReadyAt", sg.protocolReadyAt);
+            m.put("businessEndAt", sg.businessEndAt);
+            m.put("sampleCount", sg.sampleCount);
+            m.put("sampleGaps", sg.sampleGaps);
+            m.put("firstTicketErrorAt", sg.firstTicketErrorAt);
+            m.put("lastInboundAt", sg.lastInboundAt);
+            m.put("lastOutboundOkAt", sg.lastOutboundOkAt);
+            m.put("ticketPendingSamples", sg.ticketPendingSamples);
+            m.put("terminalWindowErrors", sg.terminalWindowErrors);
+            m.put("endSource", sg.endSource);
+            m.put("errors03",sg.errors03); m.put("errors04",sg.errors04);
+            m.put("missingReceipts",sg.missingReceipts); m.put("consecutive",sg.consecutive);
+            m.put("heldMs",sg.heldMs); m.put("holdLimit",sg.holdLimit);
+            m.put("silentMs",sg.silentMs); m.put("silenceLimit",sg.silenceLimit);
+            m.put("quickAt",sg.quickAt); m.put("quickStage",sg.quickStage);
+            m.put("quickCode",sg.quickCode); m.put("nativeMs",sg.nativeMs);
+            m.put("points",Arrays.asList(sg.points));
+            m.put("lastObservedAt", sg.lastObservedAt);
             m.put("endAt", sg.endAt);
             m.put("active", sg.active);
             m.put("mainDurationMs", sg.mainDurationMs);
@@ -975,10 +1352,49 @@ public final class HealthArchiveEngine {
         return BotConfigJson.write(root);
     }
 
+    // 旧远端曾按时间折叠不同事件、补 observed、改写归因。仅用可见原事件重建，明确范围不全。
+    private static Report readLegacyCompact(Map<String, Object> root, Report r) {
+        r.summary.partial = true;
+        List<Annotation> annotations = new ArrayList<Annotation>();
+        List<Object> incidents = BotConfigJson.asArray(root.get("incidents"));
+        if (incidents != null) for (Object item : incidents) {
+            Map<String, Object> m = BotConfigJson.asObject(item);
+            if (m == null) continue;
+            Map<String, Object> ann = BotConfigJson.asObject(m.get("annotation"));
+            if (ann != null) {
+                Annotation a = annotationFrom(ann);
+                a.incidentKey = strOf(m.get("incidentKey"));
+                a.code = strOf(m.get("code"));
+                annotations.add(a);
+            }
+            List<Object> rows = BotConfigJson.asArray(m.get("rawEvents"));
+            if (rows == null || rows.isEmpty()) {
+                RawEvent e = new RawEvent();
+                e.code = "HISTORICAL_RECORD";
+                e.legacyCode = strOf(m.get("code"));
+                e.tsWall = longOf(m.get("firstAt"));
+                e.detail = strOf(m.get("summaryDetail"));
+                r.allEvents.add(e);
+            } else for (Object row : rows) addRecord(BotConfigJson.write(row), r, null, null);
+        }
+        List<Object> segments = BotConfigJson.asArray(root.get("segments"));
+        if (segments != null) for (Object seg : segments) {
+            Map<String, Object> m = BotConfigJson.asObject(seg);
+            if (m == null) continue;
+            RawEvent e = new RawEvent();
+            e.tsWall = longOf(m.get("startAt"));
+            e.code = "ONLINE_SEGMENT_START";
+            r.allEvents.add(e);
+        }
+        finishReport(r, annotations);
+        return r;
+    }
+
     /** 从远程 P2P RPC 返回的 JSON 还原 Report 对象。 */
     public static Report fromCompactJson(String json) {
         Report r = new Report();
         initBuckets(r.summary);
+        r.summary.partial = true;
         if (json == null || json.trim().isEmpty()) return r;
         Object parsed;
         try {
@@ -990,9 +1406,18 @@ public final class HealthArchiveEngine {
         if (root == null) return r;
         r.generatedAt = longOf(root.get("generatedAt"));
         r.rangeDays = (int) longOf(root.get("rangeDays"));
+        if (longOf(root.get("archiveVersion")) < 2) return readLegacyCompact(root, r);
+        List<Object> unmatched = BotConfigJson.asArray(root.get("unmatchedAnnotations"));
+        if (unmatched != null) for (Object entry : unmatched) {
+            Map<String, Object> m = BotConfigJson.asObject(entry);
+            if (m != null) r.unmatchedAnnotations.add(annotationFrom(m));
+        }
 
         Map<String, Object> s = BotConfigJson.asObject(root.get("summary"));
         if (s != null) {
+            r.summary.totalEvents = (int) longOf(s.get("totalEvents"));
+            r.summary.unreadableRecords = (int) longOf(s.get("unreadableRecords"));
+            r.summary.partial = boolOf(s.get("partial"));
             r.summary.todayOffline = (int) longOf(s.get("todayOffline"));
             r.summary.todayErrors = (int) longOf(s.get("todayErrors"));
             r.summary.todayFatal = (int) longOf(s.get("todayFatal"));
@@ -1025,6 +1450,13 @@ public final class HealthArchiveEngine {
                 if (m == null) continue;
                 Incident it = new Incident();
                 it.incidentKey = strOf(m.get("incidentKey"));
+                it.src = strOf(m.get("src"));
+                it.source = strOf(m.get("source"));
+                if (it.src.isEmpty()) it.src = "unknown";
+                it.sourceCode = strOf(m.get("sourceCode"));
+                it.bootId = strOf(m.get("bootId"));
+                it.incidentId = strOf(m.get("incidentId"));
+                it.loginSegmentId = strOf(m.get("loginSegmentId"));
                 it.code = strOf(m.get("code"));
                 it.rawCodeKey = strOf(m.get("rawCodeKey"));
                 it.titleZh = strOf(m.get("titleZh"));
@@ -1038,32 +1470,25 @@ public final class HealthArchiveEngine {
                 it.lastAt = longOf(m.get("lastAt"));
                 it.count = (int) longOf(m.get("count"));
                 it.evidence = strOf(m.get("evidence"));
+                if (it.evidence.isEmpty()) it.evidence = "unknown";
                 it.evidenceRef = strOf(m.get("evidenceRef"));
                 it.unknown = strOf(m.get("unknown"));
                 it.adviceZh = strOf(m.get("adviceZh"));
                 it.summaryDetail = strOf(m.get("summaryDetail"));
                 it.followupSummary = strOf(m.get("followupSummary"));
                 it.suspectedSilentOffline = boolOf(m.get("suspectedSilentOffline"));
-                Map<String, Object> am = BotConfigJson.asObject(m.get("annotation"));
-                if (am != null) {
-                    Annotation a = new Annotation();
-                    a.incidentKey = it.incidentKey;
-                    a.code = it.code;
-                    a.label = strOf(am.get("label"));
-                    a.note = strOf(am.get("note"));
-                    a.at = longOf(am.get("at"));
-                    a.by = strOf(am.get("by"));
-                    it.annotation = a;
+                List<Object> notes = BotConfigJson.asArray(m.get("annotations"));
+                if (notes != null) for (Object note : notes) {
+                    Map<String, Object> am = BotConfigJson.asObject(note);
+                    if (am != null) attach(it, annotationFrom(am));
                 }
                 List<Object> sub = BotConfigJson.asArray(m.get("rawEvents"));
                 if (sub != null) {
                     for (int k = 0; k < sub.size(); k++) {
                         Map<String, Object> rm = BotConfigJson.asObject(sub.get(k));
                         if (rm == null) continue;
-                        RawEvent re = new RawEvent();
-                        re.tsWall = longOf(rm.get("tsWall"));
-                        re.code = strOf(rm.get("code"));
-                        re.evidence = strOf(rm.get("evidence"));
+                        RawEvent re = eventFrom(rm);
+                        if (re == null) continue;
                         re.phase = strOf(rm.get("phase"));
                         re.msfStatus = strOf(rm.get("msfStatus"));
                         re.detail = strOf(rm.get("detail"));
@@ -1081,6 +1506,33 @@ public final class HealthArchiveEngine {
                 if (m == null) continue;
                 OnlineSegment sg = new OnlineSegment();
                 sg.startAt = longOf(m.get("startAt"));
+                sg.status = strOf(m.get("status"));
+                sg.startCode = strOf(m.get("startCode"));
+                sg.bootId = strOf(m.get("bootId"));
+                sg.loginSegmentId = strOf(m.get("loginSegmentId"));
+                sg.lastObservedAt = longOf(m.get("lastObservedAt"));
+                sg.businessReadyAt = longOf(m.get("businessReadyAt"));
+                sg.protocolReadyAt = longOf(m.get("protocolReadyAt"));
+                sg.businessEndAt = longOf(m.get("businessEndAt"));
+                sg.sampleCount = (int) longOf(m.get("sampleCount"));
+                sg.sampleGaps = (int) longOf(m.get("sampleGaps"));
+                sg.firstTicketErrorAt = longOf(m.get("firstTicketErrorAt"));
+                sg.lastInboundAt = longOf(m.get("lastInboundAt"));
+                sg.lastOutboundOkAt = longOf(m.get("lastOutboundOkAt"));
+                sg.ticketPendingSamples = (int) longOf(m.get("ticketPendingSamples"));
+                sg.terminalWindowErrors = (int) longOf(m.get("terminalWindowErrors"));
+                String src = strOf(m.get("endSource"));
+                if ("native.lifecycle".equals(src) || "local.ticket_rule".equals(src)) sg.endSource = src;
+                sg.errors03 = metric(m,"errors03"); sg.errors04 = metric(m,"errors04");
+                sg.missingReceipts = metric(m,"missingReceipts"); sg.consecutive = metric(m,"consecutive");
+                sg.heldMs = metric(m,"heldMs"); sg.holdLimit = metric(m,"holdLimit");
+                sg.silentMs = metric(m,"silentMs"); sg.silenceLimit = metric(m,"silenceLimit");
+                sg.quickAt = longOf(m.get("quickAt")); sg.quickStage = stage(m.get("quickStage"));
+                sg.nativeMs = metric(m,"nativeMs");
+                String quick = strOf(m.get("quickCode"));
+                if (quick.matches("-?[0-9]{1,9}")) sg.quickCode = quick;
+                List<Object> points = BotConfigJson.asArray(m.get("points"));
+                if (points != null) for (int j=0; j<Math.min(6,points.size()); j++) sg.points[j] = flag(points.get(j));
                 sg.endAt = longOf(m.get("endAt"));
                 sg.active = boolOf(m.get("active"));
                 sg.mainDurationMs = longOf(m.get("mainDurationMs"));
@@ -1126,24 +1578,20 @@ public final class HealthArchiveEngine {
                 .append("（高价值文件 ").append(r.summary.sourceFileCount).append(" 个")
                 .append("，高频流量轨 ").append(r.summary.trafficFileCount).append(" 个 / ")
                 .append((r.summary.trafficTotalBytes / 1024L)).append(" KB）\n");
-        sb.append("下线与报错：今日下线 ").append(r.summary.todayOffline)
+        if (r.summary.partial) sb.append("范围不完整，未能解析记录：").append(r.summary.unreadableRecords).append('\n');
+        sb.append("高价值事件 ").append(r.summary.totalEvents).append(" 条 · 今日下线记录 ").append(r.summary.todayOffline)
                 .append(" · 报错 ").append(r.summary.todayErrors)
                 .append("（致命 ").append(r.summary.todayFatal)
                 .append(" · 测试观测 ").append(r.summary.todayObserved).append("）")
                 .append(" ｜ 累计聚合事故 ").append(r.summary.totalIncidents)
-                .append(" · 疑似静默下线 ").append(r.summary.totalSuspectedOffline)
-                .append(" · 人工标注 ").append(r.summary.totalAnnotated).append('\n');
-        sb.append("单次在线时长：当前 ").append(fmtDuration(r.summary.currentOnlineMs))
-                .append(" · 中位 ").append(fmtDuration(r.summary.medianOnlineMs))
-                .append(" · 最长 ").append(fmtDuration(r.summary.maxOnlineMs)).append('\n');
-        sb.append("静默四象限：正常 ").append(r.summary.silenceNoneCount)
-                .append(" · 有入站零出站 ").append(r.summary.silentNoReplyCount)
-                .append(" · 疑似入站停滞 ").append(r.summary.inboundStallCount)
-                .append(" · 安静空闲 ").append(r.summary.quietIdleCount).append('\n');
-        sb.append("归属三分类：外部平台/网络 ").append(intVal(r.summary.byAttribution, ATTR_EXTERNAL))
-                .append(" · 自家程序/保活 ").append(intVal(r.summary.byAttribution, ATTR_INTERNAL))
-                .append(" · 人工操作 ").append(intVal(r.summary.byAttribution, ATTR_MANUAL))
-                .append(" · 待定观测 ").append(intVal(r.summary.byAttribution, ATTR_UNKNOWN)).append('\n');
+                .append(" · 已标注事故 ").append(r.summary.totalAnnotated)
+                .append(" · 未关联标注 ").append(r.unmatchedAnnotations.size()).append('\n');
+        sb.append("已闭合登录段记录跨度（非连续在线证明）：中位 ").append(spanText(r.summary.medianOnlineMs))
+                .append(" · 最长 ").append(spanText(r.summary.maxOnlineMs)).append('\n');
+        sb.append("窗口记录：有收发 ").append(r.summary.silenceNoneCount)
+                .append(" · 有入站无成功出站 ").append(r.summary.silentNoReplyCount)
+                .append(" · 入站待核 ").append(r.summary.inboundStallCount)
+                .append(" · 无收发 ").append(r.summary.quietIdleCount).append('\n');
 
         sb.append("\n[错误码观测与人工校准榜（Top 15）]\n");
         if (r.codeStats.isEmpty()) {
@@ -1156,11 +1604,11 @@ public final class HealthArchiveEngine {
                         .append(cs.experimental ? " [测试观测]" : "")
                         .append("：共 ").append(cs.totalHits).append(" 次（").append(cs.incidentCount).append(" 起事故）");
                 if (cs.followupChecked > 0) {
-                    sb.append(" · 5m伴随疑似掉线 ").append(cs.followupSuspectedOffline).append('/').append(cs.followupChecked);
+                    sb.append(" · 5m伴随记录 ").append(cs.followupChecked);
                 }
                 int annTotal = cs.markedTrueOffline + cs.markedSilent + cs.markedFalseAlarm + cs.markedManual;
                 if (annTotal > 0) {
-                    sb.append(" · 人工校准[真下线=").append(cs.markedTrueOffline)
+                    sb.append(" · 人工标注[真下线=").append(cs.markedTrueOffline)
                             .append(", 静默=").append(cs.markedSilent)
                             .append(", 虚惊=").append(cs.markedFalseAlarm)
                             .append(", 人工=").append(cs.markedManual).append(']');
@@ -1179,10 +1627,7 @@ public final class HealthArchiveEngine {
                 sb.append("  ").append(i + 1).append(". [").append(fmtTime(it.lastAt)).append("] ")
                         .append(it.titleZh).append(" (").append(it.rawCodeKey).append(" ×").append(it.count).append(")")
                         .append(" · 证据=").append(it.evidence);
-                if (it.annotation != null) {
-                    sb.append(" · 人工标注=").append(annotationLabelZh(it.annotation.label));
-                    if (!it.annotation.note.isEmpty()) sb.append("「").append(it.annotation.note).append("」");
-                }
+                for (Annotation a : it.annotations) sb.append(" · 人工标注=").append(annotationLabelZh(a.label));
                 sb.append('\n');
                 if (!it.summaryDetail.isEmpty()) sb.append("     详情：").append(cut(it.summaryDetail, 160)).append('\n');
                 if (!it.followupSummary.isEmpty()) sb.append("     伴随：").append(cut(it.followupSummary, 160)).append('\n');
@@ -1193,7 +1638,7 @@ public final class HealthArchiveEngine {
 
     /**
      * 将上游改造后的 /api/incidents/grouped JSON 格式化为双轨诊断包 [2d] 章节（Q7 拍板）。
-     * 展示归一化语义码排行与 Top 30 未解决/critical 详单（含三层 cause 真因），不挤占底层事件配额。
+     * 展示归一化语义码排行与 Top 30 未解决/critical 记录，不挤占底层事件配额。
      */
     public static String formatChatIncidentsForBundle(String groupedJson) {
         if (groupedJson == null || groupedJson.trim().isEmpty()) {
@@ -1239,7 +1684,7 @@ public final class HealthArchiveEngine {
                 Map<String, Object> c = BotConfigJson.asObject(controls.get(i));
                 if (c == null) continue;
                 if (i > 0) sb.append("；");
-                sb.append(strOf(c.get("chatKey"))).append('=').append(strOf(c.get("mode")));
+                sb.append("#").append(i + 1).append('=').append(strOf(c.get("mode")));
             }
             sb.append("）\n");
         }
@@ -1256,13 +1701,9 @@ public final class HealthArchiveEngine {
             sb.append("  ").append(i + 1).append(". [").append(strOf(g.get("severity")))
                     .append('/').append(strOf(g.get("platform")))
                     .append('/').append(strOf(g.get("state"))).append("] ")
-                    .append(strOf(g.get("titleZh"))).append(" (")
+                    .append("记录 (")
                     .append(strOf(g.get("semanticCode"))).append(" · src=").append(strOf(g.get("source")))
                     .append(" · ×").append(longOf(g.get("totalHits"))).append(")\n");
-            String msg = strOf(g.get("latestMessage"));
-            if (!msg.isEmpty()) {
-                sb.append("     最近真因/样本：").append(cut(msg, 180)).append('\n');
-            }
         }
         return sb.toString();
     }
@@ -1281,22 +1722,69 @@ public final class HealthArchiveEngine {
         }
         Map<String, Object> m = BotConfigJson.asObject(parsed);
         if (m == null) return null;
+        return eventFrom(m);
+    }
+
+    private static String identifier(Object o) {
+        if (o instanceof Map || o instanceof List || o instanceof Boolean) return "";
+        String value = strOf(o).trim();
+        return "unknown".equalsIgnoreCase(value) || "undefined".equals(value) ? "" : value;
+    }
+
+    private static RawEvent eventFrom(Map<String, Object> m) {
         RawEvent ev = new RawEvent();
         ev.tsWall = longOf(m.get("tsWall"));
+        if (ev.tsWall <= 0) ev.tsWall = longOf(m.get("at"));
+        ev.observedAt = longOf(m.get("observedAt"));
+        ev.tsMono = longOf(m.get("tsMono"));
         ev.seq = longOf(m.get("seq"));
-        ev.id = strOf(m.get("id"));
-        ev.bootId = strOf(m.get("bootId"));
-        ev.src = strOf(m.get("src"));
+        ev.id = identifier(m.get("id"));
+        ev.bootId = identifier(m.get("bootId"));
+        ev.relatedBootId = identifier(m.get("relatedBootId"));
+        ev.src = identifier(m.get("src"));
+        ev.source = identifier(m.get("source"));
+        if (ev.src.isEmpty()) ev.src = ev.source;
+        if (ev.src.isEmpty()) ev.src = "unknown";
+        if (ev.source.isEmpty()) ev.source = "unknown";
+        ev.loginSegmentId = identifier(m.get("loginSegmentId"));
+        if (ev.loginSegmentId.isEmpty() && longOf(m.get("v")) >= 2 && m.containsKey("at"))
+            ev.loginSegmentId = identifier(m.get("sessionId")); // v2 摘要用匿名登录段作为 sessionId
+        ev.incidentId = identifier(m.get("incidentId"));
+        ev.operationId = identifier(m.get("operationId"));
+        ev.botId = identifier(m.get("botId"));
+        ev.deviceId = identifier(m.get("deviceId"));
+        ev.platform = identifier(m.get("platform"));
+        ev.sourceCode = identifier(m.get("sourceCode"));
         ev.domain = strOf(m.get("domain"));
         ev.kind = strOf(m.get("kind"));
         ev.code = strOf(m.get("code"));
+        if (ev.code.isEmpty()) return null;
+        // 旧摘要是二次翻译结果，既不是来源码，也不能作登录或故障判据。
+        boolean oldMonitor = longOf(m.get("v")) < 2 && m.containsKey("at") && (!m.containsKey("tsWall")
+                || m.containsKey("title") || m.containsKey("explain") || m.containsKey("advice"));
+        ev.legacySummary = boolOf(m.get("legacySummary")) || oldMonitor || boolOf(m.get("legacy"));
+        ev.legacyCode = strOf(m.get("legacyCode"));
+        if ("1006501".equals(ev.code) && ev.sourceCode.isEmpty()) ev.legacySummary = true;
+        if (!"HISTORICAL_RECORD".equals(ev.code) && ev.legacySummary) {
+            ev.legacyCode = ev.code;
+            ev.code = "HISTORICAL_RECORD";
+            ev.sourceCode = "";
+        }
         ev.fp = strOf(m.get("fp"));
-        ev.evidence = strOf(m.get("evidence"));
         ev.evidenceRef = strOf(m.get("evidenceRef"));
         ev.unknown = strOf(m.get("unknown"));
+        if (!ev.legacySummary && "observed".equals(m.get("evidence"))) ev.evidence = "observed";
+        else if (!ev.legacySummary && "inferred".equals(m.get("evidence")) && !ev.evidenceRef.trim().isEmpty()) ev.evidence = "inferred";
+        if ("unknown".equals(ev.evidence) && ev.unknown.isEmpty()) ev.unknown = "缺少有效证据等级或引用";
         ev.reasonClass = strOf(m.get("reasonClass"));
         ev.decision = strOf(m.get("decision"));
         ev.detail = strOf(m.get("detail"));
+        if (oldMonitor) {
+            for (String field : new String[]{"title", "explain", "advice"}) {
+                String text = strOf(m.get(field));
+                if (!text.isEmpty()) ev.detail += " · 历史" + field + "：" + text;
+            }
+        }
         ev.experimental = boolOf(m.get("experimental"));
 
         Map<String, Object> rule = BotConfigJson.asObject(m.get("rule"));
@@ -1308,16 +1796,42 @@ public final class HealthArchiveEngine {
         }
         Map<String, Object> snap = BotConfigJson.asObject(m.get("snapshot"));
         if (snap != null) {
+            if (ev.relatedBootId.isEmpty()) ev.relatedBootId = identifier(snap.get("relatedBootId"));
             ev.phase = strOf(snap.get("phase"));
             ev.msfStatus = strOf(snap.get("msfStatus"));
             ev.obsErrCode = strOf(snap.get("errCode"));
-            ev.delta10003 = (int) longOf(snap.get("delta10003"));
-            ev.deltaIn = (int) longOf(snap.get("deltaIn"));
-            ev.deltaOutOk = (int) longOf(snap.get("deltaOutOk"));
+            ev.obsId = identifier(snap.get("obsId"));
+            ev.delta10003 = countOf(snap.get("delta10003"));
+            ev.deltaIn = countOf(snap.get("deltaIn"));
+            ev.deltaOutOk = countOf(snap.get("deltaOutOk"));
             ev.suspectedSilentOffline = boolOf(snap.get("suspectedSilentOffline"));
             ev.onlineMsSnap = longOf(snap.get("onlineMs"));
+            ev.lastInboundAt = longOf(snap.get("lastInboundAt"));
+            ev.lastOutboundOkAt = longOf(snap.get("lastOutboundOkAt"));
+            ev.ticketPending = boolOf(snap.get("ticketPending"));
+            ev.closing = Boolean.TRUE.equals(snap.get("closing"));
+            if (ev.code.startsWith("QUICK_LOGIN_")) {
+                ev.previousSegment = identifier(snap.get("previousSegmentId"));
+                ev.previousIncident = identifier(snap.get("previousIncidentId"));
+                ev.previousEnd = longOf(snap.get("previousEndedAt"));
+                ev.point = strOf(snap.get("point"));
+                ev.quickFlag = flag(snap.get("quickFlag")); ev.quickStage = stage(snap.get("quickStage"));
+                ev.nativeMs = metric(snap,"nativeElapsedMs");
+            }
+            if ("SSO_TICKET_STORM_OFFLINE".equals(ev.code)) {
+                ev.consecutive = metric(snap,"count"); ev.silentMs = metric(snap,"inboundSilentMs");
+                ev.silenceLimit = metric(snap,"silenceNeedMs");
+            }
+            ev.noReceipt = "acceptedWithoutReceipt".equals(snap.get("stage"));
+            if ("MEDIA_READ_RESULT".equals(ev.code) || "FORWARD_READ_RESULT".equals(ev.code))
+                ev.readIssue = strOf(snap.get("stage")).matches("indexMiss|readbackUnverified|noVideo|transferFailed|mediaTimeout|mediaCancelled|mediaIndexChanged|mediaRejected|mediaEmpty|mediaNoLocator|mediaReadError|forwardEmpty|forwardMalformed|forwardOuterRejected|forwardInnerRejected|forwardMissing|forwardUnsupported|forwardTimeout|forwardTimedOut|forwardUnavailable");
         }
         return ev;
+    }
+
+    private static int countOf(Object value) {
+        double n = BotConfigJson.numOf(value);
+        return n >= 0 && n <= Integer.MAX_VALUE && n == (int) n ? (int) n : -1;
     }
 
     private static Annotation parseAnnotation(String line) {
@@ -1327,75 +1841,68 @@ public final class HealthArchiveEngine {
         try {
             Map<String, Object> m = BotConfigJson.asObject(BotConfigJson.parse(s));
             if (m == null) return null;
-            Annotation a = new Annotation();
-            a.incidentKey = strOf(m.get("incidentKey"));
-            a.code = strOf(m.get("code"));
-            a.label = strOf(m.get("label"));
-            a.note = strOf(m.get("note"));
-            a.at = longOf(m.get("at"));
-            a.by = strOf(m.get("by"));
-            return a;
+            return annotationFrom(m);
         } catch (Throwable ignored) {
             return null;
         }
     }
 
+    private static Annotation annotationFrom(Map<String, Object> m) {
+        Annotation a = new Annotation();
+        a.incidentKey = strOf(m.get("incidentKey"));
+        a.code = strOf(m.get("code"));
+        a.label = strOf(m.get("label"));
+        a.note = strOf(m.get("note"));
+        a.at = longOf(m.get("at"));
+        a.by = strOf(m.get("by"));
+        return a;
+    }
+
     private static String rawCodeKeyOf(RawEvent ev) {
         String tok = extractErrToken(ev);
-        if (!tok.isEmpty() && ("MSF_SSO_ERR".equals(ev.code) || "SSO_ANOMALY_OBSERVED".equals(ev.code) || "OUTBOUND_FAIL".equals(ev.code))) {
+        if (!tok.isEmpty() && ("MSF_SSO_ERR".equals(ev.code) || "SSO_ANOMALY_OBSERVED".equals(ev.code) || "OUTBOUND_FAIL".equals(ev.code)
+                || ("QUICK_LOGIN_FAILED".equals(ev.code) && "native.quick_login".equals(ev.source) && tok.matches("-?[0-9]{1,9}")))) {
             return ev.code + ":" + tok;
         }
         return ev.code;
     }
 
     private static String extractErrToken(RawEvent ev) {
-        String src = !ev.obsErrCode.isEmpty() ? ev.obsErrCode
-                : (!ev.ruleActual.isEmpty() ? ev.ruleActual : ev.detail);
-        if (src == null) return "";
-        if (src.contains("-10004")) return "-10004";
-        if (src.contains("-10003")) return "-10003";
-        if (src.contains("1006501")) return "1006501";
-        if (src.contains("140022015")) return "140022015";
-        if ("OUTBOUND_FAIL".equals(ev.code) && !ev.ruleActual.isEmpty() && ev.ruleActual.length() <= 16) {
-            return ev.ruleActual;
+        if (!ev.sourceCode.isEmpty()) return ev.sourceCode;
+        String value = ev.obsErrCode;
+        if (value.isEmpty() && (("MSF_SSO_ERR".equals(ev.code) && "msfSsoErr".equals(ev.ruleId))
+                || ("SSO_ANOMALY_OBSERVED".equals(ev.code) && "ssoAnomalyObserve".equals(ev.ruleId))
+                || ("OUTBOUND_FAIL".equals(ev.code) && "outboundSendFail".equals(ev.ruleId)))) value = ev.ruleActual;
+        return value.matches("-?[0-9]{1,15}") ? value : "";
+    }
+
+    private static void readArchiveFile(File f, Report r, List<Annotation> annotations, Set<String> monitorIds) {
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) addRecord(line, r, annotations, monitorIds);
+        } catch (java.io.IOException | SecurityException err) {
+            r.summary.unreadableRecords++;
+            r.summary.partial = true;
         }
-        return "";
     }
 
-    /** 过滤读取高价值行（在字符串层先跳过高频噪音行，避免旧版 1.5MB 文件浪费 JSON 解析时间）。 */
-    private static void readHighValueLinesFiltered(File f, List<String> out, int maxLines) {
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                if (line.length() < 10) continue;
-                if (isFastNoiseLine(line)) continue;
-                out.add(line);
-                if (out.size() > maxLines) out.remove(0);
+    private static void addRecord(String line, Report r, List<Annotation> annotations, Set<String> monitorIds) {
+        if (line == null || line.trim().isEmpty()) return;
+        if (annotations != null) {
+            Annotation a = parseAnnotation(line);
+            if (a != null && !a.incidentKey.isEmpty()) { annotations.add(a); return; }
+        } else {
+            RawEvent e = parseEvent(line);
+            if (e != null && e.tsWall > 0) {
+                if (NOISE_CODES.contains(e.code) || e.tsWall > r.generatedAt
+                        || r.rangeDays > 0 && e.tsWall < r.generatedAt - r.rangeDays * DAY_MS) return;
+                if (monitorIds != null && !e.id.isEmpty() && !monitorIds.add(e.id)) return;
+                r.allEvents.add(e);
+                return;
             }
-        } catch (Throwable ignored) { }
-    }
-
-    private static boolean isFastNoiseLine(String line) {
-        return line.contains("\"code\":\"INBOUND_BATCH\"")
-                || line.contains("\"code\":\"INBOUND_MESSAGE\"")
-                || line.contains("\"code\":\"INBOUND_PROCESSED\"")
-                || line.contains("\"code\":\"OUTBOUND_ATTEMPT\"")
-                || line.contains("\"code\":\"OUTBOUND_OK\"")
-                || line.contains("\"code\":\"PROBE_OK\"")
-                || line.contains("\"code\":\"EVENT_DROPPED_SAMPLE\"")
-                || line.contains("\"code\":\"SELFCHECK_SAMPLE\"")
-                || line.contains("\"code\":\"TRAFFIC_MINUTE\"");
-    }
-
-    private static void readLinesSafe(File f, List<String> out, int maxLines) {
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                if (line.trim().isEmpty()) continue;
-                out.add(line);
-                if (out.size() > maxLines) out.remove(0);
-            }
-        } catch (Throwable ignored) { }
+        }
+        r.summary.unreadableRecords++;
+        r.summary.partial = true;
     }
 
     private static void readIntMap(Map<String, Object> src, Map<String, Integer> dst) {
@@ -1440,10 +1947,7 @@ public final class HealthArchiveEngine {
         return tail;
     }
 
-    private static int intVal(Map<String, Integer> m, String k) {
-        Integer v = m.get(k);
-        return v == null ? 0 : v;
-    }
+    public static String spanText(long ms) { return ms > 0 ? fmtDuration(ms) : "未知"; }
 
     private static String strOf(Object o) {
         if (o == null) return "";

@@ -86,7 +86,7 @@ public final class BiliActionLog {
                 try {
                     JSONObject obj = new JSONObject(trimmed);
                     String rowBot = obj.optString("botId", "");
-                    if (botId != null && !botId.isEmpty() && !rowBot.isEmpty() && !botId.equals(rowBot)) {
+                    if (botId != null && !botId.isEmpty() && !botId.equals(rowBot)) {
                         continue;
                     }
                     list.add(obj);
@@ -166,7 +166,7 @@ public final class BiliActionLog {
             if (cal.get(Calendar.YEAR) != todayYear || cal.get(Calendar.DAY_OF_YEAR) != todayDay) {
                 continue;
             }
-            if ("fail".equals(obj.optString("result", ""))) continue;
+            if (!"ok".equals(obj.optString("result", ""))) continue;
             String kind = obj.optString("kind", "");
             if (kind.isEmpty()) continue;
             Integer prev = counts.get(kind);
@@ -189,7 +189,9 @@ public final class BiliActionLog {
         if ("no-generator".equals(detail) || "no_generator".equals(detail)) return "没有评论生成器";
         if ("outside-window".equals(detail)) return "不在作息时段";
         if ("backoff".equals(detail)) return "风控退避中";
-        if ("rate_limited".equals(detail)) return "触到每小上限";
+        if ("rate_limited".equals(detail)) return "请求受到限制";
+        if ("risk_max_per_hour".equals(detail)) return "本机小时配额拦截";
+        if ("daily_dm_limit".equals(detail)) return "私信日额度已用完";
         return "";
     }
 
@@ -199,7 +201,9 @@ public final class BiliActionLog {
     public static String resultLabel(String result) {
         if ("fail".equals(result)) return "失败";
         if ("skip".equals(result)) return "跳过";
-        return "成功";
+        if ("unknown".equals(result)) return "结果待核对";
+        if ("pending".equals(result)) return "等待审核";
+        return "ok".equals(result) ? "已确认" : "记录";
     }
 
     public static String formatTime(long epochMs) {
@@ -222,6 +226,10 @@ public final class BiliActionLog {
         if ("tick".equals(kind)) return "巡看一轮";
         if ("watch".equals(kind)) return "观看";
         if ("blocked".equals(kind)) return "被限流";
+        if ("comment_queued".equals(kind)) return "评论草稿";
+        if ("pending_rejected".equals(kind) || "comment_rejected".equals(kind)) return "未批准评论";
+        if ("read_cooldown".equals(kind)) return "读取冷却";
+        if ("backoff_set".equals(kind)) return "暂停调用";
         if ("loop_error".equals(kind)) return "异常";
         if ("worker".equals(kind)) return "运行端";
         if ("worker_error".equals(kind)) return "运行端异常";

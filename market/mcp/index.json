@@ -2,7 +2,7 @@
   "version": 1,
   "name": "Whale OneBot 精选 MCP 目录（手机 + 桌面全适配版）",
   "repository": "https://github.com/18477514055/whale-onebot",
-  "updatedAt": "2026-12-05",
+  "updatedAt": "2026-12-23",
   "note": "收录 15 个高频实用 MCP 工具：清晰标注「手机/全端友好（远程 HTTP/SSE 或本机 Node）」与「桌面推荐（stdio / npx）」两类，并支持在线检索官方 MCP Registry。",
   "servers": [
     {

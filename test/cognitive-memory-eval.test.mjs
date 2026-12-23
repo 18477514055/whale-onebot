@@ -152,7 +152,7 @@ test('E4 统一生活流（≤80字不编造）与克制主动性（熟人群≥
     // 1. 无外部动作时只推演客观精力状态，不编造虚假外出
     const idleSlice = currentActivitySlice(dir, {
       now: t0,
-      moodState: { pad: { sleepStress: 0.80, socialBattery: 60 }, sleeping: false },
+      moodState: { energy: 18, pad: { sleepPressure: 0.80, socialBattery: 60 }, sleeping: false },
       sync: false
     });
     assert.equal(idleSlice.hasRealEvent, false);

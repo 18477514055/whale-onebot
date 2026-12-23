@@ -213,14 +213,10 @@ function manualPrompt(basePrompt, alreadyFriend) {
 
 async function refreshKnownFriends(manager) {
   try {
-    const result = await manager.onebot.call('get_friend_list', {}, 15000);
-    const friends = Array.isArray(result)
-      ? result
-      : Array.isArray(result?.data)
-        ? result.data
-        : null;
-    if (!friends) throw new Error('OneBot 好友列表响应格式无效');
-    manager.identityStore.replaceKnownFriends(friends);
+    const store = manager.identityStore;
+    const friends = await manager.readFriends();
+    if (!store || store !== manager.identityStore) return { fresh: false, error: '好友列表读取期间实例已切换' };
+    store.replaceKnownFriends(friends);
     return { fresh: true, error: '' };
   } catch (error) {
     return { fresh: false, error: String(error?.message ?? error) };

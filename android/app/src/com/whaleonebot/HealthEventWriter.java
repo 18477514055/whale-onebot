@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * [layer: shell-android] Android 侧健康事件写盘（D290 / 契约 §2）。
@@ -27,7 +28,7 @@ import java.util.Locale;
 public final class HealthEventWriter {
 
     private static final Object LOCK = new Object();
-    private static final int MAX_BYTES = 2048;
+    private static final AtomicLong SEQ = new AtomicLong();
     /**
      * ★ 进程代次必须是**进程内固定**的：每次 write 重新生成会让「同一代事件」无法聚合
      * （真机实测过：相邻两条事件的 bootId 都不一样）。
@@ -60,13 +61,17 @@ public final class HealthEventWriter {
         try {
             JSONObject ev = new JSONObject();
             long now = System.currentTimeMillis();
-            String ev3 = evidence == null ? "observed" : evidence;
+            String ev3 = evidence;
             String ref3 = evidenceRef == null ? "" : evidenceRef;
             String unk3 = unknown == null ? "" : unknown;
             String det3 = detail == null ? "" : detail;
 
             // 与 events.mjs 的 validateEvidence 同规：不合格就降级并留痕，不静默通过。
-            if ("inferred".equals(ev3) && ref3.trim().isEmpty()) {
+            if (!"observed".equals(ev3) && !"inferred".equals(ev3) && !"unknown".equals(ev3)) {
+                ev3 = "unknown";
+                unk3 = join(unk3, "证据等级缺失或无效");
+                det3 = join(det3, "EVIDENCE_VALIDATION");
+            } else if ("inferred".equals(ev3) && ref3.trim().isEmpty()) {
                 ev3 = "unknown";
                 unk3 = join(unk3, "evidence=inferred 但缺 evidenceRef");
                 det3 = join(det3, "EVIDENCE_VALIDATION");
@@ -76,7 +81,10 @@ public final class HealthEventWriter {
                 det3 = join(det3, "EVIDENCE_VALIDATION");
             }
 
+            long seq = SEQ.incrementAndGet();
             ev.put("v", 1);
+            ev.put("seq", seq);
+            ev.put("id", bootId() + "-" + Long.toString(now, 36) + "-" + Long.toString(seq, 36));
             ev.put("tsWall", now);
             ev.put("tsMono", android.os.SystemClock.elapsedRealtime());
             ev.put("bootId", bootId());
@@ -86,27 +94,34 @@ public final class HealthEventWriter {
             ev.put("fp", fingerprint(code, rule == null ? "" : rule.optString("id", ""),
                     snapshot == null ? "" : snapshot.optString("phase", "")));
             if (rule != null) ev.put("rule", rule);
-            if (snapshot != null) ev.put("snapshot", snapshot);
+            if (snapshot != null) {
+                ev.put("snapshot", snapshot);
+                // 只复制明确关联，不能用 Android 自身的 bootId 代填容器代次。
+                for (String key : new String[]{"incidentId", "loginSegmentId", "relatedBootId"}) {
+                    Object value = snapshot.opt(key);
+                    if (value instanceof Number || (value instanceof String && !((String) value).trim().isEmpty())) {
+                        ev.put(key, value);
+                    }
+                }
+            }
             ev.put("evidence", ev3);
             ev.put("evidenceRef", ref3);
             if (reasonClass != null && !reasonClass.isEmpty()) ev.put("reasonClass", reasonClass);
             ev.put("unknown", unk3);
             ev.put("detail", det3);
 
+            // 事件轨保留完整原档；不能截断已序列化的 JSON。Android 序列化失败可能返回 null。
             String line = ev.toString();
-            if (line.length() > MAX_BYTES) line = line.substring(0, MAX_BYTES);
+            if (line == null) return null;
 
             File dir = healthDir(files);
-            if (!dir.isDirectory() && !dir.mkdirs()) return null;
+            if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) return null;
             String day = new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date(now));
             File out = new File(dir, "android-events-" + day + ".jsonl");
             synchronized (LOCK) {
-                FileOutputStream fos = new FileOutputStream(out, true);
-                try {
+                try (FileOutputStream fos = new FileOutputStream(out, true)) {
                     fos.write((line + "\n").getBytes(StandardCharsets.UTF_8));
                     fos.flush();
-                } finally {
-                    try { fos.close(); } catch (Throwable ignored) { }
                 }
                 try { out.setReadable(true, false); } catch (Throwable ignored) { }
             }

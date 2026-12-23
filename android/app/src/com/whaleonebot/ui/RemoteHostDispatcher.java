@@ -12,7 +12,7 @@ import android.os.Build;
 import android.os.Environment;
 
 import com.whaleonebot.ContainerService;
-import com.whaleonebot.Watchdog;
+import com.whaleonebot.BackgroundPolicy;
 import com.whaleonebot.backup.CoreBackupSaf;
 import com.whaleonebot.install.CoreInstaller;
 import com.whaleonebot.remote.RemoteCrypto;
@@ -88,15 +88,25 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 return "{\"ok\":true}";
             case "container.restartAgent":
                 try {
-                    int port = DashApi.localPort(ctx);
-                    DashApi.postLocal(port, "/api/config/reload", "{}", 10000);
+                    int port = resolveBotConsolePort(p, "/api/config/reload");
+                    if (port <= 0) return "{\"ok\":false}";
+                    return new JSONObject().put("ok", DashApi.postLocal(port, "/api/config/reload", "{}", 10000).ok()).toString();
                 } catch (Throwable ignored) {}
-                return "{\"ok\":true}";
+                return "{\"ok\":false}";
             case "container.restartFull":
                 ContainerService.restartFullContainer(ctx);
                 return "{\"ok\":true}";
             case "login.requestQr":
                 return handleRequestQr();
+            case "login.quickLogin": {
+                String intentId = ContainerService.startQuickLogin(ctx);
+                boolean ok = intentId != null && !intentId.isEmpty();
+                return new JSONObject()
+                        .put("ok", ok)
+                        .put("intentId", ok ? intentId : "")
+                        .put("msg", ok ? "已请求一次免扫码快登（不自动重试）" : "未能发起免扫码快登")
+                        .toString();
+            }
             case "login.password":
             case "login.savedPassword":
             case "login.submitCaptcha":
@@ -116,9 +126,9 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
             case "login.wakeSession":
                 return handleWakeSession();
             case "watchdog.set":
-                Watchdog.setEnabled(ctx, p.optBoolean("enabled", true));
-                if (p.optBoolean("enabled", true) && !ContainerService.isRunning()) ContainerService.start(ctx);
-                return new JSONObject().put("enabled", Watchdog.isEnabled(ctx)).toString();
+                // Compatibility with old paired consoles. A preference is not a command to start.
+                BackgroundPolicy.setEnabled(ctx, p.getBoolean("enabled"));
+                return new JSONObject().put("enabled", BackgroundPolicy.enabled(ctx)).toString();
             case "health.getConfig": {
                 File f = ctx.getFilesDir();
                 KeepAliveProfile prof = ContainerService.readKeepAliveProfile(f);
@@ -419,6 +429,10 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
             case "backup.recoverPending":
                 CoreBackupSaf.recoverPending(ctx, p.optString("coreId"));
                 return "{\"ok\":true}";
+            case "extensionLibrary.get":
+                return handleExtensionLibraryGet();
+            case "extensionLibrary.change":
+                return handleExtensionLibraryChange(p);
 
             default:
                 throw new UnsupportedOperationException("未知远程方法：" + method);
@@ -461,13 +475,14 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         JSONObject meta = new JSONObject(metaJson == null || metaJson.isEmpty() ? "{}" : metaJson);
         String kind = meta.optString("kind", "");
         if ("openai_chat_stream".equals(kind)) {
-            String botId = meta.optString("botId", "");
             String bodyStr = meta.optString("body", "{}");
-            int port = resolveBotConsolePort(botId);
+            int port = resolveBotConsolePort(meta, "/api/openai/v1/chat/completions");
+            if (port <= 0) throw new IOException("No matching bot console");
             java.net.HttpURLConnection conn = null;
             try {
                 java.net.URL u = new java.net.URL("http://127.0.0.1:" + port + "/api/openai/v1/chat/completions");
                 conn = (java.net.HttpURLConnection) u.openConnection();
+                conn.setInstanceFollowRedirects(false);
                 conn.setRequestMethod("POST");
                 conn.setConnectTimeout(10000);
                 conn.setReadTimeout(0); // 流式推理无限等待，随客户端或远端结束
@@ -575,7 +590,7 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         o.put("setupEnv", st.env);
         o.put("setupQq", st.qq);
         o.put("setupBot", st.bot);
-        o.put("watchdogEnabled", Watchdog.isEnabled(ctx));
+        o.put("watchdogEnabled", BackgroundPolicy.enabled(ctx));
         String qv = QqClientInstaller.clientVersion(files);
         o.put("qqClientVersion", qv == null ? "" : qv);
         try {
@@ -835,38 +850,87 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         return new JSONObject().put("ok", true).put("bot", botOut).toString();
     }
 
-    /** 解析指定机器人的运行端控制台端口（优先匹配对应机器人配置，默认回落主活配置端口）。 */
-    private int resolveBotConsolePort(String botId) {
-        if (botId != null && !botId.trim().isEmpty()) {
-            try {
-                File f = new File(ctx.getFilesDir(), "rootfs/agent/data/bots/" + botId.trim() + "/config.json");
-                if (f.isFile()) {
-                    String raw = new String(readBytes(f), StandardCharsets.UTF_8);
-                    JSONObject o = new JSONObject(raw);
-                    JSONObject srv = o.optJSONObject("server");
-                    int pt = srv == null ? 0 : srv.optInt("port", 0);
-                    if (pt >= 1024 && pt <= 65535) return pt;
-                }
-            } catch (Throwable ignored) {}
+    /** Host lookup must not use the UI's active bot or its projection of another peer. */
+    private int resolveBotConsolePort(JSONObject p, String path) throws Exception {
+        if (p.has("botId") && (!(p.opt("botId") instanceof String) || p.optString("botId").isEmpty()))
+            throw new IllegalArgumentException();
+        String id = DashApi.remoteTarget(path, p.optString("botId", ""));
+        File files = ctx.getFilesDir();
+        List<BotRegistry.Bot> bots = new java.util.ArrayList<>();
+        // BotStore validates unique IDs and one owner per core, including pre-v3 legacy migration.
+        File registry = new File(files, BotStore.FILE_NAME);
+        if (!registry.exists() && id.isEmpty() && !p.has("coreId") && !p.has("coreInstanceId"))
+            return DashApi.botPort(files, null, true); // pre-registry single-bot client
+        if (!registry.isFile()) return 0;
+        BotStore.load(registry, bots, new java.util.LinkedHashMap<>());
+        BotRegistry.Bot primary = null, selected = null;
+        for (BotRegistry.Bot bot : bots) {
+            if (bot.enabled && (primary == null || bot.createdAt < primary.createdAt)) primary = bot;
+            if (id.equals(bot.id)) selected = bot;
         }
-        return DashApi.localPort(ctx);
+        if (id.isEmpty()) selected = primary;
+        if (selected == null || !selected.enabled || !BotRegistry.KIND_BUILTIN.equals(selected.runtimeKind)) return 0;
+        if ((p.has("coreId") && !selected.coreInstanceId.equals(p.opt("coreId")))
+                || (p.has("coreInstanceId") && !selected.coreInstanceId.equals(p.opt("coreInstanceId"))))
+            throw new IllegalArgumentException();
+        int port = DashApi.botPort(files, selected, selected == primary);
+        if (port <= 0) return 0;
+        for (BotRegistry.Bot other : bots) {
+            if (other != selected && port == DashApi.botPort(files, other, other == primary)) return 0;
+        }
+        return port;
     }
 
     private String handleConsoleHttp(JSONObject p) throws Exception {
-        String method = p.optString("method", "GET").toUpperCase(java.util.Locale.ROOT);
-        String reqPath = p.optString("path", "/api/status");
+        return forwardConsole(p, "console_http");
+    }
+
+    private String handleDashGet(JSONObject p) throws Exception {
+        return forwardConsole(p, "dash.get");
+    }
+
+    private String handleDashPost(JSONObject p) throws Exception {
+        return forwardConsole(p, "dash.post");
+    }
+
+    private static String consoleReply(String rpc, int code, String body) throws Exception {
+        JSONObject reply = new JSONObject().put("body", body);
+        if ("dash.get".equals(rpc)) reply.put("ok", code >= 200 && code < 300);
+        return reply.put("dash.post".equals(rpc) ? "code" : "status", code).toString();
+    }
+
+    private String forwardConsole(JSONObject p, String rpc) throws Exception {
+        boolean post = "dash.post".equals(rpc);
+        boolean dash = !"console_http".equals(rpc);
+        String method = p.optString("method", post ? "POST" : "GET").toUpperCase(java.util.Locale.ROOT);
+        boolean write = "POST".equals(method) || "PUT".equals(method) || "DELETE".equals(method) || "PATCH".equals(method);
+        if (!"GET".equals(method) && !(write && !"dash.get".equals(rpc)) && !("HEAD".equals(method) && !dash))
+            return consoleReply(rpc, 405, "{\"error\":\"Unsupported method\"}");
+        String reqPath = p.optString("path", post ? "/" : "/api/status");
+        int port;
+        try {
+            port = resolveBotConsolePort(p, reqPath);
+        } catch (SecurityException denied) {
+            return consoleReply(rpc, 403, "{\"error\":\"Local only\"}");
+        } catch (Exception invalid) {
+            return consoleReply(rpc, 400, "{\"error\":\"Invalid console target\"}");
+        }
+        if (port <= 0) return consoleReply(rpc, 404, "{\"error\":\"No matching bot console\"}");
         if (!reqPath.startsWith("/")) reqPath = "/" + reqPath;
-        String body = p.isNull("body") ? null : p.optString("body", null);
-        int port = resolveBotConsolePort(p.optString("botId", ""));
+        String body = p.isNull("body") ? (post && "POST".equals(method) ? "{}" : null) : p.optString("body", null);
+        int timeout = dash ? Math.max(2000, Math.min(post ? 30000 : 95000, p.optInt("timeoutMs", post ? 10000 : 8000)))
+                : (reqPath.startsWith("/api/openai/") ? 180000 : 15000);
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + reqPath).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
             conn.setRequestMethod(method);
-            conn.setConnectTimeout(4000);
-            conn.setReadTimeout(reqPath.startsWith("/api/openai/") ? 180000 : 15000);
+            conn.setConnectTimeout(dash ? timeout : 4000);
+            conn.setReadTimeout(timeout);
             conn.setRequestProperty("Host", "127.0.0.1:" + port);
             conn.setRequestProperty("Accept", "application/json");
-            if (body != null && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method))) {
+            if (body != null && write) {
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                 byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
@@ -879,40 +943,17 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 try {
                     byte[] buf = new byte[8192];
                     int n;
-                    while ((n = in.read(buf)) > 0 && bos.size() < 2 * 1024 * 1024) bos.write(buf, 0, n);
+                    while ((n = in.read(buf)) > 0 && bos.size() < (dash ? 8 : 2) * 1024 * 1024) bos.write(buf, 0, n);
                 } finally {
                     try { in.close(); } catch (Throwable ignored) {}
                 }
             }
-            return new JSONObject()
-                    .put("status", code)
-                    .put("body", new String(bos.toByteArray(), StandardCharsets.UTF_8))
-                    .toString();
+            return consoleReply(rpc, code, new String(bos.toByteArray(), StandardCharsets.UTF_8));
         } catch (Throwable ex) {
-            return new JSONObject()
-                    .put("status", 503)
-                    .put("body", new JSONObject().put("error", ex.getMessage() == null ? "Agent unreachable" : ex.getMessage()).toString())
-                    .toString();
+            return consoleReply(rpc, post ? -1 : 503, "{\"error\":\"Agent unreachable\"}");
         } finally {
             if (conn != null) conn.disconnect();
         }
-    }
-
-    private String handleDashGet(JSONObject p) throws Exception {
-        String path = p.optString("path", "/api/status");
-        int timeout = Math.max(2000, Math.min(95000, p.optInt("timeoutMs", 8000)));
-        int port = DashApi.localPort(ctx);
-        String body = DashApi.getLocal(port, path, timeout);
-        return new JSONObject().put("ok", body != null).put("body", body == null ? "" : body).toString();
-    }
-
-    private String handleDashPost(JSONObject p) throws Exception {
-        String path = p.optString("path", "/");
-        String body = p.optString("body", "{}");
-        int timeout = Math.max(2000, Math.min(30000, p.optInt("timeoutMs", 10000)));
-        int port = DashApi.localPort(ctx);
-        DashApi.Resp r = DashApi.postLocal(port, path, body, timeout);
-        return new JSONObject().put("code", r.code).put("body", r.body).toString();
     }
 
     private String handleKbLoad() throws Exception {
@@ -1196,6 +1237,92 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
             for (File ch : list) sum += dirSize(ch);
         }
         return sum;
+    }
+
+    private String handleExtensionLibraryGet() throws Exception {
+        JSONArray catalog = new JSONArray();
+        JSONArray items = new JSONArray();
+        String[] kinds = new String[]{"plugins", "mcp", "skills"};
+        for (String kind : kinds) {
+            try {
+                JSONObject cat = ExtensionLibrary.catalog(ctx, kind);
+                JSONArray rows = cat.optJSONArray("mcp".equals(kind) ? "servers" : kind);
+                if (rows != null) {
+                    for (int i = 0; i < rows.length(); i++) {
+                        JSONObject r = rows.optJSONObject(i);
+                        if (r == null) continue;
+                        JSONObject entry = new JSONObject();
+                        entry.put("kind", kind);
+                        entry.put("id", r.optString("id", ""));
+                        entry.put("title", r.optString("title", r.optString("name", r.optString("id", ""))));
+                        entry.put("description", r.optString("description", ""));
+                        if (r.has("version")) entry.put("version", r.optString("version", ""));
+                        if (r.has("sha256")) entry.put("sha256", r.optString("sha256", ""));
+                        JSONObject cfg = r.optJSONObject("config");
+                        if (cfg != null) {
+                            entry.put("transport", cfg.optString("transport", ""));
+                            entry.put("url", cfg.optString("url", ""));
+                            entry.put("timeoutMs", cfg.optInt("timeoutMs", 20000));
+                            entry.put("maxCallsPerMinute", cfg.optInt("maxCallsPerMinute", 30));
+                        }
+                        catalog.put(entry);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            try {
+                List<JSONObject> saved = ExtensionLibrary.list(ctx, kind);
+                for (JSONObject row : saved) {
+                    JSONObject it = new JSONObject();
+                    it.put("kind", kind);
+                    it.put("id", row.optString("id", ""));
+                    it.put("title", row.optString("name", row.optString("id", "")));
+                    it.put("description", row.optString("description", ""));
+                    it.put("digest", row.optString("digest", ""));
+                    JSONObject payload = row.optJSONObject("payload");
+                    if (payload != null) {
+                        if (payload.has("version")) it.put("version", payload.optString("version", ""));
+                        if (payload.has("sha256")) it.put("sha256", payload.optString("sha256", ""));
+                        if (payload.has("timeoutMs")) it.put("timeoutMs", payload.optInt("timeoutMs", 20000));
+                        if (payload.has("maxCallsPerMinute")) it.put("maxCallsPerMinute", payload.optInt("maxCallsPerMinute", 30));
+                    }
+                    items.put(it);
+                }
+            } catch (Throwable ignored) {}
+        }
+        String revision = Integer.toHexString((catalog.toString() + items.toString()).hashCode());
+        return new JSONObject()
+                .put("ok", true)
+                .put("peerId", "android")
+                .put("revision", revision)
+                .put("catalog", catalog)
+                .put("items", items)
+                .toString();
+    }
+
+    private String handleExtensionLibraryChange(JSONObject p) throws Exception {
+        String op = p.optString("op", "").trim();
+        String kind = p.optString("kind", "").trim();
+        String id = p.optString("id", "").trim();
+        String expectedDigest = p.optString("expectedDigest", "");
+        if ("remove".equals(op)) {
+            ExtensionLibrary.remove(ctx, kind, id, expectedDigest);
+            return handleExtensionLibraryGet();
+        }
+        if ("add".equals(op) || "configure".equals(op)) {
+            JSONObject payload = new JSONObject();
+            if ("mcp".equals(kind)) {
+                payload.put("transport", p.optString("transport", "http"));
+                payload.put("url", p.optString("url", ""));
+                payload.put("timeoutMs", p.optInt("timeoutMs", 20000));
+                payload.put("maxCallsPerMinute", p.optInt("maxCallsPerMinute", 30));
+            } else {
+                payload.put("version", p.optString("version", ""));
+                payload.put("sha256", p.optString("sha256", ""));
+            }
+            ExtensionLibrary.put(ctx, kind, id, p.optString("title", id), p.optString("description", ""), payload, expectedDigest);
+            return handleExtensionLibraryGet();
+        }
+        return new JSONObject().put("ok", false).put("error", "不支持的远端扩展库操作: " + op).toString();
     }
 
     private static String nz(String s) {

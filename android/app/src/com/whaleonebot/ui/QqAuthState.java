@@ -19,6 +19,13 @@ public final class QqAuthState {
     public final boolean needsManualLogin;
     public final String offlineReason;
     public final String offlineMessage;
+    // 仅投影明确的原生来源，旧 phase / 本地原因码不能证明平台通知。
+    private boolean nativeOfflineNotice;
+    private boolean localTicketStop;
+    private String quickResult = "";
+    private String quickRecord = "", quickStage = "", quickFlag = "";
+    private boolean restoredPrompt;
+    private long unconfirmedSinceTraffic;
     public final String verifyUrl;
     public final long verifyAt;
     public final long qrAt;
@@ -191,7 +198,7 @@ public final class QqAuthState {
                 lastMsfError, lastMsfErrorAt, ssoTicketErrorCount, ssoTicketStormSince, lastInboundAt,
                 lastWakeAt, msfZeroHeldMs, outboundFailStreak, lastOutboundFailCode, postWakeSilentSuspected,
                 pwdLoginRequestId, pwdLoginStatus, pwdLoginMessage, pwdLoginUin, pwdLoginAt,
-                "green", "", false, 0.0, 48L, 1.0);
+                "unknown", "", false, 0.0, 48L, 1.0);
     }
 
     /** 全参数构造器（含防风控三档状态与 48h 冷启动预热遥测）。 */
@@ -252,7 +259,7 @@ public final class QqAuthState {
         this.snapshotAgeMs = snapshotAgeMs;
         this.snapshotStale = snapshotStale;
         String rLvl = safe(riskDefenseLevel).toLowerCase(java.util.Locale.ROOT);
-        this.riskDefenseLevel = ("red".equals(rLvl) || "yellow".equals(rLvl)) ? rLvl : "green";
+        this.riskDefenseLevel = ("red".equals(rLvl) || "yellow".equals(rLvl) || "green".equals(rLvl)) ? rLvl : "unknown";
         this.riskDefenseReason = safe(riskDefenseReason);
         this.coldStartActive = coldStartActive;
         this.coldStartAgeHours = coldStartAgeHours < 0.0 ? 0.0 : coldStartAgeHours;
@@ -266,7 +273,7 @@ public final class QqAuthState {
 
     /** 仅用于展示：进程退出后不沿用旧在线态或二维码，但保留已确认的退出原因。 */
     public QqAuthState forDisplay(boolean qqRunning) {
-        if (qqRunning || hasConfirmedSessionEnd() || isFatalError()) return this;
+        if (qqRunning || hasConfirmedSessionEnd() || hasQuickOutcome() || isFatalError()) return this;
         return empty();
     }
 
@@ -284,7 +291,7 @@ public final class QqAuthState {
         boolean stale = snapshotAgeMs >= 0L && snapshotAgeMs > STALE_AFTER_MS;
         try {
             Object doc = BotConfigJson.parse(jsonText);
-            return new QqAuthState(
+            QqAuthState state = new QqAuthState(
                     str(doc, "phase"),
                     str(doc, "uin"),
                     bool(doc, "canQuickLogin", false),
@@ -333,12 +340,60 @@ public final class QqAuthState {
                     num(doc, "coldStartWarmup.totalHours", 48L),
                     dbl(doc, "coldStartWarmup.rateFactor", 1.0)
             );
+            state.nativeOfflineNotice = "kicked-offline".equals(state.phase)
+                    && "native.lifecycle".equals(str(doc, "terminalEvidence.source"))
+                    && num(doc, "terminalEvidence.observedAt", 0L) > 0;
+            state.localTicketStop = "token-expired".equals(state.phase)
+                    && "local.ticket_rule".equals(str(doc,"terminalEvidence.source"))
+                    && num(doc,"terminalEvidence.observedAt",0L)>0;
+            Object rawCode = BotConfigJson.get(doc, "quickLoginResultCode");
+            String quickCode = rawCode instanceof BotConfigJson.Num || rawCode instanceof String ? rawCode.toString().trim() : "";
+            state.quickRecord = str(doc, "quickRecord");
+            state.quickFlag = str(doc, "quickFlag");
+            state.quickStage = str(doc, "quickStage");
+            state.restoredPrompt = bool(doc, "restoredPrompt", false);
+            state.unconfirmedSinceTraffic = num(doc, "unconfirmedSinceTraffic", 0L);
+            if (state.needsManualLogin && ("token-expired".equals(state.phase) || "waiting-manual-login".equals(state.phase)) && quickCode.matches("-?[0-9]{1,9}"))
+                state.quickResult = quickCode;
+            return state;
         } catch (Throwable ignored) {
             return empty();
         }
     }
 
+    public boolean restoredPrompt() { return restoredPrompt; }
+    public boolean hasNativeOfflineNotice() { return nativeOfflineNotice; }
+    public boolean stoppedByTicketRule() { return ticketSessionEnded(); }
+
+    public boolean hasQuickOutcome() {
+        return !quickResult.isEmpty() || (needsManualLogin && "waiting-manual-login".equals(phase)
+                && quickStage.matches("not_submitted|cancelled|unavailable|channel_timeout|identity_rejected|exception|verification|rejected"));
+    }
+
+    public String quickRecordLabel() {
+        switch (quickRecord) {
+            case "eligible": return "rejected".equals(quickStage) && "140022015".equals(quickResult)
+                    ? "有记录，本次快登已被拒绝" : "已匹配，可尝试";
+            case "missing": return "列表为空";
+            case "not_eligible":
+                switch (quickFlag) {
+                    case "disabled": return "有记录，快登标志为否";
+                    case "absent": return "有记录，未返回快登标志";
+                    case "non_boolean": return "有记录，快登标志格式未知";
+                    case "mixed": return "多条记录的快登标志不一致";
+                    default: return "有记录，未确认可快登";
+                }
+            case "mismatch": return "未匹配机器人";
+            case "ambiguous": return "无法唯一确认账号";
+            case "read_error": return "读取异常";
+            case "read_timeout": return "读取超时";
+            case "unavailable": return "列表接口不可用";
+            default: return "未核验";
+        }
+    }
+
     private boolean ticketSessionEnded() {
+        if(localTicketStop) return true;
         // 17:47 旧版止损分支保存过渡相位后退出，留下可确认的原因码和人工介入标记。
         return needsManualLogin
                 && ("token-expired".equals(phase) || "recovering".equals(phase))
@@ -348,7 +403,7 @@ public final class QqAuthState {
 
     /** 持久化的会话终态不是心跳；后续快照过期不抹掉已知的故障。 */
     public boolean hasConfirmedSessionEnd() {
-        return ticketSessionEnded() || "token-expired".equals(phase) || "kicked-offline".equals(phase);
+        return ticketSessionEnded() || (!hasQuickOutcome() && ("token-expired".equals(phase) || "kicked-offline".equals(phase)));
     }
 
     /** 快照数据新鲜度，只说明多久未更新，不覆盖已知的会话终态。 */
@@ -362,7 +417,7 @@ public final class QqAuthState {
     /** 状态详情与新鲜度分别投影，供各看板共用。 */
     public String monitorDetail(boolean containerRunning) {
         if (!snapshotStale) return detailMessage(containerRunning);
-        if (hasConfirmedSessionEnd()) return detailMessage(containerRunning) + "\n" + snapshotNote();
+        if (hasConfirmedSessionEnd() || hasQuickOutcome()) return detailMessage(containerRunning) + "\n" + snapshotNote();
         return snapshotNote() + (phase.isEmpty() ? "" : "\n最后记录：" + phase);
     }
 
@@ -406,6 +461,7 @@ public final class QqAuthState {
     public boolean isAnomalyDegraded() {
         if (snapshotStale) return false;
         return postWakeSilentSuspected
+                || unconfirmedSinceTraffic >= 2L
                 || outboundFailStreak >= 2L
                 || msfZeroHeldMs >= 60_000L
                 || offlineReason.startsWith("post_wake_")
@@ -417,12 +473,13 @@ public final class QqAuthState {
     public String silenceAlertBadge() {
         if (snapshotStale) return "";
         if (postWakeSilentSuspected || offlineReason.startsWith("post_wake_")) return "⚠ 唤醒后零入站";
+        if (unconfirmedSinceTraffic >= 2) return "发送回执待核对";
         if (outboundFailStreak >= 2L || offlineReason.startsWith("outbound_fail_")) {
             return "⚠ 发送连败" + (lastOutboundFailCode.isEmpty() ? "" : "(" + lastOutboundFailCode + ")");
         }
-        if (msfZeroHeldMs >= 60_000L || offlineReason.startsWith("msf_zero_")) return "⚠ 长连挂起(MSF=0)";
-        if ("INBOUND_STALL_SUSPECT".equals(silenceVerdict)) return "⚠ 疑似入站停滞";
-        if ("SILENT_NO_REPLY".equals(silenceVerdict)) return "⚠ 静默无回复";
+        if (msfZeroHeldMs >= 60_000L || offlineReason.startsWith("msf_zero_")) return "⚠ MSF=0 持续记录";
+        if ("INBOUND_STALL_SUSPECT".equals(silenceVerdict)) return "⚠ 窗口内未见入站";
+        if ("SILENT_NO_REPLY".equals(silenceVerdict)) return "⚠ 窗口内无成功出站记录";
         return "";
     }
 
@@ -481,65 +538,100 @@ public final class QqAuthState {
 
     /** 首页 QQ 卡片与顶部横幅用的简短状态胶囊文案。 */
     public String shortBadge(boolean containerRunning) {
-        if (ticketSessionEnded()) return "QQ 会话失效 · 待人工登录";
-        if ("kicked-offline".equals(phase)) return "被踢下线 · 收到平台通知";
-        if ("token-expired".equals(phase)) return "已掉线 · 票据过期";
+        if (ticketSessionEnded()) return "本地保护已停止 QQ · 待人工登录";
+        if ("verification".equals(quickStage) && hasQuickOutcome()) return "免扫码登录需要验证";
+        if (!quickResult.isEmpty()) return "上次免扫码登录未通过 · " + quickResult;
+        if (hasQuickOutcome()) return "免扫码登录未完成";
+        if ("kicked-offline".equals(phase)) return nativeOfflineNotice ? "收到 QQ 下线通知" : "QQ 下线记录 · 待人工登录";
+        if ("token-expired".equals(phase)) return "QQ 会话失效 · 待人工登录";
         if (snapshotStale) return "当前状态未知";
         if (!containerRunning) return "容器未启动";
+        if (isOnline() && ssoTicketErrorCount > 0) return "会话错误待核对";
         if (isOnline()) return "在线 · " + uin;
         if (isFatalError()) return "启动异常 · " + phase;
         if ("qr-ready".equals(phase)) return "待扫码确认";
         if ("scanned".equals(phase)) return "已扫码 · 待确认";
         if ("verify-required".equals(phase)) return "待完成 QQ 安全验证";
-        if ("quick-login".equals(phase)) return "免扫码快登中…";
-        if (isSessionInitializing()) return "初始化 QQ 会话中…";
-        if ("waiting-manual-login".equals(phase)) return "已掉线 · 待重新上线";
-        if (isMsfDisconnected()) return "长连接断开 · 重连中";
-        if (isSsoTicketInvalid()) return "票据异常 · " + (lastMsfError.isEmpty() ? "-10003" : lastMsfError);
-        if (postWakeSilentSuspected || offlineReason.startsWith("post_wake_")) return "疑似哑火 · 唤醒后零入站";
-        if (outboundFailStreak >= 2L || offlineReason.startsWith("outbound_fail_")) {
-            return "发送连败 · " + (lastOutboundFailCode.isEmpty() ? "1504" : lastOutboundFailCode);
+        if ("quick-login".equals(phase)) {
+            if ("waiting_channel".equals(quickStage)) return "等待 QQ 登录通道";
+            if ("reading_list".equals(quickStage)) return "正在检查本机登录记录";
+            if ("accepted".equals(quickStage)) return "快登已受理 · 待确认身份";
+            if ("unconfirmed".equals(quickStage)) return "已提交快登 · 结果未知";
+            return "正在提交免扫码登录";
         }
-        if (msfZeroHeldMs >= 60_000L || offlineReason.startsWith("msf_zero_")) return "长连挂起 · MSF=0";
-        if ("degraded".equals(phase)) return "连接波动 · 重连中";
+        if (isSessionInitializing()) return "初始化 QQ 会话中…";
+        if ("waiting-manual-login".equals(phase)) return "等待人工登录";
+        if (isMsfDisconnected()) return "长连接断开";
+        if (isSsoTicketInvalid()) return "票据异常" + (lastMsfError.matches("-?[0-9]{1,15}") ? " · " + lastMsfError : "");
+        if (postWakeSilentSuspected || offlineReason.startsWith("post_wake_")) return "唤醒后零入站";
+        if (unconfirmedSinceTraffic >= 2) return "发送回执待核对";
+        if (outboundFailStreak >= 2L || offlineReason.startsWith("outbound_fail_")) {
+            return "连续发送报错" + (lastOutboundFailCode.isEmpty() ? "" : " · " + lastOutboundFailCode);
+        }
+        if (msfZeroHeldMs >= 60_000L || offlineReason.startsWith("msf_zero_")) return "MSF=0 持续记录";
+        if ("degraded".equals(phase)) return "连接状态待核对";
         if (phase.isEmpty() || "stopped".equals(phase)) return "QQ 待启动";
-        return "启动中…";
+        if ("starting".equals(phase)) return "启动中…";
+        if ("requesting-qr".equals(phase)) return "请求二维码中…";
+        return "状态记录 · " + phase;
     }
 
     /** 给人看的一句话人话诊断说明。 */
     public String detailMessage(boolean containerRunning) {
         if (ticketSessionEnded()) {
             String code = offlineReason.substring("sso_ticket_revoked_".length());
-            return "QQ 连接持续返回票据错误（" + code + "），本次会话已停止。请手动获取二维码后扫码登录。";
+            return "连续会话错误（末码 " + code + "）触发本地停止，平台原因未知。"
+                    + (unconfirmedSinceTraffic > 0 ? "停止前有 " + unconfirmedSinceTraffic + " 次发送未获回执。" : "")
+                    + "停止时本机记录：" + quickRecordLabel() + "。可先点「免扫码登录」，不会自动出码。";
         }
-        if ("kicked-offline".equals(phase)) return "已收到 QQ 平台的下线通知。具体触发原因以原始通知或事件记录为准，请手动登录。";
-        if ("token-expired".equals(phase)) return offlineMessage.isEmpty()
-                ? "本次快登票据已失效，请按需手动扫码重新登录。" : offlineMessage;
+        if (hasQuickOutcome()) {
+            String result = quickResult.isEmpty() ? "" : "（原生返回 " + quickResult + "）";
+            if ("rejected".equals(quickStage) && "140022015".equals(quickResult))
+                return ("eligible".equals(quickRecord) ? "已找到本机记录，但" : "")
+                        + "QQ 未接受本次免扫码登录" + result + "，未建立新登录。请手动扫码，不必反复点快登。";
+            switch (quickStage) {
+                case "channel_timeout": return "登录通道未就绪，尚未提交快登。";
+                case "not_submitted": return "本机登录记录：" + quickRecordLabel() + "。未提交快登。";
+                case "unavailable": return "当前 QQ 没有快登接口，未提交快登。";
+                case "cancelled": return "请求已过期或登录方式已变更，未提交快登。";
+                case "identity_rejected": return "返回的账号与机器人身份不符，已在本机拦截。";
+                case "exception": return "快登调用异常，结果未知。请先核对登录状态。";
+                case "verification": return "QQ 要求额外验证" + result + "。请按 QQ 提示操作。";
+                default: return ("eligible".equals(quickRecord) ? "已找到本机快登记录。" : "")
+                        + "上次免扫码登录未通过" + result + "，未建立新登录。需要重新授权时可手动获取二维码。";
+            }
+        }
+        if ("kicked-offline".equals(phase)) return nativeOfflineNotice
+                ? "QQ 原生回调记录了下线通知。请核对通知原文，按需手动登录。"
+                : "最近记录为 QQ 下线，来源未知。请核对原始记录，按需手动登录。";
+        if ("token-expired".equals(phase)) return "最近记录为登录失效。请核对登录返回，按需手动扫码。";
         if (snapshotStale) return snapshotNote();
         if (!containerRunning) return "容器尚未启动，请先点击「启动容器」或「一键部署向导」。";
-        if (!offlineMessage.isEmpty()) return offlineMessage;
+        if (isOnline() && ssoTicketErrorCount > 0) return "收到会话错误，等待新的收发证据。尚未判定下线。";
         if (isOnline()) {
-            return "QQ 原生会话在线（" + uin + "），支持免扫码快登：" + (canQuickLogin ? "是" : "待刷新");
+            return "QQ 协议已就绪（" + uin + "），本机快登记录：" + quickRecordLabel();
         }
         if (isSessionInitializing()) {
             return "登录凭据已确认（" + (uin.isEmpty() ? "加载中" : uin) + "），正在等待 QQ 原生会话与 OneBot 通道就绪（就绪后再显示在线）…";
         }
         if (isFatalError()) {
-            return "QQ 启动异常（" + phase + (error.isEmpty() ? "" : "：" + error) + "），请点击下方「复制诊断日志」查看末尾报错。";
+            return "QQ 启动或运行报错（" + phase + (error.matches("[A-Z][A-Z0-9_]{1,63}") ? "：" + error : "") + "），请核对诊断日志。";
         }
-        if (isMsfDisconnected()) return "QQ 原生通道（MSF）已断开，正在尝试原生重连，也可点击「L1 · QQ 进程内热重连」立即恢复。";
+        if (isMsfDisconnected()) return "快照记录 QQ 原生通道（MSF）断开。请核对后续连接状态。";
         if (isSsoTicketInvalid()) {
-            String err = lastMsfError.isEmpty() ? "-10003" : lastMsfError;
-            String cnt = ssoTicketErrorCount > 0 ? ("（连续 " + ssoTicketErrorCount + " 次）") : "";
-            return "QQ 底层持续返回会话票据失效 " + err + cnt + "，小号可能已在服务端静默掉线，建议点击「热重连」或重新扫码。";
+            String cnt = ssoTicketErrorCount > 0 ? ("（记录 " + ssoTicketErrorCount + " 次）") : "";
+            return shortBadge(true) + cnt + "。请核对原始返回和最近收发记录，登录状态待核对。";
         }
-        if ("degraded".equals(phase)) return "QQ 原生通道探活波动，已保留当前会话并进行温和重连（绝不盲杀重启）。";
+        if (unconfirmedSinceTraffic >= 2) return "已有 " + unconfirmedSinceTraffic + " 次发送未获回执，之后未见新入站或成功出站。送达情况未知，请勿重复发送。";
+        if (isAnomalyDegraded()) return silenceAlertBadge() + "。请核对同期连接和收发记录。";
+        if ("degraded".equals(phase)) return "QQ 状态记录为 degraded，请核对连接及最近收发记录。";
+        if ("qr_request_failed".equals(offlineReason)) return "请求二维码未完成，请核对本次请求记录。";
         if ("waiting-manual-login".equals(phase)) return "当前未登录 QQ，按需选择下方任意上线方式（已关闭后台自动刷码）。";
         if (phase.isEmpty() || "stopped".equals(phase)) return "容器已就绪，尚未收到 QQ 启动状态。请点「打开 QQ」，再按需选择登录方式。";
         if ("qr-ready".equals(phase)) return "二维码已生成，请扫码并在手机上确认登录。";
         if ("scanned".equals(phase)) return "已扫码，请在手机上确认登录。";
         if ("verify-required".equals(phase)) return "请按 QQ 提示完成安全验证。";
-        return "正在初始化 QQ 原生环境…";
+        return shortBadge(true);
     }
 
     /** 仅放行腾讯官方 HTTPS 域名（用于 verifyUrl / qrUrl 安全防线）。 */

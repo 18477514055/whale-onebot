@@ -58,6 +58,8 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
   const rawHttp = UpstreamClient.prototype.call;
   const rawWs = UpstreamClient.prototype.callViaWs;
   const states = new WeakMap();
+  // 只有本轮 HTTP 身份探针自身的失败才可切换通道，业务异常不得授权重投。
+  const fallbackProbes = new WeakMap();
   function state(client) {
     let s = states.get(client);
     if (!s) {
@@ -180,6 +182,8 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
       socket.on('error', invalidateCurrent);
     }
 
+    // 供排队任务识别同一 socket 上的撤销再验身；不公开凭据或验身快照。
+    get connectionEpoch() { return state(this).epoch; }
     get dualVerified() { const snap = state(this).dualProof; return !!snap && current(this,snap); }
     get selfInfo() {
       const s = state(this);
@@ -337,7 +341,9 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
       if (cause) {
         // Only revoke the current generation: an old failed request must not
         // disturb a newer connection. Either way no business call is dispatched.
-        if (current(this, snap)) revoke(this, true);
+        const wasCurrent = current(this, snap);
+        const account = state(this).latchedAccount;
+        if (wasCurrent) revoke(this, true);
         const detail = describeCause(cause);
         console.warn(`[onebot] ${transport} 身份探针失败：${detail || 'unknown'}`);
         const httpStatus = Number(cause?.httpStatus ?? cause?.status ?? 0) || null;
@@ -361,6 +367,7 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
         // a different account"), which is the only case a channel switch may fix.
         error.transportFailure = true;
         error.probeCause = detail;
+        if (wasCurrent && transport === 'http') fallbackProbes.set(error, { snap, account });
         throw error;
       }
       check(this, snap, action, signal);
@@ -435,11 +442,16 @@ function guardedClient(UpstreamClient, ActionError, expected, platform) {
           // proof is taken immediately before it, so the fixed account is still
           // the only thing that can be reached. Strict binding mode
           // (QQ_AGENT_BINDING_ID) keeps its dual requirement and never falls back.
-          const eligible = transport === 'http' && error?.transportFailure === true
+          const probe = fallbackProbes.get(error);
+          // 仅允许本次探针失败自身触发的一次 revoke。更换 socket、配置改回原值、
+          // 或另一个身份事件已撤销验身时，旧操作均就地结束。
+          const eligible = transport === 'http' && probe?.snap === snap && s.epoch === snap.epoch + 1
+            && s.socket === snap.socket
             && !process.env.QQ_AGENT_BINDING_ID && !signal?.aborted;
           if (!eligible) throw error;
           const fresh = snapshot(this);
           if (!current(this, fresh)) throw error;
+          if (probe.account) s.latchedAccount = probe.account;
           console.warn(`[onebot] http 通道身份探针不可用（${error.probeCause || 'transport failure'}），改用已验身的 ws 通道发送 ${action}`);
           try {
             return await dispatch(fresh, 'ws');

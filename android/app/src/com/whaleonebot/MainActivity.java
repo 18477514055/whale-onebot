@@ -68,7 +68,14 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
         com.whaleonebot.ui.ThemeBridge.apply(this);
         super.onCreate(state);
         com.whaleonebot.net.MirrorPrefs.attach(this);
-        if (!ContainerService.isRunning()) ContainerService.start(this);
+        Watchdog.cancel(this);
+        BackgroundPolicy.enabled(this); // Migrate before any health-profile edits.
+        if (!ContainerService.isRunning() && !BackgroundPolicy.stopped(this)) {
+            try {
+                if (BackgroundPolicy.userExit(this)) BackgroundPolicy.stop(this);
+                else ContainerService.start(this, "ui");
+            } catch (RuntimeException e) { toast("后台服务未启动，请手动启动容器"); }
+        }
         if (checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE")
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{
@@ -97,55 +104,8 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
         handler.post(tick);
         handleDeepLinkIntent(getIntent());
         // Retired runtime archive index is not consulted; the core page uses the signed channel.
-        askBatteryExemptionOnce();
-        // 被杀之后自爬：排一次系统闹钟（进程死了闹钟仍在）。
-        Watchdog.schedule(this);
+        BackgroundPolicy.setHidden(this, BackgroundPolicy.hidden(this));
         // Environment provisioning belongs to the signed core installer.
-    }
-
-    /**
-     * 请求「忽略电池优化」。
-     *
-     * <p><b>为什么必须有</b>：2026-11-19 实测被系统杀过一次 ——
-     * logcat 里是 {@code SmartPower: com.whaleonebot(13688): died->invisible(638149ms)}，
-     * 即**退到后台约 10.6 分钟后被厂商省电策略干掉**（不是腾讯踢下线，也不是崩溃）。
-     * 进程一死，容器里的 QQ 与协议端一起没了，表现就是「机器人突然不说话、私聊也不回」。
-     * <p>前台服务需要有，但只有进了电池白名单，厂商的省电策略才会真的放过它。
-     */
-    private void askBatteryExemptionOnce() {
-        try {
-            String pkg = "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS";
-            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
-            if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) return;
-            if (getSharedPreferences("whale", MODE_PRIVATE).getBoolean("batteryAsked", false)) return;
-            getSharedPreferences("whale", MODE_PRIVATE).edit().putBoolean("batteryAsked", true).apply();
-            // [layer: shell-android] 改用统一主题底部面板 PromptSheet，清零全仓最后一处原生 AlertDialog。
-            com.whaleonebot.ui.PromptSheet.showConfirm(
-                    this,
-                    "让机器人常驻后台",
-                    "系统会在你离开 App 约十分钟后把它杀掉，容器里的 QQ 随之掉线，机器人就不说话了。\n\n"
-                            + "点「去设置」把本应用加入「不限制/允许后台运行」，这是机器人能一直在线的必要条件。",
-                    "去设置",
-                    () -> {
-                        try {
-                            android.content.Intent i = new android.content.Intent(
-                                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                            i.setData(android.net.Uri.parse("package:" + getPackageName()));
-                            startActivity(i);
-                        } catch (Exception e) {
-                            // 厂商可能没有这个页面：退回系统电池优化列表
-                            try {
-                                startActivity(new android.content.Intent(
-                                        android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-                            } catch (Exception ignored) { }
-                        }
-                    },
-                    "稍后");
-            // 这个常量只在有该权限时才有意义；没有也不影响上面的判断与跳转。
-            if (pkg.isEmpty()) android.util.Log.d("WhaleOneBot", "battery exemption requested");
-        } catch (Exception e) {
-            android.util.Log.e("WhaleOneBot", "battery exemption prompt failed", e);
-        }
     }
 
     @Override protected void onResume() {
@@ -167,6 +127,11 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
     /** 点击系统 QQ / B 站 / 抖音高优先级通知后，自动切到对应设备并直达目标登录页。 */
     private void handleDeepLinkIntent(Intent intent) {
         if (intent == null || shell == null) return;
+        if (intent.getBooleanExtra("open_workbench", false)) {
+            intent.removeExtra("open_workbench");
+            shell.openWorkbench();
+            return;
+        }
         String peerId = intent.getStringExtra("open_remote_peer");
         if (intent.getBooleanExtra("open_qq_login", false)) {
             intent.removeExtra("open_qq_login");
@@ -191,7 +156,6 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
     @Override public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
         if (shell != null) shell.onRequestPermissionsResult(code, perms, results);
-        if (code == 1 && !ContainerService.isRunning()) ContainerService.start(this);
     }
 
     @Override protected void onDestroy() {
@@ -508,7 +472,7 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
             return;
         }
         ContainerService.stopQqOnly(this);
-        toast("已关闭 QQ。登录态保留着——再点「打开 QQ」不会自动登录，需要免扫码登录或二维码时由你点。");
+        toast("已请求关闭 QQ，不主动清除登录记录。下次可手动尝试免扫码登录。");
     }
 
     @Override public void startQqOnly() {
@@ -530,8 +494,11 @@ public class MainActivity extends Activity implements AppShell.Host, com.whaleon
     }
 
     @Override public void manualQuickLogin() {
-        ContainerService.startQuickLogin(this);
-        toast("已请求一次免扫码登录；失败后不会自动重试。");
+        if (remoteOrNull() != null) { toast("请在运行 QQ 的设备上点击免扫码登录，本机未发起请求。"); return; }
+        new Thread(() -> {
+            String result = ContainerService.startQuickLogin(getApplicationContext());
+            runOnUiThread(() -> toast(result));
+        }, "manual-quick-login").start();
     }
 
     @Override public void restartFullContainer() {

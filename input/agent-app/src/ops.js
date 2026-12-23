@@ -1195,6 +1195,8 @@ function runTarCreate(outFile, dataDir, extra = null) {
   // 部署快照 / 更新缓存都是可重建的大目录；与 scripts/manage.mjs backup 的排除清单保持一致，
   // 否则每周定时备份会把它们整套再打包一份（2026-10 审查 P3）。
   const excludes = ['--exclude=deploy-backups', '--exclude=update-work', '--exclude=update-repository.git',
+    // Chat identities, private history and transient grants are not portable bot data.
+    '--exclude=.room-owner.json*', '--exclude=whale-rooms', '--exclude=bili-protocol.json',
     // 运行态锁/标记：备份/恢复跨主机时 pid/hostname 都是旧的，恢复后可能挡住新实例或永久误报
     '--exclude=.server.lock', '--exclude=.auto-update.lock', '--exclude=.auto-update.lock.takeover',
     '--exclude=.deploy.lock', '--exclude=.deploy.lock.takeover', '--exclude=.deploy-in-progress'];
@@ -1502,6 +1504,9 @@ function unsafeArchiveName(raw) {
 
 function validateTarEntries(stdout) {
   const entries = String(stdout || '').split('\n').map((line) => line.trim()).filter(Boolean);
+  if (entries.some(entry => /(?:^|[\\/])(?:\.room-owner\.json[^\\/]*|whale-rooms)(?:[\\/]|$)/i.test(entry))) {
+    throw new Error('普通备份不得还原房间或设备聊天身份');
+  }
   const unsafe = entries.filter((entry) => unsafeArchiveName(entry));
   if (unsafe.length) throw new Error(`归档包含不安全路径：${unsafe.slice(0, 3).join('、')}`);
   return entries;
@@ -1688,11 +1693,18 @@ async function cmdRestore(args) {
       fs.mkdirSync(path.dirname(targetDir), { recursive: true });
       fs.cpSync(dataRoot, targetDir, { recursive: true, force: true });
       // 旧归档可能带着源主机的锁/中断标记（pid/hostname 都不属于本机）：恢复后必须清掉。
-      for (const runtimeFile of ['.server.lock', '.auto-update.lock', '.auto-update.lock.takeover',
+      for (const runtimeFile of ['.server.lock', 'bili-protocol.json', '.auto-update.lock', '.auto-update.lock.takeover',
         '.deploy.lock', '.deploy.lock.takeover', '.deploy-in-progress']) {
         try { fs.rmSync(path.join(targetDir, runtimeFile), { recursive: true, force: true }); } catch { /* 忽略 */ }
       }
       try { fs.chmodSync(targetDir, 0o700); } catch { /* 忽略 */ }
+      // Last operation before commit: preserve this machine's room directory,
+      // never import someone else's room or duplicate its writer identity.
+      if (previousMoved && exists(path.join(pre,'whale-rooms'))) {
+        const localRooms = path.join(pre,'whale-rooms');
+        if (!fs.lstatSync(localRooms).isDirectory()) throw Error('本机房间目录异常');
+        fs.renameSync(localRooms,path.join(targetDir,'whale-rooms'));
+      }
       committed = true;
     } catch (error) {
       ngLine(`恢复失败：${error?.message || error}`);
@@ -1736,7 +1748,14 @@ async function cmdRestore(args) {
           try {
             const failed = `${targetDir}.restore-failed-${stamp}`;
             if (exists(targetDir)) fs.renameSync(targetDir, failed);
-            if (exists(pre)) fs.renameSync(pre, targetDir);
+            if (exists(pre)) {
+              const rooms = path.join(failed,'whale-rooms');
+              if (exists(rooms)) {
+                if (!fs.lstatSync(rooms).isDirectory()) throw Error('回退时本机房间目录异常');
+                fs.renameSync(rooms,path.join(pre,'whale-rooms'));
+              }
+              fs.renameSync(pre, targetDir);
+            }
             systemctlUser(['start', cfg.service], { timeout: 60000 });
             ngLine(`已回滚；恢复失败的数据留在 ${failed}`);
           } catch (rollbackError) {

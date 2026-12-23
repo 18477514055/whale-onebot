@@ -9,8 +9,10 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
-import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -43,52 +45,69 @@ public final class BiliRuntime {
     private BiliRuntime() {
     }
 
-    /** 该机器人所有「行为层可能落盘」的目录（只返回真实存在的）。 */
+    // Match the actual worker contract (binding-supervisor.mjs). Never broadcast
+    // one account's policy or its protocol grant into all worker directories.
+    private static boolean safe(String value) {
+        return value != null && value.matches("[A-Za-z0-9_-]{1,128}");
+    }
+    private static BotRegistry.Binding slot(BotRegistry.Bot bot,String id) {
+        if (bot == null || !safe(id) || !safe(bot.id) || !BotRegistry.KIND_BUILTIN.equals(bot.runtimeKind)) return null;
+        BotRegistry.Binding found=null;
+        for (BotRegistry.Binding b:bot.bindings) if (id.equalsIgnoreCase(b.id)) {
+            if(found!=null || !id.equals(b.id) || !b.hostedBili()
+                    || !b.accountId.matches("[1-9][0-9]{0,15}") || Long.parseLong(b.accountId)>9007199254740991L) return null;
+            found=b;
+        }
+        return found;
+    }
+    private static boolean managed(BotRegistry.Bot bot) {
+        return bot.coreInstanceId!=null && !bot.coreInstanceId.isEmpty() && !bot.coreInstanceId.equals("legacy-"+bot.id);
+    }
+    public static boolean ownsBehavior(String botId,String bindingId) {
+        if(BotRegistry.isRemoteMode() || RemoteBridge.isRemote())return false;
+        BotRegistry.Bot bot=BotRegistry.get(botId);
+        if (slot(bot,bindingId)==null) return false;
+        if (managed(bot)) return safe(bot.coreInstanceId);
+        BotRegistry.Bot primary=BotRegistry.primary();
+        if(primary==null || !bot.id.equals(primary.id)) return false;
+        for (BotRegistry.Binding b:bot.bindings) if(b.hostedBili())return b.id.equals(bindingId);
+        return false;
+    }
+    static File targetDir(Context ctx,String botId,String bindingId) {
+        if(ctx==null || !ownsBehavior(botId,bindingId))return null;
+        BotRegistry.Bot bot=BotRegistry.get(botId);
+        BotRegistry.Binding row=slot(bot,bindingId);
+        if(row==null)return null;
+        File base=new File(ctx.getFilesDir(),"rootfs");
+        File dir=new File(base,managed(bot)?"opt/whale/instance-data/"+bot.coreInstanceId+"/channels/"+bindingId+"/"+botId+"/workers/"+bindingId+"/bilibili-"+row.accountId:"agent/data");
+        try {
+            if (!dir.isDirectory() || !dir.getCanonicalFile().equals(dir.getAbsoluteFile())) return null;
+            if (managed(bot)) {
+                // managedInstance() must claim the empty worker directory first. An early
+                // config write would prevent it starting; a foreign marker is never ours.
+                File marker = new File(dir,".whale-binding");
+                String identity = new JSONArray().put(botId).put(bindingId).put("bilibili").put(row.accountId).toString();
+                if (!Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS) || marker.length()!=identity.length()
+                        || !identity.equals(new String(Files.readAllBytes(marker.toPath()),StandardCharsets.UTF_8))) return null;
+            }
+            return dir;
+        }
+        catch(Exception unavailable){return null;}
+    }
+    /** 只列该机器人负责运行行为调度的目录。 */
     public static List<File> dataDirs(Context ctx, String botId) {
         List<File> out = new ArrayList<File>();
-        if (ctx == null) return out;
-        File files = ctx.getFilesDir();
-        File legacy = new File(files, "rootfs/agent/data");
-        if (legacy.isDirectory()) out.add(legacy);
-        if (botId == null || botId.isEmpty()) return out;
-        // 补齐旧版伴生目录（rootfs/opt/whale/bindings/<botId>/workers/<bindingId>/*），消除 B 站伴生静默断层
-        File legacyWorkers = new File(files, "rootfs/opt/whale/bindings/" + botId + "/workers");
-        File[] legacyBindingDirs = legacyWorkers.listFiles();
-        if (legacyBindingDirs != null) {
-            for (File wb : legacyBindingDirs) {
-                File[] inner = wb.listFiles();
-                if (inner == null) continue;
-                for (File w : inner) {
-                    if (w.isDirectory() && !out.contains(w)) out.add(w);
-                }
-            }
-        }
-        File dataRoot = new File(files, "rootfs/opt/whale/instance-data");
-        File[] instances = dataRoot.listFiles();
-        if (instances == null) return out;
-        for (File instance : instances) {
-            File channels = new File(instance, "channels");
-            File[] bindings = channels.listFiles();
-            if (bindings == null) continue;
-            for (File binding : bindings) {
-                File botDir = new File(binding, botId);
-                File workers = new File(botDir, "workers");
-                File[] workerBindings = workers.listFiles();
-                if (workerBindings == null) continue;
-                for (File workerBinding : workerBindings) {
-                    File[] workers2 = workerBinding.listFiles();
-                    if (workers2 == null) continue;
-                    for (File worker : workers2) {
-                        if (worker.isDirectory()) out.add(worker);
-                    }
-                }
-            }
+        BotRegistry.Bot bot=BotRegistry.get(botId);
+        if (bot!=null) for(BotRegistry.Binding b:bot.bindings){
+            File dir=targetDir(ctx,botId,b.id);
+            if(dir!=null&&!out.contains(dir))out.add(dir);
         }
         return out;
     }
 
     /** 把 App 侧配置拼成行为层要读的那份 JSON。键名一一对应，只加几个信封字段。 */
     public static JSONObject compose(Context ctx, String botId, String bindingId) {
+        if (!ownsBehavior(botId,bindingId)) return new JSONObject();
         JSONObject src = BiliSettings.get(ctx, botId, bindingId);
         JSONObject out = new JSONObject();
         try {
@@ -104,6 +123,11 @@ public final class BiliRuntime {
             out.put("enabled", BotRegistry.platformEnabled(botId, "bilibili"));
             out.put("botId", botId == null ? "" : botId);
             out.put("bindingId", bindingId == null ? "" : bindingId);
+            BotRegistry.Bot bot=BotRegistry.get(botId);
+            BotRegistry.Binding row=slot(bot,bindingId);
+            if(row==null)return new JSONObject();
+            out.put("selfId",row.accountId);
+            out.put("behaviorOwner",managed(bot)?"managed":"worker");
             // 作息窗（browse.windows）是用户在自己手机上填的钟点，而容器跑的是 UTC。
             // 不把手机时区偏移一起下发，「活跃时段 09:00-12:00」在东八区会整体偏 8 小时
             // （真机实测 2026-11-22：设了时段却整天不动作，因为容器里算出来是 01:00-04:00）。
@@ -112,19 +136,20 @@ public final class BiliRuntime {
                     java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000);
             out.put("updatedAt", System.currentTimeMillis());
         } catch (Exception ignored) {
+            return new JSONObject();
         }
         return out;
     }
 
     /**
-     * 把配置写到每个已存在的 dataDir。返回写成功的目录数。
+     * 只写当前绑定已认领的目录。返回写成功的目录数。
      * 先写临时文件再改名：行为层可能正好在同一个目录里读，读到半份 JSON 会静默不启动。
      */
     public static int publish(Context ctx, String botId, String bindingId) {
-        List<File> dirs = dataDirs(ctx, botId);
-        if (dirs.isEmpty()) return 0;
+        File dir=targetDir(ctx,botId,bindingId);
+        if (dir==null) return 0;
         JSONObject config = compose(ctx, botId, bindingId);
-        return writeEach(ctx, botId, CONFIG_FILE, config.toString()) ? dirs.size() : 0;
+        return config.has("behaviorOwner") && writeEach(Collections.singletonList(dir), CONFIG_FILE, config.toString()) ? 1 : 0;
     }
 
     /** 关闭：写一份 enabled=false，让行为层下一轮不再自己起（不停进程）。 */
@@ -132,7 +157,7 @@ public final class BiliRuntime {
         List<File> dirs = dataDirs(ctx, botId);
         if (dirs.isEmpty()) return 0;
         String text = "{\"enabled\":false,\"updatedAt\":" + System.currentTimeMillis() + "}";
-        return writeEach(ctx, botId, CONFIG_FILE, text) ? dirs.size() : 0;
+        return writeEach(dirs, CONFIG_FILE, text) ? dirs.size() : 0;
     }
 
     /**
@@ -142,7 +167,13 @@ public final class BiliRuntime {
      * 只有持有那一次 Run 的 App 知道。行为 worker 如果自己猜端口/令牌，只会一直 401。
      * 令牌只落在应用私有目录（与配置同一层信任），不上网、不进日志。
      */
-    public static boolean publishProtocol(Context ctx, String botId, String selfId, int port, String token) {
+    public static boolean publishProtocol(Context ctx, String botId, String bindingId, String selfId, int port, String token) {
+        BotRegistry.Bot bot=BotRegistry.get(botId);
+        BotRegistry.Binding row=slot(bot,bindingId);
+        File dir=targetDir(ctx,botId,bindingId);
+        if(row==null || !row.accountId.equals(selfId) || dir==null)return false;
+        // Managed schedulers already own an authenticated client; no second bearer file.
+        if(managed(bot))return true;
         if (port < 1024 || port > 65535) return false;
         if (token == null || token.length() < 16) return false;
         JSONObject doc = new JSONObject();
@@ -151,11 +182,18 @@ public final class BiliRuntime {
             doc.put("token", token);
             doc.put("selfId", selfId == null ? "" : selfId);
             doc.put("botId", botId == null ? "" : botId);
+            doc.put("bindingId",bindingId);
+            doc.put("behaviorOwner","worker");
             doc.put("updatedAt", System.currentTimeMillis());
         } catch (Exception ignored) {
             return false;
         }
-        return writeEach(ctx, botId, PROTOCOL_FILE, doc.toString());
+        return writeEach(Collections.singletonList(dir), PROTOCOL_FILE, doc.toString());
+    }
+
+    public static void clearSlot(Context ctx,String botId,String bindingId){
+        File dir=targetDir(ctx,botId,bindingId);
+        if(dir!=null)new File(dir,PROTOCOL_FILE).delete();
     }
 
     /** 协议端停了就把端点抹掉：留着一份过期端口只会让 worker 一直连不上还以为是网络问题。 */
@@ -172,11 +210,16 @@ public final class BiliRuntime {
      */
     public static List<JSONObject> pendingComments(Context ctx, String botId) {
         List<JSONObject> out = new ArrayList<JSONObject>();
-        for (File dir : dataDirs(ctx, botId)) {
+        BotRegistry.Bot bot=BotRegistry.get(botId);
+        if (bot==null) return out;
+        for (BotRegistry.Binding binding:bot.bindings) {
+            File dir=targetDir(ctx,botId,binding.id);
+            if (dir==null) continue;
             File file = new File(new File(dir, LIBRARY_DIR), "pending.jsonl");
             if (!file.isFile()) continue;
             BufferedReader reader = null;
             try {
+                if(!file.getCanonicalFile().equals(file.getAbsoluteFile()))continue;
                 reader = new BufferedReader(new InputStreamReader(new FileInputStream(file), "UTF-8"));
                 String line;
                 while ((line = reader.readLine()) != null) {
@@ -185,7 +228,10 @@ public final class BiliRuntime {
                     try {
                         JSONObject row = new JSONObject(trimmed);
                         if (!"pending".equals(row.optString("status", ""))) continue;
-                        if (row.optString("id", "").isEmpty()) continue;
+                        if (!ownedDraft(row,botId,binding)) continue;
+                        row.put("botId",botId);
+                        row.put("bindingId",binding.id);
+                        row.put("decisionKey",decisionKey(botId,binding,row.getString("id")));
                         out.add(row);
                     } catch (Exception ignored) {
                     }
@@ -209,70 +255,87 @@ public final class BiliRuntime {
         return out;
     }
 
+    // The legacy worker directory survives account changes. Never infer its draft
+    // owner from the current login. The UI key is not the worker's on-disk id.
+    private static boolean ownedDraft(JSONObject row,String botId,BotRegistry.Binding binding) {
+        Object id=row.opt("id");
+        return id instanceof String && !((String)id).isEmpty() && ((String)id).length()<=128
+                && binding.accountId.equals(row.opt("accountId"))
+                && (!row.has("selfId") || binding.accountId.equals(row.opt("selfId")))
+                && (!row.has("botId") || botId.equals(row.opt("botId")))
+                && (!row.has("bindingId") || binding.id.equals(row.opt("bindingId")));
+    }
+    private static String decisionKey(String botId,BotRegistry.Binding binding,String id) {
+        return "@"+botId+":"+binding.id+":"+binding.accountId+":"+id;
+    }
+
     /**
      * 给运行端下一条「通过 / 不通过」命令。
      * App 不自己发评论：协议端令牌那套语义只属于运行端（D287），App 只表达意图。
      */
     public static boolean commandPending(Context ctx, String botId, String action, String id) {
         if (!"approve".equals(action) && !"reject".equals(action)) return false;
-        if (id == null || id.isEmpty() || id.length() > 128) return false;
-        List<File> dirs = dataDirs(ctx, botId);
-        if (dirs.isEmpty()) return false;
+        // Two safe identifiers, numeric UID, raw draft id and four separators.
+        if (id == null || id.isEmpty() || id.length() > 128+128+16+128+4) return false;
+        BotRegistry.Bot bot=BotRegistry.get(botId);
+        if(bot==null || RemoteBridge.isRemote() || BotRegistry.isRemoteMode())return false;
+        File owner=null;
+        String draftId=null;
+        BotRegistry.Binding selected=null;
+        for(BotRegistry.Binding binding:bot.bindings){
+            if(id.startsWith("@") && !id.startsWith(decisionKey(botId,binding,""))) continue;
+            File dir=targetDir(ctx,botId,binding.id);
+            if(dir==null)continue;
+            File file=new File(new File(dir,LIBRARY_DIR),"pending.jsonl");
+            if(!file.isFile())continue;
+            try {
+                if(!file.getCanonicalFile().equals(file.getAbsoluteFile()))return false;
+            } catch(Exception invalid){return false;}
+            try(BufferedReader reader=Files.newBufferedReader(file.toPath(),StandardCharsets.UTF_8)){
+                String line;
+                while((line=reader.readLine())!=null){
+                    if(line.trim().isEmpty())continue;
+                    JSONObject candidate=new JSONObject(line);
+                    if(!"pending".equals(candidate.optString("status")))continue;
+                    String raw=candidate.optString("id");
+                    if(!id.equals(id.startsWith("@") ? decisionKey(botId,binding,raw) : raw))continue;
+                    if(owner!=null || !ownedDraft(candidate,botId,binding))return false;
+                    owner=dir;draftId=raw;selected=binding;
+                }
+            }catch(Exception invalid){return false;}
+        }
+        if (owner==null || selected!=slot(BotRegistry.get(botId),selected.id)
+                || !owner.equals(targetDir(ctx,botId,selected.id)))return false;
         JSONObject row = new JSONObject();
         try {
-            row.put("id", id);
+            row.put("id", draftId);
             row.put("action", action);
+            row.put("accountId",selected.accountId);
+            row.put("bindingId",selected.id);
+            row.put("botId",botId);
             row.put("at", System.currentTimeMillis());
+            Files.write(new File(owner,PENDING_COMMAND_FILE).toPath(),(row.toString()+"\n").getBytes(StandardCharsets.UTF_8),
+                    StandardOpenOption.CREATE,StandardOpenOption.APPEND,LinkOption.NOFOLLOW_LINKS);
+            return true;
         } catch (Exception ignored) {
             return false;
         }
-        boolean any = false;
-        for (File dir : dirs) {
-            File target = new File(dir, PENDING_COMMAND_FILE);
-            FileOutputStream fos = null;
-            OutputStreamWriter writer = null;
-            try {
-                fos = new FileOutputStream(target, true);
-                writer = new OutputStreamWriter(fos, "UTF-8");
-                writer.write(row.toString());
-                writer.write('\n');
-                writer.flush();
-                any = true;
-            } catch (Exception ignored) {
-            } finally {
-                try {
-                    if (writer != null) writer.close();
-                    else if (fos != null) fos.close();
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        return any;
     }
 
-    private static boolean writeEach(Context ctx, String botId, String name, String text) {
-        List<File> dirs = dataDirs(ctx, botId);
+    private static synchronized boolean writeEach(List<File> dirs, String name, String text) {
         if (dirs.isEmpty()) return false;
         boolean any = false;
         for (File dir : dirs) {
             File target = new File(dir, name);
-            File temp = new File(dir, name + ".tmp");
-            OutputStreamWriter writer = null;
+            File temp = null;
             try {
-                writer = new OutputStreamWriter(new FileOutputStream(temp, false), "UTF-8");
-                writer.write(text);
-                writer.flush();
-                writer.close();
-                writer = null;
-                if (target.exists() && !target.delete()) continue;
-                if (temp.renameTo(target)) any = true;
+                temp = File.createTempFile(name, ".tmp", dir);
+                Files.write(temp.toPath(),text.getBytes(StandardCharsets.UTF_8),StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS);
+                Files.move(temp.toPath(),target.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                any = true;
             } catch (Exception ignored) {
             } finally {
-                try {
-                    if (writer != null) writer.close();
-                } catch (Exception ignored) {
-                }
-                if (temp.exists()) temp.delete();
+                if (temp!=null) temp.delete();
             }
         }
         return any;
@@ -289,6 +352,7 @@ public final class BiliRuntime {
             if (!file.isFile()) continue;
             BufferedReader reader = null;
             try {
+                if(!file.getCanonicalFile().equals(file.getAbsoluteFile()))continue;
                 long length = file.length();
                 long skip = Math.max(0L, length - 512L * 1024L);
                 FileInputStream in = new FileInputStream(file);
@@ -334,19 +398,23 @@ public final class BiliRuntime {
             JSONObject row = new JSONObject(trimmed);
             long at = row.optLong("at", row.optLong("ts", row.optLong("t", 0L)));
             if (at <= 0L) return null;
-            String type = row.optString("type", row.optString("action", ""));
+            // The scheduler writes event provenance in kind; action can be the
+            // underlying operation even for a local block or an unconfirmed call.
+            String type = row.optString("type", row.optString("kind", row.optString("action", "")));
             String kind = dashboardKind(type);
             JSONObject out = new JSONObject();
             out.put("t", at);
             out.put("kind", kind);
             out.put("title", row.optString("bvid", row.optString("title", "")));
             // 跳过 / 被限流不是「成功」：看板上的三个字得对得上真实发生的事。
-            String result = "ok";
-            if (kind.endsWith("_skipped") || kind.equals("blocked") || kind.endsWith("_error") || kind.equals("loop_error")) {
-                result = "error".equals(kind) || kind.endsWith("_error") || kind.equals("loop_error") ? "fail" : "skip";
-            } else if (kind.equals("error")) {
-                result = "fail";
-            }
+            String result = "record";
+            if(type.endsWith("_unknown"))result="unknown";
+            else if(type.endsWith("_error")||type.endsWith("_failed")||type.equals("error"))result="fail";
+            else if(type.endsWith("_skipped")||type.endsWith("blocked")||type.endsWith("_rejected")||type.equals("read_cooldown")||type.equals("backoff_set"))result="skip";
+            else if(type.equals("comment_queued"))result="pending";
+            else if(type.equals("comment_sent")||type.equals("dm_replied")||type.equals("browse_recorded")||
+                    (type.equals("comment")&&row.optString("detail").startsWith("平台已受理（rpid ")))result="ok";
+            out.put("event",type);
             out.put("result", result);
             out.put("detail", row.optString("detail", row.optString("reason", "")));
             out.put("source", "runtime");
@@ -361,7 +429,7 @@ public final class BiliRuntime {
         if (type == null) return "";
         String t = type.toLowerCase();
         if (t.startsWith("browse") || t.equals("tick") || t.startsWith("watch")) return "browse";
-        if (t.equals("comment") || t.equals("comment_sent") || t.equals("pending_approved")) return "comment";
+        if (t.equals("comment") || t.equals("comment_sent") || t.equals("comment_unknown") || t.equals("comment_blocked")) return "comment";
         if (t.equals("comment_error")) return t;   // 失败单独一类：不能被算进「发出评论」
         if (t.startsWith("like")) return "like";
         if (t.startsWith("coin")) return "coin";

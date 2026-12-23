@@ -15,11 +15,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CredentialVault } from './vault.mjs';
+import { defaultLinuxHome } from '../../runtime-core/paths.mjs';
 import { BotSupervisor, QQ_RUN_MODES } from './bot-registry.mjs';
 import { HealthArchiveEngine } from './health-archive.mjs';
 import { readMonitorEventsFile, translateMonitorEvent } from '../../src/protocol/monitor-telemetry.mjs';
 import { createProxiedFetch, maskProxyUrl, normalizeProxyUrl } from '../../src/bridge/proxy-fetch.mjs';
 import { ModelLibraryStore } from './model-library.mjs';
+import { ExtensionLibrary, LibraryError, libraryOnlyRoute } from './extension-library.mjs';
 import { LocalOpenAiGateway } from './openai-gateway.mjs';
 import { BUILTIN_BEHAVIOR_PRESETS, applyBehaviorPreset, exportSanitizedPreset, sanitizeImportedPreset } from '../../runtime-core/behavior-presets.mjs';
 import {
@@ -131,9 +133,184 @@ async function readJsonBody(req) {
   return JSON.parse(buf.toString('utf8'));
 }
 
+// The browser can request a challenge, but only the local OS account reading the
+// live instance grant can approve it. No owner/console key crosses this boundary.
+const CHAT_PATH = '/api/desktop-chat';
+const CHAT_ID = /^[a-z0-9][a-z0-9_-]{0,70}$/i;
+const CHAT_UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+const CHAT_CHALLENGE = /^[a-f0-9]{32}$/;
+const CHAT_KEY = /^[a-f0-9]{64}$/;
+const chatValid = (re, s) => typeof s === 'string' && re.test(s);
+function chatCheck(condition) { if (!condition) throw new Error('Invalid local room binding'); }
+
+function chatFile(file, limit, ownerOnly = false, startedAt = 0) {
+  const stat = fs.lstatSync(file);
+  chatCheck(stat.isFile() && stat.mtimeMs >= startedAt && stat.size <= limit && stat.nlink === 1 && fs.realpathSync(file) === file);
+  if (ownerOnly && process.getuid) chatCheck(stat.uid === process.getuid() && !(stat.mode & 0o077));
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function localCoreTarget(home, botId, startedAt = 0, includeRoomGrant = false) {
+  chatCheck(chatValid(CHAT_ID, botId));
+  const root = fs.realpathSync(home);
+  const reg = chatFile(path.join(root, 'bots.json'), 8 << 20);
+  const bot = reg.bots.find(b => b.id === botId);
+  chatCheck(bot && chatValid(CHAT_ID, bot.coreId) && (bot.coreMode === undefined || bot.coreMode === 'builtin'));
+  const core = reg.cores.filter(c => c.id === bot.coreId);
+  chatCheck(core.length === 1 && core[0].kind === 'builtin' && core[0].ownerId === botId);
+  const port = bot.agentPort;
+  chatCheck(Number.isInteger(port) && port > 0 && port <= 65535 &&
+    reg.bots.filter(b => b.id === botId || b.coreId === bot.coreId || Number(b.agentPort) === port).length === 1);
+  const dir = path.join(root, 'instance-data', bot.coreId);
+  const grant = includeRoomGrant ? chatFile(path.join(dir, '.room-owner.json'), 4096, true, startedAt) : null;
+  const generation = grant ? null : chatFile(path.join(dir, '.server.lock'), 4096, true, startedAt);
+  if (grant) chatCheck(grant.botId === botId && grant.port === port && chatValid(CHAT_KEY, grant.ownerKey) && chatValid(CHAT_UUID, grant.scopeId));
+  else chatCheck(generation?.botId === botId && generation.coreId === bot.coreId && generation.managed === false && chatValid(CHAT_UUID,generation.runId));
+  const config = chatFile(path.join(dir, 'config.json'), 8 << 20);
+  chatCheck(Number(config.server?.port) === port && isLoopbackHost(config.server?.host));
+  const token = String(config.server.token ?? '').trim();
+  chatCheck(/^[ -~]{0,8192}$/.test(token));
+  const binding = {botId, coreId:bot.coreId, port, scope:grant ? grant.scopeId : generation.runId, token};
+  return includeRoomGrant ? {...binding, key:grant.ownerKey, config, onebotToken:bot.onebotToken} : binding;
+}
+
+function chatTarget(home, botId, startedAt = 0) {
+  return localCoreTarget(home, botId, startedAt, true);
+}
+
+function chatProof(target, challenge, port) {
+  const data = ['whale.desktop-chat.v1', port, target.botId, target.coreId, target.port, target.scope, challenge];
+  return crypto.createHmac('sha256', target.key).update(JSON.stringify(data)).digest('hex');
+}
+
+// Agent requests use a private connection. Never reconnect after /healthz: the
+// listener at the same port might have changed before we send either key.
+function chatHttp(port, route, body, {agent = false, socket, headers = {}, limit = 65536, timeout = 5000} = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body && Buffer.from(JSON.stringify(body));
+    const req = http.request({hostname:'127.0.0.1', port, path:route, agent, method:data ? 'POST' : 'GET',
+      headers:{...headers, ...(data ? {'Content-Type':'application/json','Content-Length':data.length} : {})}}, async res => {
+      try {
+        const chunks = []; let size = 0;
+        for await (const c of res) { size += c.length; chatCheck(size <= limit); chunks.push(c); }
+        resolve({status:res.statusCode, socket:req.socket,
+          doc:res.statusCode === 200 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null});
+      } catch (err) { reject(err); }
+    });
+    const timer = setTimeout(() => req.destroy(new Error('Local chat timeout')), timeout);
+    req.on('close', () => clearTimeout(timer));
+    req.on('error', reject);
+    req.once('socket', connected => {
+      if (socket && socket !== connected) return req.destroy(new Error('Agent connection changed'));
+      req.end(data);
+    });
+  });
+}
+
+async function approveDesktopChat([botId, challenge, portText]) {
+  const port = Number(portText);
+  chatCheck(Number.isInteger(port) && port > 0 && port <= 65535 && chatValid(CHAT_CHALLENGE, challenge));
+  const target = chatTarget(defaultLinuxHome(), botId);
+  const approval = await chatHttp(port, CHAT_PATH + '/approve', {botId, challenge, proof:chatProof(target, challenge, port)});
+  chatCheck(approval.status === 200 && approval.doc?.ok === true);
+}
+
+function chatOperation({op, roomId, taskId, decision, requestId, title, text, permission, code, name, permanent, peer}) {
+  if (op === 'list') return [''];
+  if (op === 'create') return ['', {title}];
+  if (op === 'join') return ['/join', {code, name, permanent: Boolean(permanent)}];
+  if (op === 'forget') return ['/forget', {peer}];
+  chatCheck(chatValid(CHAT_UUID, roomId));
+  if (op === 'view') return [`/${roomId}`];
+  if (op === 'invite') return [`/${roomId}/invite`, {}];
+  if (op === 'revoke') return [`/${roomId}/revoke`, {}];
+  if (op === 'leave') return [`/${roomId}/leave`, {}];
+  if (op === 'decide') {
+    chatCheck(chatValid(CHAT_UUID, taskId) && ['cancel','confirm','deploy','rollback'].includes(decision));
+    return [`/${roomId}/tasks/${taskId}`, {decision}];
+  }
+  chatCheck(chatValid(CHAT_UUID, requestId));
+  if (op === 'send') return [`/${roomId}/messages`, {text, requestId}];
+  chatCheck(op === 'propose' && ['read','limited','full'].includes(permission));
+  return [`/${roomId}/tasks`, {title, permission, requestId}];
+}
+
+// Return only display fields. Do not reflect upstream errors, configs, paths,
+// authentication headers, or credentials embedded in generated text.
+function chatDisplay(doc, target, op, roomId) {
+  chatCheck(doc?.ok === true && doc.botId === target.botId && doc.scopeId === target.scope);
+  const secrets = new Set([target.key, target.token, target.onebotToken].filter(Boolean));
+  const collect = (obj, path = '') => {
+    if (obj && typeof obj === 'object') {
+      for (const [k,v] of Object.entries(obj)) collect(v, path + '.' + k);
+    } else if (typeof obj === 'string' && obj.trim() && /keys?(?:\.|$)|token(?!saver)|secret|cookie|password|passwd|credential|authorization/i.test(path)) secrets.add(obj.trim());
+  };
+  collect(target.config);
+  const safe = value => {
+    if (typeof value !== 'string') return '';
+    for (const secret of secrets) if (value.includes(secret)) return '[已隐藏敏感内容]';
+    return /WROOM1\.|\b(?:bearer|basic)\s+\S+|(?:sk-|ghp_|github_pat_)[\w-]{12,}|(?:api[_-]?key|token|password|secret|cookie|ownerKey|SESSDATA|bili_jct|密钥|令牌)["']?\s*[:=：]\s*\S+|-----BEGIN [^\n]*PRIVATE KEY/i.test(value) ? '[已隐藏敏感内容]' : value;
+  };
+  const brief = r => {
+    chatCheck(chatValid(CHAT_UUID, r.id) && Number.isSafeInteger(r.humanCount) && r.humanCount >= 1);
+    return {id:r.id, title:safe(r.title), humanCount:r.humanCount, everMulti:r.everMulti !== false,
+      joined:r.joined !== false && r.joined !== undefined, busy:r.busy === true};
+  };
+  if (op === 'list' || op === 'forget') {
+    const friends = Array.isArray(doc.friends)
+      ? doc.friends.slice(0, 128).map(f => ({
+          peer: safe(f?.peer || f?.id || ''),
+          name: safe(f?.name || ''),
+          roomId: chatValid(CHAT_UUID, f?.roomId) ? f.roomId : ''
+        }))
+      : [];
+    if (op === 'forget') return {friends};
+    chatCheck(Array.isArray(doc.rooms) && doc.rooms.length <= 256 + 32);
+    return {rooms:doc.rooms.map(brief), friends};
+  }
+  if (op === 'invite') {
+    const code = typeof doc.code === 'string' && /^WROOM1\.[A-Za-z0-9_.-]{16,4096}$/.test(doc.code) ? doc.code : '';
+    return {invite: {code, expiresAt: Number(doc.expiresAt || 0), permanent: Boolean(doc.permanent)}};
+  }
+  if (op === 'revoke') return {revoked: true};
+  if (op === 'leave') return {left: doc.left !== false};
+  if (op === 'join' && doc.room) {
+    const joinedRoom = brief(doc.room);
+    return {room: {...joinedRoom, messages: [], tasks: []}};
+  }
+  const room = brief(doc.room);
+  chatCheck(op === 'create' || room.id === roomId);
+  const {messages, tasks} = doc.room;
+  chatCheck(Array.isArray(messages) && messages.length <= 100);
+  room.messages = messages.map(m => ({role:safe(m.role), text:safe(m.text), author:safe(m.author), at:Number(m.at)}));
+  room.tasks = [];
+  if (room.humanCount === 1 && !room.everMulti && !room.joined) {
+    chatCheck(Array.isArray(tasks) && tasks.length <= 30);
+    room.tasks = tasks.map(t => {
+      chatCheck(chatValid(CHAT_UUID, t.id));
+      return {id:t.id, title:safe(t.title), permission:safe(t.permission), status:safe(t.status), summary:safe(t.summary),
+        artifact:t.status === 'ready' ? safe(t.artifact) : '', at:Number(t.at)};
+    });
+  }
+  return {room};
+}
+
+function privateChatPath(route) {
+  try { return /(?:^|\/)(?:rooms|desktop-chat)(?:\/|$)/i.test(decodeURIComponent(route.split('?')[0]).replaceAll('\\','/')); }
+  catch { return true; }
+}
+
 function proxyToLocalPort(req, res, port, targetPath, { bearerToken = '' } = {}) {
+  if (privateChatPath(targetPath)) return sendJson(res,403,{ok:false,error:'仅限本机聊天专用入口'});
+  if (libraryOnlyRoute(targetPath) && (req.socket.remoteAddress !== '127.0.0.1' ||
+      req.socket.localAddress !== '127.0.0.1' || (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) ||
+      Object.keys(req.headers).some(k=>/^(?:forwarded|x-forwarded-.*|x-real-ip|via)$/i.test(k)))) {
+    return sendJson(res,403,{ok:false,error:'仅限本机扩展库'});
+  }
   return new Promise((resolve) => {
     const headers = { ...req.headers, host: `127.0.0.1:${port}` };
+    delete headers['x-whale-room-owner'];
+    if (headers.cookie?.includes('whale_room_')) delete headers.cookie;
     if (bearerToken) {
       headers['authorization'] = `Bearer ${bearerToken}`;
       headers['x-console-token'] = bearerToken;
@@ -183,6 +360,7 @@ export class WhaleLinuxDaemon {
     this.vault = new CredentialVault(this.supervisor.paths.secretsDir, { seed: options.vaultSeed });
     this.archive = new HealthArchiveEngine(path.join(this.supervisor.paths.stateDir, 'health-archive.json'));
     this.modelLibrary = new ModelLibraryStore({ whaleHome: this.supervisor.paths.home, vault: this.vault });
+    this.extensionLibrary = new ExtensionLibrary(this.supervisor.paths.home, this.repoRoot);
     this.peerBotCache = new Map(); // peerId -> { updatedAt, bots }（离线设备保留上次缓存摘要）
     this.llmGateway = new LocalOpenAiGateway({
       stateDir: this.supervisor.paths.stateDir,
@@ -192,6 +370,7 @@ export class WhaleLinuxDaemon {
       peerBotCache: this.peerBotCache
     });
     this.daemonToken = this.vault.getOrCreateToken('daemon:token');
+    this.chatSessions = new Map();
     this.webDistDir = options.webDistDir || path.join(this.repoRoot, 'linux', 'web-ui', 'dist');
     this.p2pHost = options.p2pHost || null;
     this.controllerPool = options.controllerPool || null;
@@ -392,16 +571,167 @@ export class WhaleLinuxDaemon {
     return fallback;
   }
 
+  async _desktopChat(req, res) {
+    const deny = (code = 403) => sendJson(res, code, {ok:false, error:'请在本机重新核验聊天授权'});
+    const headers = req.headers;
+    const host = `127.0.0.1:${this.port}`;
+    const approving = req.url === CHAT_PATH + '/approve';
+    if (this.host !== '127.0.0.1' || req.socket.remoteAddress !== '127.0.0.1' || req.socket.localAddress !== '127.0.0.1'
+        || req.socket.localPort !== this.port || headers.host !== host || req.method !== 'POST'
+        || (!approving && req.url !== CHAT_PATH) || !/^application\/json(?:;|$)/i.test(headers['content-type'] || '')
+        || Object.keys(headers).some(k => /^(?:forwarded|x-forwarded-.*|x-real-ip|via|x-whale-room-owner)$/i.test(k))) return deny();
+    if (approving ? ('origin' in headers || 'sec-fetch-site' in headers || 'cookie' in headers)
+      : (headers.origin !== `http://${host}` || headers['sec-fetch-site'] !== 'same-origin' || headers['x-whale-chat'] !== 'desktop')) return deny();
+    let body;
+    try { body = JSON.parse((await readBody(req, 64 << 10)).toString('utf8')); } catch { return deny(400); }
+    if (!chatValid(CHAT_ID, body?.botId)) return deny(400);
+    const {botId, op, challenge} = body;
+    const cookieName = 'whale_room_' + botId;
+    const cookies = (headers.cookie || '').split(/;\s*/).filter(s => s.startsWith(cookieName + '='));
+    const sid = cookies.length === 1 ? cookies[0].slice(cookieName.length + 1) : '';
+    const cookie = (value, age) => res.setHeader('Set-Cookie', `${cookieName}=${value}; Path=${CHAT_PATH}; HttpOnly; SameSite=Strict; Max-Age=${age}`);
+    const sessions = this.chatSessions;
+    for (const [id, s] of sessions) if (s.until <= Date.now()) sessions.delete(id);
+    const session = sessions.get(challenge);
+    const begin = !approving && op === 'begin';
+    if (!begin && (!session || session.botId !== botId || (!approving && session.sid !== sid))) return deny();
+    if (!approving && op === 'lock') {
+      sessions.delete(challenge); cookie('', 0);
+      return sendJson(res,200,{ok:true});
+    }
+    if (!begin && !approving && !session.approved) return sendJson(res, 428, {ok:false,error:'等待本机终端确认'});
+    const sup = this.supervisor;
+    const current = () => {
+      const proc = sup.procs.get(`${botId}:agent`);
+      chatCheck(proc?.pid && Number.isFinite(proc.startedAt) && sup._isRunning(botId, 'agent'));
+      const target = chatTarget(sup.paths.home, botId, proc.startedAt);
+      if (!begin) chatCheck(session === sessions.get(challenge) && session.until > Date.now() && proc === session.proc &&
+        session.scope === target.scope && session.coreId === target.coreId && session.port === target.port);
+      return {target, proc};
+    };
+    try {
+      const {target, proc} = current();
+      if (begin) {
+        for (const [id, s] of sessions) if (s.sid === sid && s.botId === botId) sessions.delete(id);
+        if (sessions.size >= 64) return deny(429);
+        const code = crypto.randomBytes(16).toString('hex');
+        const next = {sid:crypto.randomBytes(32).toString('hex'), botId, coreId:target.coreId, scope:target.scope,
+          port:target.port, proc, approved:false, until:Date.now() + 120000};
+        sessions.set(code, next); cookie(next.sid, 1020);
+        return sendJson(res,200,{ok:true,challenge:code});
+      }
+      if (approving) {
+        if (session.approved || !chatValid(CHAT_KEY, body.proof) || !crypto.timingSafeEqual(
+          Buffer.from(body.proof), Buffer.from(chatProof(target, challenge, this.port)))) return deny();
+        session.approved = true;
+        session.until = Date.now() + 900000;
+        return sendJson(res,200,{ok:true});
+      }
+      let operation;
+      try { operation = chatOperation(body); } catch { return deny(400); }
+      const [suffix, payload] = operation;
+      const agent = new http.Agent({keepAlive:true, maxSockets:1});
+      try {
+        const health = await chatHttp(target.port, '/healthz', null, {agent});
+        chatCheck(health.doc?.ok === true && health.doc.roomScopeId === target.scope && health.socket && !health.socket.destroyed);
+        const {target:fresh} = current();
+        chatCheck(!res.destroyed && fresh.key === target.key && fresh.token === target.token);
+        const signed = {'x-whale-room-owner':target.key};
+        if (target.token) signed['x-console-token'] = target.token;
+        const result = await chatHttp(target.port, '/api/rooms' + suffix, payload && {...payload, scopeId:target.scope},
+          {agent, socket:health.socket, headers:signed, limit:8 << 20, timeout:payload ? 90000 : 6000});
+        const {target:last} = current();
+        chatCheck(last.key === target.key && last.token === target.token);
+        if (result.status !== 200) return deny([400,403,404,409,429].includes(result.status) ? result.status : 502);
+        return sendJson(res,200,{ok:true, expiresAt:session.until, ...chatDisplay(result.doc, last, op, body.roomId)});
+      } finally { agent.destroy(); }
+    } catch {
+      if (session && !approving) sessions.delete(challenge);
+      return deny(412);
+    }
+  }
+
+  async _extensionLibrary(req, res) {
+    const fail = (code,error) => sendJson(res,code,{ok:false,error});
+    const h = req.headers;
+    if (req.url !== '/api/extension-library?peerId=local' || !['GET','POST'].includes(req.method) ||
+        this.host !== '127.0.0.1' || req.socket.remoteAddress !== '127.0.0.1' || req.socket.localAddress !== '127.0.0.1' ||
+        req.socket.localPort !== this.port || ![`127.0.0.1:${this.port}`,`localhost:${this.port}`].includes(h.host) ||
+        h['x-whale-library'] !== 'desktop' || h['sec-fetch-site'] !== 'same-origin' ||
+        ((h.origin || req.method === 'POST') && h.origin !== `http://${h.host}`) ||
+        Object.keys(h).some(k=>/^(?:forwarded|x-forwarded-.*|x-real-ip|via)$/i.test(k))) {
+      return fail(403,'仅支持直接打开本机控制台管理扩展库');
+    }
+    try {
+      if (req.method === 'GET') return sendJson(res,200,this.extensionLibrary.read());
+      if (!/^application\/json(?:;|$)/i.test(h['content-type'] || '')) return fail(400,'扩展库请求格式无效');
+      let body;
+      try { body=JSON.parse((await readBody(req,16384)).toString('utf8')); } catch { return fail(400,'扩展库请求格式无效'); }
+      const sup = this.supervisor;
+      let binding;
+      const callAgent = async (botId,coreId,route,payload) => {
+        const verify = () => {
+          const proc = sup.procs.get(`${botId}:agent`);
+          chatCheck(!res.destroyed && proc?.pid && Number.isFinite(proc.startedAt) && sup._isRunning(botId,'agent'));
+          // Extension selection must work without any room data or room grants.
+          const target = localCoreTarget(sup.paths.home,botId,proc.startedAt);
+          chatCheck(target.coreId === coreId);
+          binding ??= {...target,proc};
+          chatCheck(proc === binding.proc && target.port === binding.port && target.scope === binding.scope && target.token === binding.token);
+        };
+        const agent = new http.Agent({keepAlive:true,maxSockets:1});
+        try {
+          verify();
+          const health = await chatHttp(binding.port,'/healthz',null,{agent});
+          chatCheck(health.doc?.ok === true && health.doc.consoleRunId === binding.scope && health.socket && !health.socket.destroyed);
+          verify();
+          const result = await chatHttp(binding.port,route,payload,{
+            agent,socket:health.socket,limit:4<<20,timeout:90000,
+            headers:binding.token ? {'x-console-token':binding.token} : {}
+          });
+          verify();
+          if (result.status !== 200 || !result.doc || result.doc.ok === false) {
+            throw new LibraryError('运行端未接受请求，请核对版本、索引、同名项与授权状态',409);
+          }
+          return result.doc;
+        } catch (e) {
+          if (e instanceof LibraryError) throw e;
+          throw new LibraryError('未能核验本机核心或操作回执。请检查实例并刷新已装列表，未自动重试。',412);
+        } finally { agent.destroy(); }
+      };
+      return sendJson(res,200,await this.extensionLibrary.change(body,callAgent));
+    } catch (e) {
+      if (e instanceof LibraryError) return fail(e.status,e.message);
+      return fail(500,'无法读写设备扩展库，请检查随附市场目录和设备数据目录');
+    }
+  }
+
   async _handleApi(req, res, urlObj) {
     const p = urlObj.pathname;
     const method = req.method || 'GET';
 
+    // The CLI endpoint ONLY accepts a one-use local proof; it never returns room data.
+    if (p === CHAT_PATH + '/approve') return this._desktopChat(req, res);
     // 鉴权（非回环暴露强制 Bearer Token）
     if (!this._checkAuth(req, urlObj)) {
       return sendJson(res, 401, { ok: false, error: 'Unauthorized: valid Bearer token required for non-loopback access' });
     }
 
     try {
+      if (p === CHAT_PATH) return await this._desktopChat(req, res);
+      if ('x-whale-room-owner' in req.headers) return sendJson(res,403,{ok:false,error:'仅限本机聊天专用入口'});
+      if (p === '/api/extension-library') return await this._extensionLibrary(req,res);
+      const remoteExtMatch = p.match(/^\/api\/peers\/([^/]+)\/extension-library$/);
+      if (remoteExtMatch && ['GET', 'POST'].includes(method)) {
+        const peerId = decodeURIComponent(remoteExtMatch[1]);
+        if (peerId === 'local') {
+          return sendJson(res, 400, { ok: false, error: '本机扩展库请使用 /api/extension-library?peerId=local' });
+        }
+        const rpcMethod = method === 'GET' ? 'extensionLibrary.get' : 'extensionLibrary.change';
+        const body = method === 'POST' ? await readJsonBody(req) : {};
+        const out = await this._callPeerRpc(peerId, rpcMethod, body, 25000);
+        return sendJson(res, 200, { ok: true, peerId, ...(out && typeof out === 'object' ? out : {}) });
+      }
       // 1. 宿主概览 & 5 项自检 & 网络 & 保险箱摘要
       if (p === '/api/host/info' && method === 'GET') {
         return sendJson(res, 200, this.hostInfo());
@@ -573,8 +903,26 @@ export class WhaleLinuxDaemon {
           const body = await readJsonBody(req);
           const action = String(body.action || body.cmd || '').trim();
           if (!action) return sendJson(res, 400, { ok: false, error: 'Missing action' });
+          if (action === 'manual_quick_login') {
+            const resQuick = await this.supervisor.requestManualLogin(botId, { kind: 'quick', force: Boolean(body.force) });
+            return sendJson(res, 200, { ...resQuick, sent: true, action, bot: this.supervisor.getBotStatus(botId) });
+          }
+          if (action === 'request_qr') {
+            const resQr = await this.supervisor.requestManualLogin(botId, { kind: 'qr', force: Boolean(body.force) });
+            return sendJson(res, 200, { ...resQr, sent: true, action, bot: this.supervisor.getBotStatus(botId) });
+          }
           const sent = await this.supervisor.sendQqCommand(botId, { ...body, action });
           return sendJson(res, 200, { ok: true, sent, action, bot: this.supervisor.getBotStatus(botId) });
+        }
+        if (sub === 'qq/quick-login' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const resQuick = await this.supervisor.requestManualLogin(botId, { kind: 'quick', force: Boolean(body.force) });
+          return sendJson(res, 200, { ...resQuick, bot: this.supervisor.getBotStatus(botId) });
+        }
+        if (sub === 'qq/request-qr' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const resQr = await this.supervisor.requestManualLogin(botId, { kind: 'qr', force: Boolean(body.force) });
+          return sendJson(res, 200, { ...resQr, bot: this.supervisor.getBotStatus(botId) });
         }
         if (sub === 'network-proxy' && method === 'GET') {
           const bot = this.supervisor.getBot(botId);
@@ -732,12 +1080,27 @@ export class WhaleLinuxDaemon {
         return sendJson(res, 200, { ok: true, ...this.collectMonitorTelemetry({ botId, limit }) });
       }
       if (p === '/api/host/health-archive' && method === 'GET') {
-        const botId = urlObj.searchParams.get('botId') || undefined;
-        return sendJson(res, 200, { ok: true, ...this.archive.summary({ botId }) });
+        const botId = urlObj.searchParams.get('botId') || '';
+        const rangeDays = Math.max(1, Math.min(30, Number(urlObj.searchParams.get('rangeDays')) || 7));
+        const hours = Number(urlObj.searchParams.get('hours')) === 168 ? 168 : 24;
+        const report = this.archive.loadUnifiedReport({
+          botStatuses: this.supervisor.listBots(),
+          rangeDays,
+          botId,
+          hours
+        });
+        return sendJson(res, 200, { ok: true, ...report });
       }
       if (p === '/api/host/health-archive/annotate' && method === 'POST') {
         const body = await readJsonBody(req);
-        const ev = this.archive.annotateEvent(body.eventId, body.labelId, body.note);
+        const bot = body.botId ? this.supervisor.getBot(body.botId) : this.supervisor.getBot();
+        const healthDir = bot ? path.join(this.supervisor.botPaths(bot).stateDir, 'health') : '';
+        const ev = this.archive.annotateEvent(body.eventId || body.incidentKey, body.labelId || body.label, body.note, {
+          healthDir,
+          loginSegmentId: body.loginSegmentId || '',
+          platform: body.platform || 'qq',
+          code: body.code || ''
+        });
         return sendJson(res, 200, { ok: true, event: ev });
       }
       if (p === '/api/host/health-archive/export' && method === 'GET') {
@@ -781,11 +1144,17 @@ export class WhaleLinuxDaemon {
           }
           agentSnapshots[b.id] = snap;
         }
+        const unifiedReport = this.archive.loadUnifiedReport({
+          botStatuses: allBots,
+          rangeDays: 7,
+          hours: 24
+        });
         const bundle = this.archive.exportDesensitizedBundle({
           doctor: runLinuxDoctor({ whaleHome: this.supervisor.paths.home, repoRoot: this.repoRoot, nativeDir: this.supervisor.nativeDir }),
           bots: allBots,
           agentSnapshots,
-          logs
+          logs,
+          unifiedReport
         });
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
@@ -1205,6 +1574,8 @@ export class WhaleLinuxDaemon {
       if (peerMatch) {
         const peerId = decodeURIComponent(peerMatch[1]);
         const sub = peerMatch[2];
+        if (sub.startsWith('console/') && privateChatPath(sub)) return sendJson(res,403,{ok:false,error:'仅限本机聊天专用入口'});
+        if (peerId !== 'local' && sub.startsWith('console/') && libraryOnlyRoute(sub)) return sendJson(res,403,{ok:false,error:'仅限本机扩展库'});
         // 本机 WSL 2 免配对本地透明转发（直接走本机回环，不走远程 P2P）
         if (peerId === 'local-wsl2' && this.deployManager) {
           const wslPort = this.deployManager.wslBridge.port;
@@ -1250,6 +1621,10 @@ export class WhaleLinuxDaemon {
         }
         if (sub === 'rpc' && method === 'POST') {
           const body = await readJsonBody(req);
+          if (['dash.get','dash.post','console_http'].includes(body.method)) {
+            const params = typeof body.params === 'string' ? JSON.parse(body.params || '{}') : body.params;
+            if (libraryOnlyRoute(params?.path || '')) return sendJson(res,403,{ok:false,error:'仅限本机扩展库'});
+          }
           if (peerId === 'local') {
             if (!this.p2pHost) return sendJson(res, 501, { ok: false, error: 'Local RPC dispatcher not attached' });
             const result = await this.p2pHost.dispatchLocalRpc(body.method, body.params || {});
@@ -1306,6 +1681,8 @@ export class WhaleLinuxDaemon {
         }
         if (sub.startsWith('console/')) {
           const consoleSubPath = '/' + sub.slice('console/'.length) + (urlObj.search || '');
+          const targets = urlObj.searchParams.getAll('botId');
+          if (targets.length > 1 || (targets.length && !targets[0].trim())) return sendJson(res,400,{ok:false,error:'Invalid bot selection'});
           if (peerId === 'local') {
             const botId = urlObj.searchParams.get('botId') || undefined;
             const bot = this.supervisor.getBot(botId);
@@ -1315,6 +1692,7 @@ export class WhaleLinuxDaemon {
           if (!this.controllerPool) return sendJson(res, 501, { ok: false, error: 'P2P controller pool not attached' });
           const rawBody = ['GET', 'HEAD'].includes(method) ? '' : (await readBody(req)).toString('utf8');
           const rpcRes = await this.controllerPool.callRpc(peerId, 'console_http', {
+            ...(targets.length ? {botId:targets[0]} : {}),
             method,
             path: consoleSubPath,
             body: rawBody
@@ -1546,7 +1924,7 @@ export class WhaleLinuxDaemon {
             this.peerBotCache.set(peer.peerId, { updatedAt: Date.now(), bots: botsList });
             for (const b of botsList) {
               const isActive = b.id === activeId;
-              const plats = Array.isArray(b.platforms) && b.platforms.length ? b.platforms : ['qq'];
+              const plats = Array.isArray(b.platforms) ? b.platforms : [];
               const hasQq = plats.includes('qq');
               const hasBili = plats.includes('bilibili') || plats.includes('bili');
               const hasDouyin = plats.includes('douyin');
@@ -1932,6 +2310,8 @@ export class WhaleLinuxDaemon {
       }
 
       if (p.startsWith('/api/console/')) {
+        const targets = urlObj.searchParams.getAll('botId');
+        if (targets.length > 1 || (targets.length && !targets[0].trim())) return sendJson(res,400,{ok:false,error:'Invalid bot selection'});
         const botId = urlObj.searchParams.get('botId') || undefined;
         const bot = this.supervisor.getBot(botId);
         if (!bot) return sendJson(res, 404, { ok: false, error: 'No active local bot' });
@@ -2086,6 +2466,7 @@ export class WhaleLinuxDaemon {
   }
 
   _serveStatic(req, res, urlObj) {
+    res.setHeader('X-Frame-Options', 'DENY');
     if (!fs.existsSync(this.webDistDir)) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(`<!doctype html><html><meta charset="utf-8"><title>Whale OneBot Linux</title><body style="font-family:sans-serif;padding:32px"><h2>Whale OneBot Linux Host Daemon 运行中</h2><p>API 已就绪（<code>/api/host/info</code>、<code>/api/peers</code>）。前端 dist 尚未构建，请运行 Web SPA 构建。</p></body></html>`);
@@ -2162,6 +2543,7 @@ export class WhaleLinuxDaemon {
   }
 
   async stop() {
+    this.chatSessions.clear();
     this._stopPeerAutoReconnect();
     if (this.llmGateway?.stop) await this.llmGateway.stop();
     if (this.deployManager?.stopManaged) await this.deployManager.stopManaged();
@@ -2240,6 +2622,14 @@ export async function startDaemonCli(argv = process.argv.slice(2)) {
 
 // 直接执行 host-daemon.mjs 时自动进入守护进程模式
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
-if (isMain) {
+if (isMain && process.argv[2] === 'approve-chat') {
+  try {
+    await approveDesktopChat(process.argv.slice(3));
+    console.log('本机聊天已授权 15 分钟，请回到发起请求的窗口继续。');
+  } catch {
+    console.error('授权未完成。请核对本机 WHALE_HOME、机器人、端口和两分钟内生成的请求。');
+    process.exitCode = 1;
+  }
+} else if (isMain) {
   await startDaemonCli(process.argv.slice(2));
 }

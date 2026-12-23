@@ -3,14 +3,13 @@
 // 判据（四象限），结算单位 = **累计在线 60 分钟**（不是墙钟整点）：
 //   ① 入站>0 且 出站成功>0            -> SILENCE_NONE
 //   ② 入站>0 且 出站成功==0           -> SILENT_NO_REPLY        （入站存在但 60 分钟没说出任何一句话）
-//   ③ 入站==0                          -> INBOUND_STALL_SUSPECT  （只能到「疑似」，evidence=inferred）
+//   ③ 入站==0 且有出站活动             -> INBOUND_STALL_SUSPECT（历史规则名，原因未知）
 //   ④ 入站==0 且 出站==0              -> QUIET_IDLE             （半夜静默，仍记录）
 //
 // 关键约束：
 //  - 只在「在线 + 登录态存在」时累计；断线期间暂停累计且不判定（那段时间归「下线」类事件）。
 //  - 四个象限全部产出事件（含 ④），「记录」与「告警」是两件事（本轮不做告警）。
-//  - 失败谱系必须区分：no_attempt / attempt_failed / blocked / processed_but_skipped / other|unknown。
-//  - 不强行归因：异常类 ③ 永远标 inferred，并写明「对端是否真的发过消息：无法证明」。
+//  - 只记录计数，不用桥投影数量猜测核心是否主动跳过。未观测到入站不代表对端一定发过。
 //
 // 无外部依赖，ESM。
 
@@ -60,14 +59,13 @@ export function createSilenceTracker({
   }
 
   function reasonClass() {
-    const { outboundAttempts, outboundOk, outboundFail, blocked, inboundProcessed } = counters;
+    const { outboundAttempts, outboundOk, outboundFail, blocked } = counters;
     // ★ 计数不完整：有尝试却既无成功也无失败记录（进程在调用途中死掉/计数未落）。
     //   这种情况归不出原因，必须承认 unknown，而不是硬塞一个近似的类目。
     if (outboundAttempts > 0 && outboundOk === 0 && outboundFail === 0) return REASON_CLASS.UNKNOWN;
     if (blocked > 0 && outboundAttempts === 0) return REASON_CLASS.BLOCKED;
     if (outboundAttempts > 0 && outboundOk === 0) return REASON_CLASS.ATTEMPT_FAILED;
-    if (outboundAttempts === 0 && inboundProcessed > 0) return REASON_CLASS.PROCESSED_BUT_SKIPPED;
-    if (outboundAttempts === 0 && inboundProcessed === 0) return REASON_CLASS.NO_ATTEMPT;
+    if (outboundAttempts === 0) return REASON_CLASS.NO_ATTEMPT;
     if (outboundFail > 0 && outboundOk === 0) return REASON_CLASS.ATTEMPT_FAILED;
     return REASON_CLASS.UNKNOWN;
   }
@@ -109,14 +107,14 @@ export function createSilenceTracker({
           evidence = EVIDENCE.UNKNOWN;
           unknown = '入站存在但出站为零，且现有计数无法区分原因（未尝试/尝试失败/被限流/处理但不回之外的情形）';
         }
-        evidenceRef = evidenceRef || 'qq-protocol/protocol/core.mjs:431,441,442-451';
+        evidenceRef = 'snapshot.outboundAttempts,outboundOk,outboundFail,blocked';
+        if (!unknown) unknown = '未据此判断是否应答、未回复的原因或对端送达状态';
       }
     } else if (hasOutboundActivity) {
-      // 无入站但有出站活动：链路显然活着（消息发得出去），而入站为零 ⇒ 异常类 1。
-      // ★ 不许因为「机器人在说话」就判正常：用户口径里这正说明消息没进来。
+      // 保留旧规则键，不根据尝试次数断言发送成功或入站链路故障。
       code = CODE.INBOUND_STALL_SUSPECT;
-      evidence = EVIDENCE.INFERRED;
-      evidenceRef = 'qq-protocol/host/original-chat-bridge.mjs:192,196（入站计数为零）；web-cgi.mjs:291,333,357,380（无群历史消息接口）';
+      evidence = EVIDENCE.UNKNOWN;
+      evidenceRef = 'snapshot.inboundMessages,inboundBatches,outboundAttempts,outboundOk';
       unknown = '对端是否真的发过消息：无法证明';
     } else {
       // 无入站也无出站：半夜静默，不算异常，但必须记录。

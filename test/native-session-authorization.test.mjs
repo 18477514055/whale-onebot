@@ -296,6 +296,18 @@ function channelPair() {
   return [left, right];
 }
 
+test('IPC refreshes only boolean media capabilities and drops them on disconnect',async t=>{
+  const bridge=new Fixture();
+  bridge.capabilities=()=>['send_group_msg'];
+  bridge.supportsMediaSend=kind=>kind==='image' ? true : 'not verified';
+  const [server,client]=channelPair();const serving=serveBridgeIPC(server,bridge);
+  const ipc=new IPCBridge(client,{authorizationPolicy:POLICY});
+  t.after(()=>{ipc.close();serving.close();});
+  await ipc.probe();assert.equal(ipc.supportsMediaSend('image'),true);assert.equal(ipc.supportsMediaSend('record'),false);
+  bridge.supportsMediaSend=kind=>kind==='record';await ipc.probe();assert.equal(ipc.supportsMediaSend('image'),false);
+  assert.equal(ipc.supportsMediaSend('record'),true);client.disconnect();assert.equal(ipc.supportsMediaSend('record'),false);
+});
+
 test('IPC default rejects bridge self-reported policy; native policy only comes from private constructor', async t => {
   const bridge = new Fixture();
   bridge.identity.authorizationPolicy = POLICY;

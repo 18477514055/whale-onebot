@@ -96,10 +96,10 @@ check('C3c 有入站+尝试失败 => SILENT_NO_REPLY / attempt_failed', () => {
   assert(v?.code === CODE.SILENT_NO_REPLY && v.reasonClass === 'attempt_failed', '实际=' + v?.code + '/' + v?.reasonClass);
   return v.code + '/' + v.reasonClass;
 });
-check('C3d 零入站+有出站 => INBOUND_STALL_SUSPECT（inferred+ref+unknown）', () => {
+check('C3d 零入站+有出站 => INBOUND_STALL_SUSPECT（仅规则，原因未知）', () => {
   const v = settleWith((t) => { t.noteOutboundAttempt(1); t.noteOutboundOk(1); });
   assert(v?.code === CODE.INBOUND_STALL_SUSPECT, '实际=' + v?.code);
-  assert(v.evidence === EVIDENCE.INFERRED, 'evidence=' + v.evidence);
+  assert(v.evidence === EVIDENCE.UNKNOWN, 'evidence=' + v.evidence);
   assert(String(v.evidenceRef).length > 0, '缺 evidenceRef');
   assert(String(v.unknown).includes('无法证明'), 'unknown=' + v.unknown);
   return v.code;
@@ -204,8 +204,9 @@ check('C10 诊断包导出已接线且带脱敏与有界读取', () => {
   const bundle = path.join(APP_SRC, 'com', 'whaleonebot', 'HealthBundle.java');
   assert(fs.existsSync(bundle), '缺 HealthBundle.java');
   const b = read(bundle);
-  assert(b.includes('***'), '缺脱敏替换');
-  for (const f of ['token', 'password', 'secret', 'apikey', 'cookie']) assert(b.includes(f), '缺敏感字段 ' + f);
+  assert(b.includes('EvidenceBundle.quick('), '快报未走统一匿名导出');
+  const zip = read(path.join(APP_SRC, 'com', 'whaleonebot', 'EvidenceBundle.java'));
+  for (const f of ['EvidenceRedactor', 'gaps.jsonl', 'index.json', 'ZipOutputStream']) assert(zip.includes(f), '缺证据包要素 ' + f);
   assert(b.includes('MAX_EVENTS_BYTES') && b.includes('MAX_LOG_BYTES'), '缺读取上限');
   assert(b.includes('android-events-'), '未包含 App 侧事件');
   assert(read(path.join(APP_SRC, 'com', 'whaleonebot', 'ui', 'LoginHealthScreen.java')).includes('HealthBundle.export'), 'UI 未接入口');
@@ -245,8 +246,8 @@ check('C9 七类问题都落成事件且无「无证据归因」', () => {
     if (e.evidence === 'unknown') assert(String(e.unknown || '').trim(), e.code + ' unknown 未说明');
   }
   const inferred = evs.filter((e) => e.evidence === 'inferred').map((e) => e.code);
-  assert(inferred.length === 1 && inferred[0] === 'INBOUND_STALL_SUSPECT', '意外的 inferred: ' + JSON.stringify(inferred));
-  return evs.length + ' 条 / ' + codes.size + ' 个码 / inferred 仅 INBOUND_STALL_SUSPECT';
+  assert(inferred.length === 0 && evs.some(e => e.code === 'INBOUND_STALL_SUSPECT' && e.evidence === 'unknown'), '不从零入站推断故障');
+  return evs.length + ' 条 / ' + codes.size + ' 个码 / 无自动原因推断';
 });
 
 // ---------------------------------------------------------------- C6 writer 端到端
@@ -319,7 +320,8 @@ check('C11 Java 真编译（android.jar，不是语法检查）', () => {
 });
 
 check('C12 已打好包时：APK 内含健康资产（打包链验证）', () => {
-  const apk = path.join(ROOT, 'android', 'out', 'whale-onebot-debug.apk');
+  const apk = process.env.WHALE_TEST_APK || path.join(ROOT, 'android', 'out', 'whale-onebot-debug.apk');
+  if (process.env.WHALE_TEST_APK) assert(fs.existsSync(apk), '指定的候选包不存在');
   if (!fs.existsSync(apk)) return 'SKIP（还没有构建产物；跑 android/build.ps1 后再验）';
   const sdk = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Android', 'Sdk') : '';
   const aapt = sdk ? path.join(sdk, 'build-tools', '36.0.0', 'aapt.exe') : '';

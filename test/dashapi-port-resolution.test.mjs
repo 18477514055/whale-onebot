@@ -1,18 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-// Verifies the model-channel port resolution against the phone's REAL binding status file.
+// Reproduce the legacy port-selection example without any real phone files.
+// The current production DashApi implementation is exercised by rpc22.test.mjs.
 // The old code read agent/data/config.json server.port and fell back to 41907; the live worker
 // uses an ephemeral port that changes every start, so that fallback could never connect.
 const root = fileURLToPath(new URL('../', import.meta.url));
 const src = path.join(root, 'android/app/src/com/whaleonebot/ui');
-const out = path.join(root, '.tmp', 'dashapi-port-verify');
-fs.rmSync(out, { recursive: true, force: true });
-fs.mkdirSync(out, { recursive: true });
+const out = fs.mkdtempSync(path.join(os.tmpdir(),'dashapi-port-verify-'));
+test.after(()=>fs.rmSync(out,{recursive:true,force:true}));
 
 const java = `package com.whaleonebot.ui;
 
@@ -80,8 +81,10 @@ fs.rmSync(path.join(out, 'PortVerify.java'));
 execFileSync('javac', ['-encoding', 'UTF-8', '-d', out,
   path.join(src, 'BotConfigJson.java'), path.join(probeDir, 'PortVerify.java')], { stdio: 'pipe' });
 
-const legacyCfg = path.join(root, '.tmp', 'phone-legacy-config.json');
-const statusFile = path.join(root, '.tmp', 'binding-status.json');
+const legacyCfg = path.join(out, 'phone-legacy-config.json');
+const statusFile = path.join(out, 'binding-status.json');
+fs.writeFileSync(legacyCfg,JSON.stringify({server:{port:41907}}));
+fs.writeFileSync(statusFile,JSON.stringify({updatedAt:Date.now(),bindings:[{state:'verified',consolePort:43812}]}));
 const status = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
 const run = (now, cfg = legacyCfg) => execFileSync('java', ['-cp', out, 'com.whaleonebot.ui.PortVerify', cfg, statusFile, String(now)],
   { encoding: 'utf8' }).trim().split('\n').map((l) => l.split('=')[1]);
@@ -90,7 +93,7 @@ const runRaw = (now, cfg = legacyCfg) => execFileSync('java',
   ['-cp', out, 'com.whaleonebot.ui.PortVerify', cfg, statusFile, String(now)], { encoding: 'utf8' }).trim();
 const field = (text, key) => Number(new RegExp(key + '=(\\d+)').exec(text)[1]);
 
-test('真机状态文件：解析出当前在服 worker 的临时端口，而非 41907', () => {
+test('合成旧版状态文件：解析出在服 worker 的临时端口，而非 41907', () => {
   const [legacyPort, livePort, resolved] = run(status.updatedAt + 5000).map(Number);
   assert.equal(legacyPort, 41907, '旧配置里仍是 41907，这正是原先连不上的原因');
   assert.equal(livePort, status.bindings[0].consolePort, '必须解析到状态文件里的真实端口');
@@ -100,7 +103,7 @@ test('真机状态文件：解析出当前在服 worker 的临时端口，而非
 
 test('旧配置端口不可用时回退到在服 worker 端口', () => {
   // 模拟 legacy 配置缺失 port：此时必须用 live worker 端口，而不是硬编码 41907
-  const broken = path.join(root, '.tmp', 'phone-legacy-broken.json');
+  const broken = path.join(out, 'phone-legacy-broken.json');
   fs.writeFileSync(broken, '{"server":{"host":"127.0.0.1"}}');
   const text = runRaw(status.updatedAt + 5000, broken);
   assert.equal(field(text, 'legacyPort'), 0, '没有 port 字段必须返回 0，不能猜');
@@ -114,7 +117,7 @@ test('过期或未来的状态文件不算证据', () => {
 });
 
 test('consolePortOf 精确取 server.port，不误取其它 port 字段', () => {
-  const tricky = path.join(root, '.tmp', 'phone-legacy-tricky.json');
+  const tricky = path.join(out, 'phone-legacy-tricky.json');
   // "server" 之前存在别的 port 字段：旧正则会取错
   fs.writeFileSync(tricky, '{"onebot":{"port":13800},"server":{"host":"127.0.0.1","port":3210}}');
   assert.equal(field(runRaw(status.updatedAt + 1000, tricky), 'legacyPort'), 3210, '必须取 server 自己的 port');

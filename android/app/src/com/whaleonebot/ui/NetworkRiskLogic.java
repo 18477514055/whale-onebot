@@ -98,8 +98,8 @@ public final class NetworkRiskLogic {
         if (!connected) {
             return new Report(
                     RISK_OFFLINE, "无可用网络", false, false, false, false, false, "",
-                    "网络断开", "当前设备未联网",
-                    "请检查手机 Wi-Fi 或移动数据连接，网络恢复后将自动温和唤醒会话。"
+                    "未见可用网络", "未检测到可用网络",
+                    "请核对手机 Wi-Fi 或移动数据连接。"
             );
         }
         String transport = wifi ? "Wi-Fi" : (cellular ? "移动网络" : "其他网络");
@@ -119,8 +119,8 @@ public final class NetworkRiskLogic {
         if (!hasVpnIface && !fakeDns) {
             return new Report(
                     RISK_SAFE_DIRECT, transport, false, false, false, false, hasV6, "",
-                    "直连正常", transport + " · 直连无代理" + (hasV6 ? " · 双栈" : " · IPv4"),
-                    "当前 QQ / B 站 / 抖音 均走本机直接联网，不存在 TUN 劫持风险。"
+                    "未见 VPN 标记", transport + " · 未见 VPN 或特定 DNS 网段标记" + (hasV6 ? " · 检出 IPv6" : ""),
+                    "未核验各应用的实际流量路径。"
             );
         }
 
@@ -147,22 +147,21 @@ public final class NetworkRiskLogic {
         if (tailscaleOnly) {
             return new Report(
                     RISK_TAILSCALE_ONLY, transport, true, true, false, false, hasV6, iface,
-                    "组网安全", transport + " · Tailscale 仅内网组网（直连安全）",
-                    "检测到 Tailscale 仅接管 100.64.0.0/10 组网网段，未劫持公网默认路由与 DNS，QQ 流量保持直连安全。"
+                    "VPN 组网地址", transport + " · 检测到与 Tailscale 常用地址段相符的 VPN 地址",
+                    "未见 VPN 默认路由标记；具体应用和流量路径待核对。"
             );
         }
 
         StringBuilder reason = new StringBuilder();
         if (!iface.isEmpty()) reason.append("接口 ").append(iface);
-        if (vpnHasDefaultRoute) reason.append(reason.length() > 0 ? " / " : "").append("接管默认路由");
-        if (fakeDns) reason.append(reason.length() > 0 ? " / " : "").append("Fake-IP DNS (198.18.x.x)");
-        if (reason.length() == 0) reason.append("VPN/TUN 活跃");
+        if (vpnHasDefaultRoute) reason.append(reason.length() > 0 ? " / " : "").append("VPN 默认路由待核对");
+        if (fakeDns) reason.append(reason.length() > 0 ? " / " : "").append("DNS 地址在 198.18.0.0/15");
+        if (reason.length() == 0) reason.append("检测到 VPN 地址");
 
         return new Report(
                 RISK_PROXY_HIJACK, transport, true, false, true, fakeDns, hasV6, iface,
-                "代理劫持风险", transport + " · 检测到全局代理/TUN (" + reason + ")",
-                "全局代理（如 sing-box / Clash TUN）会劫持 QQ MSF 长连接或篡改出口 IP，极易触发 -10003 断连或安全中心踢下线。\n"
-                        + "建议在代理分流规则中将本应用（com.whaleonebot）及 *.qq.com / *.tencent.com 设为直连或绕过。"
+                "网络配置待核对", transport + " · " + reason,
+                "请核对 VPN、DNS 和本应用的分流设置。实际流量路径与登录状态需分别确认。"
         );
     }
 

@@ -71,7 +71,8 @@ export class BiliBridge extends EventEmitter {
 
   #account; #accountWrite; #lastAccountWrite = -Infinity; #cleanup = new Set();
 
-  constructor({ client, selfId, peerId, allowSend = false, pollMs = 5000, accountFactory } = {}) {
+  #receivePeer;
+  constructor({ client, selfId, peerId, allowSend = false, receivePeer = true, pollMs = 5000, accountFactory } = {}) {
     super();
     this.#self = uid(selfId); this.#peer = uid(peerId);
     if (!this.#self || (!this.#peer && (peerId != null || !accountFactory || allowSend)) || this.#self === this.#peer || typeof allowSend !== 'boolean' ||
@@ -79,6 +80,7 @@ export class BiliBridge extends EventEmitter {
         !['identity', 'messages', 'sendText'].every(k => typeof client?.[k] === 'function'))
       throw new TypeError('Invalid Bilibili bridge configuration');
     this.#client = client; this.#allow = allowSend; this.#pollMs = pollMs;
+    this.#receivePeer = !!this.#peer && receivePeer;
     this.#account = accountFactory?.({emit:e=>{if(this.#state==='running') this.emit('event',{...e, self_id:this.#self, platform:'bilibili'});},
       onClose:fn=>{this.#cleanup.add(fn);return ()=>this.#cleanup.delete(fn);}});
     this.dispatch = this.dispatch.bind(this); this.status = this.status.bind(this);
@@ -87,8 +89,9 @@ export class BiliBridge extends EventEmitter {
   status() {
     const online = this.#state === 'running';
     return { online, good: online && !this.#reason, platform: 'bilibili', state: this.#state,
-      read_only: !(this.#allow || this.#account?.allowWrites) || !online || !!this.#reason, reason: this.#reason,
-      ...(this.#account ? {account_write_ready:!!this.#account.allowWrites && online && !this.#reason, dm_write_ready:this.#allow && online && !this.#reason} : {}) };
+      read_only: !(this.#allow || this.#account?.allowWrites || this.#account?.allowDmReply) || !online || !!this.#reason, reason: this.#reason,
+      ...(this.#account ? {account_write_ready:!!this.#account.allowWrites && online && !this.#reason, dm_write_ready:this.#allow && online && !this.#reason,
+        dm_reply_ready:!!this.#account.allowDmReply && online && !this.#reason} : {}) };
   }
 
   #closingResources;
@@ -111,7 +114,7 @@ export class BiliBridge extends EventEmitter {
       if (uid(info?.user_id) !== this.#self) throw Object.assign(new Error(), { code: 'BILI_IDENTITY_MISMATCH' });
       fallback = 'BILI_HISTORY_BASELINE';
       this.#identity = { platform: 'bilibili', user_id: this.#self, nickname: typeof info.nickname === 'string' ? info.nickname : String(this.#self) };
-      const history = this.#peer ? pageInfo(await this.#client.messages()) : {high:null};
+      const history = this.#receivePeer ? pageInfo(await this.#client.messages()) : {high:null};
       if (this.#state !== 'starting') throw new Error();
       this.#watermark = BigInt(history.high ?? 0); this.#state = 'running'; this.#schedule();
       return this;
@@ -122,7 +125,7 @@ export class BiliBridge extends EventEmitter {
   }
 
   #schedule() {
-    if (this.#state !== 'running' || !this.#peer) return;
+    if (this.#state !== 'running' || !this.#receivePeer) return;
     this.#timer = setTimeout(async () => { await this.pollOnce(); this.#schedule(); }, this.#pollMs);
     this.#timer.unref();
   }
@@ -136,7 +139,7 @@ export class BiliBridge extends EventEmitter {
   }
 
   pollOnce() {
-    if (this.#state !== 'running') return Promise.resolve();
+    if (this.#state !== 'running' || !this.#receivePeer) return Promise.resolve();
     if (!this.#poll) this.#poll = this.#readNew().catch(error => {
       if (this.#state !== 'running') return;
       if (error?.fatal) this.#halt('read_halted'); else this.#reason = 'read_unavailable';
@@ -187,7 +190,7 @@ export class BiliBridge extends EventEmitter {
       const spec=this.#account.get(action);
       if (!spec) return failure(1404,'Unavailable account action');
       if (!this.status().good) return failure(1503,'Account unavailable');
-      if (spec.write && !this.#account.allowWrites) return failure(1403,'Account writes disabled');
+      if (spec.write && !(this.#account.canWrite?.(action,params) ?? this.#account.allowWrites)) return failure(1403,'Account action not granted');
       if (spec.write && (this.#accountWrite || performance.now()-this.#lastAccountWrite<5000)) return failure(1429,'Account write busy or rate limited');
       if (spec.write) this.#lastAccountWrite=performance.now();
       const operation=Promise.resolve().then(()=>this.#account.run(spec,params));

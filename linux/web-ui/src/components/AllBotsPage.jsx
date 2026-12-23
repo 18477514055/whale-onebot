@@ -100,7 +100,7 @@ export default function AllBotsPage({ peers = [], allBots = [], onRefresh, onOpe
                       ? '缓存'
                       : (coreUp
                         ? (plats.length === 0 ? '核心运行中（纯本体）' : '核心运行中')
-                        : (platformOnline ? '运行中' : (plats.includes('qq') && bot.qqBadge ? bot.qqBadge : '未启动')));
+                        : (platformOnline ? '平台运行中' : '未启动'));
                     return <span className={`f-pill ${pillCls}`}>{pillText}</span>;
                   })()}
                 </div>
@@ -135,7 +135,7 @@ export default function AllBotsPage({ peers = [], allBots = [], onRefresh, onOpe
 
                 <div className="row-between">
                   <span className="caption mono">ID: {bot.id}</span>
-                  <span className="caption" style={{ color: 'var(--colorBrandForeground1)', fontWeight: 600 }}>进入机器人详情 →</span>
+                  <span className="caption" style={{ color: 'var(--colorBrandForeground1)', fontWeight: 600 }}>进入机器人工作台 →</span>
                 </div>
               </button>
             );

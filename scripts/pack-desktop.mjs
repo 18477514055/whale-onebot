@@ -42,8 +42,12 @@ execFileSync(process.execPath, [ebCli, ...ebArgs], {
 });
 
 if (process.platform === 'win32') {
-  const exe = path.join(outAbs, `Whale-OneBot-${pkg.version}-win-x64-portable.exe`);
-  if (!fs.existsSync(exe)) throw new Error(`Expected packaged desktop executable missing: ${exe}`);
+  const candidates = [
+    path.join(outAbs, `Whale-OneBot-${pkg.version}-win-x64-green.exe`),
+    path.join(outAbs, `Whale-OneBot-${pkg.version}-win-x64-portable.exe`)
+  ];
+  const exe = candidates.find((p) => fs.existsSync(p));
+  if (!exe) throw new Error(`Expected packaged desktop executable missing: ${candidates.join(' or ')}`);
   const sha = crypto.createHash('sha256').update(fs.readFileSync(exe)).digest('hex');
   fs.writeFileSync(`${exe}.sha256`, `${sha}  ${path.basename(exe)}\n`, 'utf8');
   console.log(`[pack-desktop] BUILT ${path.relative(ROOT, exe)} (${(fs.statSync(exe).size / 1024 / 1024).toFixed(2)} MB) sha256=${sha.slice(0, 16)}...`);

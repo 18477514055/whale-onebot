@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events';
+import path from 'node:path';
+import { realpath } from 'node:fs/promises';
 import { NativeBridge, BridgeError, readMediaDiagnostics } from '../bridge/native-bridge.mjs';
 import { currentBotUin } from '../config/account.mjs';
 
@@ -86,6 +88,54 @@ function project(message, depth = 0, onReject) {
     }
   }
   return envelope;
+}
+
+// [layer: protocol] Only an explicit one-message native read may carry cache hints.
+// Never copy an incoming path into events, history, other slots or forwarded nodes.
+async function projectCacheHints(raw, projected, stateDir) {
+  if (!stateDir) return;
+  const root = path.resolve(stateDir);
+  let checked = 0;
+  for (let i = 0; i < projected.elements.length && checked < 8; i++) {
+    const item = projected.elements[i];
+    const kind = item.elementType;
+    if (![2,3,5].includes(kind)) continue;
+    const name = elementFields[kind][0];
+    const dst = item[name];
+    if (!dst) continue;
+    checked++;
+    const fields = own(own(own(raw, 'elements'), String(i)), name);
+    // Cache roots are fixed by the app, not by a message's filename or URL.
+    const checkedPath = async (p, allowThumb = false) => {
+      if (typeof p !== 'string' || !path.isAbsolute(p) || p.length > 4096 || /[\x00-\x1f]/.test(p)) return;
+      const rel = path.relative(root, p).split(path.sep);
+      const bucket = kind === 2 ? 'Pic' : kind === 5 ? 'Video' : 'File';
+      if (rel[0] !== 'global' || !/^[a-zA-Z0-9_-]+$/.test(rel[1]) || rel[2] !== 'nt_data' || rel[3] !== bucket) return;
+      if (kind !== 3 && (rel.length !== 7 || !/^\d{4}-\d{2}$/.test(rel[4]) || rel[5] !== (allowThumb ? 'Thumb' : 'Ori'))) return;
+      if (kind === 3 && (rel.length < 5 || rel.includes('Thumb') || rel.at(-1) !== dst.fileName)) return;
+      if (kind === 2 && !/\.(?:png|jpe?g|gif|webp)$/i.test(p)) return;
+      if (kind === 5 && !/\.(?:mp4|m4v|webm|mov|mkv|avi)$/i.test(p)) return;
+      if (kind === 2 && /^[a-f\d]{32}$/i.test(dst.md5HexStr) && !rel.at(-1).toLowerCase().startsWith(dst.md5HexStr.toLowerCase())) return;
+      const canonical = await realpath(p).catch(() => null);
+      if (canonical === path.resolve(p)) return canonical;
+    };
+    const prop = kind === 2 ? 'sourcePath' : 'filePath';
+    const original = await checkedPath(own(fields, prop));
+    if (original) dst[prop] = original;
+    if (kind === 2 && !original) {
+      const thumbs = own(fields, 'thumbPath');
+      if (!thumbs || typeof thumbs !== 'object') continue;
+      const paths = [];
+      const values = thumbs instanceof Map ? Map.prototype.values.call(thumbs) : Object.keys(thumbs).slice(0,4).map(k => own(thumbs,k));
+      let count = 0;
+      for (const candidate of values) {
+        if (++count > 4) break;
+        const p = await checkedPath(candidate,true);
+        if (p) paths.push(p);
+      }
+      if (paths.length) dst.thumbPath = paths;
+    }
+  }
 }
 
 /**
@@ -294,6 +344,11 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
         const list = own(response, 'msgList');
         if (!Array.isArray(list) || list.length > 4096) throw fail('INVALID_NATIVE_READBACK');
         result.msgList = Array.from({ length: list.length }, (_, index) => project(own(list, String(index))));
+        if (key === 'getMsgsByMsgId' && list.length === 1 && args[1]?.length === 1 &&
+            String(result.msgList[0].msgId) === String(args[1][0])) {
+          try { await projectCacheHints(own(list, '0'),result.msgList[0],stateDir); }
+          catch { /* Optional malformed cache fields must not invalidate ordinary text. */ }
+        }
         return result;
       };
       return typeof value === 'function' ? value.bind(object) : value;
@@ -341,6 +396,7 @@ export function createOriginalChatBridge({ session, identity, isCurrent, onUpdat
     proof(); publishReady = true; flush(); return value;
   };
   facade.capabilities = () => !closed && raw.attached ? raw.capabilities() : [];
+  facade.supportsMediaSend = kind => !closed && raw.supportsMediaSend(kind);
   facade.wakeSession = (options) => !closed && raw.attached ? raw.wakeSession(options) : Promise.resolve({ awake: false, reason: 'detached', invoked: [] });
   facade.call = async (action, params, options = {}) => {
     proof();

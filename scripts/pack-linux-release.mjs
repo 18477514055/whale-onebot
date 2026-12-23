@@ -157,7 +157,11 @@ copyIfExists('linux/split-gui');
   copyIfExists('linux/p2p');
   copyIfExists('linux/cli');
   copyIfExists('linux/web-ui/dist');
+  for (const kind of ['plugins', 'mcp', 'skills']) {
+    if (!copyIfExists(`market/${kind}/index.json`)) throw new Error(`Missing extension catalog: ${kind}`);
+  }
   copyIfExists('runtime-core');
+  copyIfExists('scripts/verify-login-run.mjs');
   copyIfExists('android/app/assets/core-release-pin.json');
   copyIfExists('android/health');
   for (const f of ['container-bot.mjs', 'container-watchdog.mjs', 'container-health-writer.mjs', 'bili-protocol-host.mjs', 'binding-host.mjs']) {

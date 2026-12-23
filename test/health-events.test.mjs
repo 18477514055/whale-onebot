@@ -13,7 +13,7 @@ import {
   makeEvent,
   serializeEvent,
   validateEvidence
-} from '../android/app/assets/health/events.mjs';
+} from '../android/health/events.mjs';
 
 const VALIDATION_MARK = 'EVIDENCE_VALIDATION';
 

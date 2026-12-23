@@ -34,6 +34,9 @@ final class IconView extends View {
     static final int PALETTE = 16;  // 外观主题：调色板
     static final int CPU = 17;      // 环境配置：芯片
     static final int POWER = 18;    // 自动重启保活：电源
+    static final int CHEV_DOWN = 19;
+    static final int CLOSE = 20;
+    static final int HELP = 21;
 
     private static final Paint S = new Paint(Paint.ANTI_ALIAS_FLAG);
     private static final Paint F = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -137,6 +140,26 @@ final class IconView extends View {
                 P.lineTo(15.5f, 12f);
                 P.lineTo(9f, 19.5f);
                 cv.drawPath(P, S);
+                break;
+
+            case CHEV_DOWN:
+                P.moveTo(5f, 8.5f);
+                P.lineTo(12f, 15.5f);
+                P.lineTo(19f, 8.5f);
+                cv.drawPath(P, S);
+                break;
+
+            case CLOSE:
+                cv.drawLine(6f, 6f, 18f, 18f, S);
+                cv.drawLine(18f, 6f, 6f, 18f, S);
+                break;
+
+            case HELP:
+                P.moveTo(8.5f, 9f);
+                P.cubicTo(8.5f, 4.5f, 15.5f, 4.5f, 15.5f, 9f);
+                P.cubicTo(15.5f, 11.7f, 12f, 11.5f, 12f, 14f);
+                cv.drawPath(P, S);
+                cv.drawCircle(12f, 17.5f, 1.2f, F);
                 break;
 
             case CHECK:

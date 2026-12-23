@@ -308,7 +308,7 @@ final class OpsScreen extends Screen {
 
         // 统一收口（Q5）：直达全局检测中心 & 一键确认全部堆积
         LinearLayout opsBtns = Ui.row(activity);
-        TextView toMonBtn = Ui.button(activity, t, "前往检测中心处置 →", true);
+        TextView toMonBtn = Ui.button(activity, t, "监测中心", true);
         toMonBtn.setOnClickListener(v -> shell.pushLoginHealth());
         TextView ackAllBtn = Ui.button(activity, t, "一键归档历史堆积", false);
         Ui.enabled(ackAllBtn, openHits > 0);

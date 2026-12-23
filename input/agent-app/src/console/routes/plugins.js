@@ -3,16 +3,36 @@
 // 索引加载（loadIndex）与 6 小时定时刷新仍在 app.js：它们和 start/stop 生命周期绑在一起。
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { safeFetchBinary } from '../../llm/safe-fetch.js';
 import {
-  installPlugin, uninstallPlugin, sha256Of, MAX_PLUGIN_ARCHIVE_BYTES, rollbackPlugin
+  installPlugin, uninstallPlugin, sha256Of, MAX_PLUGIN_ARCHIVE_BYTES, rollbackPlugin, parseTarGz
 } from '../../plugins/install.js';
 import { fetchBinaryWithMirrors } from '../../plugins/mirrors.js';
+import { pluginScope, validatePluginScope } from '../../plugins/scope.js';
+import { canonicalVersion } from '../../plugins/version.js';
 import { pluginSecretStatus, writePluginSecrets, secretFieldKeys, clearPluginSecrets } from '../../plugins/secrets.js';
 import {
   grantsStatus, listPendingApprovals, approvePendingApproval,
   rejectPendingApproval, listPluginWrites, clearPluginGrants, resetPluginGrants
 } from '../../plugins/grants.js';
+
+const INCOMPLETE_BILI = '0d5c0b3f6a7de6040128eee12c9219f352295e64b1f7783eeca28bd08c3f2f58';
+const pinError = (message) => Object.assign(new Error(message), { code: 'E_LIBRARY_PIN' });
+
+// The installer checks the requested id, signature, engines and declared permissions. A library pin also
+// requires the version *inside* the verified bytes and the platform declared by that particular archive.
+export function checkLibraryArchive(buffer, hit, host) {
+  const files = parseTarGz(buffer).filter(e => e.type === 'file');
+  const root = files.filter(e => e.name === 'plugin.json');
+  const candidates = root.length ? root : files.filter(e => /^[^/]+\/plugin\.json$/.test(e.name));
+  if (candidates.length !== 1 || files.filter(e => e.name.toLowerCase() === candidates[0].name.toLowerCase()).length !== 1) throw pinError('无法确认插件清单');
+  const manifest = JSON.parse(candidates[0].data.toString('utf8'));
+  if (manifest.id !== hit.id || manifest.version !== hit.version) throw pinError('归档与扩展库的 ID 或版本不一致');
+  if (host.coreOnly && (manifest.id === 'bilibili' || manifest.platforms !== undefined)) throw pinError('本体未接入平台，不能选用平台插件');
+  if (manifest.platforms !== undefined) validatePluginScope({ platforms: manifest.platforms });
+  if (!pluginScope(manifest, host.scopes, host.platform, host.account).hostAllowed) throw pinError('插件超出所选运行端的生效范围');
+}
 
 export function registerPluginRoutes(router, deps = {}) {
   const json = deps.json;
@@ -42,9 +62,14 @@ export function registerPluginRoutes(router, deps = {}) {
     return json(res, status, { ok: false, code: error?.code || '', error: safe });
   };
 
+  // A standalone core historically reports QQ as the default adapter. That is not proof of a QQ binding.
+  const pluginTarget = {
+    botId: process.env.QQ_AGENT_ROBOT_ID || process.env.WHALE_BOT_ID || '',
+    coreId: process.env.WHALE_CORE_ID || '', managed: !!process.env.QQ_AGENT_BINDING_ID, runId: randomUUID()
+  };
   router.add('GET', '/api/plugins', async (_req, res) =>
     json(res, 200, {
-      ...pluginRegistry.list(),
+      ...pluginRegistry.list(), pluginTarget,
       indexUrl: String(getConfig().plugins?.indexUrl || ''),
       indexUrls: Array.isArray(getConfig().plugins?.indexUrls) ? getConfig().plugins.indexUrls : [],
       lazy: getConfig().plugins?.lazy !== false,
@@ -57,14 +82,60 @@ export function registerPluginRoutes(router, deps = {}) {
 
   // ── 插件 v2：统一设置面板 / 凭据 / 授权与配额 ─────────────────────────────
   // 插件作者不写 HTML：设置项由 manifest.settings 描述，这里只做"按 schema 读写"。
-  const pluginEntryOf = (id) => pluginRegistry.list().plugins.find((row) => row.id === id && row.installed) || null;
+  const installed = (id) => pluginRegistry.list().plugins.find((row) => row.id === id && row.installed);
+  const pluginEntryOf = (id) => {
+    const entry = installed(id);
+    return entry?.scope?.hostAllowed ? entry : null;
+  };
+  const pendingHere = () => listPendingApprovals(dataDir).filter((item) => pluginRegistry.pendingAllowed(item));
   const pluginIdValid = (id) => /^[a-z0-9][a-z0-9-]{1,31}$/.test(id);
+  const revoked = (entry) => {
+    const version = canonicalVersion(entry.version);
+    const rules = [...(getConfig().plugins?.revoked || []), ...(pluginRegistry.getIndexRevoked?.() || [])];
+    return entry.revoked || entry.revokedVersions?.some(v => canonicalVersion(v) === version)
+      || rules.some(rule => rule === entry.id || (typeof rule === 'string' && rule.startsWith(`${entry.id}@`)
+        && canonicalVersion(rule.slice(entry.id.length + 1)) === version));
+  };
+  const catalogEntry = (entry) => {
+    const reason = revoked(entry) ? '插件或版本已撤回' : String(entry.sha256).toLowerCase() === INCOMPLETE_BILI ? '此归档缺少登录依赖' : '';
+    return reason ? { ...entry, compatible: false, reason } : entry;
+  };
+  const coreRequest = (body) => Object.hasOwn(body, 'coreRunId');
+  const coreMatches = (body) => !pluginTarget.managed && pluginTarget.botId && pluginTarget.runId === body.coreRunId
+    && !pluginRegistry.getAccountId?.() && body.id !== 'bilibili';
+  const libraryHost = (hit, body) => {
+    const config = getConfig().plugins || {};
+    const host = { platform: pluginRegistry.platform, account: pluginRegistry.getAccountId?.() || '', scopes: config.scopes, coreOnly: coreRequest(body) };
+    if (host.coreOnly && (!coreMatches(body) || hit.platforms !== undefined || Object.keys(config.scopes?.[hit.id] || {}).length)) throw pinError('本体身份变化或此插件限定平台、账号或会话');
+    if (revoked(hit) || !pluginScope({ id: hit.id }, host.scopes, host.platform, host.account).hostAllowed) throw pinError('插件已撤回或不在当前范围内');
+    if (config.enabledIds?.includes(hit.id)) throw pinError('存在同名授权，请先核对并停用旧授权');
+    if (installed(hit.id) || fs.existsSync(path.join(dataDir, 'plugins', hit.id))) throw pinError('已存在同名插件，请从已装列表管理');
+    return host;
+  };
+
+  // 控制面可以收窄或恢复单个插件的范围，但不能改写内置约束或清单；不接受来自请求的宿主身份。
+  router.add('POST', '/api/plugins/scope', async (req, res) => {
+    const body = await readBody(req).catch(() => ({}));
+    const id = String(body.id || '').trim();
+    if (!pluginIdValid(id) || !installed(id)) return json(res, 404, { ok: false, error: '找不到插件' });
+    try {
+      const scope = validatePluginScope(body.scope);
+      const current = getConfig().plugins?.scopes;
+      if (current !== undefined && (!current || typeof current !== 'object' || Array.isArray(current))) {
+        throw new Error('原有插件范围配置损坏，请先修复');
+      }
+      updateConfig({ plugins: { scopes: { __replace__: { ...current, [id]: scope } } } });
+      await pluginRegistry.reconfigure();
+      auditWrite('plugins.scope', `plugins:${id}`, { req, dimensions: Object.keys(scope) });
+      return json(res, 200, { ok: true, id, scope: installed(id)?.scope });
+    } catch (error) { return pluginError(res, error, error?.httpStatus || 400); }
+  });
 
   router.add('GET', '/api/plugins/settings', async (req, res) => {
     const id = String(new URL(req.url || '/', 'http://x').searchParams.get('id') || '').trim();
     if (!pluginIdValid(id)) return json(res, 400, { ok: false, error: '插件 id 不合法' });
     const entry = pluginEntryOf(id);
-    if (!entry) return json(res, 404, { ok: false, error: '这个插件没有安装' });
+    if (!entry) return json(res, 404, { ok: false, error: '插件未安装或超出宿主范围' });
     const schema = entry.manifest?.settings || { groups: [] };
     const stored = getConfig().plugins?.settings?.[id] || {};
     const secretKeys = secretFieldKeys(schema);
@@ -89,7 +160,7 @@ export function registerPluginRoutes(router, deps = {}) {
       }),
       // 写动作开关（默认关）＋ 该插件的待批请求 ＋ 写审计（"日志"页签的数据源）
       switches: getConfig().plugins?.switches?.[id] || {},
-      pending: listPendingApprovals(dataDir).filter((item) => item.pluginId === id),
+      pending: pendingHere().filter((item) => item.pluginId === id),
       writes: listPluginWrites(dataDir, id, 30),
       // 登录徽标（可选）：插件实现了 probe 就带一份实测登录态，面板打开即见
       loginInfo: await pluginRegistry.probePlugin(id).then((r) => (r.ok ? { ...r.info, measuredAt: Date.now() } : null)).catch(() => null)
@@ -101,7 +172,7 @@ export function registerPluginRoutes(router, deps = {}) {
     const id = String(body.id || '').trim();
     if (!pluginIdValid(id)) return json(res, 400, { ok: false, error: '插件 id 不合法' });
     const entry = pluginEntryOf(id);
-    if (!entry) return json(res, 404, { ok: false, error: '这个插件没有安装' });
+    if (!entry) return json(res, 404, { ok: false, error: '插件未安装或超出宿主范围' });
     const schema = entry.manifest?.settings || { groups: [] };
     const fields = new Map();
     for (const group of schema.groups || []) for (const field of group.fields || []) fields.set(field.key, field);
@@ -151,7 +222,7 @@ export function registerPluginRoutes(router, deps = {}) {
     // 保存后立刻重载插件：普通设置是进程 init 快照，不重载要等懒启动空闲回收才生效
     //（最长 15 分钟）。重载失败不让保存报错 —— 配置已经写进去了，重载可以在控制台手动再来。
     let reloaded = true;
-    try { await pluginRegistry.reload(id); } catch { reloaded = false; }
+    try { reloaded = (await pluginRegistry.reload(id)).ok === true; } catch { reloaded = false; }
     auditWrite('plugins.settings', `plugins:${id}`, {
       req,
       fields: Object.keys(plainPatch),
@@ -173,7 +244,7 @@ export function registerPluginRoutes(router, deps = {}) {
     let id = String(body.pluginId || body.id || '').trim();
     // 兼容旧版手机 APK 只传 { id: pendingId, decision } 而未传 pendingId 的情况
     if (!pendingId && id) {
-      const byPending = listPendingApprovals(dataDir).find((item) => item.id === id);
+      const byPending = pendingHere().find((item) => item.id === id);
       if (byPending) {
         pendingId = byPending.id;
         id = String(byPending.pluginId || '').trim();
@@ -181,11 +252,11 @@ export function registerPluginRoutes(router, deps = {}) {
     }
     if (!pluginIdValid(id)) return json(res, 400, { ok: false, error: '插件 id 不合法' });
     const entry = pluginEntryOf(id);
-    if (!entry) return json(res, 404, { ok: false, error: '这个插件没有安装' });
+    if (!entry) return json(res, 404, { ok: false, error: '插件未安装或超出宿主范围' });
     if (!pendingId) return json(res, 400, { ok: false, error: '缺少待批请求编号（pendingId）' });
     // 待批编号必须属于 URL 里的插件：否则可以借 A 插件的请求批准 B 插件的动作，
     // 审计还会记在 A 名下（2026-10-24 审查 P2）。
-    const pendingHit = listPendingApprovals(dataDir).find((item) => item.id === pendingId);
+    const pendingHit = pendingHere().find((item) => item.id === pendingId);
     if (!pendingHit) return json(res, 404, { ok: false, error: '这条待批请求不存在或已过期' });
     if (pendingHit.pluginId !== id) return json(res, 400, { ok: false, error: '这条待批请求属于另一个插件' });
     // 安全接口显式白名单：以前只有 reject 被识别，拼错/漏传 decision 会被当成批准（fail-open）。
@@ -199,7 +270,7 @@ export function registerPluginRoutes(router, deps = {}) {
         return json(res, 200, {
           ok: true,
           rejected: { action: rejected.action, target: rejected.target },
-          pending: listPendingApprovals(dataDir).filter((item) => item.pluginId === id)
+          pending: pendingHere().filter((item) => item.pluginId === id)
         });
       }
       const uses = Math.max(1, Math.min(100, Math.floor(Number(body.uses) || 1)));
@@ -214,7 +285,7 @@ export function registerPluginRoutes(router, deps = {}) {
         ok: true,
         grant,
         retry,
-        pending: listPendingApprovals(dataDir).filter((item) => item.pluginId === id),
+        pending: pendingHere().filter((item) => item.pluginId === id),
         grants: grantsStatus(dataDir, id, entry.manifest || {})
       });
     } catch (error) {
@@ -225,7 +296,7 @@ export function registerPluginRoutes(router, deps = {}) {
   // 全局待批计数（侧栏红点）：所有插件未批写操作请求的总数
   router.add('GET', '/api/plugins/pending-count', async (_req, res) => {
     try {
-      const list = listPendingApprovals(dataDir);
+      const list = pendingHere();
       return json(res, 200, { ok: true, count: list.length });
     } catch (error) {
       return json(res, 500, { ok: false, error: String(error?.message ?? error) });
@@ -236,7 +307,7 @@ export function registerPluginRoutes(router, deps = {}) {
   // 与逐插件详情里的 pending 同一份数据；不含凭据，只有动作、目标、预览与通知状态。
   router.add('GET', '/api/plugins/pending', async (_req, res) => {
     try {
-      const pending = listPendingApprovals(dataDir)
+      const pending = pendingHere()
         .map((item) => ({
           id: item.id,
           pluginId: item.pluginId,
@@ -285,10 +356,10 @@ export function registerPluginRoutes(router, deps = {}) {
     const args = body.args && typeof body.args === 'object' && !Array.isArray(body.args) ? body.args : {};
     if (tool === 'login') {
       const allowedActions = new Set(['start', 'poll', 'status', 'logout']);
-      if (!allowedActions.has(String(args.action || ''))) {
+      if (!allowedActions.has(args.action)) {
         return json(res, 400, { ok: false, error: 'action 只能是 start/poll/status/logout' });
       }
-      if (args.channel && args.channel !== 'console') {
+      if (args.channel !== undefined && args.channel !== 'console') {
         return json(res, 400, { ok: false, error: '控制台只允许 channel=console' });
       }
     }
@@ -306,7 +377,7 @@ export function registerPluginRoutes(router, deps = {}) {
     const id = String(body.id || '').trim();
     if (!pluginIdValid(id)) return json(res, 400, { ok: false, error: '插件 id 不合法' });
     const entry = pluginEntryOf(id);
-    if (!entry) return json(res, 404, { ok: false, error: '这个插件没有安装' });
+    if (!entry) return json(res, 404, { ok: false, error: '插件未安装或超出宿主范围' });
     const action = String(body.action || '').trim();
     if (!(entry.manifest?.approvals || []).some((item) => item.action === action)) {
       return json(res, 400, { ok: false, error: '这个动作没有在插件 manifest 里声明' });
@@ -328,6 +399,7 @@ export function registerPluginRoutes(router, deps = {}) {
     const body = await readBody(req).catch(() => ({}));
     const id = String(body.id || '').trim();
     if (!pluginIdValid(id)) return json(res, 400, { ok: false, error: '插件 id 不合法' });
+    if (!pluginEntryOf(id)) return json(res, 403, { ok: false, error: '插件未安装或超出宿主范围' });
     clearPluginSecrets(dataDir, id);
     auditWrite('plugins.secrets.clear', `plugins:${id}`, { req });
     return json(res, 200, { ok: true });
@@ -337,9 +409,9 @@ export function registerPluginRoutes(router, deps = {}) {
     try {
       const index = await loadIndex();
       return json(res, 200, {
-        ok: true,
+        ok: true, pinnedInstall: true, stale: index.stale === true,
         // 条目分两类：compatible=true 能装；false 的照样列出来并带原因（"看得见但装不了"比"看不见"好排查）
-        plugins: index.plugins,
+        plugins: index.plugins.map(catalogEntry),
         // 跳过的条目与拉取失败的来源都如实回报，页面上能看见"少了一条/少了整个索引"
         skipped: index.skipped,
         sources: index.sources
@@ -363,6 +435,15 @@ export function registerPluginRoutes(router, deps = {}) {
     const body = await readBody(req).catch(() => ({}));
     const id = String(body.id || '').trim();
     if (!/^[a-z0-9][a-z0-9-]{1,31}$/.test(id)) return json(res, 400, { ok: false, error: '插件 id 不合法' });
+    if (body.enabled === true && !pluginEntryOf(id)) return json(res, 403, { ok: false, error: '插件未安装或超出宿主范围' });
+    if (coreRequest(body)) {
+      const scope = installed(id)?.scope;
+      const cfg = getConfig().plugins || {};
+      if (body.id !== id || !coreMatches(body) || scope?.platforms !== null || !scope.configured || Object.keys(scope.configured).length
+          || (body.enabled === true && !cfg.enabled && cfg.enabledIds?.some(other => other !== id))) {
+        return json(res, 409, {ok:false, code:'E_LIBRARY_PIN', error:'本体身份或插件范围不符，不能联动启用其他插件'});
+      }
+    }
     try {
       const current = Array.isArray(getConfig().plugins?.enabledIds) ? getConfig().plugins.enabledIds : [];
       const next = body.enabled === true
@@ -439,10 +520,26 @@ export function registerPluginRoutes(router, deps = {}) {
       let signature = '';
       let hitMirrors = [];
       let hitMeta = null;
+      const pinned = ['expectedSha256', 'expectedVersion', 'expectedSource', 'coreRunId'].some(k => Object.hasOwn(body, k));
+      if (pinned && (body.confirm !== true || !pluginIdValid(id) || id === 'pending' || id !== body.id
+        || typeof body.expectedSha256 !== 'string' || !/^[a-f\d]{64}$/i.test(body.expectedSha256)
+        || typeof body.expectedVersion !== 'string' || !canonicalVersion(body.expectedVersion)
+        || ['url', 'sha256', 'source', 'force', 'allowIndexMismatch', 'expectedDiffHash'].some(k => Object.hasOwn(body, k)))) {
+        return json(res, 400, { ok: false, code: 'E_LIBRARY_PIN', error: '请从库中重新选择并确认插件的 ID、版本和摘要' });
+      }
+      let originalHost;
       if (!url) {
         if (!id) return json(res, 400, { ok: false, error: '要么给索引里的 id，要么给 url + sha256' });
-        const hit = (await loadIndex()).plugins.find((item) => item.id === id);
+        const index = await loadIndex();
+        const matches = index.plugins.filter(item => item.id === id);
+        const hit = matches.length ? catalogEntry(matches[0]) : null;
         if (!hit) return json(res, 404, { ok: false, error: `索引里没有 ${id}` });
+        if (pinned) {
+          if (matches.length !== 1 || index.stale || hit.compatible !== true || hit.version !== body.expectedVersion
+            || String(hit.sha256).toLowerCase() !== body.expectedSha256.toLowerCase()
+            || (Object.hasOwn(body, 'expectedSource') && hit.source !== body.expectedSource)) throw pinError('目录已变更、过期或不可安装，请重新核对来源和摘要');
+          originalHost = libraryHost(hit, body);
+        }
         hitMeta = hit;
         if (hit.compatible === false) {
           // 装上去也跑不起来（apiVersion / minVersion 对不上）—— 在动手之前就拦住，并说清原因
@@ -458,6 +555,7 @@ export function registerPluginRoutes(router, deps = {}) {
       } else if (!source) {
         source = '手动填写的地址';
       }
+      if (sha256.toLowerCase() === INCOMPLETE_BILI) throw pinError('此归档缺少登录依赖');
       const mirrorConfig = getMirrorConfig();
       const download = async (target, maxBytes) => {
         const picked = await fetchBinaryWithMirrors({
@@ -468,6 +566,11 @@ export function registerPluginRoutes(router, deps = {}) {
           verify: (buffer) => sha256Of(buffer) === String(sha256 || '').toLowerCase()
         });
         if (!picked.ok) throw Object.assign(new Error(picked.error), { code: 'E_DOWNLOAD' });
+        if (pinned) {
+          const current = libraryHost(hitMeta, body);
+          if (current.platform !== originalHost.platform || current.account !== originalHost.account) throw pinError('安装过程中运行账号发生变化');
+          checkLibraryArchive(picked.buffer, hitMeta, current);
+        }
         return { buffer: picked.buffer };
       };
       // 只有真的走到"换入前"才代表旧进程被停过；下载/验签/解包失败时不必重排（重排会停掉
@@ -508,7 +611,7 @@ export function registerPluginRoutes(router, deps = {}) {
       }
       // 装完重排一次：让控制台立刻看到新插件（默认未授权，不会自动跑）
       await pluginRegistry.reconfigure();
-      return json(res, 200, { ok: true, ...result, ...pluginRegistry.list() });
+      return json(res, 200, { ok: true, ...result, ...pluginRegistry.list(), pluginTarget });
     } catch (error) {
       // 上面为了能换目录才停旧进程：只有真的动过目录失败时才需要按原配置放回去。
       // 下载超时/sha 不符这类失败发生在换入之前，此时重排纯属误伤（会打断其它插件在途的工具调用）
@@ -526,7 +629,7 @@ export function registerPluginRoutes(router, deps = {}) {
           error: `${error.message}。目录可能刚更新过（控制台手里的目录最多旧 10 分钟）—— 已刷新，再点一次安装即可。`
         });
       }
-      if (['E_UPGRADE_CONFIRM', 'E_UPGRADE_CONFIRM_STALE', 'E_DOWNGRADE', 'E_SAME_VERSION', 'E_INDEX_MISMATCH'].includes(error?.code)) {
+      if (['E_LIBRARY_PIN', 'E_UPGRADE_CONFIRM', 'E_UPGRADE_CONFIRM_STALE', 'E_DOWNGRADE', 'E_SAME_VERSION', 'E_INDEX_MISMATCH'].includes(error?.code)) {
         return json(res, 409, {
           ok: false, code: error.code, error: error.message, diff: error.diff || null
         });

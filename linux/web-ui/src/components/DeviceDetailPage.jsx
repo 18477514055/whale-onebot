@@ -140,7 +140,7 @@ export default function DeviceDetailPage({
       <section className="f-card col">
         <div className="f-card-header">
           <h2 className="f-card-title">🤖 该机器的机器人（{bots.length} 台）</h2>
-          <span className="caption">点击机器人卡片进入「机器人详情页」管理跨平台设置与各平台专属页</span>
+          <span className="caption">点击机器人卡片进入工作台，管理本体与各平台设置</span>
         </div>
         {!bots.length ? (
           <div className="row-between" style={{ padding: '12px 4px' }}>

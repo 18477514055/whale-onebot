@@ -4,17 +4,19 @@ import crypto from 'node:crypto';
 import { openDatabase } from '../core/sqlite.js';
 import { redactText } from '../core/redact.js';
 import { resolveErrorReceiver } from '../core/admin-registry.js';
+import {
+  agentHealthWriteFailures, appendHealthObservation, cleanDiagnostic,
+  createHealthObservation, evidenceLevel, evidenceLocator, flushHealthObservations
+} from '../core/health-reporter.js';
 
 const DB_NAME = 'incident-pilot.sqlite';
 const INCIDENT_STATES = new Set(['open', 'acknowledged', 'resolved']);
 const CHAT_MODES = new Set(['auto', 'blocked', 'continue']);
 const SEVERITY_ORDER = { info: 0, warning: 1, error: 2, critical: 3 };
 
-/**
- * 智能语义归一化器（v1.2.27 · 消除两套账并兼容历史 2132 条裸 Error/OneBotActionError 老数据）：
- * 将原始 code + source + safe_message 提炼为稳定 semanticCode、中文标题、归属平台与处置建议。
- */
-export function normalizeIncidentSemantics({ code = '', category = '', source = '', message = '', severity = '' } = {}) {
+// 兼容原有通知级别、收件渠道、告警去重桶和恢复动作。legacyKey 是内部策略键，
+// 不是诊断结论；不得用它填充 title、semanticCode、来源、阶段或证据等级。
+function legacyPolicy({ code = '', category = '', source = '', message = '', severity = '' } = {}) {
   const c = String(code || '').trim();
   const src = String(source || '').trim();
   const msg = String(message || '').trim();
@@ -40,7 +42,7 @@ export function normalizeIncidentSemantics({ code = '', category = '', source = 
     return fallback;
   };
 
-  // 1. 正常业务限额 / 预期取消 → 降级为 info（不再混入告警风暴）
+  const policy = (legacyKey, priority = null, route = inferPlatform()) => ({ legacyKey, priority, route });
   if (
     c === 'TIME_CONTROL_INACTIVE'
     || c === 'CHAT_BLOCKED'
@@ -48,267 +50,163 @@ export function normalizeIncidentSemantics({ code = '', category = '', source = 
     || /^(Run cancelled|Daily moments stopped)$/i.test(msg)
     || /今天已经分享\s*\d+\s*次|已达.*?(上限|限额)|冷却中|时间控制未激活|明天再继续/.test(msg)
   ) {
-    return {
-      semanticCode: 'EXPECTED_LIMIT',
-      titleZh: '正常业务限额或预期中断',
-      platform: inferPlatform('agent'),
-      severityOverride: 'info',
-      adviceZh: '属于每日配额、冷却或时段管控内的预期拦截，无需处理，可一键忽略归档。'
-    };
+    return policy('EXPECTED_LIMIT', 'info');
   }
 
-  // 1b. 瞬时 DNS/连接超时抖动：降级为 info 静默落库（不抢占本地 ECONNRESET 与 RUN_DEADLINE）
   if (/getaddrinfo\s+EAI_AGAIN|read\s+ECONNABORTED|ETIMEDOUT/i.test(msg)) {
-    return {
-      semanticCode: 'TRANSIENT_NETWORK_BLIP',
-      titleZh: '网络瞬断或请求超时（已自动降级为静默日志）',
-      platform: inferPlatform('agent'),
-      severityOverride: 'info',
-      adviceZh: '属于网络波动、DNS 临时抖动或上游响应超时，已降级静默记录，无需人工干预。'
-    };
+    return policy('TRANSIENT_NETWORK_BLIP', 'info');
   }
 
-  // 2a. OneBot 鉴权失败（HTTP 401/403 / retcode 1401/1403 / 令牌缺失或不匹配）：必须排在 LOCAL_ACCOUNT_GUARD 之前
   if (
     c === 'ONEBOT_AUTH_FAILED'
     || /OneBot authentication failed|Authentication required|retcode=1401\b|retcode=1403\b|OneBot\s+\S+\s+HTTP\s+40[13]\b/i.test(blob)
   ) {
-    return {
-      semanticCode: 'ONEBOT_AUTH_FAILED',
-      titleZh: 'OneBot 协议端鉴权失败（令牌缺失或不匹配）',
-      platform: 'qq',
-      severityOverride: 'error',
-      adviceZh: '运行端未携带有效 OneBot 令牌或与协议端不一致（HTTP 401 / retcode 1401）。请重启机器人同步令牌，或核对 onebot.accessToken。'
-    };
+    return policy('ONEBOT_AUTH_FAILED', 'error', 'qq');
   }
 
-  // 2b. QQ 账号守卫拦截：区分「账号不匹配」与「掉线/重连过渡期」
   if (c === 'LOCAL_ACCOUNT_GUARD' || c === 'LOCAL_ACCOUNT_MISMATCH' || /Local account guard/i.test(msg)) {
     const isMismatch = c === 'LOCAL_ACCOUNT_MISMATCH' || /account mismatch|not the fixed expected account|不是固定允许的机器人账号/i.test(msg);
     if (isMismatch) {
-      return {
-        semanticCode: 'LOCAL_ACCOUNT_MISMATCH',
-        titleZh: 'QQ 账号守卫不匹配（登录号与期望绑定号不一致）',
-        platform: 'qq',
-        severityOverride: 'error',
-        adviceZh: '当前登录 QQ 与运行端守卫期望的账号不一致；请确认已升级至最新内置核心并重启机器人以同步当前账号。'
-      };
+      return policy('LOCAL_ACCOUNT_MISMATCH', 'error', 'qq');
     }
     const isReconnectGrace = /reconnect.?grace|重连过渡期|重连缓冲期/i.test(msg);
-    return {
-      semanticCode: 'LOCAL_ACCOUNT_GUARD',
-      titleZh: isReconnectGrace ? 'QQ 重连过渡期守卫拦截（已降噪）' : 'QQ 未就绪/掉线期间的发信守卫拦截',
-      platform: 'qq',
-      severityOverride: isReconnectGrace ? 'info' : null,
-      adviceZh: '协议连接尚未就绪或处于重连窗口期；请确认 QQ 已在线且运行端已拿到账号身份，恢复后将自动消除。'
-    };
+    return policy('LOCAL_ACCOUNT_GUARD', isReconnectGrace ? 'info' : null, 'qq');
   }
 
   // 3. OneBot HTTP / Retcode 细化
   const httpM = /OneBot\s+\S+\s+HTTP\s+(\d{3})/i.exec(msg);
   if (httpM) {
     const status = httpM[1];
-    return {
-      semanticCode: `ONEBOT_HTTP_${status}`,
-      titleZh: status === '504' ? 'OneBot 发送网关超时 (HTTP 504 · 结果未知)' : `OneBot 接口 HTTP ${status} 异常`,
-      platform: 'qq',
-      severityOverride: status === '504' ? 'critical' : null,
-      adviceZh: status === '504' ? '协议端未在超时内回包，消息可能已发出也可能失败，建议进入「待对账」核对后解锁。' : '请检查 QQ 协议端连接与发送参数。'
-    };
+    return policy(`ONEBOT_HTTP_${status}`, status === '504' ? 'critical' : null, 'qq');
   }
   const retM = /retcode=(\-?\d+)/i.exec(msg);
   if (retM) {
     const rc = retM[1];
-    if (rc === '1429') {
-      return {
-        semanticCode: 'SEND_RATE_BLOCKED',
-        titleZh: '协议端触发防刷屏限频 (retcode=1429)',
-        platform: 'qq',
-        severityOverride: 'warning',
-        adviceZh: '短时间内发送过密被协议端保护性限流，稍后自动恢复；如确需放宽请调整发送速率上限。'
-      };
-    }
-    const mapTitle = {
-      '1401': 'OneBot 鉴权缺失 (retcode=1401)',
-      '1403': 'OneBot 鉴权被拒或风控禁止 (retcode=1403)',
-      '1500': 'OneBot 原生操作被拒绝 (retcode=1500)',
-      '1502': 'OneBot 原生查询超时或不支持 (retcode=1502)',
-      '1400': 'OneBot 请求参数或格式错误 (retcode=1400)',
-      '1504': 'OneBot 媒体/文件处理异常 (retcode=1504)'
-    };
-    return {
-      semanticCode: `ONEBOT_RET_${rc}`,
-      titleZh: mapTitle[rc] || `OneBot 返回错误码 (${rc})`,
-      platform: 'qq',
-      severityOverride: null,
-      adviceZh: rc === '1500' ? '群内可能禁言/权限不足或原消息已撤回。' : (rc === '1502' ? 'QQ 原生接口在无 Hook 下能力受限或超时。' : '请查看详细上下文确认具体媒体或群会话。')
-    };
+    return rc === '1429' ? policy('SEND_RATE_BLOCKED', 'warning', 'qq') : policy(`ONEBOT_RET_${rc}`, null, 'qq');
   }
 
   // 4. 传输层 socket 断连与超时（含 undici / 裸数字码 23）
   if (/UND_ERR_SOCKET|other side closed|ECONNRESET|ECONNREFUSED|socket hang up/i.test(blob)) {
-    return {
-      semanticCode: 'SEND_SOCKET_CLOSED',
-      titleZh: '协议端本地 Socket 连接被提前关闭',
-      platform: 'qq',
-      severityOverride: null,
-      adviceZh: '发送期间底层连接重置；若处于 pending 状态请前往「待对账」核对发送结果。'
-    };
+    return policy('SEND_SOCKET_CLOSED', null, 'qq');
   }
   if (c === '23' || c === 'TimeoutError' || c === 'AbortError' || /aborted due to timeout|The operation was aborted|E_TIMEOUT|超时/i.test(blob)) {
     const isTool = src.startsWith('tool:') || category === 'tool';
-    return {
-      semanticCode: isTool ? 'TOOL_TIMEOUT' : 'SEND_TIMEOUT',
-      titleZh: isTool ? `工具执行超时 (${src.replace(/^tool:/, '') || 'plugin'})` : '请求或发送超时被中止',
-      platform: inferPlatform(isTool ? 'agent' : 'qq'),
-      severityOverride: null,
-      adviceZh: isTool ? '外部网页抓取/搜索或插件响应较慢超时，可适当调大超时或稍后重试。' : '等待协议端回包超时；若属写操作未知请核对「待对账」。'
-    };
+    return policy(isTool ? 'TOOL_TIMEOUT' : 'SEND_TIMEOUT', null, inferPlatform(isTool ? 'agent' : 'qq'));
   }
 
   // 5. 媒体与转发拆包错误
   if (/ffmpeg|ffprobe|抽帧失败/i.test(msg)) {
-    return {
-      semanticCode: 'FFMPEG_MISSING',
-      titleZh: '视频抽帧失败（缺少 ffmpeg 或原视频过期）',
-      platform: 'qq',
-      severityOverride: null,
-      adviceZh: '容器未配置 ffmpeg/ffprobe 或视频资源已过期，可在「消息类型」里关闭视频抽帧以减少刷屏。'
-    };
+    return policy('FFMPEG_MISSING', null, 'qq');
   }
   if (/Run deadline exceeded/i.test(msg)) {
-    return {
-      semanticCode: 'RUN_DEADLINE',
-      titleZh: '单轮推理总时长超过预算上限',
-      platform: 'agent',
-      severityOverride: null,
-      adviceZh: '单轮工具调用链或模型等待总耗时超限，可排查慢工具或慢模型渠道。'
-    };
+    return policy('RUN_DEADLINE', null, 'agent');
   }
 
   // 6. 大模型 / 记忆 / 限流
   if (c === 'AGENT_LLM_FAIL' || src === 'llm' || /模型.*?失败|模型请求|rate limit|429|quota|余额|insufficient/i.test(blob)) {
     const isRate = /429|rate.?limit|频繁|限流/i.test(blob);
     const isAuth = /401|402|403|key|余额|quota|insufficient/i.test(blob);
-    return {
-      semanticCode: isRate ? 'LLM_RATE_LIMIT' : (isAuth ? 'LLM_QUOTA_OR_AUTH' : 'LLM_UPSTREAM_FAIL'),
-      titleZh: isRate ? '大模型接口触发限流 (429)' : (isAuth ? '大模型额度不足或鉴权异常' : '大模型调用失败（重试/兜底耗尽）'),
-      platform: 'agent',
-      severityOverride: isAuth ? 'error' : null,
-      adviceZh: '请检查「模型库」对应渠道的 API Key、余额及备用兜底模型配置。'
-    };
+    return policy(isRate ? 'LLM_RATE_LIMIT' : (isAuth ? 'LLM_QUOTA_OR_AUTH' : 'LLM_UPSTREAM_FAIL'), isAuth ? 'error' : null, 'agent');
   }
   if (c === 'AGENT_SEND_BLOCKED' || /发送频率超限|rate.?limit.*send|限流保护/i.test(blob)) {
-    return {
-      semanticCode: 'SEND_RATE_BLOCKED',
-      titleZh: '发送频率触达每分钟/每小时保护上限',
-      platform: 'qq',
-      severityOverride: 'warning',
-      adviceZh: '触发了防刷屏限流保护；如确需更高并发请在配置「发送保护」调整。'
-    };
+    return policy('SEND_RATE_BLOCKED', 'warning', 'qq');
   }
   if (c === 'AGENT_MEMORY_ERR' || src === 'living-memory') {
-    return {
-      semanticCode: 'MEMORY_OR_KB_ERR',
-      titleZh: '长期记忆或知识库执行异常',
-      platform: 'agent',
-      severityOverride: null,
-      adviceZh: '仅降级记忆检索不影响正常聊天；请检查 Embedding 模型或存储权限。'
-    };
+    return policy('MEMORY_OR_KB_ERR', null, 'agent');
   }
 
   // 7. 跨平台工具错误（B 站 / 抖音）
   const pf = inferPlatform('agent');
-  if (pf === 'bilibili') {
-    return {
-      semanticCode: 'BILI_TOOL_ERR',
-      titleZh: 'B 站功能调用异常',
-      platform: 'bilibili',
-      severityOverride: null,
-      adviceZh: '请前往 B 站账号页确认登录态及私信/分享目标配置。'
-    };
-  }
-  if (pf === 'douyin') {
-    return {
-      semanticCode: 'DOUYIN_TOOL_ERR',
-      titleZh: '抖音功能调用异常',
-      platform: 'douyin',
-      severityOverride: null,
-      adviceZh: '请前往抖音页核验 Cookie 状态。'
-    };
-  }
+  if (pf === 'bilibili') return policy('BILI_TOOL_ERR', null, pf);
+  if (pf === 'douyin') return policy('DOUYIN_TOOL_ERR', null, pf);
 
   // 8. 通用发送/工具兜底
   if (c === 'OneBotActionError' || src === 'sender') {
-    return {
-      semanticCode: 'QQ_SEND_ERROR',
-      titleZh: 'QQ 消息发送异常',
-      platform: 'qq',
-      severityOverride: null,
-      adviceZh: '请展开消息详情核对具体群聊发送失败原因。'
-    };
+    return policy('QQ_SEND_ERROR', null, 'qq');
   }
   if (src.startsWith('tool:') || category === 'tool') {
     const toolName = src.replace(/^tool:/, '') || 'tool';
-    return {
-      semanticCode: `TOOL_${toolName.toUpperCase()}`,
-      titleZh: `工具 ${toolName} 执行报错`,
-      platform: inferPlatform('agent'),
-      severityOverride: null,
-      adviceZh: '请查看原始报错并确认相关配置或网络可达性。'
-    };
+    return policy(`TOOL_${toolName.toUpperCase()}`);
   }
+  return policy(c && c !== 'Error' ? c : 'AGENT_RUNTIME_ERROR', severity || null, pf);
+}
+
+const STAGES = Object.freeze({
+  model: '模型调用', tool: '工具执行', plugin: '插件执行', send: '发送阶段', ingress: '入站处理',
+  api: '接口处理', memory: '记忆处理', session: '会话处理', module: '模块运行',
+  protocol: '协议调用', unknown: '未分阶段的'
+});
+const SOURCE_STAGES = new Map([
+  ['llm', 'model'], ['model', 'model'], ['living-memory', 'memory'], ['sender', 'send'],
+  ['onebot-ingress', 'ingress'], ['onebot', 'protocol'], ['http', 'api'], ['api', 'api'],
+  ['orchestrator', 'session'], ['plugins', 'plugin'], ['plugin', 'plugin'], ['mcp', 'tool'], ['tool', 'tool']
+]);
+const PLATFORMS = new Set(['qq', 'bilibili', 'douyin', 'agent', 'unknown']);
+
+// 来源是实际记录者，不等同于业务出错环节，更不是故障责任方。故意不读取 message。
+export function normalizeIncidentSemantics({ source, category, code, platform, stage, retcode, httpStatus, outcome } = {}) {
+  const src = String(source || '').trim().toLowerCase();
+  const kind = src.split(':', 1)[0];
+  const missing = !src || src === 'application' || src === 'unknown';
+  const origin = missing ? 'unknown' : cleanDiagnostic(source, 100);
+  let pf = PLATFORMS.has(platform) ? platform : '';
+  if (!pf) {
+    if (/^(?:tool:(?:share_)?|platform:)?bilibili(?:[:_-]|$)/.test(src)) pf = 'bilibili';
+    else if (/^(?:tool:(?:share_)?|platform:)?douyin(?:[:_-]|$)/.test(src)) pf = 'douyin';
+    else if (/^(?:qq|platform:qq|qzone-interactions|tool:(?:read_forward|get_message_images|send_sticker|collect_sticker|list_group_files))$/.test(src)) pf = 'qq';
+    else if (missing || ['sender', 'onebot', 'onebot-ingress', 'tool:send_message'].includes(src)) pf = 'unknown';
+    else pf = 'agent';
+  }
+  const step = typeof stage === 'string' && Object.hasOwn(STAGES, stage) ? stage : SOURCE_STAGES.get(kind)
+    || (typeof category === 'string' && Object.hasOwn(STAGES, category) ? category : 'unknown');
+  const isProtocol = pf === 'qq' && ['sender', 'onebot', 'onebot-ingress', 'tool:send_message'].includes(src);
+  const scalar = (value) => typeof value === 'string' || typeof value === 'number';
+  const http = scalar(httpStatus) && /^[1-5]\d\d$/.test(String(httpStatus)) ? Number(httpStatus) : null;
+  const rc = scalar(retcode) && /^-?\d{1,10}$/.test(String(retcode)) ? Number(retcode) : null;
+  const facts = [];
+  if (http !== null) facts.push(`HTTP ${http}`);
+  if (rc !== null) facts.push(`retcode=${rc}`);
+  if (outcome === 'unknown') facts.push('操作结果未知');
+  if (outcome === 'failed') facts.push('记录结果为失败');
+  let semanticCode = `${step.toUpperCase()}_ERROR`;
+  if (isProtocol && code === 'LOCAL_ACCOUNT_GUARD') semanticCode = 'LOCAL_ACCOUNT_GUARD';
+  else if (isProtocol && http !== null) semanticCode = `ONEBOT_HTTP_${http}`;
+  else if (isProtocol && rc !== null) semanticCode = `ONEBOT_RET_${rc}`;
   return {
-    semanticCode: c && c !== 'Error' ? c : 'AGENT_RUNTIME_ERROR',
-    titleZh: c && c !== 'Error' ? `运行异常 (${c})` : 'Agent 运行异常',
-    platform: pf,
-    severityOverride: severity || null,
-    adviceZh: '请展开最近报错详情与三层 cause 真因进行排查。'
+    source: origin, stage: step, platform: pf, semanticCode, httpStatus: http, retcode: rc,
+    titleZh: `${STAGES[step]}异常记录${facts.length ? `（${facts.join('；')}）` : ''}`,
+    severityOverride: null,
+    adviceZh: '核对本次记录的来源、时间和对应的调用记录。'
   };
 }
 
-// 脱敏规则统一在 core/redact.js（orchestrator 写 journal 的工具有错行同口径）
 const cleanText = redactText;
 
-function sanitizeDetails(value, depth = 0) {
-  if (depth > 3) return '[truncated]';
-  if (value == null || typeof value === 'boolean' || typeof value === 'number') return value;
-  if (typeof value === 'string') return cleanText(value, 500);
-  if (Array.isArray(value)) return value.slice(0, 20).map((item) => sanitizeDetails(item, depth + 1));
-  if (typeof value !== 'object') return cleanText(value, 200);
-  const out = {};
-  for (const [key, item] of Object.entries(value).slice(0, 30)) {
-    if (/token|secret|password|cookie|authorization|api.?key/i.test(key)) {
-      out[key] = '[redacted]';
-    } else {
-      out[key] = sanitizeDetails(item, depth + 1);
-    }
-  }
-  return out;
+function policyForRow(row) {
+  return legacyPolicy({ ...row, message: row.safe_message });
 }
 
-function incidentView(row) {
+function incidentView(row, withOriginal = false) {
   if (!row) return null;
   let details = {};
-  try { details = JSON.parse(row.details_json || '{}'); } catch { details = {}; }
+  try { details = JSON.parse(row.details_json || '{}') || {}; } catch { /* 旧快照缺损 */ }
+  const current = details.observationVersion === 1;
+  const evidenceRef = evidenceLocator(details.evidenceRef);
   const sem = normalizeIncidentSemantics({
-    code: row.code,
-    category: row.category,
-    source: row.source,
-    message: row.safe_message || '',
-    severity: row.severity
+    code: current ? details.localCode : row.code, source: row.source, category: row.category,
+    platform: details.platform, stage: details.stage, retcode: details.retcode,
+    httpStatus: details.httpStatus, outcome: details.outcome
   });
   return {
     id: row.id,
     fingerprint: row.fingerprint,
-    code: row.code,
-    semanticCode: sem.semanticCode,
-    titleZh: sem.titleZh,
-    platform: sem.platform,
-    adviceZh: sem.adviceZh,
+    ...sem,
+    code: sem.semanticCode,
+    evidence: evidenceLevel(details.evidence, evidenceRef), evidenceRef,
+    eventId: current ? details.eventId : '', bootId: current ? details.bootId : '',
+    ruleId: current ? details.ruleId : '',
     category: row.category,
     severity: row.severity,
-    source: row.source,
     chatKey: row.chat_key || '',
     sessionId: row.session_id || '',
     operationId: row.operation_id || '',
@@ -316,8 +214,13 @@ function incidentView(row) {
     count: Number(row.count) || 0,
     firstAt: Number(row.first_at) || 0,
     lastAt: Number(row.last_at) || 0,
-    message: row.safe_message || '',
-    details,
+    message: sem.titleZh,
+    details: current ? details : {},
+    ...(withOriginal ? { original: {
+      label: current ? '本地异常原文（已脱敏，非原因结论）' : '历史原文（可能含旧推断及本地合成码）',
+      localCode: cleanDiagnostic(current ? details.localCode : row.code, 100),
+      message: cleanDiagnostic(row.safe_message, 2000)
+    } } : {}),
     stackHash: row.stack_hash || '',
     notifyState: row.notify_state || 'none',
     notifiedAt: Number(row.notified_at) || 0,
@@ -354,7 +257,7 @@ function normalizedSeverity(value) {
 }
 
 /**
- * 错误消息 + cause 链。undici 一类网络库的外层 message 恒为 "fetch failed"，真因嵌在
+ * 错误消息 + cause 链。undici 一类网络库的外层 message 恒为 "fetch failed"，内层异常嵌在
  * error.cause 里 —— 落库只存外层的话，面板上永远只剩一句无法定位的 "fetch failed"
  *（Issue #21 实测：报告者能看到异常却看不到 ECONNRESET，排查被卡死在第一步）。
  * 这里最多解 3 层 cause 拼在后面，每层与外层走同一套 redactText 脱敏。
@@ -371,7 +274,7 @@ function errorMessageWithCauses(error) {
     cursor = cursor && typeof cursor === 'object' ? cursor.cause : null;
   }
   return causes.length
-    ? `${base}（真因: ${causes.join(' ← ')}）`.slice(0, 2000)
+    ? `${base}（异常链: ${causes.join(' ← ')}）`.slice(0, 2000)
     : base;
 }
 
@@ -434,6 +337,7 @@ export class IncidentPilotManager {
     this.log = log;
     this.db = null;
     this.lastError = '';
+    this.captureWriteFailures = 0;
     this.notifyChain = Promise.resolve();
   }
 
@@ -485,6 +389,8 @@ export class IncidentPilotManager {
         ON incidents(state, severity, last_at DESC);
       CREATE INDEX IF NOT EXISTS incidents_fingerprint
         ON incidents(fingerprint, last_at DESC);
+      CREATE INDEX IF NOT EXISTS incidents_operation
+        ON incidents(fingerprint, session_id, operation_id, last_at DESC);
       CREATE TABLE IF NOT EXISTS chat_runtime_controls (
         chat_key TEXT PRIMARY KEY,
         mode TEXT NOT NULL DEFAULT 'auto',
@@ -548,6 +454,7 @@ export class IncidentPilotManager {
     const db = this.db;
     this.db = null;
     await this.notifyChain.catch(() => {});
+    await flushHealthObservations();
     try { db?.close(); } catch { /* ignore */ }
   }
 
@@ -569,6 +476,8 @@ export class IncidentPilotManager {
       active: enabled,
       exists: true,
       error: this.lastError,
+      captureWriteFailures: this.captureWriteFailures,
+      eventWriteFailures: agentHealthWriteFailures(),
       counts,
       pendingNotifications: Number(this.db.prepare(`
         SELECT COUNT(*) AS count FROM incidents WHERE notify_state='pending'
@@ -582,57 +491,86 @@ export class IncidentPilotManager {
   capture(error, context = {}) {
     if (!this.active) return null;
     const normalized = classifyError(error, context);
-    const source = cleanText(context.source || 'application', 100);
+    const source = cleanDiagnostic(context.source || 'application', 100);
     const chatKey = /^(group|private):\d+$/.test(String(context.chatKey || ''))
       ? String(context.chatKey)
       : '';
     const sessionId = cleanText(context.sessionId, 100);
     const operationId = cleanText(context.operationId, 100);
-    const details = sanitizeDetails(context.details || {});
+    const now = this.now();
     const sem = normalizeIncidentSemantics({
-      code: normalized.code,
-      category: normalized.category,
-      source,
-      message: normalized.message,
-      severity: normalized.severity
+      ...context, source, code: normalized.code, outcome: normalized.outcome,
+      platform: context.platform ?? context.details?.platform,
+      stage: context.stage ?? context.details?.stage,
+      retcode: context.retcode ?? error?.retcode ?? context.details?.retcode,
+      httpStatus: context.httpStatus ?? error?.httpStatus ?? context.details?.httpStatus
     });
-    if (sem.severityOverride && context.outcome !== 'unknown') {
-      normalized.severity = sem.severityOverride;
-      if (sem.semanticCode === 'EXPECTED_LIMIT') normalized.category = 'lifecycle';
+    const obs = createHealthObservation({
+      source: sem.source, stage: sem.stage, platform: sem.platform, tsWall: now,
+      code: normalized.code, detail: normalized.message,
+      evidence: context.evidence ?? context.details?.evidence,
+      evidenceRef: context.evidenceRef ?? context.details?.evidenceRef,
+      ruleId: context.ruleId ?? context.details?.ruleId,
+      snapshot: {
+        ...context.details, action: error?.action ?? context.details?.action,
+        retcode: sem.retcode, httpStatus: sem.httpStatus,
+        outcome: normalized.outcome || context.details?.outcome
+      }
+    }, context.healthObservation);
+    const details = {
+      ...obs.snapshot, observationVersion: 1, localCode: obs.code, stage: obs.stage,
+      platform: obs.platform, ruleId: obs.ruleId, evidence: obs.evidence, evidenceRef: obs.evidenceRef,
+      eventId: obs.id, bootId: obs.bootId, tsWall: obs.tsWall, tsMono: obs.tsMono, unknown: obs.unknown
+    };
+    const policy = legacyPolicy({ ...normalized, source });
+    if (policy.priority && context.outcome !== 'unknown') {
+      normalized.severity = policy.priority;
+      if (policy.legacyKey === 'EXPECTED_LIMIT') normalized.category = 'lifecycle';
     }
     const stackHash = error?.stack
       ? crypto.createHash('sha256').update(String(error.stack)).digest('hex').slice(0, 16)
       : '';
-    // ★ v1.2.27 根治指纹膨胀：剥离动态聊天正文，按「归一化语义码 + 类别 + 来源 + (非守卫类保留会话)」聚合！
-    //   离线守卫 LOCAL_ACCOUNT_GUARD 全局合并为单卡，绝不按每个群刷几十条。
-    const fpChatScope = sem.semanticCode === 'LOCAL_ACCOUNT_GUARD' ? '' : chatKey;
+    // 保留原通知去重桶。桶计数不等于已证实的同一事故，逐条观察另存事件轨。
+    const fpChatScope = policy.legacyKey === 'LOCAL_ACCOUNT_GUARD' ? '' : chatKey;
     const fingerprint = crypto.createHash('sha256').update([
-      sem.semanticCode,
+      policy.legacyKey,
       normalized.category,
       source,
       fpChatScope
     ].join('\0')).digest('hex');
-    const now = this.now();
     // 同语义码去重窗默认提升为 60 分钟（老配置未显式改小时），防止 2 周膨胀成 2000+ 散行
     const cfgWin = Number(this.config()?.incidentPilot?.duplicateWindowMinutes);
     const winMins = Number.isFinite(cfgWin) && cfgWin > 0 ? Math.max(cfgWin, 60) : 60;
     const windowMs = Math.min(24 * 60, winMins) * 60000;
     let incident;
-    // 拿不到写锁（别的连接占着）时直接放弃这次记录：
-    // 绝不能让"记录异常"本身抛出去，把会话收尾也一起弄坏。
+    // 写库失败不改变原业务结果。reporter 自行回落；直接 capture 仍保留独立事件。
+    const noteWriteFailure = () => {
+      this.captureWriteFailures++;
+      if (!context.healthObservation) appendHealthObservation(obs);
+    };
     let inTransaction = false;
     try {
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
     } catch {
+      noteWriteFailure();
       return null;
     }
     try {
-      const existing = this.db.prepare(`
+      const candidates = this.db.prepare(`
         SELECT * FROM incidents
-        WHERE fingerprint=? AND state!='resolved' AND last_at>=?
-        ORDER BY last_at DESC LIMIT 1
-      `).get(fingerprint, now - windowMs);
+        WHERE fingerprint=? AND session_id=? AND operation_id=? AND state!='resolved' AND last_at>=?
+        ORDER BY last_at DESC
+      `).iterate(fingerprint, sessionId, operationId, now - windowMs);
+      // 通知桶可以相同，业务记录不能拿一次操作的 ID 标注另一操作，或跨平台/阶段覆盖。
+      let existing = null;
+      for (const row of candidates) {
+        const prior = incidentView(row);
+        if (prior.platform !== sem.platform || prior.stage !== sem.stage) continue;
+        if (prior.httpStatus !== sem.httpStatus || prior.retcode !== sem.retcode) continue;
+        existing = row;
+        break;
+      }
       if (existing) {
         const severity = SEVERITY_ORDER[normalized.severity] > SEVERITY_ORDER[existing.severity]
           ? normalized.severity
@@ -644,14 +582,16 @@ export class IncidentPilotManager {
         `).run(
           severity,
           now,
-          normalized.message,
+          cleanDiagnostic(normalized.message, 2000),
           JSON.stringify(details),
           existing.id
         );
         incident = this.get(existing.id);
       } else {
         const id = `inc_${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
-        const shouldNotify = this.#shouldNotify(normalized.severity);
+        const shouldNotify = this.#shouldNotify(normalized.severity) && !this.db.prepare(`
+          SELECT 1 FROM incidents WHERE fingerprint=? AND state!='resolved' AND last_at>=? LIMIT 1
+        `).get(fingerprint, now - windowMs);
         this.db.prepare(`
           INSERT INTO incidents (
             id, fingerprint, code, category, severity, source,
@@ -671,7 +611,7 @@ export class IncidentPilotManager {
           operationId,
           now,
           now,
-          normalized.message,
+          cleanDiagnostic(normalized.message, 2000),
           JSON.stringify(details),
           stackHash,
           shouldNotify ? 'pending' : 'none'
@@ -681,10 +621,12 @@ export class IncidentPilotManager {
       this.db.exec('COMMIT');
     } catch (captureError) {
       if (inTransaction) { try { this.db.exec('ROLLBACK'); } catch { /* 已回滚 */ } }
+      noteWriteFailure();
       this.lastError = String(captureError?.message ?? captureError);
       this.log(`[incident-pilot] 异常记录失败：${this.lastError}`);
       return null;
     }
+    appendHealthObservation(obs);
     this.emit('incident-pilot-update', { id: incident.id, chatKey, state: incident.state });
     if (incident.notifyState === 'pending') this.#queueNotification(incident.id);
     return incident;
@@ -717,13 +659,10 @@ export class IncidentPilotManager {
       SELECT * FROM incidents
       ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
       ORDER BY last_at DESC LIMIT ?
-    `).all(...params).map(incidentView);
+    `).all(...params).map((row) => incidentView(row));
   }
 
-  /**
-   * 按「归一化语义码 + 来源 + 平台」实时聚合展示（v1.2.27）：
-   * 零丢失兼容旧库中已有 2132 条未归一化行，瞬间折叠成十几张可读事故分组卡片。
-   */
+  // 展示分组不是事故认定。先统计全部符合条件的记录，再截取首屏分组和样本。
   listGrouped({
     platform = '',
     state = '',
@@ -735,7 +674,7 @@ export class IncidentPilotManager {
   } = {}) {
     const empty = {
       status: this.status(),
-      summary: { totalGroups: 0, totalHits: 0, openGroups: 0, openHits: 0, criticalHits: 0, byPlatform: { qq: 0, bilibili: 0, douyin: 0, agent: 0 } },
+      summary: { totalGroups: 0, totalHits: 0, openGroups: 0, openHits: 0, criticalHits: 0, byPlatform: { qq: 0, bilibili: 0, douyin: 0, agent: 0, unknown: 0 } },
       groups: [],
       chatControls: []
     };
@@ -745,11 +684,11 @@ export class IncidentPilotManager {
     const rows = this.db.prepare(`
       SELECT * FROM incidents
       ${minTs > 0 ? 'WHERE last_at >= ?' : ''}
-      ORDER BY last_at DESC LIMIT 3000
-    `).all(...(minTs > 0 ? [minTs] : []));
+      ORDER BY last_at DESC
+    `).iterate(...(minTs > 0 ? [minTs] : []));
 
     const byKey = new Map();
-    const byPlatform = { qq: 0, bilibili: 0, douyin: 0, agent: 0 };
+    const byPlatform = { qq: 0, bilibili: 0, douyin: 0, agent: 0, unknown: 0 };
     let totalHits = 0;
     let openHits = 0;
     let criticalHits = 0;
@@ -776,15 +715,17 @@ export class IncidentPilotManager {
       if (view.state === 'open') openHits += hits;
       if (view.severity === 'critical' && view.state !== 'resolved') criticalHits += hits;
 
-      const gk = `${view.platform}|${view.semanticCode}|${view.source}|${view.state === 'resolved' ? 'resolved' : 'active'}`;
+      const gk = `${view.platform}|${view.semanticCode}|${view.source}|${view.stage}|${view.state === 'resolved' ? 'resolved' : 'active'}`;
       let grp = byKey.get(gk);
       if (!grp) {
         grp = {
           groupKey: gk,
           semanticCode: view.semanticCode,
-          titleZh: view.titleZh,
+          // 组内不同记录的返回值和交付结果可能不同，绝不拿最新一条覆盖整组。
+          titleZh: `${STAGES[view.stage]}异常记录`,
           platform: view.platform,
           source: view.source,
+          stage: view.stage,
           category: view.category,
           severity: view.severity,
           state: view.state,
@@ -826,6 +767,10 @@ export class IncidentPilotManager {
         grp.samples.push({
           id: view.id,
           code: view.code,
+          eventId: view.eventId,
+          bootId: view.bootId,
+          evidence: view.evidence,
+          evidenceRef: view.evidenceRef,
           chatKey: view.chatKey,
           state: view.state,
           severity: view.severity,
@@ -906,10 +851,6 @@ export class IncidentPilotManager {
         clauses.push('last_at <= ?');
         params.push(now - Number(olderThanMs));
       }
-      if (source) {
-        clauses.push('source=?');
-        params.push(String(source));
-      }
       candidates = this.db.prepare(`
         SELECT * FROM incidents ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
       `).all(...params);
@@ -917,10 +858,8 @@ export class IncidentPilotManager {
 
     const matchedIds = [];
     for (const row of candidates) {
-      const sem = normalizeIncidentSemantics({
-        code: row.code, category: row.category, source: row.source,
-        message: row.safe_message || '', severity: row.severity
-      });
+      const sem = incidentView(row);
+      if (source && sem.source !== source) continue;
       if (semanticCode && sem.semanticCode !== semanticCode) continue;
       if (platform && platform !== 'all' && sem.platform !== platform) continue;
       matchedIds.push(row.id);
@@ -951,7 +890,7 @@ export class IncidentPilotManager {
 
   get(id) {
     if (!this.db) return null;
-    return incidentView(this.db.prepare('SELECT * FROM incidents WHERE id=?').get(String(id || '')));
+    return incidentView(this.db.prepare('SELECT * FROM incidents WHERE id=?').get(String(id || '')), true);
   }
 
   acknowledge(id) {
@@ -1103,14 +1042,7 @@ export class IncidentPilotManager {
       WHERE id=? AND state='open'
     `);
     for (const row of openRows) {
-      const sem = normalizeIncidentSemantics({
-        code: row.code,
-        category: row.category,
-        source: row.source,
-        message: row.safe_message,
-        severity: row.severity
-      });
-      if (targets.has(sem.semanticCode) || targets.has(row.code)) {
+      if (targets.has(policyForRow(row).legacyKey) || targets.has(row.code)) {
         const res = stmt.run(now, String(resolution || '').slice(0, 240), row.id);
         if (res.changes > 0) count += 1;
       }
@@ -1159,11 +1091,12 @@ export class IncidentPilotManager {
 
   async #notifyIncident(id) {
     if (!this.active || !this.notify || !this.notifyAvailable()) return;
-    const incident = this.get(id);
+    const row = this.db.prepare('SELECT * FROM incidents WHERE id=?').get(id);
+    const incident = incidentView(row);
     if (!incident || incident.notifyState !== 'pending') return;
     // Q11：统一走跨平台管理员与报错分流（默认静默，不往私聊发报错；仅开启开关或填了独立 errorReceiver 才发送）
     const __notifyCfg = this.config() || {};
-    const receiver = resolveErrorReceiver(__notifyCfg, incident.platform || 'qq');
+    const receiver = resolveErrorReceiver(__notifyCfg, policyForRow(row).route || 'qq');
     if (!receiver || !receiver.accountId) {
       this.db.prepare(`
         UPDATE incidents SET notify_state='skipped', notify_error='报错私聊已关闭（仅监测中心记录）', version=version+1

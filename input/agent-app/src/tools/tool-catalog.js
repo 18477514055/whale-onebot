@@ -20,7 +20,7 @@ export const BUILTIN_TOOL_META = {
   send_sticker: { zhName: '发表情包', category: '聊天表达', summary: '从收藏中挑选并单独发送一张表情包图片', when: '斗图、被逗笑、无语或需要调节气氛时' },
   send_face: { zhName: '发 QQ 系统表情', category: '聊天表达', summary: '发送 QQ 内置小黄脸系统表情', when: '想轻度附和或表达情绪时' },
   react_to_message: { zhName: '给消息贴表情回应', category: '聊天表达', summary: '给群友某条消息点一个 Emoji / QQ 表情回应', when: '不想刷屏但想表示看到了、赞同或觉得好笑时' },
-  send_poke: { zhName: '拍一拍群友', category: '聊天表达', summary: '戳一戳 / 拍一拍指定群友或好友', when: '被拍后回拍、或偶尔轻戳熟人打招呼时' },
+  send_poke: { zhName: '拍一拍', category: '聊天表达', summary: '内置 QQ 仅接收拍一拍通知，发送不可用。', when: '' },
   send_voice: { zhName: '发语音消息（TTS）', category: '聊天表达', summary: '把文字合成为语音条发送出去', when: '群友点名想听语音或特定撒娇/播报场景' },
   send_qq_voice: { zhName: '发 QQ 原生 AI 声色语音', category: '聊天表达', summary: '调用 QQ 原生 AI 声色下发语音消息', when: '需要用 QQ 内置音色发语音时' },
   recall_message: { zhName: '撤回自己发的消息', category: '聊天表达', summary: '撤回机器人刚刚发出的一条消息', when: '发现发错内容或群友要求撤回时' },
@@ -35,9 +35,9 @@ export const BUILTIN_TOOL_META = {
 
   // ── 看图、听音与上下文阅读 ──
   get_message_images: { zhName: '查看消息里的图片/视频帧', category: '多模态与阅读', summary: '读取聊天消息中的图片或视频抽帧进行视觉理解', when: '群友发了图、截图、表情包或短视频时必用' },
-  read_image_text: { zhName: '识别图片文字（OCR）', category: '多模态与阅读', summary: '提取图片里的清晰文字内容', when: '群友发了长文字截图或代码报错截图时' },
+  read_image_text: { zhName: '识别图片文字（OCR）', category: '多模态与阅读', summary: '提取消息中第一张图片的文字', when: '群友发了长文字截图或代码报错截图时' },
   get_message_audio: { zhName: '听取语音消息（转文字）', category: '多模态与阅读', summary: '把群友发来的语音消息转写为文字', when: '群友发了语音条需要听懂内容时' },
-  read_forward: { zhName: '展开合并转发聊天记录', category: '多模态与阅读', summary: '读取 QQ 合并转发卡片里的完整对话内容', when: '群友丢来一条合并转发记录让你看或评价时' },
+  read_forward: { zhName: '尝试展开合并记录', category: '多模态与阅读', summary: '读取可获取的节点，卡片预览不等于全文', when: '群友请你查看合并记录时；未取回正文不猜测' },
   get_recent_messages: { zhName: '翻看更早的聊天记录', category: '多模态与阅读', summary: '拉取本群或私聊更早一段时间的历史消息', when: '刚加入话题或没看懂上下文前因后果时' },
   get_message_detail: { zhName: '查看单条消息详情', category: '多模态与阅读', summary: '按消息 ID 读取某条被引用消息的完整内容', when: '想确认被回复的原话到底说了什么时' },
   get_message_reactions: { zhName: '查看消息贴表情统计', category: '多模态与阅读', summary: '查看某条消息收到了哪些人的贴表情互动', when: '想了解大家对某条消息的反响时' },
@@ -177,6 +177,10 @@ export function buildFullToolCatalog({ cfg = {}, mcpManager = null, pluginRegist
     });
   }
 
+  // Capability is independent of the user's stored toggle. Keep disabled[] unchanged.
+  const poke = builtin.find(item => item.id === 'send_poke');
+  if (poke) Object.assign(poke, { available: false, enabled: false, reason: poke.summary });
+
   // 2. MCP 单个工具（按每个已连接 MCP 服务器分别列出）
   const mcp = [];
   try {
@@ -248,7 +252,7 @@ export function buildToolsPromptSnippet(selectedIds = [], catalog = null) {
   const lines = [];
   for (const id of uniqueIds) {
     const info = byId.get(id);
-    if (!info) continue;
+    if (!info || info.available === false || info.enabled === false) continue;
     const whenPart = info.when ? `（适用场景：${info.when}）` : '';
     lines.push(`- \`${info.id}\`（${info.zhName}）：${info.summary}${whenPart}`);
   }

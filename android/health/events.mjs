@@ -70,6 +70,8 @@ export const CODE = Object.freeze({
   VERIFY_REQUIRED: 'VERIFY_REQUIRED',
   MANUAL_LOGIN_REQUIRED: 'MANUAL_LOGIN_REQUIRED',
   QUICK_LOGIN_FAILED: 'QUICK_LOGIN_FAILED',
+  QUICK_LOGIN_STAGE: 'QUICK_LOGIN_STAGE',
+  QUICK_LOGIN_OBSERVATION: 'QUICK_LOGIN_OBSERVATION',
   PASSWORD_LOGIN_FAILED: 'PASSWORD_LOGIN_FAILED',
   // 测试观测（Q2/Q7：未定案错误码先采集样本与 5m 伴随，绝不擅自改 phase）
   SSO_ANOMALY_OBSERVED: 'SSO_ANOMALY_OBSERVED',
@@ -163,7 +165,8 @@ export function makeEvent({
   tsMono = Number(process.hrtime.bigint() / 1000000n),
   rule = null, snapshot = null, decision = null, action = null, result = null,
   evidence = EVIDENCE.OBSERVED, evidenceRef = '', reasonClass = '', unknown = '', detail = '',
-  experimental = false, domain = ''
+  experimental = false, domain = '', source = '', sourceCode = null,
+  incidentId = '', loginSegmentId = '', operationId = '', observedAt = null
 } = {}) {
   seqCounter = (seqCounter + 1) % 1e9;
   const ev = {
@@ -177,6 +180,12 @@ export function makeEvent({
   };
   if (experimental === true) ev.experimental = true;
   if (domain) ev.domain = String(domain).slice(0, 32);
+  // These are locally generated correlation keys, never QQ identifiers or credentials.
+  for (const [name, value] of Object.entries({source, incidentId, loginSegmentId, operationId})) {
+    if (typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,110}$/.test(value)) ev[name] = value;
+  }
+  if (sourceCode != null && /^-?\d{1,12}$/.test(String(sourceCode))) ev.sourceCode = String(sourceCode);
+  if (Number.isSafeInteger(observedAt) && observedAt > 0) ev.observedAt = observedAt;
   const problems = validateEvidence(ev);
   if (problems.length) {
     // 违反硬约束时不允许静默通过：降级为 unknown 并把问题写进 detail，绝不编造原因。
@@ -192,7 +201,7 @@ export function serializeEvent(ev) {
   let line = JSON.stringify(ev);
   if (line.length > 2048) {
     // 单条有界：超长只截 detail/snapshot 的字符串叶子，不动判定字段。
-    line = JSON.stringify({ ...ev, snapshot: trimObject(ev.snapshot, 1200), detail: String(ev.detail || '').slice(0, 200) });
+    line = JSON.stringify({ ...ev, truncated: true, originalChars: line.length, snapshot: trimObject(ev.snapshot, 1200), detail: String(ev.detail || '').slice(0, 200) });
   }
   return line;
 }

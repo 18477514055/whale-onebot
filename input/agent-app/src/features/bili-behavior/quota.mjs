@@ -47,7 +47,6 @@ export function createQuota({
       loaded = true;
       return;
     }
-    loaded = true;
     try {
       const raw = await fsOps.readFile(filePath, 'utf8');
       const data = JSON.parse(raw);
@@ -59,6 +58,7 @@ export function createQuota({
     } catch (err) {
       if (!err || err.code !== 'ENOENT') throw err;
     }
+    loaded = true;
   }
 
   async function persist() {
@@ -87,6 +87,28 @@ export function createQuota({
     await loadIfNeeded();
     pruneHourly(nowMs);
     return hourlyActions.length;
+  }
+
+  // 降低限额后可能需等多条旧记录释放。零限额等待热更新，不做空轮询。
+  async function resumeAt(hourlyLimit, now = clock.now()) {
+    const limit = Math.floor(Number(hourlyLimit));
+    if (limit <= 0) return Infinity;
+    const used = await getHourlyCount(now);
+    if (!Number.isFinite(limit) || used < limit) return 0;
+    return hourlyActions.map(row => row.ts).sort((a, b) => a - b)[used - limit] + HOUR_MS;
+  }
+
+  // 轮询间隔是下限，不是必须耗尽配额的频率。将空闲轮询平摊至最早的一笔释放，
+  // 给读正文、文字回执、巡看预留至多 3 次。额度很小时不能预留到自己永远无法启动。
+  async function nextInboxAt(hourlyLimit, now = clock.now()) {
+    const limit = Math.floor(Number(hourlyLimit));
+    if (!Number.isFinite(limit)) return now;
+    const used = await getHourlyCount(now);
+    if (used >= limit) return resumeAt(limit, now);
+    if (!used) return now;
+    const release = hourlyActions.reduce((at, row) => Math.min(at, row.ts + HOUR_MS), Infinity);
+    const reserve = Math.min(3, Math.floor(limit / 4));
+    return now + Math.ceil((release - now) / Math.max(1, limit - used - reserve + 1));
   }
 
   async function recordBlocked({ kind = 'action', action = '', reason = 'quota_exceeded', detail = null, now = clock.now() }) {
@@ -184,6 +206,8 @@ export function createQuota({
     accountId: acct,
     getDailyUsage,
     getHourlyCount,
+    resumeAt,
+    nextInboxAt,
     checkAction,
     recordAction,
     recordBlocked,

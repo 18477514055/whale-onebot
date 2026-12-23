@@ -299,6 +299,73 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
   const currentDashRow = onlineRows.find((r) => r.peer.peerId === dashPeerId);
   const currentDashBots = currentDashRow?.bots || [];
 
+  // 聚合手机端 1.3.31~1.3.32 同口径全平台异常登录直达、终止路径分型、登录段、被动资源告警、快登六时点与掉线前回放
+  const unifiedIntel = useMemo(() => {
+    const shortcuts = [];
+    const breakdown = { localTicketRule: 0, nativeLifecycle: 0, localLifecycle: 0, unclosed: 0, other: 0 };
+    const runs = [];
+    const resourceAlerts = [];
+    const quickHistory = [];
+    const forensics = [];
+    for (const r of filtered) {
+      if (!r.connected) continue;
+      const arch = r.archive || {};
+      const bd = arch.incidentBreakdown || {};
+      breakdown.localTicketRule += Number(bd.localTicketRule || 0);
+      breakdown.nativeLifecycle += Number(bd.nativeLifecycle || 0);
+      breakdown.localLifecycle += Number(bd.localLifecycle || 0);
+      breakdown.unclosed += Number(bd.unclosed || 0);
+      breakdown.other += Number(bd.other || 0);
+      for (const sc of arch.platformShortcuts || []) {
+        const normPlat = sc.platform === 'bili' ? 'bilibili' : sc.platform;
+        if (filterPlatform !== 'all' && normPlat !== filterPlatform) continue;
+        shortcuts.push({ ...sc, platform: normPlat, peerId: r.peer.peerId, peerName: r.peer.name });
+      }
+      for (const run of arch.loginRuns || []) {
+        runs.push({ ...run, peerId: r.peer.peerId, peerName: r.peer.name });
+      }
+      for (const al of arch.passiveResourceAlerts || []) {
+        resourceAlerts.push({ ...al, peerId: r.peer.peerId, peerName: r.peer.name });
+      }
+      for (const qh of arch.quickLoginHistory || []) {
+        quickHistory.push({ ...qh, peerId: r.peer.peerId, peerName: r.peer.name });
+      }
+      for (const fo of arch.preOfflineForensics || []) {
+        forensics.push({ ...fo, peerId: r.peer.peerId, peerName: r.peer.name });
+      }
+    }
+    runs.sort((a, b) => (b.startAt || 0) - (a.startAt || 0));
+    quickHistory.sort((a, b) => (b.at || 0) - (a.at || 0));
+    forensics.sort((a, b) => (b.at || 0) - (a.at || 0));
+    return {
+      actionShortcuts: shortcuts.filter((s) => s.action),
+      allShortcuts: shortcuts,
+      breakdown,
+      runs: runs.slice(0, 20),
+      resourceAlerts: resourceAlerts.slice(0, 20),
+      quickHistory: quickHistory.slice(0, 24),
+      forensics: forensics.slice(0, 8)
+    };
+  }, [filtered, filterPlatform]);
+
+  const exportPeerBundle = async (peerId, peerName) => {
+    try {
+      notify(`正在为 ${peerName} 导出脱敏全栈诊断包…`);
+      const res = await callPeerRpc(peerId, 'health.exportBundle', { rangeDays: 7 });
+      const text = res?.bundleText || JSON.stringify(res || {}, null, 2);
+      const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `whale-diag-${peerId}-${Date.now()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify(`✅ 已导出 ${peerName} 脱敏诊断包`);
+    } catch (err) {
+      notify(`导出失败：${err.message}`);
+    }
+  };
+
   return (
     <div className="col" style={{ gap: 'var(--spacingVerticalL)' }}>
       <header className="command-bar">
@@ -343,6 +410,143 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
           <div className="metric-val">{summary.avgAiUptime}% · {summary.avgKa}分</div>
         </section>
       </div>
+
+      {/* 1.3.31~1.3.32 全平台异常登录直达区（对齐 Android LoginShortcutPolicy） */}
+      {unifiedIntel.actionShortcuts.length > 0 && (
+        <section className="f-card col" style={{ gap: 10, borderColor: 'var(--statusErrFg)' }}>
+          <div className="f-card-header">
+            <div>
+              <h2 className="f-card-title">🚨 平台登录异常直达（{unifiedIntel.actionShortcuts.length} 项待处理）</h2>
+              <div className="caption">按账号精确直达对应平台上线/重授权页，避免操作错号；不因网络暂错删除已保存凭据。</div>
+            </div>
+          </div>
+          <div className="col" style={{ gap: 6 }}>
+            {unifiedIntel.actionShortcuts.map((sc, i) => (
+              <div key={`${sc.peerId}-${sc.botId}-${sc.platform}-${i}`} className="f-list-row">
+                <div>
+                  <strong>{sc.platform.toUpperCase()} · {sc.botName}</strong>
+                  <span className="caption"> [{sc.peerName}]</span>
+                  <div className="caption">
+                    状态：{sc.label}
+                    {sc.quickRecordLabel && sc.quickRecord !== 'unknown' ? ` · 快登：${sc.quickRecordLabel}` : ''}
+                    {sc.detail ? ` · ${sc.detail}` : ''}
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <span className="f-pill err">{sc.label}</span>
+                  {sc.platform === 'qq' && sc.quickLoginResultCode !== '140022015' && (
+                    <button className="f-btn sm" onClick={async () => {
+                      try {
+                        await callPeerRpc(sc.peerId, 'login.quickLogin', { botId: sc.botId });
+                        notify(`已向 ${sc.peerName}/${sc.botName} 发送单次免扫码快登请求`);
+                      } catch (e) { notify(`快登失败：${e.message}`); }
+                    }}>⚡ 快登</button>
+                  )}
+                  <button className="f-btn sm primary" onClick={() => onOpenPlatform({ peerId: sc.peerId, peerName: sc.peerName, botId: sc.botId, botName: sc.botName, platform: sc.platform, origin: 'monitor' })}>
+                    直达登录页 →
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* 1.3.31 终止路径分型 + 登录段 + 被动资源告警 + 快登六时点证据 */}
+      <section className="f-card col" style={{ gap: 12 }}>
+        <div className="f-card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <h2 className="f-card-title">🔬 事故分型 · 登录段复算 · 资源与快登取证（对齐手机端 1.3.32）</h2>
+            <div className="caption">严格区分「本地票据规则保护停止 (local.ticket_rule)」与「QQ 原生明确下线通知 (native.lifecycle)」，不把退出 42、快登拒绝和清理回调计为新掉线。</div>
+          </div>
+          <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+            <span className="f-pill warn">本地票据规则：{unifiedIntel.breakdown.localTicketRule} 段</span>
+            <span className="f-pill err">原生下线通知：{unifiedIntel.breakdown.nativeLifecycle} 段</span>
+            <span className="f-pill ok">活跃未闭合：{unifiedIntel.breakdown.unclosed} 段</span>
+            {onlineRows.filter((r) => r.peer.peerId !== 'local').map((r) => (
+              <button key={r.peer.peerId} className="f-btn sm subtle" onClick={() => exportPeerBundle(r.peer.peerId, r.peer.name)}>
+                导出 {r.peer.name} 诊断包
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {unifiedIntel.resourceAlerts.length > 0 && (
+          <div className="col" style={{ gap: 6 }}>
+            <strong style={{ fontSize: 13 }}>⚠️ 被动资源与落盘预警（{unifiedIntel.resourceAlerts.length}）</strong>
+            {unifiedIntel.resourceAlerts.map((al, i) => (
+              <div key={`${al.peerId}-${al.botId}-${al.code}-${i}`} className="f-list-row">
+                <div>
+                  <strong>{al.title}</strong>
+                  <span className="caption"> [{al.peerName} · {al.botId} · {al.track}]</span>
+                  <div className="caption">{al.detail}</div>
+                </div>
+                <span className={`f-pill ${al.severity === 'critical' ? 'err' : 'warn'}`}>{al.code}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {unifiedIntel.runs.length > 0 && (
+          <div className="col" style={{ gap: 6 }}>
+            <strong style={{ fontSize: 13 }}>📈 最近 QQ 登录段复算（{unifiedIntel.runs.length} 段）</strong>
+            {unifiedIntel.runs.slice(0, 8).map((run, i) => (
+              <div key={`${run.peerId}-${run.botId}-${run.startAt}-${i}`} className="f-list-row">
+                <div>
+                  <strong>#{run.run} {run.botName}</strong>
+                  <span className="caption"> [{run.peerName}] · {run.startAt ? new Date(run.startAt).toLocaleString() : '—'} → {run.stopAt ? new Date(run.stopAt).toLocaleString() : '运行中'}</span>
+                  <div className="caption">
+                    覆盖 {((run.coveredMs || 0) / 3600000).toFixed(2)}h · 采样 {run.samples || 0} 次
+                    {run.terminalWindowErrors ? ` · 收尾期另有 ${run.terminalWindowErrors} 次票据错（不计先兆）` : ''}
+                  </div>
+                </div>
+                <span className={`f-pill ${run.pathType === 'unclosed' ? 'ok' : run.pathType === 'native_lifecycle' ? 'err' : 'warn'}`}>
+                  {run.pathType === 'local_ticket_rule' ? '本地票据规则'
+                    : run.pathType === 'native_lifecycle' ? '原生下线通知'
+                      : run.pathType === 'unclosed' ? '活跃段' : (run.stop || '结束')}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {unifiedIntel.quickHistory.length > 0 && (
+          <div className="col" style={{ gap: 6 }}>
+            <strong style={{ fontSize: 13 }}>⚡ 快登六时点（T0~T5）与原生拒绝记录（{unifiedIntel.quickHistory.length}）</strong>
+            {unifiedIntel.quickHistory.slice(0, 8).map((qh, i) => (
+              <div key={`${qh.peerId}-${qh.at}-${i}`} className="f-list-row">
+                <div>
+                  <strong>{qh.point ? `[${qh.point}] ` : ''}{qh.stage || qh.code}</strong>
+                  <span className="caption"> [{qh.peerName} · {qh.botName}] · {qh.at ? new Date(qh.at).toLocaleString() : ''}</span>
+                  <div className="caption">
+                    记录：{qh.record || '—'}{qh.flag ? ` (${qh.flag})` : ''}
+                    {qh.listCount != null ? ` · 列表 ${qh.listCount}` : ''}
+                    {qh.sourceCode ? ` · 原生码 ${qh.sourceCode}` : ''}
+                    {qh.elapsedMs != null ? ` · ${qh.elapsedMs}ms` : ''}
+                  </div>
+                </div>
+                <span className={`f-pill ${String(qh.sourceCode) === '140022015' ? 'err' : 'warn'}`}>{qh.sourceCode || qh.stage || '记录'}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {unifiedIntel.forensics.length > 0 && (
+          <div className="col" style={{ gap: 6 }}>
+            <strong style={{ fontSize: 13 }}>🎞️ 掉线前 5 分钟动作回放快照（{unifiedIntel.forensics.length}）</strong>
+            {unifiedIntel.forensics.slice(0, 4).map((fo, i) => (
+              <details key={`${fo.peerId}-${fo.at}-${i}`} className="f-list-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+                <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                  {fo.botName} [{fo.peerName}] · {fo.reason} · {fo.at ? new Date(fo.at).toLocaleString() : ''}
+                </summary>
+                <pre className="f-log-box mono" style={{ fontSize: 11, maxHeight: 160, overflow: 'auto', marginTop: 6 }}>
+                  {JSON.stringify(fo.summary, null, 2)}
+                </pre>
+              </details>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* 上游机器人核心完整看板（已与监测中心深度合并，Q4） */}
       <section className="f-card col" style={{ gap: 12 }}>

@@ -24,13 +24,15 @@ test('@了别人不算"被艾特"：不会跳到必回档', () => {
   assert.equal(r.reason, '未触发');
 });
 
-test('@了别人也允许插嘴：全部响应档照常开口', () => {
+test('@了别人同样有正常参与机会，全响应档不附加第二道抽样', () => {
   const r = resolveContextTier({
     triggerEntries: [{ text: '@同事 你看这个', mentionsSelf: false, mentionsOther: true }],
     ...SELF, cfg: cfg({ randomPercent: 100 }), roll: 1,
   });
   assert.equal(r.shouldRespond, true);
   assert.equal(r.reason, '全部响应');
+  assert.equal(resolveContextTier({triggerEntries:[{text:'@同事 你看这个',mentionsOther:true}],
+    ...SELF,cfg:cfg({randomPercent:100}),roll:80}).shouldRespond,true);
 });
 
 test('被 @ 自己时仍是必回档', () => {

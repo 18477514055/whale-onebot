@@ -81,6 +81,8 @@ const SHELL_EMBEDDED_PATHS = [
   'linux',
   'src',
   'runtime-core',
+  'market',
+  'scripts/verify-login-run.mjs',
   'input/agent-app',
   'package.json',
   'android/container-bot.mjs',
@@ -97,7 +99,7 @@ const UNITS = [
   // ★ Android 壳也是「壳」：build.ps1 会把 container-*.mjs ×6、android/health/**、src/bridge/ ×5、
   //   **src/ 整棵协议树**（除 platforms/native/ops）与 bilibili 三件全部打进 APK assets。
   //   ⇒ 改了 src/** 就必须重打 APK，否则真机那份与仓库漂移（2026-12-06 实测：改 src/bridge 而审计报「无需发布」）。
-  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.3.4',                     paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1',
+  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.3.14',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1',
                                                                                                                                  'android/container-bot.mjs', 'android/container-login.mjs', 'android/container-watchdog.mjs',
                                                                                                                                  'android/container-health-writer.mjs', 'android/binding-host.mjs', 'android/bili-protocol-host.mjs',
                                                                                                                                  'android/health', 'input/agent-app', 'src'] },

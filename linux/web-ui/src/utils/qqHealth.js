@@ -41,6 +41,23 @@ export function parseRawQqHealth(raw = {}, {
 
   const offlineReason = String(raw.offlineReason || '').trim();
   const offlineMessage = String(raw.offlineMessage || '').trim();
+  const termSource = String(raw.terminalEvidence?.source || '').trim();
+  const termAt = Number(raw.terminalEvidence?.observedAt || 0);
+  const nativeOfflineNotice = phase === 'kicked-offline' && termSource === 'native.lifecycle' && termAt > 0;
+  const localTicketStop = (phase === 'token-expired' && termSource === 'local.ticket_rule' && termAt > 0)
+    || (Boolean(raw.needsManualLogin) && (phase === 'token-expired' || phase === 'recovering')
+      && (offlineReason === 'sso_ticket_revoked_-10003' || offlineReason === 'sso_ticket_revoked_-10004'));
+  const quickRecord = String(raw.quickRecord || 'unknown').trim();
+  const quickFlag = String(raw.quickFlag || 'unknown').trim();
+  const quickStage = String(raw.quickStage || 'idle').trim();
+  const quickLoginResultCode = raw.quickLoginResultCode != null ? String(raw.quickLoginResultCode).trim() : '';
+  const hasQuickOutcome = Boolean(
+    (raw.needsManualLogin && (phase === 'token-expired' || phase === 'waiting-manual-login') && /^-?[0-9]{1,9}$/.test(quickLoginResultCode))
+    || (raw.needsManualLogin && phase === 'waiting-manual-login'
+      && /^(not_submitted|cancelled|unavailable|channel_timeout|identity_rejected|exception|verification|rejected)$/.test(quickStage))
+  );
+  const unconfirmedSinceTraffic = Number(raw.unconfirmedSinceTraffic || 0);
+  const restoredPrompt = Boolean(raw.restoredPrompt);
   const anomaly = raw.health?.anomaly || {};
   const postWakeSilent = Boolean(anomaly.postWakeSilentSuspected) || offlineReason.startsWith('post_wake_');
   const outboundFailCount = Number(anomaly.outboundFailCount || 0);
@@ -48,12 +65,14 @@ export function parseRawQqHealth(raw = {}, {
   const msfZeroHeldMs = Number(anomaly.msfZeroHeldMs || 0);
   const anomalyDegraded = Boolean(raw.anomalyDegraded)
     || postWakeSilent
+    || unconfirmedSinceTraffic >= 2
     || outboundFailCount >= 2
     || msfZeroHeldMs >= 60_000
     || offlineReason.startsWith('outbound_fail_')
     || offlineReason.startsWith('msf_zero_');
 
-  const confirmedSessionEnd = ['kicked-offline', 'token-expired', 'waiting-manual-login'].includes(phase);
+  const confirmedSessionEnd = localTicketStop || (!hasQuickOutcome && ['kicked-offline', 'token-expired'].includes(phase))
+    || phase === 'waiting-manual-login';
   const hasQqProcessFlag = typeof qqRunning === 'boolean';
   const qqAlive = hasQqProcessFlag ? qqRunning : true;
   const ageMs = Number.isFinite(Number(snapshotAgeMs)) ? Number(snapshotAgeMs) : -1;
@@ -62,18 +81,49 @@ export function parseRawQqHealth(raw = {}, {
   const silenceVerdict = String(raw.health?.silence?.lastVerdict || '').trim();
   const onlinePhases = new Set(['onebot-ready', 'agent-started', 'agent-running']);
   const initPhases = new Set(['starting', 'authenticated', 'initializing-session', 'starting-session', 'waiting-session-ready', 'session-ready']);
-  const online = qqAlive && !snapshotStale && Boolean(uin) && onlinePhases.has(phase) && !msfDisconnected && !ssoInvalid && !anomalyDegraded;
+  const online = qqAlive && !snapshotStale && Boolean(uin) && onlinePhases.has(phase)
+    && !msfDisconnected && !ssoInvalid && !anomalyDegraded && !nativeOfflineNotice && !localTicketStop;
 
   const offlineAlert = ['kicked-offline', 'token-expired', 'waiting-manual-login', 'qr-ready'].includes(phase)
+    || localTicketStop || nativeOfflineNotice || hasQuickOutcome
     || (Boolean(raw.needsManualLogin) && !online);
+
+  let quickRecordLabel = '未核验';
+  if (quickRecord === 'eligible') {
+    quickRecordLabel = (quickStage === 'rejected' && quickLoginResultCode === '140022015')
+      ? '有记录，本次快登已被拒绝（140022015）' : '已匹配，可尝试免扫码快登';
+  } else if (quickRecord === 'missing') quickRecordLabel = '列表为空';
+  else if (quickRecord === 'not_eligible') {
+    quickRecordLabel = quickFlag === 'disabled' ? '有记录，快登标志为否'
+      : quickFlag === 'absent' ? '有记录，未返回快登标志'
+        : quickFlag === 'mixed' ? '多条记录快登标志不一致' : '有记录，未确认可快登';
+  } else if (quickRecord === 'mismatch') quickRecordLabel = '未匹配机器人账号';
+  else if (quickRecord === 'ambiguous') quickRecordLabel = '无法唯一确认账号';
+  else if (quickRecord === 'read_error') quickRecordLabel = '读取快登列表异常';
+  else if (quickRecord === 'read_timeout') quickRecordLabel = '读取快登列表超时';
+  else if (quickRecord === 'unavailable') quickRecordLabel = '快登列表接口不可用';
 
   let badge = '未启动';
   let shortBadge = '未启动';
   let tone = 'warn';
-  if (confirmedSessionEnd) {
+  if (localTicketStop) {
+    badge = '本地保护停止 · 保留快登入口';
+    shortBadge = '本地保护停止';
+    tone = 'err';
+  } else if (nativeOfflineNotice) {
+    badge = '收到 QQ 原生下线通知';
+    shortBadge = '原生下线通知';
+    tone = 'err';
+  } else if (hasQuickOutcome) {
+    badge = quickLoginResultCode === '140022015'
+      ? '快登被拒绝 (140022015) · 请改扫码'
+      : `快登未完成 (${quickStage || quickLoginResultCode})`;
+    shortBadge = '快登未完成';
+    tone = 'warn';
+  } else if (confirmedSessionEnd) {
     if (phase === 'kicked-offline') { badge = '已掉线 · 被踢下线'; shortBadge = '已掉线'; tone = 'err'; }
-    else if (phase === 'token-expired') { badge = '已掉线 · 票据过期'; shortBadge = '已掉线'; tone = 'err'; }
-    else { badge = '已掉线 · 待重新扫码'; shortBadge = '已掉线'; tone = 'err'; }
+    else if (phase === 'token-expired') { badge = '已掉线 · 登录已失效'; shortBadge = '已掉线'; tone = 'err'; }
+    else { badge = '待人工登录 · 可尝试快登或扫码'; shortBadge = '待人工登录'; tone = 'warn'; }
   } else if (hasQqProcessFlag && !qqRunning) {
     badge = '未启动';
     shortBadge = '未启动';
@@ -132,6 +182,10 @@ export function parseRawQqHealth(raw = {}, {
     silenceVerdict, silenceAlertBadge,
     riskDefense, coldStartWarmup,
     canQuickLogin: Boolean(raw.canQuickLogin),
+    nativeOfflineNotice, localTicketStop, hasQuickOutcome, restoredPrompt, unconfirmedSinceTraffic,
+    quickRecord, quickFlag, quickStage, quickLoginResultCode, quickRecordLabel,
+    loginSegmentId: String(raw.loginSegmentId || '').trim(),
+    terminalEvidence: raw.terminalEvidence || null,
     qrAt: Number(raw.qrAt || 0),
     lastInboundAt: Number(raw.health?.lastInboundAt || 0),
     lastOutboundOkAt: Number(raw.health?.lastOutboundOkAt || raw.lastOutboundOkAt || 0),

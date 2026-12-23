@@ -7,6 +7,7 @@ import AllBotsPage from './components/AllBotsPage.jsx';
 import BotDetailPage from './components/BotDetailPage.jsx';
 import PlatformDetailPage from './components/PlatformDetailPage.jsx';
 import ModelLibraryPage from './components/ModelLibraryPage.jsx';
+import ExtensionLibraryPage from './components/ExtensionLibraryPage.jsx';
 import LlmGatewayPage from './components/LlmGatewayPage.jsx';
 import VersionCenterPage from './components/VersionCenterPage.jsx';
 import DesktopSettingsPage from './components/DesktopSettingsPage.jsx';
@@ -25,12 +26,13 @@ import {
   subscribeSettingSaved
 } from './utils/tabSync.js';
 
-// 6 大主栏目（首页设备管理 / 监测中心 / 全部机器人 / 模型库 / 本地模型网关 / 版本更新中心 + 左下角齿轮桌面设置）
+// 模型库与扩展库同级；两者也可由桌面设置进入。
 const SIDEBAR_ITEMS = [
   { id: 'home', label: '首页 · 设备管理', icon: '🏠' },
   { id: 'monitor', label: '监测中心', icon: '🩺' },
   { id: 'bots', label: '全部机器人', icon: '🤖' },
   { id: 'models', label: '模型库', icon: '🧩' },
+  { id: 'extensions', label: '扩展库', icon: '📦' },
   { id: 'llm-gateway', label: '本地模型网关', icon: '🔌' },
   { id: 'updates', label: '版本更新中心', icon: '⬆️' }
 ];
@@ -50,6 +52,7 @@ function sidebarKeyOfRoute(route) {
   if (p === 'bot-detail' || p === 'platform-detail') return route?.origin === 'device' ? 'home' : 'bots';
   if (p === 'split-gui-screen') return 'split-gui-screen';
   if (p === 'models') return 'models';
+  if (p === 'extensions') return 'extensions';
   if (p === 'llm-gateway') return 'llm-gateway';
   if (p === 'updates') return 'updates';
   if (p === 'desktop-settings') return 'desktop-settings';
@@ -70,7 +73,13 @@ export default function App() {
   const [tabs, setTabs] = useState(initialTabState.tabs);
   const [activeTabId, setActiveTabId] = useState(initialTabState.activeTabId);
   const [dragTabId, setDragTabId] = useState('');
-  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(() => window.matchMedia('(max-width: 640px)').matches);
+  useEffect(() => {
+    const narrow = window.matchMedia('(max-width: 640px)');
+    const adapt = () => setRailCollapsed(narrow.matches);
+    narrow.addEventListener('change', adapt);
+    return () => narrow.removeEventListener('change', adapt);
+  }, []);
   const [cmdOpen, setCmdOpen] = useState(false);
 
   const [peers, setPeers] = useState([
@@ -461,7 +470,7 @@ export default function App() {
     }
   }, []);
 
-  // 全局键盘快捷键（Ctrl+T / Ctrl+W / Ctrl+K / Ctrl+B / Ctrl+1..6 / Esc）
+  // 全局键盘快捷键（Ctrl+T / Ctrl+W / Ctrl+K / Ctrl+B / Ctrl+1..8 / Esc）
   useEffect(() => {
     const onKeyDown = (e) => {
       const mod = e.ctrlKey || e.metaKey;
@@ -478,7 +487,7 @@ export default function App() {
       } else if (mod && k === 'b') {
         e.preventDefault();
         setRailCollapsed((v) => !v);
-      } else if (mod && ['1', '2', '3', '4', '5', '6', '7'].includes(e.key)) {
+      } else if (mod && /^[1-9]$/.test(e.key) && Number(e.key) <= sidebarItems.length) {
         e.preventDefault();
         const item = sidebarItems[Number(e.key) - 1];
         if (item) navigateActiveTab({ page: item.id });
@@ -548,7 +557,7 @@ export default function App() {
     ...allBots.map((b) => ({
       id: `bot-${b.peerId}-${b.id}`,
       icon: '🤖',
-      label: `机器人详情：${b.name || b.id} (${b.peerName})`,
+      label: `机器人工作台：${b.name || b.id} (${b.peerName})`,
       category: '机器人',
       run: () => navigateActiveTab({ page: 'bot-detail', peerId: b.peerId, peerName: b.peerName, botId: b.id, botName: b.name || b.id, origin: 'bots' })
     }))
@@ -558,7 +567,12 @@ export default function App() {
 
   const renderTabContent = (tab) => {
     const r = tab.route || { page: 'home' };
-    const findPeer = (pid) => peers.find((p) => p.peerId === pid) || peers[0];
+    const findPeer = (pid) => peers.find((p) => p.peerId === (pid || 'local'));
+    if (['bot-detail', 'platform-detail', 'device-detail'].includes(r.page) &&
+        (!findPeer(r.peerId) || (r.page !== 'device-detail' && (!r.peerId || !r.botId)))) {
+      return <div className="f-card row-between" role="status">目标设备或机器人暂不可用，请检查连接。
+        <button className="f-btn" onClick={loadPeersAndBots}>重新加载</button></div>;
+    }
 
     switch (r.page) {
       case 'home':
@@ -652,6 +666,9 @@ export default function App() {
         const peer = findPeer(r.peerId);
         return (
           <BotDetailPage
+            key={JSON.stringify([r.peerId, r.botId])}
+            initialSection={r.section}
+            initialQuery={r.configQuery}
             peer={peer}
             botId={r.botId}
             botName={r.botName}
@@ -667,6 +684,7 @@ export default function App() {
             }}
             onOpenPlatform={(info) => navigateActiveTab({ page: 'platform-detail', ...info })}
             onOpenModels={(libPeerId) => navigateActiveTab({ page: 'models', libraryPeerId: libPeerId || 'local' })}
+            onOpenExtensions={() => openNewTab({page:'extensions',libraryPeerId:r.peerId})}
             onDeleted={() => {
               loadPeersAndBots();
               navigateActiveTab(r.origin === 'device'
@@ -680,6 +698,7 @@ export default function App() {
         const peer = findPeer(r.peerId);
         return (
           <PlatformDetailPage
+            key={JSON.stringify([r.peerId, r.botId, r.platform])}
             peer={peer}
             botId={r.botId}
             botName={r.botName}
@@ -688,8 +707,10 @@ export default function App() {
             origin={r.origin || 'bots'}
             schema={schema}
             tabId={tab.id}
-            onBackToBot={() => navigateActiveTab({
+            onBackToBot={(destination) => navigateActiveTab({
               page: 'bot-detail',
+              section: destination?.id,
+              configQuery: destination?.query,
               peerId: r.peerId,
               peerName: peer?.name || r.peerId,
               botId: r.botId,
@@ -733,6 +754,9 @@ export default function App() {
             tabId={tab.id}
           />
         );
+      case 'extensions':
+        return <ExtensionLibraryPage peerId={r.peerId != null && r.peerId !== 'local' ? r.peerId : r.libraryPeerId ?? 'local'} peers={peers} allBots={allBots} tabId={tab.id}
+          onChooseBot={b=>navigateActiveTab({page:'bot-detail',section:'market',peerId:b.peerId,botId:b.id,botName:b.name,origin:'bots'})} />;
       case 'llm-gateway':
         return (
           <LlmGatewayPage
@@ -762,6 +786,8 @@ export default function App() {
             onRefreshAppearance={refreshAppearance}
             bgVideoNotice={bgVideoNotice}
             onOpenLlmGateway={() => navigateActiveTab({ page: 'llm-gateway' })}
+            onOpenExtensions={() => navigateActiveTab({page:'extensions',libraryPeerId:'local'})}
+            onOpenModels={() => navigateActiveTab({page:'models',libraryPeerId:'local'})}
             tabId={tab.id}
           />
         );
@@ -881,6 +907,7 @@ export default function App() {
               <button
                 key={item.id}
                 className={`rail-item ${activeNavKey === item.id ? 'active' : ''}`}
+                aria-label={item.label}
                 onClick={() => navigateActiveTab({ page: item.id })}
                 title={`${item.label} (Ctrl+${idx + 1})`}
               >
@@ -906,6 +933,7 @@ export default function App() {
               className="rail-item"
               onClick={() => setRailCollapsed((v) => !v)}
               title="折叠 / 展开侧栏 (Ctrl+B)"
+              aria-label={railCollapsed ? '展开侧栏' : '折叠侧栏'}
             >
               <span className="rail-icon">{railCollapsed ? '⇥' : '⇤'}</span>
               <span className="rail-text">折叠侧栏 (Ctrl+B)</span>
@@ -915,6 +943,7 @@ export default function App() {
               className={`rail-item rail-gear-btn ${activeNavKey === 'desktop-settings' ? 'active' : ''}`}
               onClick={() => navigateActiveTab({ page: 'desktop-settings' })}
               title="桌面设置（外观/托盘/镜像/备份迁移/诊断）"
+              aria-label="桌面设置"
             >
               <span className="rail-icon">⚙️</span>
               <span className="rail-text">桌面设置</span>

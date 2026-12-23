@@ -98,6 +98,7 @@ export const recommendActions = Object.freeze({
       try {
         data = await feed(API + '/x/web-interface/region/feed/rcmd', { rid, ps: count, fresh_type: 3, version: 1 });
       } catch (error) {
+        if (!['BILI_API_-404','BILI_HTTP_404','BILI_API_-400','1500'].includes(String(error?.code)) || error.fatal || error.outcome === 'unknown') throw error;
         // 分区流在当前账号/接口上不可用（真机实测 1500）⇒ 回退综合流，并把这个事实带回去，
         // 让运行端能在流水里留下「分区没取到，这一轮走了综合流」而不是静默什么都不看。
         // 删除条件：B 站分区流恢复可用且真机复验 ok 之后。

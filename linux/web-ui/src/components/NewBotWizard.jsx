@@ -38,7 +38,7 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
   const [builtinPersonas, setBuiltinPersonas] = useState([]);
   const [behaviorPreset, setBehaviorPreset] = useState('daily-balanced');
   const [allowGroupsText, setAllowGroupsText] = useState('');
-  const [platforms, setPlatforms] = useState(['qq']);
+  const [platforms, setPlatforms] = useState([]);
   const [creating, setCreating] = useState(false);
   const [createdBot, setCreatedBot] = useState(null);
   const [testMsgStatus, setTestMsgStatus] = useState('');
@@ -155,7 +155,7 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
     setCreating(true);
     setError('');
     try {
-      const allowGroups = allowGroupsText.split(/[,，\s;；]+/).map((s) => s.trim()).filter((s) => /^\d{5,15}$/.test(s));
+      const allowGroups = platforms.includes('qq') ? allowGroupsText.split(/[,，\s;；]+/).map((s) => s.trim()).filter((s) => /^\d{5,15}$/.test(s)) : [];
       const res = await apiJson('/api/wizard/create-bot', {
         method: 'POST',
         body: JSON.stringify({
@@ -196,8 +196,8 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
   };
 
   const deviceGuideText = {
-    'local-windows': '本机 Windows 原生流程：检测 M2 原生扩展与本机 QQNT → 分配本机独立端口与数据目录 → 直接拉起 Agent 运行核心。',
-    'local-linux': '本机 Linux 流程：检测本机自包含核心与官方 QQ (.deb) → 分配独立槽位 → 拉起 Agent 运行核心。',
+    'local-windows': '本机 Windows：检查本体环境，分配独立端口和数据目录，启动机器人核心。',
+    'local-linux': '本机 Linux：检查本体环境，分配独立槽位，启动机器人核心。',
     'local-wsl2': '本机 WSL 2 流程：通过免配对回环桥接写入 WSL ext4 实例目录并拉起 Linux 运行核心。',
     'remote-linux': '远端 Linux P2P 流程：通过端到端加密通道在远端主机建机、下发所选模型库渠道配置并启动远端核心。',
     'remote-android': '远端 Android 手机流程：检查手机端内置环境与空闲核心槽位（缺失时可一键铺开环境 / 下载核心）→ 建机并下发配置。'
@@ -329,15 +329,11 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
             </div>
           </div>
           <div className="col" style={{ gap: 6 }}>
-            <label className="caption">跨平台人格描述（后续可在机器人详情页随时微调）</label>
+            <label className="caption">跨平台人格描述（后续可在机器人工作台微调）</label>
             <ToolQuickInsertBar
               onPickTool={(toolId) => insertTextAtCursor(roleTextRef.current, roleText, toolId, setRoleText)}
             />
             <textarea ref={roleTextRef} className="f-textarea" rows={4} value={roleText} onChange={(e) => setRoleText(e.target.value)} />
-          </div>
-          <div>
-            <label className="caption">首批允许回复的 QQ 群号（选填，逗号/换行分隔；建完后也可从实时群列表勾选）</label>
-            <input className="f-input" value={allowGroupsText} onChange={(e) => setAllowGroupsText(e.target.value)} placeholder="如：123456789, 987654321" />
           </div>
         </section>
 
@@ -365,7 +361,7 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
                   ⚠ 所选渠道使用 127.0.0.1 本地地址，部署到远端设备时请先在「模型库」为该渠道填写局域网/Tailscale 可达地址。
                 </div>
               )}
-              <span className="caption">语音、生图、生视频、向量与重排模型可在建好后进入「机器人详情页 → 模型分配」统一从模型库挑选。</span>
+              <span className="caption">语音、生图、生视频、向量与重排模型可在建好后进入「机器人工作台 → 模型分配」统一从模型库挑选。</span>
             </div>
           ) : (
             <div className="col" style={{ gap: 8, padding: 12, borderRadius: 12, border: '1px dashed var(--colorNeutralStroke1)' }}>
@@ -379,15 +375,16 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
 
           <div className="f-divider" />
           <div>
-            <label className="caption">初始连接平台（建完后在机器人详情页随时增删平台并进入专属启动页登录）</label>
+            <div className="caption">初始平台（可多选，不选则仅启动本体；稍后可在机器人工作台添加）</div>
             <div className="row" style={{ marginTop: 8, flexWrap: 'wrap', gap: 8 }}>
               {[
-                { id: 'qq', label: '💬 QQ 协议端' },
+                { id: 'qq', label: '💬 QQ' },
                 { id: 'bili', label: '📺 bilibili' },
                 { id: 'douyin', label: '🎵 抖音（测试版）' }
               ].map((pl) => (
                 <button
                   key={pl.id}
+                  aria-pressed={platforms.includes(pl.id)}
                   className={`f-btn sm ${platforms.includes(pl.id) ? 'primary' : ''}`}
                   onClick={() => togglePlatform(pl.id)}
                 >
@@ -395,6 +392,9 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
                 </button>
               ))}
             </div>
+            {platforms.includes('qq') && <label className="caption">首批允许回复的 QQ 群号（选填，逗号或换行分隔）
+              <input className="f-input" value={allowGroupsText} onChange={(e) => setAllowGroupsText(e.target.value)} placeholder="如：123456789, 987654321" />
+            </label>}
           </div>
         </section>
       </div>
@@ -411,7 +411,7 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
             <div>
               <h2 className="f-card-title" style={{ margin: 0 }}>✅ 机器人「{createdBot.bot?.name || name}」已创建并启动核心</h2>
               <div className="caption">
-                {createdBot.warning ? `⚠ ${createdBot.warning}` : '你可以直接进入机器人详情页扫码登录 QQ 并测试首条消息；如果刚才填错了也可一键回滚清理。'}
+                {createdBot.warning ? `⚠ ${createdBot.warning}` : '可在工作台查看本体运行状态，或进入所选平台登录。'}
               </div>
             </div>
             <div className="row" style={{ gap: 8 }}>
@@ -419,7 +419,7 @@ export default function NewBotWizard({ peers = [], defaultTargetPeerId, tabId, o
                 <button className="f-btn sm" onClick={handleRollbackCreated}>↩ 放弃并回滚清理</button>
               )}
               <button className="f-btn primary" onClick={() => onCreated && onCreated(targetPeerId, createdBot.bot)}>
-                🚀 进入机器人详情（扫码 / 首条消息验证）→
+                进入机器人工作台
               </button>
             </div>
           </div>

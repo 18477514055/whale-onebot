@@ -109,7 +109,7 @@ export default function BotCoreDashboardPanel({
       <section className="f-card col" style={{ gap: 12, padding: 24, alignItems: 'flex-start' }}>
         <h2 className="f-card-title">🧠 机器人本体尚未启动</h2>
         <div className="caption">
-          内置机器人核心完全独立于 QQ 等任何平台——无需登录 QQ，启动本体核心即可立刻查看心情、精力、记忆库、知识库，并通过本地模型网关将「{botName || '该机器人'}」作为模型提供方使用。
+          无需登录平台。启动本体后，可查看心情、精力、记忆和知识库，并通过本地模型网关使用「{botName || '该机器人'}」。
         </div>
         <div className="row" style={{ gap: 8 }}>
           {onStartCore && (

@@ -533,6 +533,13 @@ html[data-has-bg="true"] .cmd-palette {
   .workspace-inner.split { grid-template-columns: 1fr; }
 }
 
+@media (max-width: 640px) {
+  .workspace-scroll { padding-inline: var(--spacingHorizontalS); }
+  .workspace-inner .segmented { flex-wrap: wrap; max-width: 100%; }
+  .workspace-inner .row { min-width: 0; }
+  .workspace-inner .f-btn { white-space: normal; overflow-wrap: anywhere; height: auto; min-height: 32px; }
+}
+
 /* Command Bar（每页顶部结构化命令栏） */
 .command-bar {
   display: flex;

@@ -91,6 +91,7 @@ export function resetPlatformQuotasForTest() {
 // core/platform-gates.js（零依赖，prompt/orchestrator/控制台共用一份，防两边各写一遍漂掉）。
 // 这里重导出，保持既有 `from '../tools/tools-core.js'` 的引用路径不变。
 import { platformQuotaLimit, platformToolAllowed, privateFileMaxKiB } from '../core/platform-gates.js';
+import { activePlatformModule } from '../core/platform-modules.js';
 export {
   PLATFORM_DEFAULT_OFF, PLATFORM_GATE_KEYS, PLATFORM_GATE_LABELS, PLATFORM_QUOTA_DEFAULTS,
   PLATFORM_QUOTA_KEYS, PLATFORM_TOOL_GATES, platformGateAllowed, platformGroupIdOf,
@@ -199,7 +200,7 @@ import { searchKnowledge } from '../knowledge/store.js';
 import { assertPublicUrlLiteral, validateImageUrl } from '../llm/safe-fetch.js';
 import { webSearch, webFetch } from '../llm/web-search.js';
 import { expandForwardNodes, extractMediaFromSegments } from '../onebot/onebot.js';
-import { readForwardMessages, readForwardNodesById } from '../onebot/forward-reader.js';
+import { readForwardMessages, readForwardNodesById, forwardFailureReason } from '../onebot/forward-reader.js';
 import { convertGifToStillStrip, convertLocalVideoToFrameStrip, convertVideoToFrameStrip, convertStillImageToJpeg, fetchOversizedImageAsJpeg } from './image-downsample.js';
 import { transcribeMessageAudio } from './audio-transcribe.js';
 import { memoryVisibilityOf } from '../core/memory-visibility.js';
@@ -265,7 +266,10 @@ export async function downloadImageAsDataUrl(url, signal) {
     ({ buffer, contentType } = await fetchOversizedImageAsJpeg(safeUrl, error, signal));
   }
   if (!buffer || !buffer.length) throw new Error('图片内容为空');
-  const mime = detectMime(buffer) || String(contentType || 'image/jpeg').split(';')[0];
+  const mime = detectMime(buffer) || String(contentType || '').split(';')[0].trim().toLowerCase();
+  if (!mime.startsWith('image/') || (!detectMime(buffer) && (VISION_MIME.has(mime) || mime === 'image/gif'))) {
+    throw new Error('图片格式无效或不支持');
+  }
   return toVisionDataUrl(buffer, mime, signal);
 }
 
@@ -284,7 +288,8 @@ export async function readLocalImageAsDataUrl(localPath, signal) {
   if (st.size > 64 * 1024 * 1024) throw new Error('本地图片超过 64MB 上限');
   const buffer = await fsp.readFile(file);
   if (!buffer?.length) throw new Error('本地图片读取失败');
-  const mime = detectMime(buffer) || 'image/jpeg';
+  const mime = detectMime(buffer);
+  if (!mime) throw new Error('本地图片格式无效或不支持');
   if (buffer.length > 8 * 1024 * 1024 && mime !== 'image/gif') {
     const jpeg = await convertStillImageToJpeg(buffer, signal, { maxDimension: 2048 });
     if (jpeg?.length) return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
@@ -545,14 +550,13 @@ async function trackDirectWrite(ctx, kind, detail, run) {
     try {
       // 与发送队列同一分类（classifyTransportFailure）：协议端明确拒绝/连接被拒/DNS 失败
       // 这类**确定没发出去**的算 failed；超时/连接重置/5xx 可能已经生效的才算 unknown。
-      const { definite, uncertain } = classifyTransportFailure(error);
+      const { outcome, uncertain } = classifyTransportFailure(error);
       // 发送前的闸门（禁言/限频/被 abort）也属于"确定没发出去"：sender 抛的是普通 Error，
       // 没有 outcome/beforeWrite，只能按稳定错误码识别（2026-10-31 交叉审查 P2）。
+      // AbortError 也可能发生在已交给传输层之后，不能仅凭名称判定未发送。
       const preflight = error?.beforeWrite === true
-        || error?.code === 'GROUP_MUTED' || error?.code === 'SEND_RATE_LIMITED'
-        || error?.name === 'AbortError';
-      const state = error?.outcome === 'failed' || preflight
-        || (definite && !uncertain) ? 'failed' : 'unknown';
+        || error?.code === 'GROUP_MUTED' || error?.code === 'SEND_RATE_LIMITED';
+      const state = preflight && !uncertain ? 'failed' : outcome;
       effects.settle(began.id, state, { error: String(error?.message ?? error).slice(0, 200) });
     } catch { /* 同上 */ }
     throw error;
@@ -662,22 +666,36 @@ function hasParticipant(ctx, userId) {
     .some((member) => String(member.userId) === String(userId));
 }
 
-function messageTargetError(ctx, { replyToMessageId, atUserId }) {
+function messageTargetError(ctx, { replyToMessageId, atUserId }, focus = ctx.replyFocus) {
   const reply = normalizeMid(replyToMessageId);
   const at = normalizeMid(atUserId);
+  if ((!reply && String(replyToMessageId ?? '').trim()) || (!at && String(atUserId ?? '').trim())) return '引用或 @ 缺少有效编号';
   if (reply && at) return 'replyToMessageId 和 atUserId 只能选择一个';
+  const choices = ctx.kind === 'group' ? focus?.choices || [] : [];
+  const needsQuote = choices.length && (focus.mixed || choices.length > 1);
+  if (!reply && !at && (needsQuote || (ctx.kind === 'group' && ctx.session?.reselectTarget))) {
+    return '请用 replyToMessageId 单独引用当前提问行，无法确定就不发';
+  }
   if (reply) {
     if (!/^-?[1-9]\d*$/.test(reply)) {
       return `replyToMessageId 必须是聊天记录中的消息 id。${midHint(ctx)}`;
     }
-    if (!modelVisible(ctx.store?.findByMid?.(ctx.chatKey, reply))) {
+    const row = ctx.store?.findByMid?.(ctx.chatKey, reply);
+    if (!modelVisible(row)) {
       return `当前会话找不到要引用的消息 ${reply}。${midHint(ctx)}`;
+    }
+    const matches = t => t.mid === reply && !row.self && t.senderId && t.senderId === String(row.senderId);
+    if (choices.length && !choices.some(matches) && !focus.followUps?.some(matches)) {
+      return '没有对上本批直接提问或续问的原消息，请重选提问行开头的 #消息号';
     }
   }
   if (at) {
     if (ctx.kind !== 'group') return '私聊不需要 atUserId';
     if (!/^\d{1,15}$/.test(at)) {
       return `atUserId 必须是当前群成员的数字 QQ 号。${memberHint(ctx)}`;
+    }
+    if (choices.length && !choices.some(t => t.senderId === at && (!needsQuote || !/^-?[1-9]\d*$/.test(t.mid)))) {
+      return '请分开引用本批直接提问者的消息，不要改为点名其他成员';
     }
     if (!hasParticipant(ctx, at)) {
       const looksLikeMessageId = modelVisible(ctx.store?.findByMid?.(ctx.chatKey, at));
@@ -688,12 +706,18 @@ function messageTargetError(ctx, { replyToMessageId, atUserId }) {
   return '';
 }
 
-/**
- * send_message 的降级版目标解析：正文永远优先，非法引用/@ 只丢掉目标，不丢整条回复。
- * 同时给引用和 @ 时保留引用（引用更能表达"回的是哪条"），@ 目标不在历史发言者里时
- * 仍按数字 QQ 号发送 —— 比让模型整条重写更接近真实用户的行为。
- */
-function resolveMessageTarget(ctx, { replyToMessageId, atUserId } = {}) {
+// [layer: core] 群聊失败只退给模型重选，不把无效引用变成公开发言。历史补发只校验原会话，不强绑新提问者。
+function targetRejection(ctx, reason) {
+  if (ctx.kind === 'group' && ctx.session) ctx.session.reselectTarget = true;
+  return err(`${reason}。这条没有发出；核准后再选目标，拿不准就结束。`, {reportIncident:false,errorCode:'reply-target'});
+}
+
+function resolveMessageTarget(ctx, { replyToMessageId, atUserId } = {}, focus = ctx.replyFocus) {
+  if (ctx.kind === 'group') {
+    const error = messageTargetError(ctx, {replyToMessageId,atUserId}, focus);
+    return {error,replyToMessageId:normalizeMid(replyToMessageId),atUserId:normalizeMid(atUserId)};
+  }
+  // 私聊只有一个对端，沿用原先忽略多余 @、丢弃失效引用的行为。
   const notes = [];
   let reply = normalizeMid(replyToMessageId);
   let at = normalizeMid(atUserId);
@@ -709,153 +733,276 @@ function resolveMessageTarget(ctx, { replyToMessageId, atUserId } = {}) {
     }
   }
   if (at) {
-    if (ctx.kind !== 'group') {
-      at = null;
-      notes.push('私聊不需要 @，已忽略');
-    } else if (!/^\d{1,15}$/.test(at)) {
-      at = null;
-      notes.push('@ 目标不是 QQ 号，已忽略');
-    } else if (!hasParticipant(ctx, at)) {
-      const looksLikeMessageId = modelVisible(ctx.store?.findByMid?.(ctx.chatKey, at));
-      if (looksLikeMessageId) {
-        at = null;
-        notes.push('@ 目标像消息 id，已忽略；如需引用请用 replyToMessageId');
-      } else {
-        notes.push('@ 目标不在最近发言者里，仍按 QQ 号发送');
-      }
-    }
+    at = null;
+    notes.push('私聊不需要 @，已忽略');
   }
   return { replyToMessageId: reply, atUserId: at, note: notes.join('；') };
 }
 
-/**
- * 这条消息里"能看的画面"：图片（含 GIF 帧条）与视频（抽帧条）。
- * 返回描述符数组（{kind, url}），由调用方按 kind 选下载方式。最多 4 个。
- */
-/**
- * 协议端重取媒体（2026-11-23）：库里的 url 带 rkey，会过期 ⇒ 直连 404。
- * 协议端按 message_id 能重新读原生消息元素，给出**新地址**或本地文件名。
- * 返回 { dataUrls, videoCount, skippedVideo, failed } —— 形状与主循环一致，调用方直接累加。
- */
-export async function retryMediaViaProtocol(ctx, entry, videoFrames) {
-  const out = { dataUrls: [], videoCount: 0, skippedVideo: 0, failed: [] };
-  const mid = entry?.mid;
-  if (mid == null || typeof ctx.onebot?.call !== 'function') return out;
-  let segs = [];
-  try {
-    segs = await ctx.onebot.call('get_message_images', { message_id: Number(mid) }, 25000, ctx.signal) || [];
-  } catch (error) {
-    // ★ 2026-11-26 修复纯视频消息必败 Bug：
-    //   纯视频消息调 get_message_images 会返回 1404（无图片），此前直接 return 导致后面的 get_message_videos 永远跑不到！
-    const msg = String(error?.message ?? error);
-    if (!/1404|no image|MEDIA_MESSAGE_NOT_FOUND/i.test(msg)) {
-      out.failed.push(`协议端重取图片失败：${msg}`);
-    }
-  }
-  for (const seg of (Array.isArray(segs) ? segs : [])) {
-    const data = seg?.data ?? seg;
-    const type = String(seg?.type || 'image');
-    const kind = type === 'video' ? 'video' : 'image';
-    const localPath = String(data?.path || '').trim();
-    const url = String(data?.url || '').trim();
-    const file = String(data?.file || '').trim();
-    // 优先使用同容器落盘的绝对路径 data.path（零网络、零 base64 8MB 限制），再退 base64:// 与 https://
-    const isAbsLocal = (p) => Boolean(p && (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)));
-    const target = /^(https?:\/\/|base64:\/\/)/i.test(url) ? url
-      : (/^(https?:\/\/|base64:\/\/)/i.test(file) ? file : (url || file));
-    if (!isAbsLocal(localPath) && !target) continue;
-    if (kind === 'video' && videoFrames === false) { out.skippedVideo += 1; continue; }
-    try {
-      ctx.signal?.throwIfAborted();
-      if (kind === 'video') {
-        if (isAbsLocal(localPath)) {
-          out.dataUrls.push(await framesFromLocalVideo(localPath, ctx.signal));
-        } else {
-          out.dataUrls.push(await downloadVideoAsFrameStrip(target, ctx.signal));
-        }
-        out.videoCount += 1;
-      } else if (isAbsLocal(localPath)) {
-        try {
-          out.dataUrls.push(await readLocalImageAsDataUrl(localPath, ctx.signal));
-        } catch (localErr) {
-          if (target) out.dataUrls.push(await downloadImageAsDataUrl(target, ctx.signal));
-          else throw localErr;
-        }
-      } else {
-        out.dataUrls.push(await downloadImageAsDataUrl(target, ctx.signal));
-      }
-    } catch (error) {
-      out.failed.push(String(error?.message ?? error));
-    }
-  }
-  // ★ 视频单独一条通道：`get_message_images` 只处理图片元素，视频必须走原生落盘 `get_message_videos`
-  const hasVideoHint = (entry?.media || []).some((m) => m?.kind === 'video')
-    || /\[视频/.test(String(entry?.text || ''));
-  if (videoFrames !== false && (out.videoCount === 0 && (hasVideoHint || out.dataUrls.length === 0))) {
-    try {
-      const reply = await ctx.onebot.call('get_message_videos', { message_id: Number(mid) }, 60000, ctx.signal);
-      const videos = Array.isArray(reply?.videos) ? reply.videos : [];
-      for (const video of videos) {
-        const videoPath = String(video?.path || '').trim();
-        if (!videoPath) continue;
-        try {
-          ctx.signal?.throwIfAborted();
-          out.dataUrls.push(await framesFromLocalVideo(videoPath, ctx.signal));
-          out.videoCount += 1;
-        } catch (error) {
-          out.failed.push(String(error?.message ?? error));
-        }
-      }
-    } catch (error) {
-      // 动作不存在 / 无视频元素（retcode 1404 或 HTTP 404）：静默跳过，不污染图片错误提示
-      const message = String(error?.message ?? error);
-      if (!/1404|HTTP 404|动作不存在|not supported|no video/i.test(message)) out.failed.push(`视频落地失败：${message}`);
-    }
-    // 兜底：若群里以「群文件」发来的视频（带 fileId）未通过原生落盘拿到，再走 get_group_file_url 取直链抽帧
-    if (out.videoCount === 0 && ctx.kind === 'group') {
-      const videoFile = (entry?.media || []).find((m) => m?.kind === 'video' && m?.fileId);
-      if (videoFile?.fileId) {
-        try {
-          const res = await ctx.onebot.call('get_group_file_url', { group_id: Number(ctx.chatId), file_id: videoFile.fileId }, 20000, ctx.signal);
-          const dlUrl = String(res?.url || '').trim();
-          if (dlUrl) {
-            out.dataUrls.push(await downloadVideoAsFrameStrip(dlUrl, ctx.signal));
-            out.videoCount += 1;
-          }
-        } catch (fileErr) {
-          out.failed.push(`群视频直链抽帧失败：${String(fileErr?.message ?? fileErr)}`);
-        }
-      }
-    }
+// [layer: core] Reconstruct visual tracks for older file-only archives without
+// mutating the saved record. A joined/forwarded file is not a local group file.
+function visualMedia(items) {
+  const rows = Array.isArray(items) ? items : [];
+  const out = rows.filter(item => item?.kind === 'image' || item?.kind === 'video')
+    .map(item => item.fileId && !item.source ? {...item,source:'attachment'} : item);
+  for (const item of rows) {
+    if (item?.kind !== 'file') continue;
+    const kind = /\.(?:png|jpe?g|webp|gif)$/i.test(item.file) ? 'image'
+      : /\.(?:mp4|mov|mkv|avi|webm|m4v)$/i.test(item.file) ? 'video' : '';
+    if (!kind || out.some(row => row.kind === kind && row.file === item.file && row.fileId === item.fileId && row.url === item.url)) continue;
+    out.push({ ...item, kind, source:item.source === 'forward' ? 'forward' : 'attachment' });
   }
   return out;
 }
 
-async function currentMessageImageUrls(ctx, entry) {
-  let media = entry.media || [];
-  if (entry.mid != null && typeof ctx.onebot?.getMsg === 'function') {
-    try {
-      const data = await ctx.onebot.getMsg(entry.mid);
-      const segments = Array.isArray(data?.message) ? data.message : [];
-      const fresh = extractMediaFromSegments(segments)
-        .filter((item) => (item.kind === 'image' || item.kind === 'video') && (item.path || item.url || item.file));
-      if (fresh.length) {
-        media = fresh;
-        ctx.store?.updateByMid?.(ctx.chatKey, entry.mid, { appendMedia: fresh });
+// Tool errors may become health events. Never forward a downloader's URL, file path or response body.
+function visualFailure(error) {
+  const text = String(error?.message ?? error);
+  const rc = String(error?.retcode ?? text.match(/\bretcode[=: ]+(\d{4})\b/i)?.[1] ?? '');
+  const http = text.match(/\bHTTP [1-5]\d{2}\b/i)?.[0];
+  const reason = text.match(/(?:本地)?(?:图片|视频)(?:路径不合法|文件不存在(?:或为空)?|内容为空|超过 64MB|读取失败|格式无效或不支持|缺少可用路径或地址|抽帧失败)|消息身份不匹配|媒体读取期间连接已切换|同一地址已失败|超时|timeout|ENOENT|ECONNRESET|ETIMEDOUT/i)?.[0];
+  return [/^1[45]\d\d$/.test(rc) ? `retcode=${rc}` : '', http, reason].filter(Boolean).join(' ') || '媒体读取未完成';
+}
+
+// file 常是 QQ 文件名而非地址。只接受原有 path 路径通道和经安全下载器校验的地址，
+// 不把 /download?...、任意图片文件名或 file:// 当成本地文件读取。
+async function readVisualItem(item, signal, { storedVideoPath = false, failedUrls } = {}) {
+  const video = item.kind === 'video';
+  const paths = new Set();
+  const urls = new Set();
+  for (const source of [item, ...(item.alternates || [])]) {
+    const path = String(source.path || '').trim();
+    if (source.source !== 'forward' && (path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path))) paths.add(path);
+    // 兼容原入口把视频绝对路径存在 url || file 的记录；不扩大到图片、协议重试或相对路径。
+    if (storedVideoPath && video && !path && source.source !== 'forward' && source.source !== 'attachment') {
+      const local = String(source.url || source.file || '').trim();
+      if (/^(?:\/(?!\/)|[A-Za-z]:[\\/])[^?#]+\.(?:mp4|mov|mkv|webm|avi|m4v)$/i.test(local)) paths.add(local);
+    }
+    for (const value of [source.url, source.file]) {
+      const target = String(value || '').trim();
+      if (!video && target.length <= 16 * 1024 * 1024 + 64 && /^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(target)) {
+        urls.add('base64://' + target.slice(target.indexOf(',') + 1));
       }
-    } catch {
-      // Stored URLs remain a best-effort fallback when the source message expired.
+      if (/^https?:\/\//i.test(target) || (!video && target.startsWith('base64://'))) urls.add(target);
     }
   }
-  return media
-    .filter((item) => item.kind === 'image' || item.kind === 'video')
-    .map((item) => ({
-      kind: item.kind,
-      path: String(item.path || '').trim(),
-      url: String(item.url || item.file || '').trim()
-    }))
-    .filter((item) => item.path || item.url)
-    .slice(0, 8);
+  let lastError;
+  for (const path of paths) {
+    signal?.throwIfAborted();
+    try { return await (video ? framesFromLocalVideo : readLocalImageAsDataUrl)(path, signal); }
+    catch (error) { lastError = error; }
+  }
+  for (const url of [...urls].sort((a,b) => Number(b.startsWith('base64://')) - Number(a.startsWith('base64://')))) {
+    signal?.throwIfAborted();
+    if (failedUrls?.has(url)) { lastError ??= new Error('同一地址已失败'); continue; }
+    try { return await (video ? downloadVideoAsFrameStrip : downloadImageAsDataUrl)(url, signal); }
+    catch (error) {
+      if (/^https?:/i.test(url)) failedUrls?.add(url);
+      lastError = error;
+    }
+  }
+  signal?.throwIfAborted();
+  throw lastError || new Error(video ? '视频缺少可用路径或地址' : '图片缺少可用路径或地址');
+}
+
+function visualReadGuard(ctx, forward = false) {
+  const client = ctx.onebot, socket = client?.socket, self = client?.selfId, epoch = client?.connectionEpoch;
+  return () => {
+    ctx.signal?.throwIfAborted();
+    if (ctx.onebot !== client || client?.socket !== socket || client?.selfId !== self || client?.connectionEpoch !== epoch)
+      throw Object.assign(new Error('媒体读取期间连接已切换'), {code:forward ? 'FORWARD_STALE' : 'MEDIA_STALE'});
+  };
+}
+
+// [layer: core] Exact local sticker bytes only. A filename or a fuzzy catalogue
+// match alone cannot authorize a different picture, nor should a read sync QQ.
+async function knownPicture(ctx,item) {
+  if (item.kind !== 'image' || item.source === 'attachment' || !ctx.stickers?.peek || !ctx.stickers?.readImage) return null;
+  const md5 = /^([a-f\d]{32})(?:\.(?:png|jpe?g|gif|webp))?$/i.exec(item.file || '')?.[1]?.toUpperCase()
+    || /^https:\/\/gchat\.qpic\.cn\/gchatpic_new\/0\/0-0-([a-f\d]{32})\/0$/i.exec(item.url || '')?.[1]?.toUpperCase();
+  if (!md5) return null;
+  const hit = ctx.stickers.peek(md5);
+  if (!hit?.localFile || hit.hidden || String(hit.md5).toUpperCase() !== md5) return null;
+  const bytes = ctx.stickers.readImage(hit.id)?.buffer;
+  if (!bytes?.length || bytes.length > 12*1024*1024 || !detectMime(bytes) ||
+      crypto.createHash('md5').update(bytes).digest('hex').toUpperCase() !== md5) return null;
+  return toVisionDataUrl(bytes,detectMime(bytes),ctx.signal);
+}
+
+async function attachmentVisual(ctx,mid,item,check,failedUrls) {
+  const id=String(item.fileId || '');
+  if (ctx.kind === 'group' && !platformToolAllowed('read_group_file',getConfig().platform,ctx.chatKey)) throw new Error('群文件读取已关闭');
+  if (!id || id.length > 1024 || /[\x00-\x20\x7f]/.test(id) || !['group','private'].includes(ctx.kind) ||
+      `${ctx.kind}:${ctx.chatId}` !== ctx.chatKey || !/^[1-9]\d*$/.test(String(ctx.chatId))) throw new Error('消息身份不匹配');
+  check();
+  let info, error;
+  try { info = await ctx.onebot.call('get_file',{ message_id:Number(mid),file_id:id },30000,ctx.signal); }
+  catch (e) { if (Number(e?.retcode)===1503 || e?.code==='MEDIA_STALE') throw e; error=e; }
+  check();
+  if (info && ((info.file_id != null && String(info.file_id)!==id) ||
+      (info.message_id != null && String(info.message_id)!==String(mid)) ||
+      (info.file_name && info.file_name !== item.file))) throw new Error('消息身份不匹配');
+  if (info?.path || info?.url) {
+    try { return await readVisualItem({kind:item.kind,path:info.path,url:info.url},ctx.signal,{failedUrls}); }
+    catch(e) { error=e; }
+  }
+  check();
+  if (ctx.kind !== 'group') throw error || new Error('文件未落盘');
+  const res=await ctx.onebot.call('get_group_file_url',{group_id:Number(ctx.chatId),file_id:id},20000,ctx.signal);
+  check();
+  if (res?.file_id != null && String(res.file_id)!==id) throw new Error('消息身份不匹配');
+  return readVisualItem({kind:item.kind,url:res?.url},ctx.signal,{failedUrls});
+}
+
+// 只补查缺失的媒体种类；HTTP 404 不能证明消息过期。相同失败地址不在一次工具调用中重打。
+export async function retryMediaViaProtocol(ctx, entry, videoFrames, pending = visualMedia(entry?.media),
+    check = visualReadGuard(ctx), failedUrls = new Set()) {
+  const out = { dataUrls: [], videoUrls: new Set(), videoCount: 0, skippedVideo: 0, failed: [] };
+  const mid = entry?.mid;
+  if (!/^-?[1-9]\d*$/.test(String(mid)) || !Number.isSafeInteger(Number(mid)) || typeof ctx.onebot?.call !== 'function') return out;
+  const unknown = !pending.length;
+  const ordinary = pending.filter(m => m.source !== 'forward' && !(m.fileId && m.source === 'attachment'));
+  if (pending.some(m => m.source === 'forward')) out.failed.push('转发节点的媒体未取回，外层卡片不是原附件');
+  const needImage = ordinary.some(m => m.kind === 'image');
+  const needVideo = ordinary.some(m => m.kind === 'video');
+  const seenFiles = new Set();
+  for (const item of pending) {
+    if (item.source !== 'attachment' || !item.fileId || seenFiles.has(item.fileId) || (item.kind==='video' && videoFrames===false)) continue;
+    seenFiles.add(item.fileId);
+    try {
+      const url = await attachmentVisual(ctx,mid,item,check,failedUrls);
+      check(); out.dataUrls.push(url);
+      if (item.kind==='video') { out.videoUrls.add(url); out.videoCount++; }
+    } catch (e) { check(); out.failed.push(`附件读取失败：${visualFailure(e)}`); }
+  }
+  check();
+  let segs = [];
+  if (needImage || unknown) {
+    try {
+      segs = await ctx.onebot.call('get_message_images', { message_id: Number(mid) }, 30000, ctx.signal) || [];
+      if (needImage && !segs.length) out.failed.push('协议端未返回图片元素');
+    } catch (error) {
+      ctx.signal?.throwIfAborted();
+      out.failed.push(`协议端重取图片失败：${visualFailure(error)}`);
+    }
+  }
+  for (const seg of (Array.isArray(segs) ? segs.slice(0, 8) : [])) {
+    check();
+    const data = seg?.data ?? seg;
+    const type = String(seg?.type || 'image');
+    const kind = type === 'video' ? 'video' : 'image';
+    if (kind === 'video' && !needVideo && !unknown) continue;
+    if (kind === 'video' && videoFrames === false) { out.skippedVideo += 1; continue; }
+    try {
+      ctx.signal?.throwIfAborted();
+      out.dataUrls.push(await readVisualItem({ kind, path: data?.path, url: data?.url, file: data?.file,
+        alternates: data?.alternate_url ? [{url:data.alternate_url}] : [] }, ctx.signal, {failedUrls}));
+      if (kind === 'video') { out.videoCount += 1; out.videoUrls.add(out.dataUrls.at(-1)); }
+    } catch (error) {
+      ctx.signal?.throwIfAborted();
+      out.failed.push(visualFailure(error));
+    }
+  }
+  // ★ 视频单独一条通道：`get_message_images` 只处理图片元素，视频必须走原生落盘 `get_message_videos`
+  if (videoFrames !== false && (needVideo || (unknown && !out.dataUrls.length))) {
+    check();
+    try {
+      const reply = await ctx.onebot.call('get_message_videos', { message_id: Number(mid) }, 60000, ctx.signal);
+      const videos = Array.isArray(reply?.videos) ? reply.videos : [];
+      if (!videos.length && needVideo) out.failed.push('协议端未返回已落盘的视频');
+      for (const video of videos.slice(0, 8)) {
+        check();
+        try {
+          ctx.signal?.throwIfAborted();
+          out.dataUrls.push(await readVisualItem({ kind: 'video', path: video?.path, url: video?.url, file: video?.file }, ctx.signal, {failedUrls}));
+          out.videoUrls.add(out.dataUrls.at(-1));
+          out.videoCount += 1;
+        } catch (error) {
+          ctx.signal?.throwIfAborted();
+          out.failed.push(visualFailure(error));
+        }
+      }
+    } catch (error) {
+      ctx.signal?.throwIfAborted();
+      const message = String(error?.message ?? error);
+      if (needVideo || !/1404|HTTP 404|动作不存在|not supported|no video/i.test(message)) out.failed.push(`视频落地失败：${visualFailure(error)}`);
+    }
+  }
+  check();
+  return out;
+}
+
+async function currentMessageImageUrls(ctx, entry, check) {
+  const stored = visualMedia(entry.media);
+  let fresh = [];
+  if (entry.mid != null && typeof ctx.onebot?.getMsg === 'function') {
+    let data;
+    try { data = await ctx.onebot.getMsg(entry.mid,ctx.signal); }
+    catch { ctx.signal?.throwIfAborted(); } // 库内定位仍可用
+    check();
+    const sender = data?.user_id ?? data?.sender?.user_id;
+    if ((data?.message_id != null && String(data.message_id) !== String(entry.mid))
+        || (data?.message_type && ctx.kind && data.message_type !== ctx.kind)
+        || (data?.group_id != null && (ctx.kind !== 'group' || String(data.group_id) !== String(ctx.chatId)))
+        || (sender != null && /^\d+$/.test(entry.senderId) && String(sender) !== String(entry.senderId))) {
+      throw new Error('协议端回读的消息身份不匹配，已停止读取媒体');
+    }
+    if (Array.isArray(data?.message)) {
+      fresh = visualMedia(extractMediaFromSegments(data.message));
+      const cacheable = fresh.filter(m => /^https?:\/\//i.test(m.url) && !m.path && !/^(?:base64:|data:)/i.test(m.file));
+      try { if (cacheable.length) ctx.store?.updateByMid?.(ctx.chatKey, entry.mid, { appendMedia: cacheable }); }
+      catch { /* 缓存写入失败不影响本次看图 */ }
+    }
+  }
+  // 同一文件的 rkey 刷新会追加历史 URL。保留原路径作后备，不把每个旧 URL 当另一张图。
+  const media = [];
+  for (const batch of [fresh, stored]) for (const item of batch) {
+    const sameFile = other => item.file && item.file === other.file && item.kind === other.kind &&
+      (!item.fileId || !other.fileId || item.fileId === other.fileId) && (item.source==='forward') === (other.source==='forward');
+    // Filenames alone do not identify siblings. Only use one-to-one cross-snapshot matches.
+    const unique = batch === stored && item.file && fresh.filter(sameFile).length === 1 && stored.filter(sameFile).length === 1;
+    const match = media.find(other => other.kind === item.kind && (other.source==='forward') === (item.source==='forward') && (!item.fileId || !other.fileId || item.fileId===other.fileId) &&
+      ((unique && sameFile(other)) || (item.path && item.path === other.path) || (item.url && item.url === other.url)));
+    if (match) {
+      if (!match.fileId && item.fileId && item.source === 'attachment') { match.fileId = item.fileId; match.source = 'attachment'; }
+      if (match.alternates.length < 2) match.alternates.push(item);
+    } else if (media.length < 8) media.push({ ...item, alternates: [] });
+  }
+  return media.filter(item => item.source !== 'attachment' || ctx.kind !== 'group' || platformToolAllowed('read_group_file',getConfig().platform,ctx.chatKey));
+}
+
+// OCR takes bytes, never an untrusted file name, host path or remote URL. Limit the
+// tool to the first image and a single verified media lookup and OCR submission.
+async function ocrInput(ctx, entry, first, check) {
+  const inline = item => [item?.url, item?.file].find(v => typeof v === 'string' && v.startsWith('base64://'));
+  let source = inline(first);
+  if (!source) {
+    const params = { message_id: Number(entry.mid) };
+    const msg = await ctx.onebot.call('get_msg', params, 15000, ctx.signal);
+    check();
+    const sender = String(msg?.user_id ?? msg?.sender?.user_id ?? '');
+    if (String(msg?.message_id) !== String(entry.mid) || msg?.message_type !== ctx.kind || !sender ||
+        sender !== String(entry.senderId) || (msg?.sender?.user_id != null && String(msg.sender.user_id) !== sender) ||
+        (ctx.kind === 'group' ? String(msg.group_id) !== String(ctx.chatId) : ctx.kind !== 'private' || sender !== String(ctx.chatId)))
+      throw new Error('消息身份不匹配');
+    const fresh = Array.isArray(msg.message) && msg.message.find(seg => seg?.type === 'image');
+    if (!fresh) throw new Error('图片缺少可用路径或地址');
+    source = inline(fresh.data);
+    if (!source) {
+      const segs = await ctx.onebot.call('get_message_images', params, 30000, ctx.signal);
+      check();
+      const item = Array.isArray(segs) && segs.find(seg => seg?.type === 'image')?.data;
+      source = inline(item) || [item?.url, item?.file].find(v => typeof v === 'string' && /^https?:\/\//i.test(v));
+      if (!source) throw new Error('图片缺少可用路径或地址');
+    }
+  }
+  if (source.length > 16 * 1024 * 1024 + 9) throw new Error('图片格式无效或不支持');
+  const data = await downloadImageAsDataUrl(source, ctx.signal);
+  check();
+  const encoded = data.slice(data.indexOf(',') + 1);
+  if (!encoded || encoded.length > 8 * 1024 * 1024 - 4096 || !detectMime(Buffer.from(encoded, 'base64')))
+    throw new Error('图片格式无效或不支持');
+  return 'base64://' + encoded;
 }
 
 function imageParts(text, dataUrls) {
@@ -905,7 +1052,7 @@ export function buildToolDefs() {
         properties: {
           messages: { description: '要发送的内容：字符串=一条；数组=分多条', oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
           replyToMessageId: { type: ['integer', 'string'], description: '要引用/回复的消息 id（聊天记录里每条消息前的 #数字，可选）' },
-          atUserId: { type: ['integer', 'string'], description: '要 @ 的群成员 QQ 号（可选；和引用同时给时保留引用、忽略 @；不要滥用）' },
+          atUserId: { type: ['integer', 'string'], description: '仅填确认过的群成员 QQ 号，和引用二选一。多人提问分开引用各自消息。' },
           afterthought: { type: 'string', description: '可选：仅闲聊极低频（3%~5%）在主回复发出 6~15 秒后自然追补的一句简短顺口补充（严肃/技术场景严禁填写）' }
         },
         required: ['messages']
@@ -914,8 +1061,8 @@ export function buildToolDefs() {
         try {
           const messages = normalizeMessageList(args.messages);
           if (!messages.length) return err('消息内容为空');
-          // 正文优先：非法引用/@ 只降级目标，不让整条回复消失。
           const target = resolveMessageTarget(ctx, args);
+          if (target.error) return targetRejection(ctx,target.error);
           const humanizeCfg = getConfig().humanize || {};
           const respectCard = humanizeCfg.respectPersonaCard !== false
             && ctx.behaviorProfile === 'card';
@@ -947,13 +1094,14 @@ export function buildToolDefs() {
             replyToMessageId: normalizeMid(target.replyToMessageId) || null,
             atUserId: normalizeMid(target.atUserId) || null,
             inboundEntries: ctx.triggerEntries || [],
+            literalMentions: Boolean(ctx.replyFocus?.choices.length || ctx.replyFocus?.asideOnly),
             isDirect: ctx.isDirect === true,
             sticky: ctx.sticky === true,
             serious: ctx.serious === true,
             arousal: Number(ctx.padState?.a) || 0,
             padDelayScale: Number(ctx.padMod?.delayScale) || 1.0,
             sinceTs: ctx.triggerMaxTs || 0,
-            afterthought: ctx.serious ? '' : String(args.afterthought || '').trim().slice(0, 80)
+            afterthought: ctx.serious || ctx.replyFocus?.mixed || ctx.replyFocus?.asideOnly ? '' : String(args.afterthought || '').trim().slice(0, 80)
           });
           if (result.sent.length > 0 && getConfig().moodEngine?.enabled !== false) {
             try {
@@ -1039,7 +1187,7 @@ export function buildToolDefs() {
           operation_id: { type: 'string', description: '那条记录的短 id（提示词里 # 后面那串）' },
           text: { type: 'string', description: '可选：这次实际发出去的内容；不传就按原来的发' },
           replyToMessageId: { type: ['integer', 'string'], description: '可选：引用哪条消息（聊天记录里每条前的 #数字）' },
-          atUserId: { type: ['integer', 'string'], description: '可选：要 @ 的群成员 QQ 号（和引用同时给时保留引用、忽略 @）' }
+          atUserId: { type: ['integer', 'string'], description: '可选：要 @ 的群成员 QQ 号（与引用二选一）' }
         },
         required: ['operation_id']
       },
@@ -1057,7 +1205,8 @@ export function buildToolDefs() {
         }
         const text = String(args?.text ?? hit.text ?? '').trim();
         if (!text) return err('补发内容为空', { reportIncident: false });
-        const target = resolveMessageTarget(ctx, args);
+        const target = resolveMessageTarget(ctx, args, null);
+        if (target.error) return targetRejection(ctx,target.error);
         try {
           const result = await ctx.sender.sendTextBatch(ctx.chatKey, [text], {
             runId: ctx.session.leaseId,
@@ -1086,7 +1235,7 @@ export function buildToolDefs() {
     },
     {
       name: 'send_sticker',
-      description: '发送一个收藏表情（一条消息只能一张表情，不能附带文字；想说的话先用 send_message 单独发）。stickerId 直接填【可用表情包】里那行开头的备注名即可，也接受完整 id。',
+      description: '用一张贴切的表情包单独回应，不必先发文字。stickerId 可用清单备注名、完整 id，向量检索开启时也可用 [sticker: 无语摊手] 这样的简短意图。多人提问分开引用。',
       parameters: {
         type: 'object',
         properties: {
@@ -1098,6 +1247,8 @@ export function buildToolDefs() {
       },
       async execute(ctx, args) {
         try {
+          const targetError = messageTargetError(ctx, args);
+          if (targetError) return targetRejection(ctx,targetError);
           let sticker = null;
           const rawStickerRef = unquoteJsonString(args.stickerId);
           const isIntentTag = /^\[sticker\s*[:：]/i.test(rawStickerRef);
@@ -1123,8 +1274,6 @@ export function buildToolDefs() {
           }
           if (!sticker) return err(`找不到表情。${await stickerLookupHint(ctx, args.stickerId)}`, { reportIncident: false });
           if (!sticker.url) return err(`表情 ${sticker.id} 没有可发送的图片地址`);
-          const targetError = messageTargetError(ctx, args);
-          if (targetError) return err(targetError);
           const gate = actionGate(ctx, 'sticker');
           if (!gate.ok) {
             // code 供编排器的 finish 屏障按结构化字段判定（PR #65 复审：别靠错误文案匹配）
@@ -1518,7 +1667,7 @@ export function buildToolDefs() {
           const hit = faceLookup(unquoteJsonString(args.name));
           if (hit.error) return err(hit.error, { reportIncident: false });
           const targetError = messageTargetError(ctx, args);
-          if (targetError) return err(targetError);
+          if (targetError) return targetRejection(ctx,targetError);
           const result = await ctx.sender.sendFace(ctx.chatKey, hit.face, {
             runId: ctx.session.leaseId, signal: ctx.signal,
             replyToMessageId: normalizeMid(args.replyToMessageId) || null,
@@ -1823,14 +1972,16 @@ export function buildToolDefs() {
           }
           if (want('notice')) {
             try {
-              const notices = await ctx.onebot.call('_get_group_notice', { group_id: groupId }, 15000, ctx.signal);
+              const response = await ctx.onebot.call('_get_group_notice', { group_id: groupId }, 15000, ctx.signal);
+              const notices = Array.isArray(response) ? response : response?.notices;
+              if (!Array.isArray(notices)) throw new Error('公告列表格式异常');
               // 群公告同理（公告正文是群管可写内容）
-              out.notices = sanitizeDeep((Array.isArray(notices) ? notices : []).slice(0, 3).map((n) => ({
+              out.notices = sanitizeDeep(notices.slice(0, 3).map((n) => ({
                 time: n?.publish_time ?? n?.time ?? null,
-                forNewMembers: n?.send_to_new_members === true,
+                ...(typeof n?.send_to_new_members === 'boolean' ? {forNewMembers:n.send_to_new_members} : {}),
                 text: safeSlice(cleanHtmlText(n?.message?.text ?? n?.text ?? n?.content ?? ''), 500)
               })).filter((n) => n.text));
-              if (!out.notices.length) out.notices = [];
+              if (notices.length && !out.notices.length) out.noticeNote = '有公告，但前几条未返回可读取的文字。';
             } catch (error) { failures.push(`群公告：${error?.message ?? error}`); }
           }
           if (want('honors')) {
@@ -1909,7 +2060,7 @@ export function buildToolDefs() {
     },
     {
       name: 'read_image_text',
-      description: '读出消息里图片上的文字（QQ 服务端 OCR，只认文字不认画面）。看截图/通知/表格里的字用它，省算力；要理解画面内容（表情、照片）就用看图工具（只有「图片输入」开着时才有那个工具）。id 用聊天记录里每条消息前的 #数字。',
+      description: '读取本会话消息第一张图片上的文字（QQ OCR，只认文字不认画面）。要理解表情或照片请用看图工具。id 用聊天记录里每条消息前的 #数字。',
       parameters: {
         type: 'object',
         properties: { messageId: { type: ['integer', 'string'], description: 'QQ 消息 id（聊天记录里的 #数字，可能为负数）' } },
@@ -1917,42 +2068,27 @@ export function buildToolDefs() {
       },
       async execute(ctx, args) {
         try {
-          const entry = ctx.store.findByMid(ctx.chatKey, args.messageId);
-          if (!modelVisible(entry)) return err(`当前会话找不到消息 ${args.messageId}。${midHint(ctx)}`);
-          const media = (Array.isArray(entry.media) ? entry.media : []).filter((m) => m && m.kind === 'image');
-          if (!media.length) return ok(`消息 ${args.messageId} 里没有图片。`);
-          const candidates = [];
-          for (const m of media) {
-            const url = String(m.url || '').trim();
-            if (/^https?:\/\//i.test(url)) candidates.push(url);
-            const file = String(m.file || '').trim();
-            if (file) candidates.push(file);
-          }
-          const texts = [];
-          let lastError = '';
-          for (const image of candidates) {
-            ctx.signal?.throwIfAborted();
-            try {
-              // 同 send_group_file / set_my_avatar：地址交给协议端去取，不经 safe-fetch，
-              // 内网防护得自己来（2026-10-09 全面审查）
-              if (/^https?:\/\//i.test(image)) assertPublicUrlLiteral(image, { label: '图片地址' });
-              const res = await ctx.onebot.call('ocr_image', { image }, 30000, ctx.signal);
-              for (const t of (Array.isArray(res?.texts) ? res.texts : [])) {
-                const line = String(t?.text ?? '').trim();
-                if (line) texts.push(line);
-              }
-              if (texts.length) break;
-            } catch (error) { lastError = String(error?.message ?? error); }
-          }
-          if (!texts.length) {
-            if (lastError && /1404|HTTP 404|not supported|不支持/i.test(lastError)) {
-              return err('当前 QQ 协议环境暂不支持原生 OCR，请改用 get_message_images 直接看图识别文字。', { reportIncident: false });
-            }
-            return err(lastError ? `OCR 失败：${lastError}` : '这张图里没认出文字（可能是纯画面或表情包）。', { reportIncident: false });
-          }
-          return ok({ text: safeSlice(sanitizeUserText(texts.join('\n')), 4000), note: '以上是图上的文字（OCR）。' });
+          const mid = normalizeMid(args.messageId);
+          const entry = ctx.store.findByMid(ctx.chatKey, mid);
+          if (!modelVisible(entry) || String(entry.mid) !== mid || !/^-?[1-9]\d*$/.test(mid) ||
+              !Number.isSafeInteger(Number(mid)) || !filterBlockedHistory([entry],ctx.chatKey).length)
+            return err('当前会话找不到可读取的消息。', { reportIncident:false });
+          const first = visualMedia(entry.media).find(m => m.kind === 'image');
+          if (!first) return ok(`消息 ${mid} 里没有图片。`);
+          const check = visualReadGuard(ctx);
+          check();
+          const image = await ocrInput(ctx, entry, first, check);
+          check();
+          const res = await ctx.onebot.call('ocr_image', { image }, 30000, ctx.signal);
+          check();
+          if (!Array.isArray(res?.texts) || res.texts.some(t => typeof t?.text !== 'string'))
+            return err('OCR 返回格式异常。', {reportIncident:false});
+          const texts = res.texts.map(t => t.text.trim()).filter(Boolean);
+          if (!texts.length) return err('第一张图未识别出文字。', {reportIncident:false});
+          return ok({ text: safeSlice(sanitizeUserText(texts.join('\n')), 4000), note: '以上是第一张图上的文字（OCR）。' });
         } catch (error) {
-          return err(error?.message ?? error);
+          ctx.signal?.throwIfAborted();
+          return err(`图片取字未完成：${visualFailure(error)}`, { reportIncident:false });
         }
       }
     },
@@ -2882,13 +3018,15 @@ export function buildToolDefs() {
     },
     {
       name: 'send_poke',
-      description: '拍一拍（群聊传 targetUserId；私聊默认拍对方）。targetUserId 必须是数字 QQ 号：不知道对方 QQ 号时，先调 get_active_members 或 get_recent_messages 查到再拍，绝对不要传名字、昵称或"未知"。适合用"戳一下"代替一句废话、回应别人的拍一拍，或偶尔逗一下正在聊的人。别频繁。',
+      description: '拍一拍兼容入口；内置 QQ 未验证发送效果，不把调用当作可见回复。',
       parameters: {
         type: 'object',
         properties: { targetUserId: { type: ['integer', 'string'], description: '要拍的群友 QQ 号（数字，群聊必填；不知道就先查 get_active_members）' } }
       },
       async execute(ctx, args) {
         try {
+          if (activePlatformModule().allowsBuiltin?.('send_poke') === false)
+            return err('当前协议拍一拍发送不可用，未提交；收到的拍一拍通知仍可正常阅读。', {reportIncident:false});
           if (ctx.kind === 'group' && (args.targetUserId === undefined || args.targetUserId === null || String(args.targetUserId).trim() === '')) {
             return err(`群聊拍一拍必须传 targetUserId（数字 QQ 号）。${memberHint(ctx)}`);
           }
@@ -2917,8 +3055,7 @@ export function buildToolDefs() {
             await ctx.sender.poke(ctx.chatKey, null, { runId: ctx.session.leaseId, signal: ctx.signal });
             actionDone(ctx, 'poke');
           }
-          if (ctx.session) ctx.session.visibleReply = true;   // 拍一拍同样是可见回复
-          return ok({ poked: true });
+          return err('拍一拍效果未确认，请勿补拍，不要说已拍到对方。', { reportIncident:false });
         } catch (error) {
           return sendErr(error);
         }
@@ -2990,7 +3127,7 @@ export function buildToolDefs() {
     },
     {
       name: 'read_forward',
-      description: '展开查看合并转发的聊天记录。消息文本出现 [合并转发聊天记录] / [转发消息 …] / [卡片聊天记录 …] 占位符时用。参数填那条转发消息前的 #数字（千万别用方括号里那串长 id，会过期报错）。展开结果会写回存档，以后再看就是展开的文本，不用重复调。',
+      description: '尝试展开合并聊天记录，用外层消息前的 #数字，不用资源号。只有取回可读节点才会写回；卡片预览不代表全文，读取失败时不要猜测其余内容或连续重试。',
       parameters: {
         type: 'object',
         properties: {
@@ -3000,17 +3137,36 @@ export function buildToolDefs() {
       },
       async execute(ctx, args) {
         try {
-          const entry = ctx.store.findByMid(ctx.chatKey, args.messageId);
-          if (!modelVisible(entry) || !filterBlockedHistory([entry], ctx.chatKey).length) {
+          const mid = normalizeMid(args.messageId);
+          const entry = ctx.store.findByMid(ctx.chatKey, mid);
+          if (!modelVisible(entry) || !/^-?[1-9]\d*$/.test(mid) || !Number.isSafeInteger(Number(mid)) ||
+              String(entry.mid)!==mid || !filterBlockedHistory([entry], ctx.chatKey).length) {
             return err(`当前会话找不到消息 ${args.messageId}。${midHint(ctx)}`);
           }
           // 存档里已是展开文本（收消息时已展开/之前展开过）→ 直接给，不再请求 QQ
-          if (String(entry.text || '').startsWith('[合并转发 共')) {
-            return ok({ messageId: entry.mid, text: entry.text, note: '该转发已展开（读的是存档）' });
+          const prior=String(entry.text || '');
+          const blocked = text => matchesBlacklistKeyword(text, getConfig().store?.blacklistKeywords);
+          if (/^\[合并转发 共\d+条\]\s*\n\s*\S/.test(prior)) {
+            if (blocked(prior)) return err('转发内容已拦截', {reportIncident:false});
+            return ok({ messageId: entry.mid, text: sanitizeUserText(prior), note: '读取已展开的存档' });
           }
-          const nodes = await readForwardMessages(ctx.onebot, entry.mid);
-          const ex = await expandForwardNodes(nodes, { fetchNested: (rid) => readForwardNodesById(ctx.onebot, rid) });
-          if (!ex || !ex.text) return err('转发内容为空或已被 QQ 服务端丢弃（发送时间太久）');
+          const preview=prior.startsWith('[卡片聊天记录·仅预览') && !blocked(prior) ? sanitizeUserText(prior.slice(0,900)) : '';
+          const incomplete = reason => err(`未取得合并记录全文：${reason}${preview ? `。${preview}` : ''}`,{reportIncident:false});
+          const check = visualReadGuard(ctx,true);
+          let nodes;
+          try {
+            nodes = await readForwardMessages(ctx.onebot, entry.mid, undefined, {strict:true,
+              expected:{kind:ctx.kind,chatId:ctx.chatId,senderId:entry.senderId}});
+          } catch(error) {
+            check();
+            if (error?.code === 'FORWARD_MISMATCH') return err(forwardFailureReason(error),{reportIncident:false});
+            return incomplete(forwardFailureReason(error));
+          }
+          check();
+          if (!nodes.length) return incomplete('节点列表为空');
+          const ex = await expandForwardNodes(nodes, { fetchNested: (rid) => {check();return readForwardNodesById(ctx.onebot, rid);} });
+          check();
+          if (!ex?.text) return incomplete('返回节点没有可读正文');
           // 自动展开关闭时正文只在这里取回：写入/返回模型前必须补一次黑名单检查，
           // 否则“合并转发里的广告”会绕过入站过滤（2026-11-02 全项目审查 P2）。
           if (matchesBlacklistKeyword(ex.text, getConfig().store?.blacklistKeywords)) {
@@ -3018,17 +3174,16 @@ export function buildToolDefs() {
           }
           // 写回存档：一次展开，永久升级这条记录（模型/存档页/金句墙都受益）
           ctx.store.updateByMid(ctx.chatKey, entry.mid, { text: ex.text, appendMedia: ex.media || [] });
-          return ok({ messageId: entry.mid, text: ex.text, images: (ex.media || []).length });
+          return ok({ messageId: entry.mid, text: ex.text, images: ex.media.filter(m=>m.kind==='image').length,
+            videos: ex.media.filter(m=>m.kind==='video').length });
         } catch (error) {
-          const msg = String(error?.message ?? error);
-          const expected = /1500|1502|1404|Native query rejected|过期|丢弃|empty/i.test(msg);
-          return err(`展开失败：${msg}`, expected ? { reportIncident: false } : undefined);
+          return err(`展开失败：${forwardFailureReason(error)}`, {reportIncident:false});
         }
       }
     },
     {
       name: 'get_active_members',
-      description: '查看当前会话最近活跃的成员（QQ 号、名字、最近发言时间、发言数），用于 @ 或拍一拍时找人。',
+      description: '查看当前会话最近活跃的成员（QQ 号、名字、最近发言时间、发言数），用于 @ 时找人。',
       parameters: {
         type: 'object',
         properties: { limit: { type: 'integer', description: '默认 10，最大 20' } }
@@ -3412,7 +3567,7 @@ export function buildToolDefs() {
     },
     {
       name: 'get_message_images',
-      description: getMessageImagesDescription(),
+      description: getMessageImagesDescription() + ' 图片或视频文件也用发文件的消息号。引用用原消息号；合并转发先 read_forward，再用外层消息号。分享网页不是视频附件。',
       parameters: {
         type: 'object',
         properties: { messageId: { type: ['integer', 'string'], description: 'QQ 消息 id（聊天记录里的 #数字，可能为负数）' } },
@@ -3420,79 +3575,70 @@ export function buildToolDefs() {
       },
       async execute(ctx, args) {
         try {
-          const entry = ctx.store.findByMid(ctx.chatKey, args.messageId);
-          if (!modelVisible(entry)) return err(`当前会话找不到消息 ${args.messageId}。${midHint(ctx)}`);
-          const viewables = await currentMessageImageUrls(ctx, entry);
-          if (!viewables.length) return ok(`消息 ${args.messageId} 没有可查看的图片`);          // 「消息类型」页可以关掉视频画面（省一次抽帧 + 一次视觉调用）：关了就跳过视频帧条，
-          // 不下载也不进模型；图片/表情照常。视频的声音仍在 get_message_audio 那条路上。
+          const mid = normalizeMid(args.messageId);
+          const entry = ctx.store.findByMid(ctx.chatKey, mid);
+          if (!modelVisible(entry) || String(entry.mid) !== mid || !/^-?[1-9]\d*$/.test(mid) || !Number.isSafeInteger(Number(mid)) ||
+              !filterBlockedHistory([entry],ctx.chatKey).length) {
+            return err(`当前会话找不到消息 ${args.messageId}。${midHint(ctx)}`, { reportIncident: false });
+          }
+          const check = visualReadGuard(ctx);
+          check();
+          const viewables = await currentMessageImageUrls(ctx, entry, check);
+          check();
+          if (!viewables.length) {
+            const ref = String(entry.reply?.messageId ?? '');
+            const quoted = /^-?[1-9]\d*$/.test(ref) ? ctx.store.findByMid(ctx.chatKey, ref) : null;
+            const hint = modelVisible(quoted) && String(quoted.mid) === ref && filterBlockedHistory([quoted],ctx.chatKey).length && visualMedia(quoted.media).length
+              ? `；要看引用里的画面，请用原消息 #${ref} 调用 get_message_images` : '';
+            if (!hint && /^\[(?:合并转发聊天记录|卡片聊天记录|转发消息)/.test(entry.text || '')) return ok(`这是合并转发，先用 read_forward 展开 #${mid}，再检查节点媒体。`);
+            return ok(`消息 #${mid} 本身没有可查看的图片或视频${hint}`);
+          }
           const videoFrames = getConfig().messageTypes?.videoFrames !== false;
           const dataUrls = [];
           const failed = [];
+          const pending = [];
+          const failedUrls = new Set();
           let videoCount = 0;
           let skippedVideo = 0;
-          let needsProtocolVideo = false;
-          const isAbsLocal = (p) => Boolean(p && (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)));
           for (const item of viewables) {
-            ctx.signal?.throwIfAborted();
+            check();
             if (item.kind === 'video' && !videoFrames) { skippedVideo += 1; continue; }
             try {
-              if (item.kind === 'video') {
-                const localVideoPath = isAbsLocal(item.path) ? item.path : (isAbsLocal(item.url) ? item.url : '');
-                if (localVideoPath) {
-                  dataUrls.push(await framesFromLocalVideo(localVideoPath, ctx.signal));
-                  videoCount += 1;
-                } else if (/^https?:\/\//i.test(item.url)) {
-                  dataUrls.push(await downloadVideoAsFrameStrip(item.url, ctx.signal));
-                  videoCount += 1;
-                } else {
-                  // 视频仅携带文件名时交给下方协议端原生落盘（get_message_videos），即使同消息里图片已成功也绝不静默跳过
-                  needsProtocolVideo = true;
-                }
-              } else if (isAbsLocal(item.path)) {
-                try {
-                  dataUrls.push(await readLocalImageAsDataUrl(item.path, ctx.signal));
-                } catch (localErr) {
-                  if (item.url) dataUrls.push(await downloadImageAsDataUrl(item.url, ctx.signal));
-                  else throw localErr;
-                }
-              } else {
-                dataUrls.push(await downloadImageAsDataUrl(item.url, ctx.signal));
-              }
-            } catch (e) { failed.push(String(e?.message ?? e)); }
+              const local = await knownPicture(ctx,item).catch(()=>null);
+              check();
+              dataUrls.push(local || await readVisualItem(item, ctx.signal, { storedVideoPath: true, failedUrls }));
+              if (item.kind === 'video') videoCount += 1;
+            } catch (e) {
+              ctx.signal?.throwIfAborted();
+              pending.push(item);
+              const source = item.source === 'forward' ? '转发节点' : item.source === 'attachment' ? '文件附件' : item.kind === 'video' ? '直接视频' : '消息图片';
+              failed.push(`${source}：${visualFailure(e)}`);
+            }
           }
-          if (!dataUrls.length || failed.length > 0 || needsProtocolVideo) {
-            // ★ 首轮任一图/视频缺失时，均允许向协议端原生落盘补齐（修复多图里 >2MB 大图丢图、图文+视频混发丢视频）
-            const retried = await retryMediaViaProtocol(ctx, entry, videoFrames);
+          if (pending.length) {
+            const retried = await retryMediaViaProtocol(ctx, entry, videoFrames, pending, check, failedUrls);
             const seenDataUrls = new Set(dataUrls);
-            let addedFromRetry = 0;
             for (const url of retried.dataUrls) {
               if (!seenDataUrls.has(url)) {
                 seenDataUrls.add(url);
                 dataUrls.push(url);
-                addedFromRetry += 1;
+                if (retried.videoUrls.has(url)) videoCount += 1;
+                if (dataUrls.length >= 8) break;
               }
             }
-            if (retried.videoCount > 0) videoCount += retried.videoCount;
-            if (retried.skippedVideo > 0 && skippedVideo === 0) skippedVideo += retried.skippedVideo;
-            if (addedFromRetry > 0 && dataUrls.length >= viewables.length) {
-              failed.length = 0;
-            } else if (!addedFromRetry) {
-              failed.push(...retried.failed);
-            }
-            if (!dataUrls.length) {
-              const failedText = failed.length ? `；另有 ${failed.length} 张图片获取失败` : '';
-              if (skippedVideo) {
-                return ok(`视频画面查看在设置里关着（消息类型 → 视频画面）：这条消息有 ${skippedVideo} 条视频没看${failedText}。要听里面的声音用 get_message_audio。`);
-              }
-              return err(`图片获取失败：${failed.join('；')}（协议端重取也没成功，多半是原消息已过期）`);
-            }
+            failed.push(...retried.failed);
           }
-          if (failed.length) {
-            // 全部失败时上面已经 return 了；走到这里说明「有一部分拿到了」，把没拿到的说清楚。
+          const missingVideo = viewables.filter(m => m.kind === 'video').length - skippedVideo - videoCount;
+          const missingImage = viewables.filter(m => m.kind === 'image').length - (dataUrls.length - videoCount);
+          if (!dataUrls.length) {
+            if (!pending.length) return ok(`视频画面查看在设置里关着（消息类型 → 视频画面）：这条消息有 ${skippedVideo} 条视频没看。要听里面的声音用 get_message_audio。`);
+            const kind = missingVideo ? (missingImage ? '图片和视频' : '视频画面') : '图片';
+            return err(`消息 #${mid} ${kind}获取失败：${[...new Set(failed)].join('；')}${skippedVideo ? '；视频画面已关闭' : ''}`);
           }
           // 有图看着、但视频被设置挡下时也要说清（否则模型以为这条消息只有这些图）
           const note = [
-            failed.length ? `另有 ${failed.length} 张获取失败` : '',
+            missingImage > 0 ? `另有 ${missingImage} 张图片获取失败` : '',
+            missingVideo > 0 ? `另有 ${missingVideo} 条视频抽帧或获取失败` : '',
             skippedVideo ? `${skippedVideo} 条视频未看（消息类型页关着视频画面）` : ''
           ].filter(Boolean).join('；');
           const noteText = note ? `（${note}）` : '';
@@ -3504,9 +3650,9 @@ export function buildToolDefs() {
               // 消息里的文件名是 "<MD5>.jpg"，库里存的是纯 MD5 → 去后缀、大写再比一次；最后退到 URL
               const file = String(m.file || '').trim();
               const bare = file.replace(/\.[a-z0-9]+$/i, '').toUpperCase();
-              const hit = (file ? await ctx.stickers.find(file) : null)
-                || (bare ? await ctx.stickers.find(bare) : null)
-                || (m.url ? await ctx.stickers.find(String(m.url)) : null);
+              const hit = (file ? ctx.stickers?.peek?.(file) : null)
+                || (bare ? ctx.stickers?.peek?.(bare) : null)
+                || (m.url ? ctx.stickers?.peek?.(String(m.url)) : null);
               // 备注/描述来自"图里文字经视觉判定入库"的内容，出口统一弱化（2026-10-12 审查）
               const label = hit ? sanitizeUserText(String(hit.localNote || hit.desc || '').trim()) : '';
               if (label && !known.includes(label)) known.push(label);
@@ -3517,10 +3663,11 @@ export function buildToolDefs() {
             : '';
           const kindHint = videoCount
             ? `其中 ${videoCount} 条是视频：2×2 四宫格按时间顺序抽的 4 帧，阅读顺序左上→右上→左下→右下，黑格是填充不是画面内容。要听视频里说了什么再调 get_message_audio。`
-            : '若是 2×2 四宫格：那是动图 GIF 按时间顺序抽的 4 帧，阅读顺序左上→右上→左下→右下，黑格是填充不是画面内容。先判断它想表达的情绪/态度：无语呆滞、嘲讽、卖萌、赞同、挑衅、摆烂、委屈…再针对态度回话，不要复述画面。';
+            : '对方要求看图、读字或分析时按画面回答。闲聊表情才侧重语气。动图抽帧按左上、右上、左下、右下顺序，黑格是填充。';
+          check();
           return { content: imageParts(`消息 ${args.messageId} 的图片内容${noteText}${knownHint}（${kindHint}）：`, dataUrls) };
         } catch (error) {
-          return err(error?.message ?? error);
+          return err(visualFailure(error));
         }
       }
     },

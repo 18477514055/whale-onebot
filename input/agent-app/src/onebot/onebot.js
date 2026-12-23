@@ -3,6 +3,8 @@ import { loadPlatformModule } from '../core/platform-modules.js';
 /*__local_fixed_account_guard__*/
 // OneBot v11 客户端：WebSocket 只收事件，HTTP API 负责发送与查询。
 import WebSocket from 'ws';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { sanitizeUserText, escapeCqText, formatQuoteRef } from '../core/util.js';
 // QQ 系统表情对照表（离线导出表 + 协议端在线目录）在 face-catalog.js 里统一维护：
 // 「[表情14]」渲染成「[表情14 微笑]」用它取名；send_face 的中文名 → 编号也读同一份。
@@ -11,6 +13,8 @@ import { readJsonBounded } from '../core/http-body.js';
 
 const RECONNECT_MIN_MS = 3000;
 const RECONNECT_MAX_MS = 30000;
+// 只保留本连接最近发出的 RPC 号，不存参数/结果。超时后响应和重复响应不属于新事件。
+const recentRpc = new WeakMap();
 // 心跳默认间隔。心跳的用途是发现"连接已经死了但 close 事件还没到"（半开连接），
 // 不是所有实现都会回 pong —— 见下面 PING_KILL_WINDOW_MS 与 heartbeat 模式。
 const HEARTBEAT_MS = 30000;
@@ -140,6 +144,23 @@ class LocalUpstreamOneBotClient {
   }
 
   #closedByUs;
+  #supersededTerminal = '';
+
+  // Android 主核心与 QQ 分进程。容器先 detach 再落终态，WS 可能只看到 1006。
+  // 只认本实例、本机端口对应的显式终态；普通断网、其他平台与旧版容器仍按原策略退避。
+  #terminalBoot() {
+    const dir = process.env.WHALE_STATE_DIR;
+    if (!dir || !(this instanceof OneBotClient) || !process.argv.includes('--whale-standalone-agent')
+      || process.env.QQ_AGENT_BINDING_ID || process.env.WHALE_CORE_ID) return '';
+    try {
+      const end = JSON.parse(readFileSync(join(dir, 'bot.json'), 'utf8'))?.onebotTerminal;
+      if (!end || !['kicked_offline', 'sso_ticket_revoked'].includes(end.action)
+        || typeof end.bootId !== 'string' || !end.bootId.trim() || end.bootId === this.#supersededTerminal
+        || ![end.port, end.wsPort].every(n => Number.isInteger(n) && n > 0 && n <= 65535)
+        || this.wsUrl !== `ws://127.0.0.1:${end.wsPort}` || this.httpUrl !== `http://127.0.0.1:${end.port}`) return '';
+      return end.bootId;
+    } catch { return ''; }
+  }
 
   onStatus(fn) {
     this.statusListeners.add(fn);
@@ -182,7 +203,7 @@ class LocalUpstreamOneBotClient {
     try { old?.terminate(); } catch { /* ignore */ }
     this.#failAllWsPending('OneBot WebSocket 正在重连');
     this.#setStatus(false);
-    this.#connectLoop();
+    this.#connectLoop(true);
   }
 
   /** lastConnectError 出口（控制台状态页/ops 巡检）不许携带 accessToken（退化 URL 报错会把原样 URL 带出来）。 */
@@ -191,8 +212,14 @@ class LocalUpstreamOneBotClient {
     return this.accessToken ? raw.split(this.accessToken).join('***') : raw;
   }
 
-  #connectLoop() {
+  #connectLoop(explicit = false) {
     if (this.#closedByUs || this.socket) return;
+    // 断开到 checkpoint 落盘存在窗口；已排队的定时器也需在真正拨号前复查。
+    const terminal = this.#terminalBoot();
+    if (terminal && !explicit) {
+      this.reconnectTimer = null;
+      return;
+    }
     this.lastPingAt = 0;
     this.pongsSeen = 0;
     this.selfPingKill = false;
@@ -233,6 +260,8 @@ class LocalUpstreamOneBotClient {
         try {
           const info = await this.call('get_login_info');
           if (!isCurrent(socket)) return;
+          // 显式重连且当前连接重新验身成功后，旧终态不再拦截新连接的短断恢复。
+          if (terminal) this.#supersededTerminal = terminal;
           this.selfInfo = info;
           this.lastConnectError = '';
           // 当前连接验身落稳后额外广播一次状态。
@@ -269,7 +298,8 @@ class LocalUpstreamOneBotClient {
       if (!frame || typeof frame !== 'object') return;
       // 带 echo 且命中在途表的帧是 WS 调用的响应，先于事件分发结清（callViaWs）。
       // echo 由本进程生成（ws_<序号>），事件帧不会带，不存在误吞。
-      if (frame.echo !== undefined && this.wsPending.has(frame.echo)) {
+      const response = !Object.hasOwn(frame,'post_type') && !Object.hasOwn(frame,'self_id');
+      if (response && frame.echo !== undefined && this.wsPending.has(frame.echo)) {
         const pending = this.wsPending.get(frame.echo);
         this.wsPending.delete(frame.echo);
         clearTimeout(pending.timer);
@@ -277,6 +307,8 @@ class LocalUpstreamOneBotClient {
         pending.resolve(frame);
         return;
       }
+      if (response && (Object.hasOwn(frame,'status') || Object.hasOwn(frame,'retcode'))
+          && recentRpc.get(socket)?.has(frame.echo)) return;
       try { this.onEvent(frame); } catch (error) { console.error('[onebot] 事件处理出错:', error); }
       // 只改时间戳，不拦截事件：新鲜度是"观测"，不是门禁。
       this.lastEventAt = Date.now();
@@ -377,6 +409,10 @@ class LocalUpstreamOneBotClient {
   #scheduleReconnect() {
     if (this.#closedByUs || this.socket) return;
     clearTimeout(this.reconnectTimer);
+    if (this.#terminalBoot()) {
+      this.reconnectTimer = null;
+      return;
+    }
     const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** Math.min(this.reconnectAttempt++, 4));
     // 仅曾成功连接过 QQ 后才打印断线重连日志；纯本体/QQ 未启动状态下静默低频退避，避免每 30 秒刷屏
     if (this.everConnected) {
@@ -399,16 +435,25 @@ class LocalUpstreamOneBotClient {
       }
       console.warn(`[onebot] ${action} 请求体 ${Math.round(Buffer.byteLength(bodyJson) / 10485.76) / 100}MB 超过 HTTP 安全阈值且 WS 未连接，仍走 HTTP（可能被协议端掐断）`);
     }
-    const res = await fetch(`${this.httpUrl}/${action}`, {
-      method: 'POST',
-      redirect: 'error',
-      headers: {
-        'content-type': 'application/json',
-        ...(this.httpToken ? { authorization: `Bearer ${this.httpToken}` } : {})
-      },
-      body: bodyJson,
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
-    });
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    let res;
+    try {
+      res = await fetch(`${this.httpUrl}/${action}`, {
+        method: 'POST',
+        redirect: 'error',
+        headers: {
+          'content-type': 'application/json',
+          ...(this.httpToken ? { authorization: `Bearer ${this.httpToken}` } : {})
+        },
+        body: bodyJson,
+        signal: requestSignal
+      });
+    } catch (cause) {
+      // fetch 会直接抛调用方的 signal.reason，不能把其中的 code 当作建连证据。
+      if (!signal?.aborted || requestSignal.reason !== signal.reason) throw cause;
+      throw new OneBotActionError(`OneBot ${action} HTTP 请求已取消`, { action, outcome: 'unknown', cause });
+    }
     if (!res.ok) {
       let errRetcode = null;
       let errWording = '';
@@ -432,7 +477,7 @@ class LocalUpstreamOneBotClient {
         `OneBot ${action} HTTP ${res.status}${extra ? ` (${extra})` : ''}${hint}`,
         {
           action,
-          outcome: res.status >= 400 && res.status < 500 ? 'failed' : 'unknown',
+          outcome: errRetcode !== 1504 && res.status >= 400 && res.status < 500 ? 'failed' : 'unknown',
           httpStatus: res.status,
           retcode: errRetcode
         }
@@ -464,12 +509,12 @@ class LocalUpstreamOneBotClient {
     // {status:'failed', retcode:0} 这种自相矛盾的响应会被当成成功，消息没发却记为 sent。
     const statusFailed = body.status != null && body.status !== 'ok' && body.status !== 'async';
     const retcodeFailed = body.status == null && body.retcode != null && Number(body.retcode) !== 0;
-    if (statusFailed || retcodeFailed) {
+    if (statusFailed || retcodeFailed || Number(body.retcode) === 1504) {
       throw new OneBotActionError(
         `OneBot ${action} 失败: retcode=${body.retcode ?? body.status} ${body.wording ?? ''}`,
         {
           action,
-          outcome: 'failed',
+          outcome: Number(body.retcode) === 1504 ? 'unknown' : 'failed',
           retcode: body.retcode ?? body.status,
           httpStatus: res.status
         }
@@ -569,9 +614,13 @@ class LocalUpstreamOneBotClient {
       if (pending.timer.unref) pending.timer.unref();
       if (signal) {
         const onAbort = () => {
+          const dispatched = this.wsPending.get(echo) === pending;
           clearTimeout(pending.timer);
           this.wsPending.delete(echo);
-          reject(signal.reason ?? new Error('Run cancelled'));
+          // 调用方提供的 reason 不是传输凭据，写出后取消不等于撤回。
+          reject(new OneBotActionError(`OneBot ${action} WS 请求已取消`, {
+            action, outcome: dispatched ? 'unknown' : 'failed', cause: signal.reason
+          }));
         };
         if (signal.aborted) {
           onAbort();
@@ -581,29 +630,30 @@ class LocalUpstreamOneBotClient {
         pending.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
       }
       this.wsPending.set(echo, pending);
-      socket.send(JSON.stringify({ action, params, echo }), (err) => {
-        if (err) {
-          // send 回调报错 = 帧确定没写进 socket（readyState 非 OPEN）—— 这是"确定未投递"，
-          // 按 failed 结清走自动重试，与 sender.classifyTransportFailure 对 ECONNREFUSED 的
-          // 口径一致；不能压成 unknown（那会升级成 critical 人工核对 + 消息 held）。
-          // 超时与断线才是"结果未知"，维持 unknown。
-          clearTimeout(pending.timer);
-          this.wsPending.delete(echo);
-          if (pending.cleanupAbort) pending.cleanupAbort();
-          reject(new OneBotActionError(`OneBot ${action} WS 发送失败: ${err?.message ?? err}`, {
-            action,
-            outcome: 'failed'
-          }));
-        }
-      });
+      let recent = recentRpc.get(socket);
+      if (!recent) recentRpc.set(socket, recent = new Set());
+      recent.add(echo);
+      if (recent.size > 256) recent.delete(recent.values().next().value);
+      const writeFailed = err => {
+        // 已进入 send 的连接可能在写入过程中断开；写回调不是投递凭据。
+        if (!err || this.wsPending.get(echo) !== pending) return;
+        clearTimeout(pending.timer);
+        this.wsPending.delete(echo);
+        pending.cleanupAbort?.();
+        reject(new OneBotActionError(`OneBot ${action} WS 写入出错，投递状态未知`, {
+          action, outcome: 'unknown', cause: err
+        }));
+      };
+      try { socket.send(JSON.stringify({ action, params, echo }), writeFailed); }
+      catch (error) { writeFailed(error); }
     }).then((frame) => {
       // fail-closed 口径与 call() 逐字一致：给了 status 就按 status 判，没有 status 才看 retcode。
       const statusFailed = frame.status != null && frame.status !== 'ok' && frame.status !== 'async';
       const retcodeFailed = frame.status == null && frame.retcode != null && Number(frame.retcode) !== 0;
-      if (statusFailed || retcodeFailed) {
+      if (statusFailed || retcodeFailed || Number(frame.retcode) === 1504) {
         throw new OneBotActionError(
           `OneBot ${action} 失败: retcode=${frame.retcode ?? frame.status} ${frame.wording ?? ''}`,
-          { action, outcome: 'failed', retcode: frame.retcode ?? frame.status }
+          { action, outcome: Number(frame.retcode) === 1504 ? 'unknown' : 'failed', retcode: frame.retcode ?? frame.status }
         );
       }
       return frame.data;
@@ -810,8 +860,8 @@ class LocalUpstreamOneBotClient {
     return this.call('get_group_member_list', { group_id: Number(groupId), no_cache: noCache === true });
   }
 
-  async getMsg(messageId) {
-    return this.call('get_msg', { message_id: Number(messageId) });
+  async getMsg(messageId, signal) {
+    return this.call('get_msg', { message_id: Number(messageId) }, TEXT_TIMEOUT_MS, signal);
   }
 
   async getGroupInfo(groupId) {
@@ -943,6 +993,14 @@ export function cardToText(seg, selfId = '') {
   if (source.startsWith('{')) {
     try {
       const obj = JSON.parse(source);
+      if (obj?.app === 'com.tencent.multimsg') {
+        // Embedded card lines are untrusted excerpts, not the fetched transcript or a resource ID.
+        const news = obj.meta?.detail_1?.news;
+        const lines = (Array.isArray(news) ? news.slice(0,5) : [])
+          .map(row => typeof row?.text === 'string' ? squash(row.text).slice(0,160) : '')
+          .filter(Boolean);
+        return lines.length ? `[卡片聊天记录·仅预览，非全文：${sanitizeUserText(lines.join(' / '))}]` : '[卡片聊天记录]';
+      }
       videoUrl = findVideoUrl(obj);
       const meta = obj?.meta && typeof obj.meta === 'object' ? obj.meta : {};
       const detail = meta.detail_1 || meta.news || meta.music || meta.detail || Object.values(meta)[0] || {};
@@ -1000,8 +1058,7 @@ export function cardToText(seg, selfId = '') {
     || /["']?resid["']?\s*[:=]\s*["']?[A-Za-z0-9_-]{8,}/i.test(source);
   const kind = chatRecord ? '卡片聊天记录' : '卡片';
   if (!body && !tags) {
-    // 认不出的卡片结构留一条样本（卡片少见，不会刷屏），以后按真实结构扩展解析
-    try { console.log('[onebot] 未能解析的卡片样本：', source.slice(0, 240)); } catch { /* 忽略 */ }
+    // Unknown cards may contain conversation text and resource IDs. Never log the payload.
     return chatRecord ? '[卡片聊天记录]' : '[卡片消息]';
   }
   return `[${kind}${tags ? ' ' + tags : ''}${body ? '：' + body : ''}]`;
@@ -1032,6 +1089,7 @@ export async function segmentsToText(segments, { resolveReply = null, resolveAtN
         break;
       }
       case 'image': out.push('[图片]'); break;
+      case 'mface': out.push('[表情包]'); break;
       case 'record': out.push('[语音]'); break;
       case 'video': out.push('[视频]'); break;
       case 'file': out.push(`[文件${d.name ?? ''}]`); break;
@@ -1066,9 +1124,9 @@ export function extractMediaFromSegments(segments) {
   for (const seg of segments ?? []) {
     if (!seg || typeof seg !== 'object') continue;
     const d = seg.data ?? {};
-    if (seg.type === 'image') {
+    if (seg.type === 'image' || seg.type === 'mface') {
       const localPath = String(d.path ?? '');
-      media.push({ kind: 'image', file: String(d.file ?? ''), url: String(d.url ?? ''), ...(localPath ? { path: localPath } : {}), summary: String(d.summary ?? '') });
+      media.push({ kind: 'image', file: String(d.file || d.md5 || ''), url: String(d.url || d.src || ''), ...(localPath ? { path: localPath } : {}), summary: String(d.summary ?? '') });
     } else if (seg.type === 'face') {
       media.push({ kind: 'face', faceId: String(d.id ?? '') });
     } else if (seg.type === 'record' || seg.type === 'voice') {
@@ -1086,11 +1144,14 @@ export function extractMediaFromSegments(segments) {
       const fileUrl = String(d.url ?? '');
       const localPath = String(d.path ?? '');
       media.push({ kind: 'file', file: fileName, fileId, url: fileUrl, ...(localPath ? { path: localPath } : {}), size: String(d.file_size ?? d.size ?? '') });
-      if (/\.(m4a|mp3|wav|amr|aac|ogg|flac|wma|mp4|mov|avi|mkv|webm)$/i.test(fileName)) {
+      if (/\.(?:png|jpe?g|gif|webp)$/i.test(fileName)) {
+        media.push({ kind:'image', source:'attachment', file:fileName, fileId, url:fileUrl, ...(localPath ? {path:localPath} : {}) });
+      }
+      if (/\.(m4a|mp3|wav|amr|aac|ogg|flac|wma|mp4|mov|avi|mkv|webm|m4v)$/i.test(fileName)) {
         media.push({ kind: 'audio', file: fileName, url: fileUrl, ...(localPath ? { path: localPath } : {}) });
         // 视频类文件同样留一条"画面"（群文件发的视频也能看帧条）
-        if (/\.(mp4|mov|avi|mkv|webm)$/i.test(fileName)) {
-          media.push({ kind: 'video', file: fileName, fileId, url: fileUrl, ...(localPath ? { path: localPath } : {}) });
+        if (/\.(mp4|mov|avi|mkv|webm|m4v)$/i.test(fileName)) {
+          media.push({ kind: 'video', source:'attachment', file: fileName, fileId, url: fileUrl, ...(localPath ? { path: localPath } : {}) });
         }
       }
     }
@@ -1133,9 +1194,11 @@ async function expandNodesOnce(nodes, { maxNodes = 30, maxChars = 3000, depth = 
 
   for (let i = 0; i < nodes.length; i++) {
     if (lines.length >= maxNodes) { truncated = nodes.length - i; break; }
-    const n = nodes[i] || {};
+    const row = nodes[i] || {};
+    // OneBot node.data.content (Whale) and event.message (Agent Plus / SL) are both valid.
+    const n = row.type === 'node' && row.data && typeof row.data === 'object' ? row.data : row;
     // 节点名来自 QQ 侧（群名片可任意字符），与消息文本同一套清洗
-    const name = sanitizeUserText(String(n.sender?.card || n.sender?.nickname || n.user_id || '?'));
+    const name = sanitizeUserText(String(n.sender?.card || n.sender?.nickname || n.nickname || n.user_id || '?').slice(0,256));
     const nm = n.message ?? n.content;
     let body = '';
     const nestedBlocks = [];
@@ -1145,12 +1208,20 @@ async function expandNodesOnce(nodes, { maxNodes = 30, maxChars = 3000, depth = 
     } else if (Array.isArray(nm)) {
       const plain = nm.filter((s) => s?.type !== 'forward');
       body = await segmentsToText(plain, {});
-      media.push(...extractMediaFromSegments(plain));
+      // [layer: core] 子节点不继承外层消息的文件读取权限。仅保留节点自己的网络/内联定位。
+      for (const item of extractMediaFromSegments(plain)) {
+        delete item.path;
+        delete item.fileId;
+        if (/^(?:[/\\]|[a-z]:|file:)/i.test(item.file || '')) item.file = '';
+        if (!/^(?:https?:\/\/|base64:\/\/|data:image\/)/i.test(item.url || '')) item.url = '';
+        media.push({ ...item, source:'forward' });
+      }
       for (const seg of nm.filter((s) => s?.type === 'forward')) {
-        nestedBlocks.push(await nestedForwardBlock(seg, depth, state));
+        nestedBlocks.push(await nestedForwardBlock(seg, depth, state, media));
       }
     }
-    body = sanitizeUserText(body.replace(/\s+/g, ' ').trim().slice(0, 200));
+    const compactBody = body.replace(/\s+/g, ' ').trim();
+    body = sanitizeUserText(compactBody.slice(0,200)) + (compactBody.length>200 ? '…（该条已截断）' : '');
     if (body) lines.push(`${name}: ${body}`);
     // 内层记录单独成行（不受上面 200 字截断），缩进 + ↳ 让"记录里的记录"一眼看出来
     for (const block of nestedBlocks) {
@@ -1161,16 +1232,18 @@ async function expandNodesOnce(nodes, { maxNodes = 30, maxChars = 3000, depth = 
   }
 
   const head = `[合并转发 共${nodes.length}条]`;
-  if (!lines.length) return { text: head, media };
+  if (!lines.length) return null;
   const tail = truncated > 0 ? `\n…（还有 ${truncated} 条未展开）` : '';
-  return { text: `${head}\n${lines.join('\n')}${tail}`, media };
+  const body=lines.join('\n');
+  const clipped=body.length>maxChars ? `${body.slice(0,maxChars)}…（篇幅受限，未显示全文）` : body;
+  return { text: `${head}\n${clipped}${tail}`, media };
 }
 
 /**
  * 记录里的记录：有资源 id 且还有取数预算时现取一层并展开（深度 2 封顶）。
  * 取不到 / 超预算 / 更深一层 —— 都如实写成占位，别让模型以为看全了。
  */
-async function nestedForwardBlock(seg, depth, state) {
+async function nestedForwardBlock(seg, depth, state, media) {
   const rid = forwardIdFromData(seg?.data);
   if (!rid) return '    [嵌套转发（没有资源 id）]';
   if (!state.fetchNested || depth >= 1) return '    [嵌套转发（未展开）]';
@@ -1181,6 +1254,7 @@ async function nestedForwardBlock(seg, depth, state) {
   if (!nodes?.length) return '    [嵌套转发（取回失败，未展开）]';
   const sub = await expandNodesOnce(nodes, { maxNodes: 8, maxChars: 900, depth: depth + 1 }, state);
   if (!sub?.text) return '    [嵌套转发（内容为空）]';
+  media.push(...sub.media);
   return sub.text.split('\n').map((line, index) => (index === 0 ? `    ↳ ${line}` : `    ${line}`)).join('\n');
 }
 

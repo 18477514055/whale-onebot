@@ -55,13 +55,14 @@ export class PluginHost {
     spawn = spawnChild, spawnSyncImpl = spawnSync, nodePath = process.execPath,
     timeouts = {}, capabilities = null, now = () => Date.now(), requireIsolation = true,
     networkIsolation = true, requireNetworkIsolation = false, limits = {},
-    approveAll = false, httpMock = null
+    approveAll = false, httpMock = null, authorize = () => true
   } = {}) {
     this.manifest = manifest;
     this.id = manifest.id;
     this.dataDir = dataDir;
     this.log = log;
     this.getSettings = getSettings;
+    this.authorize = authorize;
     this.now = now;
     this.spawnImpl = spawn;
     this.spawnSyncImpl = spawnSyncImpl;
@@ -144,6 +145,8 @@ export class PluginHost {
 
   /** 起进程并完成 init 握手。返回 true=可用；false=没起来（原因写进 lastError）。 */
   async start() {
+    // 包括崩溃后的自动重启；旧子进程不能借重启恢复被收回的授权。
+    if (!this.authorize()) { this.lastError = '插件已停用或超出宿主范围'; return false; }
     // 幂等：已经在跑就直接算成功。重入保护用独立的 starting 标记 —— 崩溃重启那条路上
     // state 也会是 'starting'，用它做判断会把重启挡在门外（自锁，重启永远起不来）。
     if (this.#alive() && this.state === 'running') return true;
@@ -612,6 +615,11 @@ export class PluginHost {
     if (!required) {
       reply(rpcError(id, 'E_NO_METHOD', `未知能力方法：${method}`));
       this.stats.protocolErrors += 1;
+      return;
+    }
+    if (!this.authorize(method, params)) {
+      this.stats.denied += 1;
+      reply(rpcError(id, 'E_SCOPE', '插件已停用或超出宿主范围'));
       return;
     }
     if (!this.manifest.capabilities.includes(required)) {

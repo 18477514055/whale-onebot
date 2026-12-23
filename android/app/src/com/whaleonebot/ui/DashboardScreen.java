@@ -377,11 +377,10 @@ final class DashboardScreen extends Screen {
             c.body.addView(padAxisBar("掌控感 D", padD),
                     marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S1)));
             if (!Double.isNaN(battery)) {
-                String sleepTag = Double.isNaN(sleepP) ? ""
-                        : ("困意 " + Math.round(Math.max(0, Math.min(1, sleepP)) * 100) + "%");
-                c.body.addView(bar("社交电量", battery, sleepTag),
+                c.body.addView(bar("社交电量", battery, battery < 25 ? "不太想多聊" : ""),
                         marginTop(Ui.llp(MATCH_PARENT, WRAP_CONTENT), dp(Theme.S2)));
             }
+            if (!Double.isNaN(sleepP)) addRow(c.body, "睡眠压力", Math.round(Math.max(0, Math.min(1, sleepP)) * 100) + "%");
             double maxB = BotConfigJson.numOf(BotConfigJson.get(mood, "modulation.maxBubbles"));
             double maxC = BotConfigJson.numOf(BotConfigJson.get(mood, "modulation.maxChars"));
             double dScale = BotConfigJson.numOf(BotConfigJson.get(mood, "modulation.delayScale"));

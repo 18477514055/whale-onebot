@@ -24,6 +24,8 @@ export default function DesktopSettingsPage({
   onRefreshAppearance,
   bgVideoNotice = '',
   onOpenLlmGateway,
+  onOpenExtensions,
+  onOpenModels,
   tabId
 }) {
   const isElectron = Boolean(window.whaleDesktop?.isElectron);
@@ -263,6 +265,15 @@ export default function DesktopSettingsPage({
       </header>
 
       {toast && <div className="f-card accent-border" style={{ padding: '10px 16px' }} role="status">{toast}</div>}
+
+      <section className="f-card col">
+        <h2 className="f-card-title">本机共享库</h2>
+        <div className="row" style={{flexWrap:'wrap'}}>
+          <button className="f-btn" onClick={onOpenModels}>模型库</button>
+          <button className="f-btn" onClick={onOpenExtensions}>扩展库 · 插件、MCP、技能</button>
+        </div>
+        <div className="caption">先配置这台设备上的可选条目，再到具体机器人选用。扩展凭据和授权不共享。</div>
+      </section>
 
       {/* 1. 外观与标签页行为 */}
       <section className="f-card col">
