@@ -1,16 +1,16 @@
 # 产品总览与架构
 
-Whale OneBot 是一套**全平台自托管聊天机器人与 OneBot 11 协议端体系**，支持 **Android / Windows / Linux / WSL2 / Docker** 五端一致运行与双向加密 P2P 跨设备主控。
+Whale OneBot 提供 Android、Windows、Linux、WSL2 和 Docker 自托管运行方式，以及加密 P2P 控制。下表是开发中的源码版本，不是可下载清单。安装请以 [Releases](https://github.com/18477514055/whale-onebot/releases) 实际发布的签名资产为准。
 
 ## 十个独立可发布单元（各自独立 SemVer）
 
 | 类别 | 产物与形态 | 当前演进版本 | 说明 |
 |---|---|---|---|
-| **手机端入口** | Android 壳（`whale-onebot-<ver>.apk`） + 手机内置环境包 | `v1.3.32` / Env `v1.1.8` | 手机原生工作台，内置多平台、监测分型、独立聊天室、全局模型/扩展库 |
-| **电脑端入口** | 桌面控制台（Windows `setup.exe`/`green.zip` + Linux `AppImage`） | `v1.4.5` | 单窗口多标签页、双角色（既可本机跑机器人，又可 P2P 操控全部设备） |
-| **无头服务器与容器** | Linux 裸包（`x64`/`arm64`）、Windows 裸包（`x64`）、Docker 镜像 | `v1.4.5` | 内嵌 Node.js v24.20.0 + 自研原生扩展，零腾讯二进制，开箱即用 |
-| **内置核心与后端** | `bot-core-<ver>.zip`（含 QQ / B 站 / 抖音桥接） + 平台后端 ×3 | `v1.3.32` | 人格、记忆、知识库、跨群调度、夜间模式、独立聊天室、插件/MCP/技能 |
-| **独立协议端** | 协议端 SEA（Win / Linux x64 / Linux arm64） + 桌面协议端 | `v1.1.5` | 与 NapCat / SnowLuma 同类独立 OneBot 11 协议服务，直连 NoneBot2 / Koishi |
+| **手机端入口** | Android 壳（`whale-onebot-<ver>.apk`） + 手机内置环境包 | `v1.3.33` / Env `v1.1.8` | 手机原生工作台，内置多平台、监测分型、独立聊天室、全局模型/扩展库 |
+| **电脑端入口** | 桌面控制台（Windows / Linux AppImage） | `v1.4.6` | 单窗口多标签页，既能本机运行，也能控制已配对设备 |
+| **无头服务器与容器** | Linux 裸包（`x64`/`arm64`）、Windows 裸包（`x64`）、Docker 镜像 | `v1.4.6` | 内嵌 Node.js v24.20.0 与自研原生扩展，官方 QQ 需另行获取 |
+| **内置核心与后端** | `bot-core-<ver>.zip`（含 QQ / B 站 / 抖音桥接）与独立平台后端 | 核心、B 站和抖音后端 `1.3.32`；QQ 后端 `1.3.33` | 核心与后端独立演进 |
+| **独立协议端** | 协议端 SEA（Win / Linux x64 / Linux arm64） + 桌面协议端 | `v1.1.6` | 独立 OneBot 11 协议服务，可接入 NoneBot2 / Koishi |
 
 ## 核心架构分层（单向依赖）
 

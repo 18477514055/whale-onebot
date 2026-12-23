@@ -44,6 +44,9 @@ export async function callPeerRpc(peerId, method, params = {}) {
     method: 'POST',
     body: JSON.stringify({ method, params })
   });
+  if (['login.quickLogin','login.requestQr','login.forceRelogin'].includes(method) && res?.result?.ok !== true) {
+    throw new Error(res?.result?.error || res?.result?.msg || '未收到登录请求回执，请检查目标设备版本和状态');
+  }
   return res.result;
 }
 
@@ -67,15 +70,18 @@ export async function deviceExtensions(peerId, change, signal) {
 
 /** 显式通过 P2P RPC 读写已配对远端设备自己的扩展库（绝不回退到本机扩展库）。 */
 export async function remoteDeviceExtensions(peerId, change, signal) {
-  if (!peerId || peerId === 'local') throw new Error('请使用本机扩展库专用接口');
-  return apiJson(`/api/peers/${encodeURIComponent(peerId)}/extension-library`, {
+  if (!peerId || peerId === 'local' || peerId === 'local-wsl2') throw new Error('请选择已配对的目标设备');
+  const result = await apiJson(`/api/peers/${encodeURIComponent(peerId)}/extension-library`, {
     method: change ? 'POST' : 'GET',
+    headers: {'X-Whale-Library':'desktop'},
     mode: 'same-origin',
     redirect: 'error',
     cache: 'no-store',
     signal,
     ...(change ? { body: JSON.stringify(change) } : {})
   });
+  if (result?.ok !== true || result.peerId !== peerId) throw new Error('扩展库回执与目标设备不符，请刷新');
+  return result;
 }
 
 export async function callPeerConsole(peerId, consolePath, { method = 'GET', body } = {}) {

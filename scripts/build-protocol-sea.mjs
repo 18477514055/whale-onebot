@@ -101,7 +101,8 @@ try {
     outfile: bundleCjs,
     external: ['sharp', 'node:sea'],
     define: {
-      'import.meta.url': '"file:///whale-onebot-protocol/protocol-standalone.mjs"'
+      'import.meta.url': '"file:///whale-onebot-protocol/protocol-standalone.mjs"',
+      __WHALE_SEA_VERSION__: JSON.stringify(version)
     },
     logLevel: 'warning'
   });

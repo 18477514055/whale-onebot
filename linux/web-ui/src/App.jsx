@@ -405,13 +405,15 @@ export default function App() {
             }
           }
           const activeId = snap?.activeBotId || snapBots[0]?.id || 'default';
-          const activePlats = snapBots.find((b) => b.id === activeId)?.platforms || [];
+          const activeBot = snapBots.find((b) => b.id === activeId);
+          const activePlats = activeBot?.platforms || [];
           if (activePlats.includes('bilibili') || activePlats.includes('bili')) {
             try {
-              const bs = await callPeerRpc(p.peerId, 'bili.status', { botId: activeId, bindingId: 'initial-bilibili' });
-              if (bs?.state === 'expired' || bs?.state === 'error') {
-                peerAlerts.push('bilibili 登录态失效');
-                sigParts.push(`bili:${bs.state}`);
+              const bindingId = activeBot.runtime?.bili?.bindingId || 'initial-bilibili';
+              const bs = await callPeerRpc(p.peerId, 'bili.status', { botId: activeId, bindingId });
+              if (['expired','reauth_required','authorization_failed','error'].includes(bs?.state)) {
+                peerAlerts.push('B 站授权状态需核对');
+                sigParts.push(`bili:${bindingId}:${bs.state}`);
               }
             } catch {}
           }
@@ -698,7 +700,8 @@ export default function App() {
         const peer = findPeer(r.peerId);
         return (
           <PlatformDetailPage
-            key={JSON.stringify([r.peerId, r.botId, r.platform])}
+            key={JSON.stringify([r.peerId, r.botId, r.platform, r.bindingId])}
+            initialBindingId={r.bindingId}
             peer={peer}
             botId={r.botId}
             botName={r.botName}

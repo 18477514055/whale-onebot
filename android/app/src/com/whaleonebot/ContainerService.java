@@ -957,37 +957,52 @@ public class ContainerService extends Service {
     }
 
     /** 用户显式点击「免扫码登录」：一次一个持久请求，不经通用命令通道，不自动重试。 */
-    public static synchronized String startQuickLogin(Context c) {
+    public static String startQuickLogin(Context c) {
+        return requestQuickLogin(c).message;
+    }
+
+    /** A persisted click is not a native login acknowledgement. */
+    public static final class QuickLoginResult {
+        public final String intentId, status, message;
+        private QuickLoginResult(String id, String state, String text) {
+            intentId = id; status = state; message = text;
+        }
+        private static QuickLoginResult busy(String text) { return new QuickLoginResult("", "busy", text); }
+    }
+
+    public static synchronized QuickLoginResult requestQuickLogin(Context c) {
         File files = c.getFilesDir();
         File qq = new File(files, "rootfs/opt/whale/qq-state");
         long now = android.os.SystemClock.elapsedRealtime();
-        if (lastQuickClick > 0 && now - lastQuickClick < 2000) return "已收到上一次点击，请等待结果。";
-        if (canHandOffManualQr(files)) return "有待处理的二维码请求，本次未发起快登。";
+        if (lastQuickClick > 0 && now - lastQuickClick < 2000) return QuickLoginResult.busy("已收到上一次点击，请等待结果。");
+        if (canHandOffManualQr(files)) return QuickLoginResult.busy("有待处理的二维码请求，本次未发起快登。");
         boolean live = botRunning();
         if (live) {
             QqAuthState st = QqAuthState.parseBotJson(readBotStateJson(files), botStateAgeMs(files));
-            if (st.isOnline()) return "QQ 已在线，无需登录。";
-            if ("quick-login".equals(st.phase)) return "快登结果尚未确认，未重复提交。";
+            if (st.isOnline()) return QuickLoginResult.busy("QQ 已在线，无需登录。");
+            if ("quick-login".equals(st.phase)) return QuickLoginResult.busy("快登结果尚未确认，未重复提交。");
             if ("stopping".equals(st.phase) || (st.hasConfirmedSessionEnd() && !st.hasQuickOutcome() && !st.restoredPrompt()))
-                return "上一段正在结束，请等进程停止后再点免扫码登录。";
-            if (!st.uin.isEmpty() || st.isSessionInitializing()) return "已有 QQ 会话，请先核对当前连接，未发起快登。";
+                return QuickLoginResult.busy("上一段正在结束，请等进程停止后再点免扫码登录。");
+            if (!st.uin.isEmpty() || st.isSessionInitializing()) return QuickLoginResult.busy("已有 QQ 会话，请先核对当前连接，未发起快登。");
             if ("requesting-qr".equals(st.phase) || "qr-ready".equals(st.phase) || "scanned".equals(st.phase))
-                return "扫码流程进行中，未同时提交快登。";
+                return QuickLoginResult.busy("扫码流程进行中，未同时提交快登。");
         }
         final String id;
         try {
             id = publishManualLogin(qq, false, "quick");
         } catch (Exception e) {
             android.util.Log.w("WhaleLog", "manual quick-login intent not persisted; no login attempted");
-            return "本机未能保存请求，未发起免扫码登录。";
+            return new QuickLoginResult("", "save_failed", "本机未能保存请求，未发起免扫码登录。");
         }
         lastQuickClick = now;
         try {
             setBotStopRequested(c, false);
             if (!running) start(c);
             if (!live) startBot(c, false, id);
-            return "免扫码请求已保存，等待 QQ 处理。不会自动重试。";
-        } catch (RuntimeException e) { return "请求已保存，但启动未确认。请核对 QQ 状态。"; }
+            return new QuickLoginResult(id, "saved", "免扫码请求已保存，等待 QQ 处理。不会自动重试。");
+        } catch (RuntimeException e) {
+            return new QuickLoginResult(id, "start_unconfirmed", "请求已保存，但启动未确认。请核对 QQ 状态。");
+        }
     }
 
     private void dispatchPendingQuickBoot() {

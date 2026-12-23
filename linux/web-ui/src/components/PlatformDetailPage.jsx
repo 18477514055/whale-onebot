@@ -59,6 +59,8 @@ const BILI_DEFAULT_SETTINGS = {
   'write.maxChars': 80,
   'write.reviewBeforeSend': true,
   'dm.enabled': false,
+  'dm.allowUids': [],
+  'dm.denyUids': [],
   'dm.maxPerDay': 20,
   'dm.pollSeconds': 15,
   'live.enabled': false,
@@ -100,6 +102,7 @@ export default function PlatformDetailPage({
   botId,
   botName,
   platform = 'qq',
+  initialBindingId,
   initialSubTab = 'start',
   origin = 'bots',
   schema,
@@ -157,10 +160,15 @@ export default function PlatformDetailPage({
   };
 
   // B 站专属状态（与 Android BiliSettings / BiliPlatformScreen 1:1 对齐）
-  const [biliBindingId, setBiliBindingId] = useState('initial-bilibili');
-  const storeId = platform === 'bilibili' ? `bilibili:${biliBindingId}` : platform;
+  const [biliBindingId, setBiliBindingId] = useState(() => initialBindingId == null ? 'initial-bilibili'
+    : typeof initialBindingId === 'string' && /^[\w-]{1,64}$/.test(initialBindingId) ? initialBindingId : '');
+  const storeId = platform === 'bilibili' ? `bilibili:${peerId}:${botId}:${biliBindingId}` : platform;
+  const activeStore = useRef(storeId);
+  activeStore.current = storeId;
+  const biliPoll = useRef(0);
   const [biliInfo, setBiliInfo] = useState(null);
   const [biliCookie, setBiliCookie] = useState('');
+  const [dmDraft, setDmDraft] = useState({});
   const [biliSettings, setBiliSettings] = useState(BILI_DEFAULT_SETTINGS);
   const [biliDirty, setBiliDirty] = useState(false);
   const [biliActionData, setBiliActionData] = useState({ items: [], total: 0, page: 0, today: {}, pending: [] });
@@ -179,6 +187,10 @@ export default function PlatformDetailPage({
   useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
   const biliDirtyRef = useRef(false);
   useEffect(() => { biliDirtyRef.current = biliDirty; }, [biliDirty]);
+  useEffect(() => {
+    setBiliCookie(''); setBiliInfo(null); setDmDraft({});
+    setBiliDirty(false); biliDirtyRef.current = false;
+  }, [peerId, botId, platform]);
   const douyinDirtyRef = useRef(false);
   useEffect(() => { douyinDirtyRef.current = douyinDirty; }, [douyinDirty]);
 
@@ -195,6 +207,8 @@ export default function PlatformDetailPage({
   };
 
   const refresh = useCallback(async (forceConfig = false) => {
+    const poll = platform === 'bilibili' ? ++biliPoll.current : 0;
+    const stale = () => storeId !== activeStore.current || poll !== biliPoll.current;
     try {
       const snap = await callPeerRpc(peerId, 'system.snapshot', { botId });
       setSnapshot(snap);
@@ -211,23 +225,30 @@ export default function PlatformDetailPage({
           } catch (err) { notify(`读取 QQ 配置失败：${err.message}`); }
         }
       } else if (platform === 'bilibili') {
-        try { setBiliInfo(await callPeerRpc(peerId, 'bili.status', { botId, bindingId: biliBindingId })); } catch {}
+        if (stale() || !/^[\w-]{1,64}$/.test(biliBindingId)) return;
+        try {
+          const status = await callPeerRpc(peerId, 'bili.status', { botId, bindingId: biliBindingId });
+          if (stale()) return;
+          setBiliInfo(status?.ok === false ? null : status);
+        } catch { if (!stale()) setBiliInfo(null); }
         if (!biliDirtyRef.current || forceConfig) {
           try {
             const bsRes = await callPeerRpc(peerId, 'bili.settingsGet', { botId, bindingId: biliBindingId });
-            const parsed = bsRes?.settings || (bsRes?.json ? JSON.parse(bsRes.json) : null);
-            if (bsRes?.ok !== false && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (!biliDirtyRef.current || forceConfig)) {
+            const parsed = bsRes?.settings || (bsRes?.json ? JSON.parse(bsRes.json) : bsRes);
+            if (stale()) return;
+            if (bsRes?.ok !== false && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).some(k => Object.hasOwn(BILI_DEFAULT_SETTINGS,k)) && (!biliDirtyRef.current || forceConfig)) {
               setBiliSettings({ ...BILI_DEFAULT_SETTINGS, ...parsed });
-              setLoadedStore(`bilibili:${biliBindingId}`);
-              if (forceConfig) { setBiliDirty(false); biliDirtyRef.current = false; }
+              setLoadedStore(storeId);
+              if (forceConfig) { setDmDraft({}); setBiliDirty(false); biliDirtyRef.current = false; }
             }
           } catch {}
         }
         try {
-          const actRes = await callPeerRpc(peerId, 'bili.actionLog', { botId, page: biliPage, size: 20 });
+          const actRes = await callPeerRpc(peerId, 'bili.actionLog', { botId, bindingId:biliBindingId, page: biliPage, size: 20 });
+          if (stale()) return;
           if (actRes) {
             setBiliActionData({
-              items: Array.isArray(actRes.items) ? actRes.items : (Array.isArray(actRes.list) ? actRes.list : []),
+              items: [actRes.items, actRes.rows, actRes.list].find(Array.isArray) || [],
               total: Number(actRes.total || 0),
               page: Number(actRes.page || biliPage),
               today: actRes.today || {},
@@ -266,7 +287,7 @@ export default function PlatformDetailPage({
         } catch { setPlatformIncidents([]); }
       }
 
-      if (isLocal && botId) {
+      if (isLocal && botId && logRole !== 'bili') {
         try {
           const logRes = await apiJson(`${hostApiPrefix}/bots/${encodeURIComponent(botId)}/logs?role=${logRole}&limit=80`);
           setLogs(logRes.lines || []);
@@ -277,7 +298,8 @@ export default function PlatformDetailPage({
         setLogs(snap?.containerLog ? String(snap.containerLog).split('\n').filter(Boolean) : []);
       } else if (logRole === 'bili') {
         try {
-          const bLog = await callPeerRpc(peerId, 'bili.blackbox', { botId, lines: 80 });
+          const bLog = await callPeerRpc(peerId, 'bili.blackbox', { botId, bindingId:biliBindingId, lines: 80 });
+          if (stale()) return;
           setLogs(bLog?.log ? String(bLog.log).split('\n').filter(Boolean) : []);
         } catch { setLogs([]); }
       } else if (logRole === 'douyin') {
@@ -289,7 +311,7 @@ export default function PlatformDetailPage({
     } catch (err) {
       notify(`刷新失败：${err.message}`);
     }
-  }, [peerId, botId, platform, isLocal, hostApiPrefix, logRole, biliBindingId, biliPage]);
+  }, [peerId, botId, platform, isLocal, hostApiPrefix, logRole, biliBindingId, biliPage, storeId]);
 
   useEffect(() => {
     refresh(false);
@@ -327,10 +349,12 @@ export default function PlatformDetailPage({
     setBusy(true);
     try {
       const res = await fn();
-      if (res && res.ok === false && res.error) {
-        notify(`${label}失败：${res.error}`);
+      if (!res || res.ok === false || res.accepted === false) {
+        notify(`${label}失败：${res?.error || res?.msg || res?.note || '运行端未确认受理'}`);
       } else {
-        notify(`${label}已完成${res?.msg || res?.note ? `（${res.msg || res.note}）` : ''}`);
+        const pending = res.accepted || res.queued || res.intentId || ['starting','awaiting_confirmation'].includes(res.state)
+          || /登录|快登|二维码|授权|出码|唤醒|重连|启动|重启|切换账号|导入/.test(label);
+        notify(res.msg || res.note || (pending ? `${label}请求已提交，请查看最新状态` : `${label}已完成`));
       }
       await refresh(false);
     } catch (err) {
@@ -365,11 +389,13 @@ export default function PlatformDetailPage({
         settings: biliSettings,
         json: JSON.stringify(biliSettings)
       });
-      if (result?.ok === false) throw new Error(result.error || '运行端未接受配置');
-      setBiliDirty(false);
+      if (result?.ok !== true) throw new Error(result?.error || result?.msg || '运行端未确认保存');
+      if (storeId !== activeStore.current) return;
+      setDmDraft({}); setBiliDirty(false); biliDirtyRef.current = false;
+      if (result.settings) setBiliSettings({ ...BILI_DEFAULT_SETTINGS,...result.settings });
       setConflictNotice(null);
       emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: '保存 B 站平台配置', updatedAt: Date.now() });
-      notify('已保存 B 站平台专属配置');
+      notify(result?.restartRequired ? '权限已更新，原连接已停止。请手动启动 B 站。' : '已保存 B 站平台专属配置');
     } catch (err) {
       notify(`保存 B 站配置失败：${err.message}`);
     } finally {
@@ -417,6 +443,7 @@ export default function PlatformDetailPage({
   };
 
   const setBiliField = (key, val) => {
+    biliDirtyRef.current = true;
     setBiliSettings((prev) => ({ ...prev, [key]: val }));
     setBiliDirty(true);
   };
@@ -615,31 +642,44 @@ export default function PlatformDetailPage({
               <h2 className="f-card-title">📺 bilibili 协议启动与授权登录</h2>
               <div className="caption">仅操作当前机器人的 B 站托管账号与协议宿主，与 QQ 会话完全独立。</div>
             </div>
-            <span className={`f-pill ${biliInfo?.state === 'verified' || biliInfo?.running ? 'ok' : 'warn'}`}>
-              {biliInfo?.uname ? `${biliInfo.uname} (${biliInfo.state || '在线'})` : (biliInfo?.state || '未启动')}
+            <span role="status" className={`f-pill ${biliInfo?.state === 'verified' ? 'ok' : 'warn'}`}>
+              {biliInfo?.expectedMid && `UID ${biliInfo.expectedMid} · `}
+              {({ starting:'正在启动', awaiting_confirmation:'等待扫码确认', enrolled:'已添加，请启动连接', verified:'已验证', stopped:'未启动',
+                expired:'二维码已过期', reauth_required:'需要授权', network_error:'网络异常', restart_required:'权限已更新，请重新启动',
+                authorization_failed:'授权失败', already_bound:'账号已在其他槽位绑定', disconnected:'已断开' })[biliInfo?.state] || biliInfo?.state || '状态待确认'}
             </span>
           </div>
           <div className="row" style={{ gap: 8, alignItems: 'center' }}>
             <span className="caption">账号槽位 ID：</span>
-            <input className="f-input" style={{ maxWidth: 220 }} disabled={busy || biliDirty} value={biliBindingId} onChange={(e) => setBiliBindingId(e.target.value.trim() || 'initial-bilibili')} />
+            <input className="f-input" aria-label="B 站账号槽位 ID" maxLength={64} style={{ maxWidth: 220 }} disabled={busy || biliDirty} value={biliBindingId} onChange={(e) => {
+              const next = e.target.value.trim();
+              if (!/^[\w-]{0,64}$/.test(next)) return;
+              setBiliBindingId(next); setBiliCookie(''); setBiliInfo(null); setDmDraft({}); setLoadedStore(''); setBiliPage(0); setLogs([]);
+              setBiliSettings(BILI_DEFAULT_SETTINGS); setBiliActionData({ items:[], total:0, page:0, today:{}, pending:[] });
+            }} />
             {biliDirty && <span className="caption">请先保存当前槽位的设置。</span>}
           </div>
-          <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <fieldset className="row" disabled={!biliBindingId} style={{ flexWrap: 'wrap', gap: 8, border:0, padding:0, margin:0 }}>
             <button className="f-btn primary" disabled={busy} onClick={() => runAction('启动 B 站', () => callPeerRpc(peerId, 'bili.start', { botId, bindingId: biliBindingId }))}>启动 B 站</button>
             <button className="f-btn" disabled={busy} onClick={() => runAction('重启 B 站', () => callPeerRpc(peerId, 'bili.restart', { botId, bindingId: biliBindingId }))}>热重启</button>
             <button className="f-btn" disabled={busy} onClick={() => runAction('停止 B 站', () => callPeerRpc(peerId, 'bili.stop', { botId, bindingId: biliBindingId }))}>停止</button>
-            <button className="f-btn" disabled={busy} onClick={() => runAction('申请授权二维码', () => callPeerRpc(peerId, 'bili.enroll', { botId, slot: biliBindingId, fresh: false }))}>拉取授权二维码</button>
+            <button className="f-btn" disabled={busy || biliInfo?.hasSaved || !!biliInfo?.expectedMid} onClick={() => runAction('申请授权二维码', () => callPeerRpc(peerId, 'bili.enroll', { botId, slot: biliBindingId, fresh: biliBindingId !== 'initial-bilibili' }))}>首次扫码添加</button>
+            <button className="f-btn" disabled={busy} onClick={() => runAction('重新授权', () => callPeerRpc(peerId, 'bili.reauthorize', { botId, bindingId:biliBindingId }))}>重新授权</button>
+            {['starting','awaiting_confirmation'].includes(biliInfo?.state) && !['resume','import'].includes(biliInfo.mode) && <button className="f-btn" disabled={busy} onClick={() => runAction('取消授权', () => callPeerRpc(peerId, biliInfo.mode === 'reauthorize' || (!biliInfo.mode && biliInfo.hasSaved) ? 'bili.stop' : 'bili.enrollCancel', { botId, slot:biliBindingId, bindingId:biliBindingId }))}>取消授权</button>}
             <button className="f-btn danger" disabled={busy} onClick={() => runAction('清除登录态', () => callPeerRpc(peerId, 'bili.forget', { botId, bindingId: biliBindingId }))}>清除登录态</button>
-          </div>
-          {biliInfo?.authLink && (
+          </fieldset>
+          {biliInfo?.state === 'awaiting_confirmation' && /^https:\/\/(?:passport\.bilibili\.com\/h5-app\/passport\/login\/scan|account\.bilibili\.com\/h5\/account-h5\/auth\/scan-web)\?/.test(biliInfo.authLink) && (!biliInfo.expiresAt || biliInfo.expiresAt > Date.now()) && (
             <div className="row" style={{ gap: 12 }}>
               <QrCodeBlock text={biliInfo.authLink} size={156} label="B 站 App 扫码确认" />
               <a className="f-btn sm" href={biliInfo.authLink} target="_blank" rel="noreferrer">在浏览器打开授权页 ↗</a>
             </div>
           )}
           <div className="row" style={{ gap: 8 }}>
-            <input className="f-input" style={{ flex: 1 }} type="password" placeholder="或直接粘贴 B 站 Cookie（含 SESSDATA / bili_jct）" value={biliCookie} onChange={(e) => setBiliCookie(e.target.value)} />
-            <button className="f-btn primary" disabled={busy || !biliCookie.trim()} onClick={() => runAction('导入 B 站 Cookie', () => callPeerRpc(peerId, 'bili.importCookie', { botId, bindingId: biliBindingId, rawCookie: biliCookie, cookie: biliCookie }))}>保存导入</button>
+            <input className="f-input" style={{ flex: 1 }} type="password" autoComplete="off" aria-label="B 站 Cookie" placeholder="含 SESSDATA / bili_jct，首次导入需 DedeUserID" value={biliCookie} onChange={(e) => setBiliCookie(e.target.value)} />
+            <button className="f-btn primary" disabled={busy || !biliBindingId || !biliCookie.trim()} onClick={() => runAction('导入 B 站 Cookie', () => {
+              setBiliCookie('');
+              return callPeerRpc(peerId, 'bili.importCookie', { botId, bindingId: biliBindingId, rawCookie: biliCookie, expectedUid:biliInfo?.expectedMid || biliInfo?.selfId || '', newSlot:biliBindingId !== 'initial-bilibili' && !biliInfo?.hasSaved && !biliInfo?.expectedMid });
+            })}>验证并导入</button>
           </div>
         </section>
       )}
@@ -915,7 +955,7 @@ export default function PlatformDetailPage({
                 <button role="tab" aria-selected={biliTier === 'all'} className={`segmented-btn ${biliTier === 'all' ? 'active' : ''}`} onClick={() => setBiliTier('all')}>完整分组</button>
                 <button role="tab" aria-selected={biliTier === 'basic'} className={`segmented-btn ${biliTier === 'basic' ? 'active' : ''}`} onClick={() => setBiliTier('basic')}>常用快捷</button>
               </div>
-              <button className="f-btn" disabled={busy} onClick={() => { setBiliSettings({ ...BILI_DEFAULT_SETTINGS }); setBiliDirty(true); notify('已载入 B 站默认参数，点保存生效'); }}>恢复默认</button>
+              <button className="f-btn" disabled={busy} onClick={() => { setDmDraft({}); setBiliSettings({ ...BILI_DEFAULT_SETTINGS, 'write.grantsVersion':biliSettings['write.grantsVersion'] }); setBiliDirty(true); notify('已载入 B 站默认参数，点保存生效'); }}>恢复默认</button>
               <button className="f-btn primary" disabled={busy || !biliDirty} onClick={handleSaveBiliSettings}>
                 {busy ? '保存中…' : (biliDirty ? '保存 B 站配置' : '已同步')}
               </button>
@@ -1083,8 +1123,16 @@ export default function PlatformDetailPage({
             <div className="grid-2">
               <label className="row" style={{ gap: 8, alignItems: 'center' }}>
                 <input type="checkbox" checked={Boolean(biliSettings['dm.enabled'])} onChange={(e) => setBiliField('dm.enabled', e.target.checked)} />
-                <span>启用 B 站私信收发</span>
+                <span>允许回复收到的私信</span>
               </label>
+              {['allow','deny'].map(mode => <label key={mode} className="col" style={{ gap:4 }}>
+                <span className="caption">{mode === 'allow' ? '仅回复这些 UID（留空不限）' : '不回复这些 UID（优先）'}</span>
+                <input className="f-input" value={dmDraft[mode] ?? csvJoin(biliSettings[`dm.${mode}Uids`])} placeholder="多个 UID 用逗号分隔" onChange={e => {
+                  const text = e.target.value;
+                  setDmDraft(prev => ({ ...prev,[mode]:text }));
+                  setBiliField(`dm.${mode}Uids`,csvSplit(text));
+                }} />
+              </label>)}
               <div className="row" style={{ gap: 8 }}>
                 <label className="col" style={{ flex: 1, gap: 4 }}>
                   <span className="caption">每日私信上限</span>
@@ -1268,7 +1316,7 @@ export default function PlatformDetailPage({
                 <h2 className="f-card-title">📺 B 站专属运行看板</h2>
                 <div className="caption">仅展示 B 站今日巡看/互动统计、每日配额进度、待审评论与 B 站动作流水（不含任何 QQ/OneBot 项）。</div>
               </div>
-              <span className={`f-pill ${biliInfo?.running || biliInfo?.state === 'verified' ? 'ok' : 'warn'}`}>
+              <span className={`f-pill ${biliInfo?.state === 'verified' ? 'ok' : 'warn'}`}>
                 {biliInfo?.state || '未启动'}
               </span>
             </div>
@@ -1308,11 +1356,11 @@ export default function PlatformDetailPage({
                 {biliActionData.items.map((it, idx) => (
                   <div key={idx} className="row-between" style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--colorNeutralBackground2)' }}>
                     <div>
-                      <strong>{it.action || it.type || 'action'}</strong>
+                      <strong>{it.kind || it.action || it.type || 'action'}</strong>
                       {it.target && <span className="caption" style={{ marginLeft: 8 }}>{it.target}</span>}
-                      {it.summary && <div className="caption">{it.summary}</div>}
+                      {(it.summary || it.detail) && <div className="caption">{it.summary || it.detail}</div>}
                     </div>
-                    <span className="caption">{it.ts ? new Date(it.ts).toLocaleString() : ''}</span>
+                    <span className="caption">{(it.ts || it.t || it.at) ? new Date(it.ts || it.t || it.at).toLocaleString() : ''}</span>
                   </div>
                 ))}
               </div>

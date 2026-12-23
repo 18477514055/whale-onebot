@@ -178,7 +178,7 @@ function consistent(keys, row) {
   return true;
 }
 
-function loginRuns(bundle, duration) {
+function loginRuns(bundle, duration, onEvent) {
   const { scan, quality, index } = bundle;
   const runs = [];
   // [layer: diagnostics] A callback can carry newer traffic than the last minute sample.
@@ -216,6 +216,9 @@ function loginRuns(bundle, duration) {
   }
   scan('events', e => {
     if (!container(e)) return;
+    // Optional in-process archive projection only. Keep IDs and raw event
+    // fields out of the offline verifier's return value and CLI output.
+    onEvent?.(e, active?.report.run);
     const t = e.tsWall, mono = e.tsMono;
     if (e.code === 'BOOT') { stop('process_start', t); return; }
     if (e.domain !== 'qq_auth' && !(!e.domain && qq(e))) return;
@@ -430,10 +433,10 @@ function format(result) {
 
 // Reuse exactly the offline coverage rules on a bounded set of in-memory tracks.
 // A live reader must pin both process and segment, never silently select a previous run.
-export function verifyTracks(files, {hours = 24, number, marker} = {}) {
+export function verifyTracks(files, {hours = 24, number, marker, onEvent} = {}) {
   check(hours === 24 || hours === 168);
   const duration = hours * 3600_000, bundle = archive(files);
-  const all = loginRuns(bundle, duration);
+  const all = loginRuns(bundle, duration, onEvent);
   const selected = number ?? (all.length || null);
   const chosen = all[selected - 1];
   check(number == null || chosen);

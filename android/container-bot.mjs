@@ -60,10 +60,12 @@ const STATE = process.env.WHALE_STATE_DIR
 const GLOBAL = path.join(STATE, 'global');
 const CMD_FILE = path.join(STATE, 'cmd.json');
 // Android / Linux / Desktop 统一启用不可重放单 QR / 快登意图协议与跨代退出码 43
-const manualQrRequests = openManualQrRequests(STATE);
-const manualQuickRequests = openManualQrRequests(STATE, Date.now, 'quick');
-const manualQrBoot = process.argv.includes('--manual-qr');
+const qrBootId = process.argv.find(a => a.startsWith('--manual-qr='))?.slice('--manual-qr='.length);
 const quickBootId = process.argv.find(a => a.startsWith('--manual-quick='))?.slice('--manual-quick='.length);
+const loginScope = bootId => IS_LINUX_NATIVE ? { bootId, generation: process.env.WHALE_LOGIN_GENERATION || '' } : null;
+const manualQrRequests = openManualQrRequests(STATE, Date.now, 'qr', loginScope(qrBootId));
+const manualQuickRequests = openManualQrRequests(STATE, Date.now, 'quick', loginScope(quickBootId));
+const manualQrBoot = !IS_LINUX_NATIVE && process.argv.includes('--manual-qr');
 const CTL_FILE = path.join(STATE, '.ctl.json');
 const BLACKBOX_FILE = path.join(STATE, 'blackbox.log');
 const PROJECT = process.env.WHALE_PROJECT_DIR ? path.resolve(process.env.WHALE_PROJECT_DIR) : '/qq-onebot';
@@ -435,6 +437,7 @@ function log(...a) {
 
 const state = {
   phase: 'starting',
+  ...(IS_LINUX_NATIVE ? { loginGeneration:process.env.WHALE_LOGIN_GENERATION || '' } : {}),
   uin: null,
   uid: null,
   sessionId: null,
@@ -1935,7 +1938,7 @@ async function probeQuickLoginAvailable(timeoutMs = 4000, reader = null) {
 function requestQrOnce(source = 'manual') {
   if (authenticated || finished) {
     log('requestQrOnce ignored: already authenticated');
-    return;
+    return false;
   }
   clearQrArtifacts();
   qrInFlight = true;
@@ -1945,20 +1948,26 @@ function requestQrOnce(source = 'manual') {
   if (state.quickStage !== 'rejected' || String(state.quickLoginResultCode) !== '140022015') quickRefusalAt = null;
   save('requesting-qr', { needsManualLogin: true, quickLoginResultCode:null, quickStage:'idle', quickRecord:'unknown', quickFlag:'unknown', offlineReason: 'manual_qr_requested' });
   log('requesting-qr source=' + source);
+  const epoch = observationEpoch;
+  const failed = () => {
+    if (finished || authenticated || epoch !== observationEpoch || !qrInFlight || state.phase !== 'requesting-qr') return false;
+    qrInFlight = false;
+    log('getQRCodePicture failed');
+    save('waiting-manual-login', {
+      needsManualLogin: true,
+      offlineReason: 'qr_request_failed',
+      offlineMessage: '请求二维码失败，本次不会自动重试。'
+    });
+    return false;
+  };
   try {
     if (!loginConnected) {
       try { login.connect(); } catch {}
     }
-    login.getQRCodePicture();
-  } catch (e) {
-    qrInFlight = false;
-    log('getQRCodePicture threw ' + e.message);
-    save('waiting-manual-login', {
-      needsManualLogin: true,
-      offlineReason: 'qr_request_failed',
-      offlineMessage: '请求二维码失败：' + (e?.message || '未知错误')
-    });
-  }
+    const response = login.getQRCodePicture();
+    if (typeof response?.then === 'function') response.then(undefined, failed);
+    return authenticated || qrInFlight;
+  } catch { return failed(); }
 }
 
 /** 进入需要人工介入的离线待机态（绝不自动刷码，通知宿主推送告警，并完整发射高价值下线事件）。 */
@@ -2133,10 +2142,6 @@ function reportLoginReady() {
           : '已安全下线（聊天与记忆数据已完整保留），需要时随时可扫码重新上线')
     ));
     enterManualOffline({ code, phase, message: msg }, { restored: true });
-    if (IS_LINUX_NATIVE && act === 'force_relogin' && skipInfo.mode === 'qr'
-        && Number.isSafeInteger(skipInfo.at) && Date.now() >= skipInfo.at && Date.now() - skipInfo.at <= 115_000) {
-      requestQrOnce(act); // Legacy desktop handoff; a stale marker is never a new QR request.
-    }
     return;
   }
   enterManualOffline({ code: 'manual_login_only', phase: 'waiting-manual-login',
@@ -2197,9 +2202,8 @@ function rejectQuickAttempt(rawCode, message, url, nativeEntry) {
 }
 
 async function submitManualQuickLogin(request) {
-  if (finished || qrInFlight || quickLoginInFlight || manualQrRequests?.pending()) return false;
-  // 桌面/PC 宿主没有独立的意图文件：每次点击现场生成一个不可重放的请求。
-  const intent = request ? { id:request.id, at:request.at, force:request.force } : { id: randomUUID(), at: Date.now(), force: false };
+  if (finished || qrInFlight || quickLoginInFlight || manualQrRequests?.pending() || !manualQuickRequests.isCurrent(request)) return false;
+  const intent = { id:request.id, at:request.at, force:request.force };
   if (!manualQuickRequests.claim(intent, 'submitted')) return false;
   // Only the requested cold start or the process alive at click time may consume this click.
   if (!IS_LINUX_NATIVE && intent.id !== quickBootId && !(intent.at >= Date.parse(state.startedAt))) {
@@ -2237,7 +2241,7 @@ async function callQuickLoginForManualIntent() {
   const attempt = quickAttempt;
   const current = () => quickAttempt === attempt && quickLoginInFlight && !finished && !initStarted && !authenticated && !qrInFlight;
   const stop = (stage, message) => finishQuickAttempt(stage, {code:'quick_login_' + stage, phase:'waiting-manual-login', message});
-  const valid = () => validManualQrRequest(attempt) && (IS_LINUX_NATIVE || manualQuickRequests.isCurrent(attempt))
+  const valid = () => validManualQrRequest(attempt) && manualQuickRequests.isCurrent(attempt)
     && !manualQrRequests?.pending() && !switchAccountPending;
   recordQuickStage('waiting_channel');
   save('quick-login', {needsManualLogin:false});
@@ -2555,15 +2559,16 @@ setInterval(() => {
   if (!finished) { try { startBiliWorker(); } catch {} }
 }, 15000).unref();
 
-// Android manual QR clicks use a durable, separate intent. Generic cmd.json/HTTP retries never submit it.
+// Both command and file delivery must claim the same current click before a side effect.
 async function handleManualQrRequest(request) {
-  if (finished || !request || !manualQrRequests) return false;
+  if (finished || !request || !manualQrRequests?.isCurrent(request) || manualQrRequests.hasReceipt(request, 'submitted')) return false;
   if (authenticated && !request.force) {
     manualQrRequests.claim(request, 'submitted'); // already online: consume without making a native call
     return false;
   }
   if ((!request.force && quickLoginInFlight) || (qrInFlight && state.phase === 'requesting-qr')) return false;
   if (initStarted || authenticated || quickLoginInFlight) {
+    if (process.env?.WHALE_LISTENER_READ_ONLY === '1') return false; // The split GUI cannot hand off just its listener.
     if (!manualQrRequests.claim(request, 'handoff')) return false;
     finished = true;
     authenticated = false;
@@ -2582,8 +2587,7 @@ async function handleManualQrRequest(request) {
   // If a native call succeeds but its result is lost, do not resubmit after restart or timeout.
   if (!manualQrRequests.claim(request, 'submitted')) return false;
   loginChannelReported = true;
-  requestQrOnce('android-click');
-  return true;
+  return requestQrOnce('android-click') !== false;
 }
 
 // ------------------------------------------------------------------ 受控命令消费循环（500ms）
@@ -2591,29 +2595,28 @@ async function executeCommand(cmd) {
   const action = String(cmd?.action || '').trim();
   if (!action || finished) return;
   log('CMD_RECV action=' + action);
-  if (!IS_LINUX_NATIVE && (action === 'request_qr' || (action === 'force_relogin' && cmd?.mode === 'qr'))) {
-    return { ok: false, error: 'manual_qr_intent_required' };
-  }
-  if (action === 'manual_quick_login') {
-    if (!IS_LINUX_NATIVE) return { ok: false, error: 'manual_quick_intent_required' };
-    const accepted = await submitManualQuickLogin(cmd?.intent);
-    return { ok: accepted };
-  }
-  if (action === 'request_qr') {
-    // 一次点击一张码：已初始化的进程通过标准 manual-qr.json + 退出码 43 交接给干净代次（三端同构、不可重放）
-    if (initStarted) {
-      log('REQUEST_QR_NEEDS_HANDOFF (nt_1 already initialized; handing off via manual-qr exit 43)');
-      const intent = { id: randomUUID(), at: Date.now(), force: true };
-      try {
-        fs.writeFileSync(path.join(STATE, 'manual-qr.json'), JSON.stringify(intent), { mode: 0o600 });
-      } catch {}
-      await handleManualQrRequest(intent);
-      return { ok: true, mode: 'manual-qr-handoff' };
+  if (action === 'force_relogin' && cmd?.mode === 'qr') return { ok:false, error:'login_intent_invalid' };
+  if (action === 'manual_quick_login' || action === 'request_qr') {
+    const quick = action === 'manual_quick_login', intent = cmd?.intent;
+    const store = quick ? manualQuickRequests : manualQrRequests;
+    if (!IS_LINUX_NATIVE || !store.isCurrent(intent) || store.hasReceipt(intent, 'submitted')) {
+      return { ok:false, error:'login_intent_invalid' };
     }
-    if (authenticated || qrInFlight || quickLoginInFlight) return { ok: false, error: 'login_in_progress' };
-    loginChannelReported = true;
-    requestQrOnce('cmd');
-    return { ok: true, mode: 'qr-requested' };
+    if ((quick && (qrInFlight || quickLoginInFlight || authenticated || initStarted || manualQrRequests.pending()))
+        || (!quick && ((qrInFlight && state.phase === 'requesting-qr') || (!intent.force && (authenticated || quickLoginInFlight))))) {
+      store.claim(intent, 'submitted'); // Retire a rejected cmd.json click even when there is no HTTP caller.
+      return { ok:false, busy:true, error:'login_busy' };
+    }
+    const accepted = quick ? await submitManualQuickLogin(intent) : await handleManualQrRequest(intent);
+    if (!accepted || (!quick && !finished && !authenticated && !qrInFlight)) {
+      const error = quick && ['exception','unconfirmed'].includes(state.quickStage) ? 'login_unconfirmed'
+        : quick && state.quickStage === 'cancelled' ? 'login_intent_invalid'
+        : quick && ['not_submitted','unavailable','channel_timeout'].includes(state.quickStage) ? 'login_not_submitted'
+        : 'login_rejected';
+      return { ok:false, accepted:false, error };
+    }
+    const stage = finished ? 'handoff' : authenticated ? 'confirmed' : state.phase === 'qr-ready' ? 'qr-ready' : 'submitted';
+    return { ok:true, accepted:true, intentId:intent.id, stage };
   }
   if (action === 'password_login' || action === 'submit_captcha') {
     const msg = '已移除账号密码登录，请使用「一键拉起 QQ / 扫码登录」或本机免扫码快登';
@@ -2665,12 +2668,6 @@ async function executeCommand(cmd) {
     // ★ Q7 根治同进程二次 session.init() 污染原生 C++ nt_1 单例：
     //   若本进程已初始化过 nt_1 会话，不再留在同进程原地等下次登录二次 init，而是写入一次性标记后优雅重启干净子进程（~2s）。
     if (hadSessionInit) {
-      if (IS_LINUX_NATIVE && action === 'force_relogin' && String(cmd?.mode || '') === 'qr') {
-        const intent = { id: randomUUID(), at: Date.now(), force: true };
-        try { fs.writeFileSync(path.join(STATE, 'manual-qr.json'), JSON.stringify(intent), { mode: 0o600 }); } catch {}
-        await handleManualQrRequest(intent);
-        return { ok: true, action, mode: 'manual-qr-handoff' };
-      }
       try {
         fs.writeFileSync(SKIP_AUTO_QUICK_FLAG, JSON.stringify({
           action,
@@ -2709,9 +2706,6 @@ async function executeCommand(cmd) {
           ? '已释放旧连接，请使用一键拉起 QQ 或扫码重新上线'
           : '已安全下线（聊天与记忆数据已完整保留），需要时随时可扫码重新上线')
     });
-    if (action === 'force_relogin' && cmd.mode === 'qr') {
-      requestQrOnce('force_relogin');
-    }
     return { ok: true, action };
   }
   return { ok: true };
@@ -2781,8 +2775,22 @@ function startLocalControlServer() {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         const act = String(body?.action || '').trim();
         // 长耗时命令先立刻返回 200 ACK 并共享 cmdBusy 锁，避免 Java 1.8s 读超时触发 cmd.json 回退并发执行两遍
-        const isLongCmd = ['hot_reconnect', 'safe_logout', 'switch_account', 'force_relogin', 'manual_quick_login'].includes(act);
+        const isLongCmd = ['hot_reconnect', 'safe_logout', 'switch_account', 'force_relogin'].includes(act);
         if (finished) return reply(409, { ok: false, error: 'exiting' });
+        if (act === 'manual_quick_login' || act === 'request_qr') {
+          if (cmdBusy) return reply(409, { ok:false, accepted:false, busy:true, error:'login_busy' });
+          cmdBusy = true;
+          const work = executeCommand(body).finally(() => { cmdBusy = false; });
+          // Return early only for a slow operation. The lock belongs to work, not the HTTP deadline.
+          let timer;
+          try {
+            const out = await Promise.race([work, new Promise(resolve => {
+              timer = setTimeout(() => resolve({ ok:true, accepted:true, intentId:body.intent.id,
+                stage:quickAttempt?.id === body.intent.id && quickAttempt.submittedAt ? 'submitted' : 'saved' }), 1800);
+            })]);
+            return reply(out?.ok ? 200 : 409, out || { ok:false, error:'login_unconfirmed' });
+          } finally { clearTimeout(timer); }
+        }
         if (isLongCmd) {
           if (cmdBusy) return reply(200, { ok: true, accepted: false, busy: true });
           cmdBusy = true;
@@ -2806,7 +2814,8 @@ function startLocalControlServer() {
     if (port > 0) {
       try {
         const tmp = CTL_FILE + '.next';
-        fs.writeFileSync(tmp, JSON.stringify({ port, token: ctlToken, pid: process.pid }), { mode: 0o600 });
+        fs.writeFileSync(tmp, JSON.stringify({ port, token: ctlToken, pid: process.pid,
+          generation: process.env.WHALE_LOGIN_GENERATION || '' }), { mode: 0o600 });
         fs.renameSync(tmp, CTL_FILE);
         log('LOCAL_CTL_READY port=' + port);
       } catch {}
@@ -2827,7 +2836,7 @@ setInterval(() => {
       .finally(() => { cmdBusy = false; });
     return;
   }
-  const quick = !IS_LINUX_NATIVE && !qr && !finished && !qrInFlight && !quickLoginInFlight && manualQuickRequests.pending();
+  const quick = !qr && !finished && !qrInFlight && !quickLoginInFlight && manualQuickRequests.pending();
   if (quick) {
     cmdBusy = true;
     void submitManualQuickLogin(quick)

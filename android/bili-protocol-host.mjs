@@ -93,7 +93,14 @@ export async function readProtocolInput(stream){
  try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks,size)));}
  catch{throw Error('invalid_configuration');}
 }
-function isPipe(fd){const s=fs.fstatSync(fd);return s.isFIFO()||s.isSocket();}
+function isPipe(fd){
+ const s=fs.fstatSync(fd);
+ // Windows Node 24 reports S_IFIFO in mode but isFIFO()/isSocket() both
+ // return false. Require a real libuv pipe too: neither NUL nor redirected files.
+ if(process.platform==='win32')return (s.mode&0xf000)===0x1000 &&
+  (fd===0?process.stdin:process.stdout)._handle?.constructor?.name==='Pipe';
+ return s.isFIFO()||s.isSocket();
+}
 if(process.argv[1]&&pathToFileURL(path.resolve(process.argv[1])).href===import.meta.url){
  const emit=o=>process.stdout.write(JSON.stringify(o)+'\n');const ac=new AbortController();let current,timer;
  const stop=async()=>{ac.abort();clearInterval(timer);await current?.close();};for(const sig of ['SIGINT','SIGTERM'])process.once(sig,stop);

@@ -18,6 +18,7 @@ npm ci --ignore-scripts
 node scripts/export-config-schema.mjs
 
 # 编译 Web SPA
+npm --prefix linux/web-ui ci --ignore-scripts
 npm --prefix linux/web-ui run build
 
 # 跑仓库校验、Node 回归与 Java 逻辑测试
@@ -29,20 +30,21 @@ npm run test:java
 ## 2. 构建各端产物
 
 ```bash
-# 打包 Linux 自包含包（dist/whale-onebot-linux-{x64,arm64}-1.4.5.tar.gz）
-node scripts/pack-linux-release.mjs --arch x64 --version 1.4.5
-node scripts/pack-linux-release.mjs --arch arm64 --version 1.4.5
+# 示例对应源码分支，不代表已发布。先准备各平台原生依赖，在同一快照中构建。
+node scripts/pack-linux-release.mjs --arch x64 --version 1.4.6
+node scripts/pack-linux-release.mjs --arch arm64 --version 1.4.6
 
-# 打包 Windows 自包含包（dist/whale-onebot-win-x64-1.4.5.zip）
-node scripts/pack-windows-release.mjs --version 1.4.5
+# Windows 自包含包及三包共享载荷校验（Python 3）
+node scripts/pack-windows-release.mjs --version 1.4.6
+python scripts/verify-shell-parity.py --version 1.4.6
 
-# 构建三平台独立协议端 Node 24 SEA 单可执行文件（dist/protocol-v1.1.5/）
-node scripts/build-protocol-sea.mjs --target all --version 1.1.5
+# 构建三平台独立协议端 Node 24 SEA 单可执行文件
+node scripts/build-protocol-sea.mjs --target all --version 1.1.6
 
 # 打包独立核心、三平台后端与桌面协议端
 node scripts/pack-core.mjs --ver 1.3.32
-node scripts/pack-desktop-protocol.mjs --version 1.1.5
-node scripts/pack-platform-backend.mjs --platform qq --ver 1.3.32
+node scripts/pack-desktop-protocol.mjs --version 1.1.6
+node scripts/pack-platform-backend.mjs --platform qq --ver 1.3.33
 node scripts/pack-platform-backend.mjs --platform bilibili --ver 1.3.32
 node scripts/pack-platform-backend.mjs --platform douyin --ver 1.3.32
 
@@ -50,11 +52,9 @@ node scripts/pack-platform-backend.mjs --platform douyin --ver 1.3.32
 node scripts/pack-desktop.mjs
 ```
 
-## 3. 公开树脱敏与单元积压核对
+## 3. 发布前核对
 
 ```bash
 node scripts/audit-release-units.mjs
-node scripts/export-public-tree.mjs --out .tmp/public-export
-node scripts/scan-public-tree.mjs .tmp/public-export
-node scripts/check-secrets.mjs --strict
+python scripts/verify-shell-parity.py
 ```

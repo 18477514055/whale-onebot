@@ -23,6 +23,7 @@ import { runLinuxDoctor, detectOfficialElectronEnv, renderSystemdUnit, installUs
 import { installOfficialQq, unpackDebRootless, unpackWindowsExeRootless, findInstalledQqAppDir } from '../daemon/qq-client.mjs';
 import { CredentialVault } from '../daemon/vault.mjs';
 import { BotSupervisor } from '../daemon/bot-registry.mjs';
+import { ExtensionLibrary } from '../daemon/extension-library.mjs';
 import { resolveWhalePaths } from '../../runtime-core/paths.mjs';
 import { renderQrTerminal } from '../../runtime-core/qr-terminal.mjs';
 
@@ -116,6 +117,11 @@ function printDoctor(report) {
 
 async function main() {
   const paths = resolveWhalePaths({ home: flag('home', process.env.WHALE_HOME), runtime: 'linux' });
+  if (cmd === 'extensions') {
+    // The browser route intentionally demands a same-origin UI. CLI only reads its own home.
+    console.log(JSON.stringify(new ExtensionLibrary(paths.home, REPO_ROOT).read(),null,2));
+    return;
+  }
   resolveLocalDaemonToken(paths);
   if (cmd === 'auth-url') {
     const t = resolveLocalDaemonToken(paths);
@@ -308,17 +314,21 @@ async function main() {
   if (cmd === 'qr') {
     const bots = await apiCall('GET', '/api/host/bots');
     const botId = (args[1] && !args[1].startsWith('--')) ? args[1] : bots.data?.activeBotId;
+    if (!botId || bots.data?.ok !== true) throw new Error('未确认目标机器人');
     if (args.includes('--request')) {
-      await apiCall('POST', `/api/host/bots/${encodeURIComponent(botId)}/qq/cmd`, { action: 'request_qr' });
+      const old = bots.data.bots?.find(b=>b.id===botId)?.runtime?.qq?.qrUrl;
+      const ack = await apiCall('POST', `/api/host/bots/${encodeURIComponent(botId)}/qq/cmd`, { action: 'request_qr' });
+      if (ack.data?.ok !== true || !ack.data.intentId) throw new Error(ack.data?.error || '未确认取码请求');
       for (let i = 0; i < 25; i++) {
         await new Promise((r) => setTimeout(r, 1000));
         const polled = await apiCall('GET', `/api/host/bots/${encodeURIComponent(botId)}`);
         const u = polled.data?.bot?.runtime?.qq?.qrUrl;
-        if (u) {
+        if (u && u !== old) {
           renderTerminalQrBox(`QQ 登录二维码（${botId}）`, u);
           return;
         }
       }
+      throw new Error('未确认新二维码，请核对状态；未自动重新请求');
     }
     const st = await apiCall('GET', `/api/host/bots/${encodeURIComponent(botId)}`);
     const qrUrl = st.data?.bot?.runtime?.qq?.qrUrl;
@@ -361,8 +371,11 @@ async function main() {
   if (cmd === 'quick-login') {
     const bots = await apiCall('GET', '/api/host/bots');
     const botId = (args[1] && !args[1].startsWith('--')) ? args[1] : bots.data?.activeBotId;
+    if (!botId || bots.data?.ok !== true) throw new Error('未确认目标机器人');
     const res = await apiCall('POST', `/api/host/bots/${encodeURIComponent(botId)}/qq/quick-login`, {});
-    console.log(JSON.stringify(res.data, null, 2));
+    if (res.data?.ok !== true || !res.data.intentId) throw new Error(res.data?.error || '未确认快登请求');
+    const {mode,stage,intentId}=res.data;
+    console.log(JSON.stringify({ok:true,mode,stage,intentId}, null, 2));
     return;
   }
 
@@ -374,7 +387,11 @@ async function main() {
       console.error(`[whale] 未找到机器人：${botId || '(空)'}`);
       process.exit(1);
     }
-    const healthDir = path.join(sup.botPaths(bot).stateDir, 'health');
+    const status = sup.getBotStatus(botId);
+    if (status.runtime.qq.runMode === 'split-gui') {
+      throw new Error('双号模式的听筒和发言记录不能合并验收，请分别核对各自的登录段。');
+    }
+    const healthDir = status.paths.healthDir;
     if (!fs.existsSync(healthDir)) {
       console.error(`[whale] 尚未产生健康事件目录：${healthDir}`);
       process.exit(1);
@@ -388,12 +405,6 @@ async function main() {
     if (args.includes('--json')) passArgs.push('--json');
     const r = spawnSync(process.execPath, passArgs, { stdio: 'inherit' });
     process.exit(r.status ?? 1);
-  }
-
-  if (cmd === 'extensions') {
-    const res = await apiCall('GET', '/api/extension-library?peerId=local');
-    console.log(JSON.stringify(res.data, null, 2));
-    return;
   }
 
   if (cmd === 'diag') {

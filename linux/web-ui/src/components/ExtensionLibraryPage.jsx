@@ -55,6 +55,7 @@ function Library({peerId,tabId,peers=[],onSelectPeer,target,allBots=[],onChooseB
   const [error,setError] = useState('');
   const active = useRef(null);
   const isLocal = peerId === 'local';
+  const device = isLocal ? '本机' : (peers.find(p=>p.peerId===peerId)?.name || peerId);
   const fetchExt = useCallback((change, signal) => (
     isLocal ? deviceExtensions('local', change, signal) : remoteDeviceExtensions(peerId, change, signal)
   ), [isLocal, peerId]);
@@ -83,18 +84,18 @@ function Library({peerId,tabId,peers=[],onSelectPeer,target,allBots=[],onChooseB
   },[load,peerId,tabId,Boolean(target)]);
 
   async function change(op,row,options={}) {
-    if (active.current || !library || (op === 'apply' && (!target || hasDraft))) return;
+    if (active.current || !library || library.peerId !== peerId || (op === 'apply' && (!target || hasDraft || (!isLocal && !library.supportsApply)))) return;
     const detail = row.kind === 'mcp' ? `${row.url || row.id}\n超时 ${options.timeoutMs ?? row.timeoutMs} 毫秒，每分钟最多 ${options.maxCallsPerMinute ?? row.maxCallsPerMinute} 次。`
       : `版本 ${row.version}\nSHA-256：${row.sha256}`;
-    const effect = target ? `目标：本机 / ${target.name}（${target.botId}）\n${row.kind === 'mcp' ? '仅追加停用的服务，不连接、不改总开关。' : '将通过该机器人的索引下载并核验，安装后需单独启用。'}同名不覆盖，不复制凭据或授权。`
-      : op === 'remove' ? '仅移出本机扩展库，已选用的机器人不受影响。' : '仅保存到本机扩展库，不修改任何机器人。';
+    const effect = target ? `目标：${device} / ${target.name}（${target.botId}）\n${row.kind === 'mcp' ? '仅追加停用的服务，不连接、不改总开关。' : '将通过该机器人的索引下载并核验，安装后需单独启用。'}同名不覆盖，不复制凭据或授权。`
+      : op === 'remove' ? `仅移出「${device}」的扩展库，已选用的机器人不受影响。` : `仅保存到「${device}」的扩展库，不修改任何机器人。`;
     if (!window.confirm(`确认${actions[op]}？\n${groups[row.kind]}：${row.title}（${row.id}）\n${detail}\n${effect}`)) return;
     const ctrl = new AbortController(); active.current=ctrl;
-    setBusy(target ? `正在为「${target.name}」核验并选用 ${row.title}…` : '正在保存本机扩展库…'); setError(''); setMessage('');
+    setBusy(target ? `正在为「${target.name}」核验并选用 ${row.title}…` : `正在保存「${device}」的扩展库…`); setError(''); setMessage('');
     try {
-      const payload = isLocal
-        ? {peerId:'local',op,kind:row.kind,id:row.id,revision:library.revision,confirm:true,...options,...(target ? {botId:target.botId,coreId:target.coreId} : {})}
-        : {op,kind:row.kind,id:row.id,revision:library.revision,confirm:true,title:row.title,description:row.description,version:row.version,sha256:row.sha256,transport:row.transport,url:row.url,expectedDigest:row.digest||'',...options,...(target ? {botId:target.botId,coreId:target.coreId} : {})};
+      // Only the target's shipped catalog resolves addresses and package hashes.
+      const payload = {...(isLocal ? {peerId:'local'} : {}),op,kind:row.kind,id:row.id,revision:library.revision,
+        confirm:true,...options,...(target ? {botId:target.botId,coreId:target.coreId} : {})};
       const result = await fetchExt(payload, ctrl.signal);
       if (ctrl.signal.aborted) return;
       if (target) {
@@ -120,13 +121,13 @@ function Library({peerId,tabId,peers=[],onSelectPeer,target,allBots=[],onChooseB
     <header className="command-bar">
       <div>
         <Heading className="command-title">{target ? `为「${target.name}」选用扩展` : '扩展库'}</Heading>
-        <p>{target ? '只显示已在本机入库的扩展。选用时核对目标，不覆盖同名项。'
+        <p>{target ? `只显示「${device}」已入库的扩展。选用时核对目标，不覆盖同名项。`
           : '随附市场目录只用于选择。入库不等于安装；凭据、启用状态和权限留在各机器人。'}</p>
       </div>
       <div className="ext-controls">
         {!target && peers.length > 1 && onSelectPeer && (
           <select className="f-select" style={{width:'auto'}} value={peerId} disabled={disabled} onChange={e=>onSelectPeer(e.target.value)} aria-label="切换扩展库设备">
-            {peers.filter(p=>p.connected).map(p=><option key={p.peerId} value={p.peerId}>{p.name} ({p.peerId})</option>)}
+            {peers.filter(p=>p.peerId!=='local-wsl2' && (p.connected || p.peerId===peerId)).map(p=><option key={p.peerId} value={p.peerId}>{p.name} ({p.peerId}){p.connected?'':' · 离线'}</option>)}
           </select>
         )}
         {target && <button className="f-btn" disabled={disabled} onClick={onManage}>配置设备扩展库</button>}
@@ -136,7 +137,8 @@ function Library({peerId,tabId,peers=[],onSelectPeer,target,allBots=[],onChooseB
     {error && <div role="alert">{error}</div>}
     {(busy || message) && <div role="status">{busy || message}</div>}
     {library && <>
-      {!target && <Destination bots={allBots} peerId={peerId} onChoose={onChooseBot} busy={disabled} />}
+      {!isLocal && !library.supportsApply ? <p role="status">此版本只支持远程管理扩展库，请在目标设备本机为机器人选用。</p> :
+        !target && <Destination bots={allBots} peerId={peerId} onChoose={onChooseBot} busy={disabled} />}
       <section className="f-card" aria-label={target?'可选扩展':'设备扩展目录'}>
         <div className="ext-controls">
           <div className="segmented" role="group" aria-label="扩展类型">
@@ -146,7 +148,7 @@ function Library({peerId,tabId,peers=[],onSelectPeer,target,allBots=[],onChooseB
           <label>搜索扩展<input type="search" className="f-input" value={search} onChange={e=>setSearch(e.target.value)} /></label>
           {!target && <label><input type="checkbox" checked={savedOnly} onChange={e=>setSavedOnly(e.target.checked)} /> 仅已入库（{library.items.length}）</label>}
         </div>
-        {!visible.length && <p>{!rows.length ? '尚未入库。请先在本机扩展库选择插件、MCP 或技能。' : '没有匹配项，请更换类型或清空搜索。'}</p>}
+        {!visible.length && <p>{!rows.length ? '尚未入库。请先在目标设备的扩展库选择插件、MCP 或技能。' : '没有匹配项，请更换类型或清空搜索。'}</p>}
         {visible.map(row=><article className="f-list-row ext-entry" key={keyOf(row)}>
           <div>
             <strong>{row.title}</strong> <span className="f-pill">{groups[row.kind]}</span> {row.saved && !target && <b>已入库</b>}
@@ -156,7 +158,7 @@ function Library({peerId,tabId,peers=[],onSelectPeer,target,allBots=[],onChooseB
             {row.kind==='mcp' && !row.blocked && (target ? <p>停用模板 · 超时 {row.timeoutMs} 毫秒 · 每分钟 {row.maxCallsPerMinute} 次</p> :
               <Template key={`${row.saved}:${row.timeoutMs}:${row.maxCallsPerMinute}`} row={row} busy={disabled} change={change} />)}
           </div>
-          {target ? (!row.blocked && <button className="f-btn" disabled={disabled || hasDraft} onClick={()=>change('apply',row)}>选用到此机器人</button>) :
+          {target ? (!row.blocked && (isLocal || library.supportsApply) && <button className="f-btn" disabled={disabled || hasDraft} onClick={()=>change('apply',row)}>选用到此机器人</button>) :
             row.saved ? <button className="f-btn subtle" disabled={disabled} onClick={()=>change('remove',row)}>移出扩展库</button> :
               !row.blocked && row.kind!=='mcp' && <button className="f-btn" disabled={disabled} onClick={()=>change('add',row)}>加入扩展库</button>}
         </article>)}
@@ -168,8 +170,9 @@ function Library({peerId,tabId,peers=[],onSelectPeer,target,allBots=[],onChooseB
 export default function ExtensionLibraryPage(props) {
   const [selectedPeer, setSelectedPeer] = useState(props.peerId || 'local');
   const activePeerId = props.target ? (props.peerId || 'local') : selectedPeer;
-  if (activePeerId === 'local' && (!['127.0.0.1','localhost'].includes(location.hostname) || window.top !== window)) {
-    return <div role="status">请直接打开目标电脑上的本机控制台（127.0.0.1）管理本机扩展库。</div>;
+  if (activePeerId === 'local-wsl2') return <div role="status">请从 WSL 2 的本机控制台管理扩展库，或配对后选择该设备。</div>;
+  if (!['127.0.0.1','localhost'].includes(location.hostname) || window.top !== window) {
+    return <div role="status">请直接打开电脑上的本机控制台（127.0.0.1）管理本机或已配对的扩展库。</div>;
   }
-  return <Library {...props} peerId={activePeerId} onSelectPeer={setSelectedPeer} />;
+  return <Library key={activePeerId} {...props} peerId={activePeerId} onSelectPeer={setSelectedPeer} />;
 }

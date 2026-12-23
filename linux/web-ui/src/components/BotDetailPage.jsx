@@ -181,6 +181,8 @@ export default function BotDetailPage({
   const localBuiltin = peer?.peerId === 'local' && peer.isLocal === true && peer.controlMode === 'local'
     && peer.transport === 'local' && peer.connected === true && bot?.id === botId
     && (bot?.coreMode === undefined || bot.coreMode === 'builtin');
+  const pairedBuiltin = peer?.controlMode === 'remote-p2p' && peer.connected === true && peerId !== 'local'
+    && peerId !== 'local-wsl2' && bot?.id === botId && (!bot.coreMode || bot.coreMode === 'builtin');
   const openPlatform = (platform, subTab = 'config') => {
     if (dirty && !window.confirm('当前工作台有未保存的配置，放弃草稿并进入平台专页？')) return;
     onOpenPlatform({ peerId, peerName: peer?.name || peerId, botId, botName: bot.name || botId,
@@ -1257,7 +1259,7 @@ export default function BotDetailPage({
       {/* 子视图 6：插件 / 技能 / MCP 市场（Q17 / Q18） */}
       {sectionTab === 'market' && (
         <MarketPage peerId={peerId} botId={bot.id} botName={bot.name || bot.id} hasDraft={dirty}
-          localCoreId={localBuiltin ? bot.coreId : ''} onOpenExtensions={onOpenExtensions} tabId={tabId} onChanged={() => {
+          libraryCoreId={localBuiltin || pairedBuiltin ? bot.coreId : ''} onOpenExtensions={onOpenExtensions} tabId={tabId} onChanged={() => {
           emitSettingSaved({ scope: 'bot-config', peerId, botId, tabId, summary: '更新扩展', updatedAt: Date.now() });
           return refresh(false);
         }} />

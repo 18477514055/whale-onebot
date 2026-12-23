@@ -98,15 +98,8 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 return "{\"ok\":true}";
             case "login.requestQr":
                 return handleRequestQr();
-            case "login.quickLogin": {
-                String intentId = ContainerService.startQuickLogin(ctx);
-                boolean ok = intentId != null && !intentId.isEmpty();
-                return new JSONObject()
-                        .put("ok", ok)
-                        .put("intentId", ok ? intentId : "")
-                        .put("msg", ok ? "已请求一次免扫码快登（不自动重试）" : "未能发起免扫码快登")
-                        .toString();
-            }
+            case "login.quickLogin":
+                return handleQuickLogin(p, session);
             case "login.password":
             case "login.savedPassword":
             case "login.submitCaptcha":
@@ -430,9 +423,8 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
                 CoreBackupSaf.recoverPending(ctx, p.optString("coreId"));
                 return "{\"ok\":true}";
             case "extensionLibrary.get":
-                return handleExtensionLibraryGet();
             case "extensionLibrary.change":
-                return handleExtensionLibraryChange(p);
+                return RemoteExtensionLibrary.dispatch(ctx, method, p, session == null ? null : session.permission);
 
             default:
                 throw new UnsupportedOperationException("未知远程方法：" + method);
@@ -1239,90 +1231,33 @@ public final class RemoteHostDispatcher implements RemoteTransport.RpcHandler, R
         return sum;
     }
 
-    private String handleExtensionLibraryGet() throws Exception {
-        JSONArray catalog = new JSONArray();
-        JSONArray items = new JSONArray();
-        String[] kinds = new String[]{"plugins", "mcp", "skills"};
-        for (String kind : kinds) {
-            try {
-                JSONObject cat = ExtensionLibrary.catalog(ctx, kind);
-                JSONArray rows = cat.optJSONArray("mcp".equals(kind) ? "servers" : kind);
-                if (rows != null) {
-                    for (int i = 0; i < rows.length(); i++) {
-                        JSONObject r = rows.optJSONObject(i);
-                        if (r == null) continue;
-                        JSONObject entry = new JSONObject();
-                        entry.put("kind", kind);
-                        entry.put("id", r.optString("id", ""));
-                        entry.put("title", r.optString("title", r.optString("name", r.optString("id", ""))));
-                        entry.put("description", r.optString("description", ""));
-                        if (r.has("version")) entry.put("version", r.optString("version", ""));
-                        if (r.has("sha256")) entry.put("sha256", r.optString("sha256", ""));
-                        JSONObject cfg = r.optJSONObject("config");
-                        if (cfg != null) {
-                            entry.put("transport", cfg.optString("transport", ""));
-                            entry.put("url", cfg.optString("url", ""));
-                            entry.put("timeoutMs", cfg.optInt("timeoutMs", 20000));
-                            entry.put("maxCallsPerMinute", cfg.optInt("maxCallsPerMinute", 30));
-                        }
-                        catalog.put(entry);
-                    }
+    private String handleQuickLogin(JSONObject p, RemoteTransport.Session session) throws Exception {
+        if (session == null || !"full".equals(session.permission))
+            return "{\"ok\":false,\"accepted\":false,\"error\":\"需要完整控制权限\"}";
+        synchronized (BotRegistry.class) {
+            // The single qq-state belongs only to the active local built-in QQ slot.
+            BotRegistry.Bot bot = BotRegistry.primary();
+            BotRegistry.Binding slot = null;
+            if (bot != null && bot.enabled && bot.id != null && !bot.id.isEmpty() && bot.id.equals(p.opt("botId"))
+                    && !RemoteBridge.isRemote() && !BotRegistry.isRemoteMode() && bot.serves(BotRegistry.P_QQ)) {
+                for (BotRegistry.Binding row : bot.bindings) {
+                    if (!BotRegistry.localQqSlot(bot, row)) continue;
+                    if (slot != null) { slot = null; break; }
+                    slot = row;
                 }
-            } catch (Throwable ignored) {}
-            try {
-                List<JSONObject> saved = ExtensionLibrary.list(ctx, kind);
-                for (JSONObject row : saved) {
-                    JSONObject it = new JSONObject();
-                    it.put("kind", kind);
-                    it.put("id", row.optString("id", ""));
-                    it.put("title", row.optString("name", row.optString("id", "")));
-                    it.put("description", row.optString("description", ""));
-                    it.put("digest", row.optString("digest", ""));
-                    JSONObject payload = row.optJSONObject("payload");
-                    if (payload != null) {
-                        if (payload.has("version")) it.put("version", payload.optString("version", ""));
-                        if (payload.has("sha256")) it.put("sha256", payload.optString("sha256", ""));
-                        if (payload.has("timeoutMs")) it.put("timeoutMs", payload.optInt("timeoutMs", 20000));
-                        if (payload.has("maxCallsPerMinute")) it.put("maxCallsPerMinute", payload.optInt("maxCallsPerMinute", 30));
-                    }
-                    items.put(it);
-                }
-            } catch (Throwable ignored) {}
-        }
-        String revision = Integer.toHexString((catalog.toString() + items.toString()).hashCode());
-        return new JSONObject()
-                .put("ok", true)
-                .put("peerId", "android")
-                .put("revision", revision)
-                .put("catalog", catalog)
-                .put("items", items)
-                .toString();
-    }
-
-    private String handleExtensionLibraryChange(JSONObject p) throws Exception {
-        String op = p.optString("op", "").trim();
-        String kind = p.optString("kind", "").trim();
-        String id = p.optString("id", "").trim();
-        String expectedDigest = p.optString("expectedDigest", "");
-        if ("remove".equals(op)) {
-            ExtensionLibrary.remove(ctx, kind, id, expectedDigest);
-            return handleExtensionLibraryGet();
-        }
-        if ("add".equals(op) || "configure".equals(op)) {
-            JSONObject payload = new JSONObject();
-            if ("mcp".equals(kind)) {
-                payload.put("transport", p.optString("transport", "http"));
-                payload.put("url", p.optString("url", ""));
-                payload.put("timeoutMs", p.optInt("timeoutMs", 20000));
-                payload.put("maxCallsPerMinute", p.optInt("maxCallsPerMinute", 30));
-            } else {
-                payload.put("version", p.optString("version", ""));
-                payload.put("sha256", p.optString("sha256", ""));
             }
-            ExtensionLibrary.put(ctx, kind, id, p.optString("title", id), p.optString("description", ""), payload, expectedDigest);
-            return handleExtensionLibraryGet();
+            if (slot == null || slot.id.isEmpty() || p.length() != (p.has("bindingId") ? 2 : 1)
+                    || (p.has("bindingId") && !slot.id.equals(p.opt("bindingId"))))
+                return "{\"ok\":false,\"accepted\":false,\"error\":\"请选择本机主机器人的内置 QQ 绑定\"}";
+            ContainerService.QuickLoginResult r = ContainerService.requestQuickLogin(ctx);
+            boolean saved = "saved".equals(r.status);
+            JSONObject result = new JSONObject().put("ok", saved).put("accepted", saved).put("status", r.status).put("stage", r.status)
+                    .put("busy", "busy".equals(r.status)).put("persisted", !r.intentId.isEmpty())
+                    .put("botId", bot.id).put("bindingId", slot.id).put("msg", r.message);
+            if (!r.intentId.isEmpty()) result.put("intentId", r.intentId);
+            if (!saved) result.put("error", r.message);
+            return result.toString();
         }
-        return new JSONObject().put("ok", false).put("error", "不支持的远端扩展库操作: " + op).toString();
     }
 
     private static String nz(String s) {

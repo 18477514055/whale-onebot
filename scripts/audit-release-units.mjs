@@ -105,7 +105,8 @@ const UNITS = [
                                                                                                                                  'android/health', 'input/agent-app', 'src'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
   { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.3.4',         paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
-  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.3.4',             paths: ['src/platforms', 'src/bridge'] },
+  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.3.4',             paths: ['src/platforms', 'src/bridge', 'scripts/pack-platform-backend.mjs',
+      ...SHELL_EMBEDDED_PATHS.filter(p => p.startsWith('android/') && !p.startsWith('android/app/'))] },
   { id: 5,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'desktop-protocol-v1.1.4',     paths: ['src'] },
   { id: 6,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.1.4',            paths: ['src', 'protocol'] },
   // ★ 三个壳类单元都把内嵌目录并进判据（§五）

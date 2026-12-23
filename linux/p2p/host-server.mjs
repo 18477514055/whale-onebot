@@ -24,6 +24,7 @@ import {
 import { TcpFrameChannel, handshakeAsServer } from './transport.mjs';
 import { detectLinuxNetwork, runLinuxDoctor } from '../daemon/network-and-doctor.mjs';
 import { libraryOnlyRoute } from '../daemon/extension-library.mjs';
+import { serializeArchiveV2 } from '../daemon/health-archive.mjs';
 import { findInstalledQqAppDir, installOfficialQq, unpackDebRootless } from '../daemon/qq-client.mjs';
 
 export const ALL_SUPPORTED_RPCS = Object.freeze([
@@ -237,7 +238,7 @@ export class P2pHostServer {
               activePlatforms: plats,
               createdAt: b.createdAt || Date.now(),
               updatedAt: Date.now(),
-              bindings: plats.map((pl) => ({
+              bindings: plats.flatMap((pl) => pl === 'bilibili' ? sup.biliBindings(b.id) : ({
                 id: `initial-${pl}`,
                 platform: pl,
                 accountId: pl === 'qq' ? (b.runtime?.qq?.uin || '') : '',
@@ -358,30 +359,22 @@ export class P2pHostServer {
         }
         return { ok: true };
       case 'login.requestQr':
-        // 一次点击一张码：不可重放 manual-qr.json + 跨代 43 交接，绝不自动重试。
-        if (activeBot) {
-          const r = await sup.requestManualLogin(activeBot.id, { kind: 'qr', force: Boolean(p.force) });
-          return {
-            ok: true,
-            msg: '已请求 1 张二维码（不自动重试）',
-            intentId: r.intentId,
-            mode: r.mode,
-            qrUrl: sup.getBotStatus(activeBot.id)?.runtime?.qq?.qrUrl || ''
-          };
-        }
-        return { ok: false, error: '未找到可用机器人' };
       case 'login.quickLogin':
-        // 免扫码登录同样只由用户点击触发，不可重放 manual-quick.json，不注销旧凭据。
-        if (activeBot) {
-          const r = await sup.requestManualLogin(activeBot.id, { kind: 'quick', force: Boolean(p.force) });
-          return {
-            ok: true,
-            msg: '已请求一次免扫码登录（不自动重试）',
-            intentId: r.intentId,
-            mode: r.mode
-          };
+      case 'login.forceRelogin': {
+        if (!activeBot) return {ok:false,error:'未找到可用机器人'};
+        const force = method === 'login.forceRelogin';
+        if (force && p.mode !== 'qr') {
+          await sup.sendQqCommand(activeBot.id,{action:'force_relogin',mode:p.mode || ''});
+          return {ok:true,msg:'已发送释放连接请求，请核对当前状态'};
         }
-        return { ok: false, error: '未找到可用机器人' };
+        const kind = method === 'login.quickLogin' ? 'quick' : 'qr';
+        const r = await sup.requestManualLogin(activeBot.id,{kind,force:force || p.force === true});
+        if (r?.ok !== true || !r.intentId) return {ok:false,error:'未确认登录请求，请核对进程状态'};
+        const msg = {saved:'请求已保存，等待处理',submitted:'已提交，等待登录结果',confirmed:'登录身份已确认',
+          handoff:'请求已交接，等待处理','qr-ready':'二维码已就绪'}[r.stage] || '请求已受理，等待结果';
+        return {ok:true,stage:r.stage,mode:r.mode,intentId:r.intentId,msg,
+          ...(r.stage === 'qr-ready' ? {qrUrl:sup.getBotStatus(activeBot.id)?.runtime?.qq?.qrUrl || ''} : {})};
+      }
       case 'login.password':
       case 'login.savedPassword':
       case 'login.submitCaptcha':
@@ -397,11 +390,6 @@ export class P2pHostServer {
           await sup.sendQqCommand(activeBot.id, { action: 'switch_account' });
         }
         return { ok: true, msg: '已清除旧账号登录态，请扫码登录新小号' };
-      case 'login.forceRelogin':
-        if (activeBot) {
-          await sup.sendQqCommand(activeBot.id, { action: 'force_relogin', mode: p.mode || '' });
-        }
-        return { ok: true, msg: '已释放旧连接并准备重登' };
       case 'login.wakeSession':
         if (activeBot) await sup.sendQqCommand(activeBot.id, { action: 'wake_session', reason: p.reason || 'manual' });
         return { ok: true, msg: '已下发温和重连唤醒指令' };
@@ -436,13 +424,13 @@ export class P2pHostServer {
           botId: p.botId || '',
           hours
         });
-        return { ok: true, archive: report };
+        return { ok: true, archive: report, archiveJson: serializeArchiveV2(report) };
       }
       case 'monitor.telemetry':
         return { ok: true, ...this.daemon.collectMonitorTelemetry({ botId: p.botId, limit: Number(p.limit) || 120 }) };
       case 'health.annotate': {
         const bot = p.botId ? sup.getBot(p.botId) : activeBot;
-        const healthDir = bot ? path.join(sup.botPaths(bot).stateDir, 'health') : '';
+        const healthDir = bot ? sup.getBotStatus(bot.id).paths.healthDir : '';
         return {
           ok: true,
           event: this.daemon.archive.annotateEvent(
@@ -477,87 +465,50 @@ export class P2pHostServer {
         return { ok: true, removed: 0 };
       case 'bots.syncWrite':
       case 'bots.setBindingToken':
+        return { ok: true };
       case 'bots.stopBinding':
+        if (['bili','bilibili'].includes(p.platform) || (activeBot && sup.biliBindings(activeBot.id).some(row => row.id === p.bindingId))) return sup.biliRpc(activeBot,'bili.stop',p);
         return { ok: true };
       case 'bots.startPlatform':
-        if (activeBot && p.platform === 'bili') sup.startBili(activeBot.id);
+        if (['bili','bilibili'].includes(p.platform)) return sup.biliRpc(activeBot,'bili.start',p);
         if (activeBot && p.platform === 'qq') sup.startQq(activeBot.id);
         return { ok: true };
       case 'bots.stopPlatform':
+        if (['bili','bilibili'].includes(p.platform)) {
+          if (!p.bindingId && !p.slot && activeBot) return { ok:true, stopped:await sup.stopRole(activeBot.id,'bili') };
+          return sup.biliRpc(activeBot,'bili.stop',p);
+        }
         if (activeBot && p.platform) await sup.stopRole(activeBot.id, p.platform);
         return { ok: true };
       case 'bots.bindingStatus':
+        if (['bili','bilibili'].includes(p.platform)) return sup.biliRpc(activeBot,'bili.status',p).then(({authLink,...rest}) => rest);
         return activeBot ? sup.getBotStatus(activeBot.id) : { state: 'stopped' };
       case 'bili.status':
-        return activeBot ? sup.getBotStatus(activeBot.id).runtime.bili : { state: 'stopped' };
       case 'bili.start':
       case 'bili.restart':
-        if (activeBot) {
-          if (method === 'bili.restart') await sup.stopRole(activeBot.id, 'bili');
-          sup.startBili(activeBot.id);
-        }
-        return { ok: true };
       case 'bili.stop':
-        if (activeBot) await sup.stopRole(activeBot.id, 'bili');
-        return { ok: true };
       case 'bili.blackbox':
-        return { log: activeBot ? sup.getLogs(activeBot.id, 'bili', Number(p.lines || 80)).join('\n') : '' };
       case 'bili.importCookie':
-        if (activeBot && (p.cookie || p.rawCookie)) {
-          this.daemon.vault.set(`bili:${activeBot.id}`, { cookie: String(p.cookie || p.rawCookie), savedAt: Date.now() });
-        }
-        return { ok: true };
       case 'bili.forget':
-        return { ok: activeBot ? this.daemon.vault.delete(`bili:${activeBot.id}`) : false };
       case 'bili.enroll':
       case 'bili.enrollCancel':
       case 'bili.reauthorize':
-        return { ok: true, method, note: '本机 B 站登录请通过 Cookie 导入或启动 B 站协议宿主后扫描终端二维码' };
-      case 'bili.settingsGet': {
-        if (!activeBot) return { ok: false, settings: {} };
-        const bindingId = String(p.bindingId || 'initial-bilibili').replace(/[^A-Za-z0-9._-]/g, '_');
-        // 兼容早期存于 dataDir 的配置文件并统一迁读到五类分权模型
-        const legacyFile = path.join(sup.botPaths(activeBot).dataDir, `bili-settings-${bindingId}.json`);
-        const merged = sup.getBiliSettings(activeBot.id, bindingId);
-        try {
-          if (fs.existsSync(legacyFile) && !fs.existsSync(path.join(sup.botPaths(activeBot).stateDir, `bili-settings-${bindingId}.json`))) {
-            const legacy = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
-            Object.assign(merged, legacy);
-          }
-        } catch {}
-        return { ok: true, settings: merged, json: JSON.stringify(merged) };
-      }
-      case 'bili.settingsSet': {
-        if (!activeBot) return { ok: false };
-        const bindingId = String(p.bindingId || 'initial-bilibili').replace(/[^A-Za-z0-9._-]/g, '_');
-        const val = typeof p.json === 'string' ? JSON.parse(p.json) : (p.settings || p.value || {});
-        const saved = sup.saveBiliSettings(activeBot.id, bindingId, val);
-        return { ok: true, settings: saved, updatedAt: Date.now() };
-      }
+      case 'bili.settingsGet':
+      case 'bili.settingsSet':
+        return sup.biliRpc(activeBot,method,p);
       case 'bili.actionLog': {
-        if (!activeBot) return { ok: true, items: [], total: 0, page: 0, size: 20, today: { browse: 0, comment: 0, like: 0, coin: 0, follow: 0 }, pending: [] };
-        const dir = sup.botPaths(activeBot).dataDir;
-        const logFile = path.join(dir, 'bili-action-log.jsonl');
+        if (!activeBot) return { ok:false, error:'机器人不存在' };
         const page = Math.max(0, Number(p.page || 0));
         const size = Math.max(1, Math.min(100, Number(p.size || 20)));
-        const all = [];
-        try {
-          if (fs.existsSync(logFile)) {
-            for (const line of fs.readFileSync(logFile, 'utf8').split(/\r?\n/)) {
-              if (!line.trim()) continue;
-              try { all.push(JSON.parse(line)); } catch {}
-            }
-          }
-        } catch {}
-        all.reverse();
+        const all = sup.getBiliActionLog(activeBot.id,p.bindingId ?? p.slot,2000);
         const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
         const dayTs = startOfDay.getTime();
         const today = { browse: 0, comment: 0, like: 0, coin: 0, follow: 0 };
         const pending = [];
         for (const it of all) {
           const ts = Number(it.ts || it.at || 0);
-          const act = String(it.action || it.type || '').toLowerCase();
-          if (ts >= dayTs) {
+          const act = String(it.kind || it.type || it.action || '').toLowerCase();
+          if (ts >= dayTs && !/(?:error|failed|unknown|blocked|queued|skipped|rejected|pending)/.test(act) && !['pending','fail','unknown','skip'].includes(it.result || it.status)) {
             if (act.includes('browse') || act.includes('watch')) today.browse++;
             else if (act.includes('comment') || act.includes('reply')) today.comment++;
             else if (act.includes('like')) today.like++;
@@ -566,9 +517,11 @@ export class P2pHostServer {
           }
           if (it.status === 'pending' || it.reviewStatus === 'pending') pending.push(it);
         }
+        const items = all.slice(page * size, (page + 1) * size);
         return {
           ok: true,
-          items: all.slice(page * size, (page + 1) * size),
+          items,
+          rows: items.map(it => ({ ...it, t:it.ts, kind:it.kind || it.type || it.action })),
           total: all.length,
           page,
           size,
@@ -762,27 +715,12 @@ export class P2pHostServer {
       case 'modelLibrary.applySync':
         return await this.daemon._dispatchLocalModelLibrary(method, p);
       case 'extensionLibrary.get':
-        return this.daemon.extensionLibrary.read();
+        return {...this.daemon.extensionLibrary.read(),supportsApply:true};
       case 'extensionLibrary.change': {
-        // 仅在双向加密认证 P2P RPC 内显式操作本宿主机自己的扩展库（不走 console_http / dash.post）
-        const callAgent = async (botId, coreId, route, payload) => {
-          const targetBot = sup.getBot(botId);
-          if (!targetBot || targetBot.coreId !== coreId) throw new Error('目标机器人或核心不匹配');
-          const tok = this.daemon?._readBotAgentToken?.(targetBot) || '';
-          const resp = await localHttpRequest(
-            targetBot.agentPort,
-            payload ? 'POST' : 'GET',
-            route,
-            payload ? JSON.stringify(payload) : null,
-            15000,
-            tok
-          );
-          if (resp.status < 200 || resp.status >= 300) {
-            throw new Error(`HTTP ${resp.status}: ${resp.body?.slice(0, 120) || 'error'}`);
-          }
-          return resp.body ? JSON.parse(resp.body) : { ok: true };
-        };
-        return await this.daemon.extensionLibrary.change({ ...p, peerId: 'local' }, callAgent);
+        // Explicit, authenticated device RPC only. No forwarded console routes or credentials.
+        if (Object.hasOwn(p,'peerId')) return {ok:false,error:'不可转发至其他设备'};
+        const out = await this.daemon.changeDeviceExtension({...p,peerId:'local'});
+        return {...out,supportsApply:true};
       }
       case 'dash.get':
       case 'dash.post':
@@ -932,7 +870,15 @@ export class P2pHostServer {
         myDeviceName: this.deviceName,
         myOs: process.platform === 'win32' ? 'windows' : 'linux',
         authenticate: (info) => this._authenticateClient(info),
-        rpcHandler: (method, params) => this.dispatchLocalRpc(method, params),
+        rpcHandler: (method, params, session) => {
+          if (session?.permission !== 'full' && method === 'bili.status') {
+            return this.dispatchLocalRpc(method,params).then(({authLink,...status}) => status);
+          }
+          if ((['extensionLibrary.get','extensionLibrary.change','bots.startPlatform','bots.stopPlatform','bots.stopBinding'].includes(method) || method.startsWith('login.') ||
+              (method.startsWith('bili.') && !['bili.status','bili.settingsGet','bili.actionLog'].includes(method)))
+              && session?.permission !== 'full') throw new Error('此操作需要完整控制权限');
+          return this.dispatchLocalRpc(method, params);
+        },
         streamReceiver: {
           onUploadStream: (id, meta, buf) => this._handleUploadStream(id, meta, buf),
           onDownloadStream: (id, meta, _sess, writer) => this._handleDownloadStream(id, meta, writer)

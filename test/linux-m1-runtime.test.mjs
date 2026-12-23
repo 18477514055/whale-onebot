@@ -129,7 +129,7 @@ test('HealthArchiveEngine bilingual fault dictionary, dual-track uptime, 4-label
   }
 });
 
-test('Linux 5-item doctor, systemd unit template & Host Daemon live HTTP + Token enforcement', async () => {
+test('Linux doctor including split GUI, systemd unit template & Host Daemon live HTTP + Token enforcement', async () => {
   const dir = makeTempDir('whale-m1-daemon-');
   const d = new WhaleLinuxDaemon({
     repoRoot: REPO_ROOT,
@@ -144,8 +144,7 @@ test('Linux 5-item doctor, systemd unit template & Host Daemon live HTTP + Token
       repoRoot: REPO_ROOT,
       nativeDir: path.join(REPO_ROOT, 'linux', 'native', process.arch === 'arm64' ? 'arm64' : 'x64')
     });
-    assert.equal(doc.checks.length, 5);
-    assert.deepEqual(doc.checks.map((c) => c.id), ['systemd', 'linger', 'filesystem', 'network', 'runtime']);
+    assert.deepEqual(doc.checks.map((c) => c.id), ['systemd', 'linger', 'filesystem', 'network', 'runtime', 'split-gui']);
 
     const unit = renderSystemdUnit({ nodeBin: '/usr/bin/node', daemonScript: '/opt/whale/host-daemon.mjs', whaleHome: dir });
     assert.match(unit, /WHALE_RUNTIME=linux/);
@@ -259,7 +258,9 @@ test('M1 real linuxConfig IIFE parser, terminal QR renderer, /healthz, qq/cmd & 
     assert.equal(startExt.ok, true);
     assert.equal(startExt.started.agent.skipped, true);
 
-    // qq/cmd 路由应成功写盘 cmd.json
+    // Never spawn a live QQ runtime during HTTP contract tests.
+    const intents = [];
+    d.supervisor.startQq = (id,opts) => {intents.push({id,opts});return {alreadyRunning:false};};
     const cmdRes = await (await fetch(`${addr.url}/api/host/bots/${created.bot.id}/qq/cmd`, {
       method: 'POST',
       headers,
@@ -267,6 +268,10 @@ test('M1 real linuxConfig IIFE parser, terminal QR renderer, /healthz, qq/cmd & 
     })).json();
     assert.equal(cmdRes.ok, true);
     assert.equal(cmdRes.sent, true);
+    assert.equal(intents.length,1);
+    assert.equal(intents[0].id,created.bot.id);
+    assert.ok(cmdRes.intentId);
+    assert.equal(intents[0].opts.manualQrId,cmdRes.intentId);
   } finally {
     await d.stop();
     fs.rmSync(dir, { recursive: true, force: true });

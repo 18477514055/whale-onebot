@@ -157,6 +157,16 @@ test('real loopback daemon to real MCP selection: only selected core changes; no
   assert.equal(mcp.servers[1].maxCallsPerMinute,limits.maxCallsPerMinute);
   assert.equal(mcp.servers[1].toolMounting,'meta'); assert.deepEqual(fs.readdirSync(other),previous);
   await call(selected(library,'remove','mcp',row)); assert.equal(getConfig().mcp.servers.length,2);
+  // The authenticated device RPC must hit the same generation-checked core, not
+  // the generic HTTP forwarder (which deliberately blocks /api/mcp/select).
+  const remote=(body)=>P2pHostServer.prototype.dispatchLocalRpc.call({daemon},'extensionLibrary.change',body);
+  const second=library.read().catalog.find(x=>x.kind==='mcp' && x.id!==row && !x.blocked);
+  assert.ok(second);
+  const ack=await remote({op:'add',kind:'mcp',id:second.id,revision:library.read().revision,confirm:true,...limits});
+  const pick={op:'apply',kind:'mcp',id:second.id,revision:ack.revision,confirm:true,botId:bot.id,coreId:bot.coreId};
+  await assert.rejects(remote({...pick,coreId:reg.bots[0].coreId}));
+  assert.equal((await remote(pick)).botId,bot.id);
+  assert.equal(getConfig().mcp.servers.find(e=>e.id===second.id)?.enabled,false);
   const hits=state.api;
   for(const route of ['/api/mcp/select','api/mcp/%73elect','/api/mcp/x/../select','/api/extension-library?peerId=local']) {
     for(const rpc of ['dash.post','dash.get','console_http']) {

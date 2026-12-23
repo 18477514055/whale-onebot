@@ -9,8 +9,8 @@ import ExtensionLibraryPage from './ExtensionLibraryPage.jsx';
  * - 技能市场（Whale OneBot 自有技能目录 + 已装启停/重载）
  * - MCP 市场与官方 Registry（15 款精选：手机友好 HTTP/SSE + 桌面推荐 stdio；在线检索 registry.modelcontextprotocol.io）
  */
-export default function MarketPage({ peerId, botId, botName = '', onChanged, hasDraft = false, localCoreId, onOpenExtensions, tabId }) {
-  const [tab, setTab] = useState(localCoreId ? 'library' : 'plugins');
+export default function MarketPage({ peerId, botId, botName = '', onChanged, hasDraft = false, libraryCoreId, onOpenExtensions, tabId }) {
+  const [tab, setTab] = useState(libraryCoreId ? 'library' : 'plugins');
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
   const [loadError, setLoadError] = useState('');
@@ -350,10 +350,10 @@ export default function MarketPage({ peerId, botId, botName = '', onChanged, has
         {tab !== 'library' && <button className="f-btn sm" disabled={busy} onClick={loadAll}>{busy ? '刷新中…' : '↻ 刷新'}</button>}
       </div>
 
-      {tab === 'library' && (localCoreId && peerId === 'local' ?
-        <ExtensionLibraryPage key={JSON.stringify([peerId,botId,localCoreId])} peerId={peerId} tabId={tabId}
-          target={{botId,coreId:localCoreId,name:botName}} onManage={onOpenExtensions} onApplied={onChanged} hasDraft={hasDraft} /> :
-        <div role="status">此设备不支持直接选用本机扩展库。可继续管理当前机器人的已装项目，不会写入本机。</div>)}
+      {tab === 'library' && (libraryCoreId ?
+        <ExtensionLibraryPage key={JSON.stringify([peerId,botId,libraryCoreId])} peerId={peerId} tabId={tabId}
+          target={{botId,coreId:libraryCoreId,name:botName}} onManage={onOpenExtensions} onApplied={onChanged} hasDraft={hasDraft} /> :
+        <div role="status">未确认目标设备的内置核心。请在目标设备本机选用扩展，不会改动其他设备。</div>)}
       {tab !== 'library' && loadError && <div role="alert">{loadError}</div>}
       {hasDraft && <div role="status">工作台有未保存的配置，保存后才可修改扩展。</div>}
       {toast && <div className="f-card accent-border" role="status" style={{ padding: '10px 14px' }}>{toast}</div>}

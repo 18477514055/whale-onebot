@@ -1,5 +1,5 @@
 /**
- * [layer: shell-linux] 双轨全栈健康档案与事故分型引擎（与 Android 1.3.32 HealthArchiveEngine / SessionSignals / LoginShortcutPolicy 100% 同口径）。
+ * [layer: shell-linux] 双轨健康档案与事故分型引擎（另提供 Android 紧凑档案的有限投影）。
  *
  * 核心能力：
  * - 双语故障翻译字典（覆盖 local.ticket_rule / native.lifecycle / 140022015 / -10004 / -10003 / 1006501 / B站重授权 / 抖音失效等）；
@@ -313,7 +313,7 @@ export function evaluateQqLoginShortcut(qq = {}, live = false) {
 export function evaluateBiliLoginShortcut(bili = {}) {
   const state = String(bili?.state || bili?.raw?.state || '').trim();
   const expected = String(bili?.expectedMid || bili?.raw?.expectedMid || bili?.mid || bili?.raw?.mid || '').trim();
-  const actual = String(bili?.actualMid || bili?.raw?.actualMid || bili?.mid || bili?.raw?.mid || '').trim();
+  const actual = String(bili?.actualMid || bili?.raw?.actualMid || bili?.selfId || bili?.raw?.selfId || bili?.mid || bili?.raw?.mid || '').trim();
   if (!expected) return SHORTCUT_STATES.PENDING;
   if (state === 'verified' && actual && expected === actual) return SHORTCUT_STATES.ONLINE;
   switch (state) {
@@ -422,19 +422,19 @@ export function desensitizeText(text) {
     .replace(/((?:SESSDATA|bili_jct|DedeUserID|ac_time_value|cookie|password|token|apiKey|api_key)["']?\s*[:=]\s*["']?)([^"'\s,;}{]+)/gi, '$1***REDACTED***');
 }
 
-function safeReadJsonlTail(filePath, maxBytes = 2 * 1024 * 1024) {
+function safeReadJsonlTail(filePath, maxBytes = 512 * 1024) {
   try {
     const st = fs.lstatSync(filePath);
-    if (!st.isFile() || st.size === 0) return { rows: [], badLines: 0, limited: false };
+    if (!st.isFile() || st.size === 0) return { rows: [], badLines: 0, limited: !st.isFile() };
     const readLen = Math.min(st.size, maxBytes);
     const startPos = Math.max(0, st.size - readLen);
     const buf = Buffer.allocUnsafe(readLen);
     const fd = fs.openSync(filePath, 'r');
-    try { fs.readSync(fd, buf, 0, readLen, startPos); } finally { fs.closeSync(fd); }
+    try { if (fs.readSync(fd, buf, 0, readLen, startPos) !== readLen) throw new Error('short read'); } finally { fs.closeSync(fd); }
     let text = buf.toString('utf8');
     if (startPos > 0) {
       const nl = text.indexOf('\n');
-      if (nl >= 0) text = text.slice(nl + 1);
+      text = nl >= 0 ? text.slice(nl + 1) : '';
     }
     const rows = [];
     let badLines = 0;
@@ -442,7 +442,7 @@ function safeReadJsonlTail(filePath, maxBytes = 2 * 1024 * 1024) {
       if (!line.trim()) continue;
       try {
         const parsed = JSON.parse(line);
-        if (parsed && typeof parsed === 'object') rows.push(parsed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rows.push(parsed);
         else badLines += 1;
       } catch {
         badLines += 1;
@@ -450,28 +450,29 @@ function safeReadJsonlTail(filePath, maxBytes = 2 * 1024 * 1024) {
     }
     return { rows, badLines, limited: startPos > 0 };
   } catch {
-    return { rows: [], badLines: 0, limited: false };
+    return { rows: [], badLines: 0, limited: true };
   }
 }
 
-function collectHealthFilesMap(healthDir, rangeDays = 7) {
+function collectHealthFilesMap(healthDir, rangeDays, quality) {
   const files = new Map();
   if (!healthDir || !fs.existsSync(healthDir)) return files;
   const cutoff = Date.now() - Math.max(1, Number(rangeDays) || 7) * 86_400_000;
   const minDay = new Date(cutoff - 86_400_000).toISOString().slice(0, 10).replace(/-/g, '');
   let names = [];
-  try { names = fs.readdirSync(healthDir).sort(); } catch { return files; }
+  try { names = fs.readdirSync(healthDir).sort(); } catch { quality.partial = true; return files; }
+  const maxDay = new Date(Date.now() + DAY_MS).toISOString().slice(0, 10).replace(/-/g, '');
   for (const name of names) {
-    const m = /^(events|traffic|flow)-(\d{8})\.jsonl$/.exec(name);
+    const m = /^(events|traffic|flow|forensics)-(\d{8})\.jsonl$/.exec(name);
     const isAnnot = name === 'annotations.jsonl';
     if (!m && !isAnnot) continue;
-    if (m && m[2] < minDay) continue;
+    if (m && (m[2] < minDay || m[2] > maxDay)) continue;
     const full = path.join(healthDir, name);
     try {
       const st = fs.lstatSync(full);
-      if (!st.isFile() || st.size > 32 * 1024 * 1024) continue;
-      files.set(`health/${name}`, () => fs.readFileSync(full));
-    } catch {}
+      if (!st.isFile() || (m?.[1] !== 'forensics' && st.size > 32 * 1024 * 1024)) { quality.partial = true; continue; }
+      files.set(`health/${name}`, m?.[1] === 'forensics' ? () => safeReadJsonlTail(full) : () => fs.readFileSync(full));
+    } catch { quality.partial = true; }
   }
   return files;
 }
@@ -558,6 +559,211 @@ function buildPassiveResourceAlerts(business = {}, botId = 'local') {
     }
   }
   return alerts;
+}
+
+const DAY_MS = 86_400_000;
+const metric = x => Number.isSafeInteger(x) && x >= 0 ? x : null;
+const ident = x => typeof x === 'string' && /^[\w.:-]{1,128}$/.test(x) && x !== 'null' ? x : '';
+const classified = r => r.pathType === 'native_lifecycle' || r.pathType === 'local_ticket_rule';
+
+function replayCollector(bot, output, quality, since, now) {
+  // Daily records can be longer than the 40-action latest snapshot. Keep one
+  // bounded, allow-listed copy; never pass the raw file or event payload to RPC.
+  const seen = new Map();
+  function add(doc) {
+    if (!doc || typeof doc !== 'object' || (doc.platform && String(doc.platform).toLowerCase() !== 'qq')) return;
+    if (doc._segmentScope && doc._segmentScope !== 'matched') return;
+    const at = metric(doc.capturedAt ?? doc.at ?? doc.tsWall);
+    if (!at || at < since || at > now || ['live', 'periodic_5m'].includes(doc.reason)) return;
+    const reason = ident(doc.reason) || '原因未记录';
+    const bootId = ident(doc.bootId), loginSegmentId = ident(doc.loginSegmentId), incidentId = ident(doc.incidentId);
+    const key = JSON.stringify([bootId, loginSegmentId, incidentId, at, reason]);
+    const summary = {};
+    for (const k of ['fdCount', 'memfdCount', 'msfFlaps5m', 'tailCount']) if (metric(doc[k]) != null) summary[k] = doc[k];
+    for (const k of ['timelineTruncated', 'actionsTruncated', 'archiveFailed']) if (typeof doc[k] === 'boolean') summary[k] = doc[k];
+    for (const [list, key] of [['topActions60m', 'action'], ['topRejects60m', 'key']]) {
+      if (Array.isArray(doc[list])) summary[list] = doc[list].slice(0, 12)
+        .filter(item => ident(item?.[key]) && metric(item?.count) != null)
+        .map(item => ({ [key]: item[key], count: item.count }));
+    }
+    const tail = Array.isArray(doc.last5mTimeline) ? doc.last5mTimeline : doc.tail;
+    if (Array.isArray(tail)) {
+      if (tail.length > 120) summary.timelineTruncated = true;
+      if (tail === doc.tail) {
+        // Historical anonymized archives have compact tuples, not action times.
+        summary.tail = tail.slice(-120).filter(Array.isArray).map(row => row.slice(0, 3)
+          .map(value => Number.isSafeInteger(value) ? value : ident(value)));
+      } else {
+        summary.last5mTimeline = tail.slice(-120).filter(row => ident(row?.action) && metric(row.at) && row.at <= at && row.at >= at - 300_000)
+          .map(row => ({ at: row.at, kind: ident(row.kind), action: row.action,
+            retcode: Number.isSafeInteger(row.retcode) ? row.retcode : null,
+            nativeResult: Number.isSafeInteger(row.nativeResult) ? row.nativeResult : null }));
+      }
+    }
+    if (!Object.keys(summary).length && !ident(doc.reason)) return;
+    const size = (summary.last5mTimeline?.length ?? summary.tail?.length ?? 0) * 100 + Object.keys(summary).length;
+    if (seen.get(key)?.size >= size) return;
+    seen.set(key, { size, row: { botId: bot.id, botName: bot.name || bot.id, at, reason, bootId, loginSegmentId, incidentId, summary } });
+    if (seen.size > 12) {
+      quality.partial = true;
+      const oldest = [...seen].reduce((a, b) => a[1].row.at <= b[1].row.at ? a : b);
+      seen.delete(oldest[0]);
+    }
+  }
+  function finish(files, stateDir, healthDir) {
+    for (const [name, read] of files) if (name.startsWith('health/forensics-')) {
+      const { rows, limited, badLines } = read();
+      quality.badLines += badLines;
+      quality.partial ||= limited || !!badLines;
+      rows.forEach(add);
+    }
+    for (const dir of [stateDir, healthDir]) {
+      const file = path.join(dir, 'forensics-latest.json');
+      try {
+        const st = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (!st) continue;
+        if (!st.isFile() || st.size > 256 * 1024) { quality.partial = true; continue; }
+        add(JSON.parse(fs.readFileSync(file, 'utf8')));
+      } catch { quality.badLines++; quality.partial = true; }
+    }
+    for (const { row } of seen.values()) output.push(row);
+  }
+  return { add, finish };
+}
+
+function loginEvidence(bot, replay, quality) {
+  const starts = [], terminals = new Map(), quick = [];
+  const ref = (...parts) => JSON.stringify(parts);
+  function onEvent(e, activeRun) {
+    if (e.code === 'PRE_OFFLINE_FORENSICS') {
+      replay.add({ ...e, ...e.snapshot });
+      return;
+    }
+    if (e.domain !== 'qq_auth' && !(!e.domain && e.platform?.toLowerCase() === 'qq')) return;
+    const identity = { bootId: ident(e.bootId), loginSegmentId: ident(e.loginSegmentId), incidentId: ident(e.incidentId) };
+    const scope = ref(e.deviceId ?? '', e.botId ?? '', e.slotId ?? '');
+    if (e.code === 'LOGIN_OK') { starts.push({ ...identity, scope }); return; }
+    if (activeRun && ['TOKEN_EXPIRED', 'KICKED_OFFLINE'].includes(e.code)) {
+      terminals.set(activeRun, { ...identity, scope, writtenAt: e.tsWall });
+      return;
+    }
+    if (!['QUICK_LOGIN_OBSERVATION', 'QUICK_LOGIN_STAGE', 'QUICK_LOGIN_FAILED'].includes(e.code)
+        || !metric(e.tsWall) || (e._segmentScope && e._segmentScope !== 'matched')) return;
+    const s = e.snapshot || {};
+    const nativeElapsedMs = metric(s.nativeElapsedMs) ?? metric(s.elapsedMs);
+    const entry = { ...identity, botId: bot.id, botName: bot.name || bot.id, at: e.tsWall,
+      code: e.code, source: ident(e.source), sourceCode: /^-?\d{1,9}$/.test(e.sourceCode) ? String(e.sourceCode) : null,
+      evidence: ident(e.evidence), operationId: ident(e.operationId), point: ident(s.point),
+      stage: ident(s.quickStage || s.stage), record: ident(s.quickRecord || s.record), flag: ident(s.quickFlag || s.flag),
+      listCount: metric(s.count) ?? metric(s.listCount), elapsedMs: nativeElapsedMs, nativeElapsedMs,
+      clickElapsedMs: metric(s.clickElapsedMs), previousSegmentId: ident(s.previousSegmentId),
+      previousIncidentId: ident(s.previousIncidentId), previousEndedAt: metric(s.previousEndedAt) };
+    if (quick.length >= 512) { quality.partial = true; quick.shift(); }
+    quick.push({ scope, entry });
+  }
+  function attach(runs) {
+    const bySegment = new Map(), endings = new Map(), lastOp = new Map();
+    const register = (map, key, r) => map.set(key, map.has(key) ? null : r);
+    for (const r of runs) {
+      const start = starts[r.run - 1], terminal = terminals.get(r.run);
+      if (!start?.bootId || !start.loginSegmentId || r.stop === 'invalid_start') continue;
+      r.bootId = start.bootId;
+      r.loginSegmentId = start.loginSegmentId;
+      r.points = Array(6).fill('');
+      register(bySegment, ref(start.scope, r.bootId, r.loginSegmentId), r);
+      if (!classified(r) || !terminal || terminal.scope !== start.scope) continue;
+      r.terminalWrittenAt = terminal.writtenAt;
+      r.incidentId = terminal.incidentId;
+      if (r.incidentId) register(endings, ref(start.scope, r.loginSegmentId, r.incidentId, r.stopAt), r);
+    }
+    for (const { scope, entry: q } of quick) {
+      const measured = q.evidence === 'observed';
+      const point = /^T[0-5]$/.test(q.point) ? Number(q.point[1]) : -1;
+      const flag = measured && q.source === 'native.login_list' ? q.flag || 'unknown' : 'unread';
+      if (point >= 0 && point <= 3 && q.code === 'QUICK_LOGIN_OBSERVATION') {
+        const r = bySegment.get(ref(scope, q.bootId, q.loginSegmentId));
+        if (r && q.at >= r.startAt && (!r.stopAt || q.at <= r.stopAt || (r.incidentId && q.incidentId === r.incidentId))) {
+          q.linkedRun = r.run;
+          r.points[point] = flag;
+        }
+        continue;
+      }
+      // A fresh boot normally has no segment. Don't rewrite its raw segment ID
+      // or associate it by proximity: require all references and a unique end.
+      const r = endings.get(ref(scope, q.previousSegmentId, q.previousIncidentId, q.previousEndedAt));
+      if (!r || !q.operationId || !q.bootId || q.at < r.stopAt || q.at - r.stopAt > DAY_MS
+          || (q.loginSegmentId && q.loginSegmentId !== r.loginSegmentId)) continue;
+      const op = ref(q.bootId, q.operationId);
+      if (lastOp.get(r) !== op) {
+        if (!measured || !['native.login_list', 'local.lifecycle', 'native.quick_login'].includes(q.source)) continue;
+        lastOp.set(r, op);
+        r.points[4] = r.points[5] = '';
+        r.quickAt = r.nativeMs = null;
+        r.quickCode = r.quickStage = '';
+      }
+      q.linkedRun = r.run;
+      if (q.code === 'QUICK_LOGIN_OBSERVATION') {
+        if (point === 4 || point === 5) r.points[point] = flag;
+      } else if (measured && ['native.quick_login', 'local.lifecycle'].includes(q.source)) {
+        r.quickAt = q.at;
+        r.nativeMs = q.nativeElapsedMs;
+        r.quickStage = q.stage;
+        r.quickCode = q.source === 'native.quick_login' ? q.sourceCode : '';
+      }
+    }
+    return quick.map(q => q.entry);
+  }
+  return { onEvent, attach };
+}
+
+// Android fromCompactJson reads the v2 field names, and interprets absent
+// numeric diagnostics as unavailable. Do not manufacture zeros or map gaps,
+// restarts, quick refusals and daemon alerts to confirmed session endings.
+export function serializeArchiveV2(report) {
+  const generatedAt = report.generatedAt || Date.now();
+  const dayStart = new Date(generatedAt).setHours(0, 0, 0, 0);
+  const runs = (report.loginRuns || []).filter(r => !r.listenerOnly && r.startAt && r.stop !== 'invalid_start');
+  const segments = runs.slice(0, 40).map(r => {
+    const closed = classified(r);
+    const endAt = closed ? r.stopAt : 0;
+    const lastObservedAt = endAt || r.through || r.startAt;
+    return {
+      status: closed ? 'closed' : r.pathType === 'unclosed' ? 'pending' : 'unknown', active: false,
+      loginSegmentId: ident(r.loginSegmentId), bootId: ident(r.bootId), startCode: 'LOGIN_OK',
+      startAt: r.startAt, lastObservedAt, endAt, endSource: closed ? r.endSource : '',
+      endReason: closed ? translateFault(r.endSource).title : '缺少可核对的下线终点',
+      mainDurationMs: Math.max(0, lastObservedAt - r.startAt), protocolReadyAt: r.readyAt,
+      sampleCount: r.samples, sampleGaps: r.tailGap || r.stop === 'sample_gap' ? 1 : 0,
+      firstTicketErrorAt: r.firstTicketErrorAt, lastInboundAt: r.lastInboundAt, lastOutboundOkAt: r.lastOutboundOkAt,
+      ticketPendingSamples: r.ticketPendingSamples, terminalWindowErrors: r.terminalWindowErrors,
+      quickAt: r.quickAt, quickStage: r.quickStage, quickCode: r.quickCode,
+      nativeMs: metric(r.nativeMs), points: r.points
+    };
+  });
+  const incidents = runs.filter(classified).map(r => {
+    const fault = translateFault(r.endSource);
+    const raw = { src: 'container', source: r.endSource, evidence: 'observed', code: r.stop,
+      incidentId: ident(r.incidentId), loginSegmentId: ident(r.loginSegmentId), bootId: ident(r.bootId),
+      tsWall: r.terminalWrittenAt || r.stopAt, observedAt: r.stopAt };
+    return { ...raw, incidentKey: `run:${r.botId}:${r.run}:${r.startAt}`, titleZh: fault.title, adviceZh: fault.advice,
+      domain: 'qq_auth', attribution: 'unknown', severity: 'fatal', isOffline: true, isError: true,
+      firstAt: raw.tsWall, lastAt: raw.tsWall, count: 1, rawEvents: [raw] };
+  });
+  const durations = segments.filter(s => s.status === 'closed' && s.mainDurationMs > 0)
+    .map(s => s.mainDurationMs).sort((a, b) => a - b);
+  const middle = Math.floor(durations.length / 2);
+  const today = incidents.filter(i => i.lastAt >= dayStart).length;
+  const week = incidents.filter(i => i.lastAt >= generatedAt - 7 * DAY_MS).length;
+  const total = incidents.length;
+  // Always partial: this projection includes verified terminal events, not
+  // Android's complete raw diagnostics, annotations or per-code statistics.
+  const summary = { partial: true, unreadableRecords: report.dataQuality?.badLines || 0,
+    totalEvents: total, totalIncidents: total, totalOffline: total, totalErrors: total,
+    todayOffline: today, todayErrors: today, todayFatal: today, weekOffline: week, weekErrors: week,
+    byDomain: { qq_auth: total }, byAttribution: { unknown: total }, maxOnlineMs: durations.at(-1) || 0,
+    medianOnlineMs: durations.length ? Math.floor((durations[middle] + durations[(durations.length - 1) >> 1]) / 2) : 0 };
+  return JSON.stringify({ archiveVersion: 2, generatedAt, rangeDays: report.rangeDays, summary,
+    segments, incidents, codeStats: [], unmatchedAnnotations: [] });
 }
 
 export class HealthArchiveEngine {
@@ -679,8 +885,8 @@ export class HealthArchiveEngine {
         totalMs,
         protocolOnlineMs,
         aiResponsiveMs,
-        protocolUptimePct: totalMs > 0 ? Number(((protocolOnlineMs / totalMs) * 100).toFixed(2)) : 100,
-        aiUptimePct: totalMs > 0 ? Number(((aiResponsiveMs / totalMs) * 100).toFixed(2)) : 100
+        protocolUptimePct: totalMs > 0 ? Number(((protocolOnlineMs / totalMs) * 100).toFixed(2)) : null,
+        aiUptimePct: totalMs > 0 ? Number(((aiResponsiveMs / totalMs) * 100).toFixed(2)) : null
       },
       annotationLabels: ANNOTATION_LABELS,
       deliveryAnnotationLabels: DELIVERY_ANNOTATION_LABELS
@@ -710,12 +916,16 @@ export class HealthArchiveEngine {
     const preOfflineForensics = [];
     const platformShortcuts = [];
     const botTrackSummaries = [];
-    const qualityTotals = { eventLoss: 0, businessLoss: 0, badLines: 0, unmatchedSamples: 0 };
+    const qualityTotals = { eventLoss: 0, businessLoss: 0, badLines: 0, unmatchedSamples: 0, partial: false };
+    rangeDays = Math.min(30, Math.max(1, Number(rangeDays) || 7));
+    const generatedAt = Date.now();
 
     for (const bot of targetBots) {
-      const stateDir = bot?.paths?.stateDir || '';
-      const healthDir = stateDir ? path.join(stateDir, 'health') : '';
       const qqRt = bot?.runtime?.qq || {};
+      const split = qqRt.runMode === 'split-gui';
+      const root = bot?.paths?.stateDir || '';
+      const stateDir = split && root ? path.join(root,'listener') : root;
+      const healthDir = stateDir ? path.join(stateDir, 'health') : '';
       const biliRt = bot?.runtime?.bili || {};
       const douyinRt = bot?.runtime?.douyin || {};
 
@@ -745,7 +955,7 @@ export class HealthArchiveEngine {
           botId: bot.id,
           botName: bot.name || bot.id,
           platform: 'bili',
-          bindingId: 'initial-bilibili',
+          bindingId: biliRt.bindingId || 'initial-bilibili',
           state: st.id,
           label: st.label,
           action: st.action,
@@ -766,49 +976,61 @@ export class HealthArchiveEngine {
         });
       }
 
-      if (!healthDir || !fs.existsSync(healthDir)) continue;
+      if (!healthDir) continue;
 
       // 2. 复用 scripts/verify-login-run.mjs 的实盘分钟轨与登录段复算
-      const filesMap = collectHealthFilesMap(healthDir, rangeDays);
+      const filesMap = collectHealthFilesMap(healthDir, rangeDays, qualityTotals);
+      const replay = replayCollector(bot, preOfflineForensics, qualityTotals, generatedAt - rangeDays * DAY_MS, generatedAt);
+      const evidence = loginEvidence(bot, replay, qualityTotals);
       if ([...filesMap.keys()].some((k) => k.startsWith('health/events-'))) {
         try {
-          const verified = verifyTracks(filesMap, { hours: hours === 168 ? 168 : 24 });
+          const verified = verifyTracks(filesMap, { hours: hours === 168 ? 168 : 24, onEvent: evidence.onEvent });
           qualityTotals.eventLoss += verified.quality?.eventLoss || 0;
           qualityTotals.businessLoss += verified.quality?.businessLoss || 0;
           qualityTotals.unmatchedSamples += verified.quality?.unmatchedSamples || 0;
           const badCount = Object.values(verified.quality?.invalidRows || {}).reduce((a, b) => a + (Number(b) || 0), 0);
           qualityTotals.badLines += badCount;
 
+          const botRuns = [];
           for (const r of verified.runs || []) {
-            const pathType = r.stop === 'unclosed'
-              ? 'unclosed'
-              : r.endSource === 'local.ticket_rule'
-                ? 'local_ticket_rule'
-                : r.endSource === 'native.lifecycle'
-                  ? 'native_lifecycle'
-                  : r.endSource === 'local.lifecycle'
-                    ? 'local_lifecycle'
-                    : 'other';
+            const pathType = r.stop === 'unclosed' ? 'unclosed'
+              : !r.stopAt || r.conflict ? 'other'
+                : r.stop === 'TOKEN_EXPIRED' && r.endSource === 'local.ticket_rule' ? 'local_ticket_rule'
+                  : r.stop === 'KICKED_OFFLINE' && r.endSource === 'native.lifecycle' ? 'native_lifecycle'
+                    : r.endSource === 'local.lifecycle' ? 'local_lifecycle' : 'other';
             if (pathType === 'local_ticket_rule') incidentBreakdown.localTicketRule += 1;
             else if (pathType === 'native_lifecycle') incidentBreakdown.nativeLifecycle += 1;
             else if (pathType === 'local_lifecycle') incidentBreakdown.localLifecycle += 1;
             else if (pathType === 'unclosed') incidentBreakdown.unclosed += 1;
             else incidentBreakdown.other += 1;
 
-            loginRuns.push({
+            botRuns.push({
               botId: bot.id,
-              botName: bot.name || bot.id,
+              botName: (bot.name || bot.id) + (split ? ' · 仅听筒号' : ''),
+              listenerOnly: split,
               pathType,
               ...r
             });
           }
 
+          quickLoginHistory.push(...evidence.attach(botRuns));
+          loginRuns.push(...botRuns);
           const alerts = buildPassiveResourceAlerts(verified.business, bot.id);
           passiveResourceAlerts.push(...alerts);
+          const windows = (verified.business?.windows || []).filter(w => w.complete);
+          const median = key => {
+            const values = windows.map(w => w[key]).sort((a,b) => a-b);
+            const mid = Math.floor(values.length / 2);
+            return !values.length ? null : (values.length % 2 ? values[mid] : (values[mid-1]+values[mid])/2);
+          };
           botTrackSummaries.push({
             botId: bot.id,
             botName: bot.name || bot.id,
-            covered: verified.covered,
+            listenerOnly: split,
+            covered: !split && verified.covered,
+            hours:verified.hours,
+            medianGroups:median('groups'),
+            medianEffective:median('effective'),
             selectedRun: verified.selected,
             completeWindows: verified.business?.completeWindows || 0,
             totalWindows: verified.business?.windows?.length || 0,
@@ -817,78 +1039,35 @@ export class HealthArchiveEngine {
             coreResources: verified.business?.core || [],
             annotations: verified.business?.annotations || { delivery_observed: 0, delivery_not_seen: 0, unlinked: 0 }
           });
-        } catch {}
+        } catch { qualityTotals.eventLoss++; qualityTotals.partial = true; }
+      } else if (plats.includes('qq')) {
+        qualityTotals.partial = true;
       }
-
-      // 3. 快登六时点（T0~T5）与阶段证据 + 掉线前 5 分钟回放
-      const eventFileNames = [...filesMap.keys()]
-        .filter((k) => k.startsWith('health/events-'))
-        .sort()
-        .slice(-3);
-      for (const rel of eventFileNames) {
-        const full = path.join(healthDir, rel.slice('health/'.length));
-        const { rows, badLines } = safeReadJsonlTail(full, 1024 * 1024);
-        qualityTotals.badLines += badLines;
-        for (const ev of rows) {
-          if (ev.code === 'QUICK_LOGIN_OBSERVATION' || ev.code === 'QUICK_LOGIN_STAGE' || ev.code === 'QUICK_LOGIN_FAILED') {
-            quickLoginHistory.push({
-              botId: bot.id,
-              botName: bot.name || bot.id,
-              at: ev.tsWall || ev.observedAt || 0,
-              code: ev.code,
-              source: ev.source || '',
-              sourceCode: ev.sourceCode || null,
-              loginSegmentId: ev.loginSegmentId || '',
-              operationId: ev.operationId || '',
-              point: ev.snapshot?.point || '',
-              stage: ev.snapshot?.quickStage || ev.snapshot?.stage || '',
-              record: ev.snapshot?.quickRecord || ev.snapshot?.record || '',
-              flag: ev.snapshot?.quickFlag || ev.snapshot?.flag || '',
-              listCount: ev.snapshot?.listCount ?? null,
-              elapsedMs: ev.snapshot?.elapsedMs ?? null,
-              detail: desensitizeText(ev.detail || '').slice(0, 200)
-            });
-          } else if (ev.code === 'PRE_OFFLINE_FORENSICS') {
-            preOfflineForensics.push({
-              botId: bot.id,
-              botName: bot.name || bot.id,
-              at: ev.tsWall || 0,
-              reason: ev.snapshot?.reason || ev.detail || '',
-              summary: ev.snapshot || {}
-            });
-          }
-        }
-      }
-
-      // 4. 读取最新的 forensics-latest.json（掉线前 5 分钟动作回放快照）
-      const forensicsFile = path.join(healthDir, 'forensics-latest.json');
-      if (fs.existsSync(forensicsFile)) {
-        try {
-          const doc = JSON.parse(fs.readFileSync(forensicsFile, 'utf8'));
-          preOfflineForensics.push({
-            botId: bot.id,
-            botName: bot.name || bot.id,
-            at: doc.capturedAt || doc.at || fs.statSync(forensicsFile).mtimeMs,
-            reason: doc.reason || 'latest-forensics',
-            summary: doc
-          });
-        } catch {}
-      }
+      replay.finish(filesMap, stateDir, healthDir);
     }
 
     loginRuns.sort((a, b) => (b.startAt || 0) - (a.startAt || 0));
     quickLoginHistory.sort((a, b) => (b.at || 0) - (a.at || 0));
     preOfflineForensics.sort((a, b) => (b.at || 0) - (a.at || 0));
+    let replayBytes = 0;
+    const boundedReplay = [];
+    for (const item of preOfflineForensics) {
+      replayBytes += Buffer.byteLength(JSON.stringify(item));
+      if (boundedReplay.length >= 12 || replayBytes > 160 * 1024) { qualityTotals.partial = true; break; }
+      boundedReplay.push(item);
+    }
+    qualityTotals.partial ||= loginRuns.length > 60 || quickLoginHistory.length > 80 || passiveResourceAlerts.length > 40;
 
     return {
       ...base,
       schemaVersion: 3,
+      generatedAt,
       rangeDays,
       incidentBreakdown,
       loginRuns: loginRuns.slice(0, 60),
       quickLoginHistory: quickLoginHistory.slice(0, 80),
       passiveResourceAlerts: passiveResourceAlerts.slice(0, 40),
-      preOfflineForensics: preOfflineForensics.slice(0, 12),
+      preOfflineForensics: boundedReplay,
       platformShortcuts,
       botTrackSummaries,
       dataQuality: qualityTotals

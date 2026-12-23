@@ -120,7 +120,10 @@ test('13Q-C: config-legacy.js P1 defaults match calibrated baseline and SAFE_BEH
   assert.equal(DEFAULT_CONFIG.send.maxPerMinute, 6);
   assert.equal(DEFAULT_CONFIG.send.maxPerHour, 80);
   assert.equal(DEFAULT_CONFIG.send.globalMaxPerMinute, 10);
-  assert.equal(DEFAULT_CONFIG.send.globalMaxPerHour, 180);
+  // Unconfigured runtime, not the separately selected 180/h preset.
+  assert.equal(DEFAULT_CONFIG.send.globalMaxPerHour, 150);
+  assert.match(fs.readFileSync('android/container-bot.mjs','utf8'), /globalMaxPerHour:\s*150\b/);
+  assert.match(fs.readFileSync('src/protocol-standalone.mjs','utf8'), /globalMaxPerHour:\s*150\b/);
   assert.equal(DEFAULT_CONFIG.send.dedupWindowMs, 600000);
   assert.equal(DEFAULT_CONFIG.send.dedupMaxTargets, 3);
   assert.equal(DEFAULT_CONFIG.antiRisk.enabled, true);

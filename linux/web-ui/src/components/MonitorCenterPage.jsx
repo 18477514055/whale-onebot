@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiJson, callPeerConsole, callPeerRpc, osBadge } from '../api.js';
 import { parseQqHealth } from '../utils/qqHealth.js';
+import { aggregateHealthArchives, normalizeHealthArchive, quickReceiptText } from '../utils/healthArchive.js';
 import BotDashboardPanel from './BotDashboardPanel.jsx';
 
 /**
@@ -29,7 +30,8 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
   const [dashTab, setDashTab] = useState('full'); // 'full' | 'incidents' | 'usage' | 'sessions' | 'metrics'
   const [dashLoading, setDashLoading] = useState(false);
   const [dashStatus, setDashStatus] = useState(null);
-  const [dashIncidents, setDashIncidents] = useState([]);
+  const [dashIncidents, setDashIncidents] = useState(null);
+  const [quickPending, setQuickPending] = useState(false);
   const [dashUsage, setDashUsage] = useState(null);
   const [dashSessions, setDashSessions] = useState([]);
   const [dashMetrics, setDashMetrics] = useState(null);
@@ -67,14 +69,11 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             isLocal ? apiJson(`${prefix}/doctor`) : ((peer.os || '').toLowerCase() === 'linux' ? callPeerRpc(peer.peerId, 'host.doctor', {}) : Promise.resolve(snap?.doctor || null)),
             isLocal ? apiJson(`${prefix}/health-archive`) : callPeerRpc(peer.peerId, 'health.archive', { rangeDays: 7 }),
             isLocal ? apiJson(`${prefix}/monitor/telemetry?limit=120`) : callPeerRpc(peer.peerId, 'monitor.telemetry', { limit: 100 }).catch(() => null),
-            activeBot ? callPeerRpc(peer.peerId, 'bili.status', { botId: activeBot.id, bindingId: 'initial-bilibili' }) : Promise.resolve(null),
+            activeBot ? callPeerRpc(peer.peerId, 'bili.status', { botId: activeBot.id, bindingId: activeBot.runtime?.bili?.bindingId || 'initial-bilibili' }) : Promise.resolve(null),
             activeBot ? callPeerRpc(peer.peerId, 'douyin.summary', { botId: activeBot.id }) : Promise.resolve(null)
           ]);
           const archRaw = archRes.status === 'fulfilled' ? archRes.value : null;
-          let archive = archRaw?.archive || archRaw;
-          if (archRaw?.archiveJson) {
-            try { archive = JSON.parse(archRaw.archiveJson); } catch { archive = null; }
-          }
+          const archive = normalizeHealthArchive(archRaw);
           const telemetry = telRes.status === 'fulfilled' && telRes.value?.ok ? telRes.value : null;
 
           return {
@@ -130,11 +129,10 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
         callPeerConsole(dashPeerId, `api/sessions${qAnd(`limit=20${platParam}`)}`),
         callPeerConsole(dashPeerId, `api/metrics${q}`)
       ]);
-      if (stRes.status === 'fulfilled') setDashStatus(stRes.value);
-      if (incRes.status === 'fulfilled') {
-        const g = incRes.value?.groups || incRes.value?.incidents || incRes.value?.items || [];
-        setDashIncidents(Array.isArray(g) ? g : []);
-      }
+      setDashStatus(stRes.status === 'fulfilled' ? stRes.value : null);
+      const g = incRes.status === 'fulfilled' && incRes.value?.ok !== false
+        ? incRes.value?.groups ?? incRes.value?.incidents ?? incRes.value?.items : null;
+      setDashIncidents(Array.isArray(g) ? g : null);
       if (usgRes.status === 'fulfilled') setDashUsage(usgRes.value);
       if (sesRes.status === 'fulfilled') {
         const s = sesRes.value?.sessions || sesRes.value?.items || (Array.isArray(sesRes.value) ? sesRes.value : []);
@@ -193,10 +191,8 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
   const summary = useMemo(() => {
     const onlinePeers = filtered.filter((r) => r.connected).length;
     let alertCount = 0;
-    let protoSum = 0;
-    let aiSum = 0;
-    let statCount = 0;
-    let kaSum = 0;
+    const protocols = [], responses = [], keepAlive = [];
+    const average = values => values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : null;
     for (const r of filtered) {
       if (!r.connected) continue;
       const activePlats = Array.isArray(r.activeBot?.platforms) && r.activeBot.platforms.length ? r.activeBot.platforms : ['qq'];
@@ -205,27 +201,27 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
         alertCount++;
       }
       if ((filterPlatform === 'all' || filterPlatform === 'bilibili') && (activePlats.includes('bilibili') || activePlats.includes('bili'))
-        && (r.bili?.state === 'expired' || r.bili?.state === 'error')) {
+        && ['expired','reauth_required','authorization_failed','error'].includes(r.bili?.state)) {
         alertCount++;
       }
       if ((filterPlatform === 'all' || filterPlatform === 'douyin') && activePlats.includes('douyin')
         && r.douyin?.state === 'expired') {
         alertCount++;
       }
-      kaSum += Number(r.snapshot?.keepAliveScore ?? 100);
-      protoSum += Number(r.archive?.dualTrackStats?.protocolUptimePct ?? 100);
-      aiSum += Number(r.archive?.dualTrackStats?.aiUptimePct ?? 100);
-      statCount++;
+      if (Number.isFinite(r.snapshot?.keepAliveScore)) keepAlive.push(r.snapshot.keepAliveScore);
+      const stats = r.archive?.dualTrackStats;
+      if (stats?.totalMs > 0 && Number.isFinite(stats.protocolUptimePct)) protocols.push(stats.protocolUptimePct);
+      if (stats?.totalMs > 0 && Number.isFinite(stats.aiUptimePct)) responses.push(stats.aiUptimePct);
     }
     return {
       onlinePeers,
       totalPeers: filtered.length,
       alertCount,
-      avgKa: statCount ? Math.round(kaSum / statCount) : 100,
-      avgProtoUptime: statCount ? Math.round(protoSum / statCount) : 100,
-      avgAiUptime: statCount ? Math.round(aiSum / statCount) : 100
+      avgKa: average(keepAlive),
+      avgProtoUptime: average(protocols),
+      avgAiUptime: average(responses)
     };
-  }, [filtered]);
+  }, [filtered, filterPlatform]);
 
   const telemetryBots = useMemo(() => {
     const out = [];
@@ -299,54 +295,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
   const currentDashRow = onlineRows.find((r) => r.peer.peerId === dashPeerId);
   const currentDashBots = currentDashRow?.bots || [];
 
-  // 聚合手机端 1.3.31~1.3.32 同口径全平台异常登录直达、终止路径分型、登录段、被动资源告警、快登六时点与掉线前回放
-  const unifiedIntel = useMemo(() => {
-    const shortcuts = [];
-    const breakdown = { localTicketRule: 0, nativeLifecycle: 0, localLifecycle: 0, unclosed: 0, other: 0 };
-    const runs = [];
-    const resourceAlerts = [];
-    const quickHistory = [];
-    const forensics = [];
-    for (const r of filtered) {
-      if (!r.connected) continue;
-      const arch = r.archive || {};
-      const bd = arch.incidentBreakdown || {};
-      breakdown.localTicketRule += Number(bd.localTicketRule || 0);
-      breakdown.nativeLifecycle += Number(bd.nativeLifecycle || 0);
-      breakdown.localLifecycle += Number(bd.localLifecycle || 0);
-      breakdown.unclosed += Number(bd.unclosed || 0);
-      breakdown.other += Number(bd.other || 0);
-      for (const sc of arch.platformShortcuts || []) {
-        const normPlat = sc.platform === 'bili' ? 'bilibili' : sc.platform;
-        if (filterPlatform !== 'all' && normPlat !== filterPlatform) continue;
-        shortcuts.push({ ...sc, platform: normPlat, peerId: r.peer.peerId, peerName: r.peer.name });
-      }
-      for (const run of arch.loginRuns || []) {
-        runs.push({ ...run, peerId: r.peer.peerId, peerName: r.peer.name });
-      }
-      for (const al of arch.passiveResourceAlerts || []) {
-        resourceAlerts.push({ ...al, peerId: r.peer.peerId, peerName: r.peer.name });
-      }
-      for (const qh of arch.quickLoginHistory || []) {
-        quickHistory.push({ ...qh, peerId: r.peer.peerId, peerName: r.peer.name });
-      }
-      for (const fo of arch.preOfflineForensics || []) {
-        forensics.push({ ...fo, peerId: r.peer.peerId, peerName: r.peer.name });
-      }
-    }
-    runs.sort((a, b) => (b.startAt || 0) - (a.startAt || 0));
-    quickHistory.sort((a, b) => (b.at || 0) - (a.at || 0));
-    forensics.sort((a, b) => (b.at || 0) - (a.at || 0));
-    return {
-      actionShortcuts: shortcuts.filter((s) => s.action),
-      allShortcuts: shortcuts,
-      breakdown,
-      runs: runs.slice(0, 20),
-      resourceAlerts: resourceAlerts.slice(0, 20),
-      quickHistory: quickHistory.slice(0, 24),
-      forensics: forensics.slice(0, 8)
-    };
-  }, [filtered, filterPlatform]);
+  const unifiedIntel = useMemo(() => aggregateHealthArchives(filtered, filterPlatform), [filtered, filterPlatform]);
 
   const exportPeerBundle = async (peerId, peerName) => {
     try {
@@ -398,16 +347,16 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
           <div className="metric-val">{summary.onlinePeers} / {summary.totalPeers}</div>
         </section>
         <section className="f-card">
-          <div className="caption">活跃告警</div>
-          <div className="metric-val" style={{ color: summary.alertCount > 0 ? 'var(--statusErrFg)' : 'var(--statusOkFg)' }}>{summary.alertCount}</div>
+          <div className="caption">快照中的告警</div>
+          <div className="metric-val" style={{ color: summary.alertCount > 0 ? 'var(--statusErrFg)' : undefined }}>{summary.alertCount || '未见记录'}</div>
         </section>
         <section className="f-card">
           <div className="caption">协议端双轨在线率</div>
-          <div className="metric-val">{summary.avgProtoUptime}%</div>
+          <div className="metric-val">{summary.avgProtoUptime == null ? '未采集' : `${summary.avgProtoUptime}%`}</div>
         </section>
         <section className="f-card">
           <div className="caption">AI 完整响应率 / 保活分</div>
-          <div className="metric-val">{summary.avgAiUptime}% · {summary.avgKa}分</div>
+          <div className="metric-val">{summary.avgAiUptime == null ? '未采集' : `${summary.avgAiUptime}%`} · {summary.avgKa == null ? '—' : `${summary.avgKa}分`}</div>
         </section>
       </div>
 
@@ -434,15 +383,17 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
                 </div>
                 <div className="row" style={{ gap: 6 }}>
                   <span className="f-pill err">{sc.label}</span>
-                  {sc.platform === 'qq' && sc.quickLoginResultCode !== '140022015' && (
-                    <button className="f-btn sm" onClick={async () => {
+                  {sc.platform === 'qq' && String(sc.quickLoginResultCode) !== '140022015' && (
+                    <button className="f-btn sm" disabled={quickPending} onClick={async () => {
+                      setQuickPending(true);
                       try {
-                        await callPeerRpc(sc.peerId, 'login.quickLogin', { botId: sc.botId });
-                        notify(`已向 ${sc.peerName}/${sc.botName} 发送单次免扫码快登请求`);
-                      } catch (e) { notify(`快登失败：${e.message}`); }
+                        const receipt = await callPeerRpc(sc.peerId, 'login.quickLogin', { botId: sc.botId });
+                        notify(`${sc.peerName}/${sc.botName}：${quickReceiptText(receipt)}`);
+                      } catch (e) { notify(`快登请求未确认：${e.message}`); }
+                      finally { setQuickPending(false); }
                     }}>⚡ 快登</button>
                   )}
-                  <button className="f-btn sm primary" onClick={() => onOpenPlatform({ peerId: sc.peerId, peerName: sc.peerName, botId: sc.botId, botName: sc.botName, platform: sc.platform, origin: 'monitor' })}>
+                  <button className="f-btn sm primary" onClick={() => onOpenPlatform({ peerId: sc.peerId, peerName: sc.peerName, botId: sc.botId, botName: sc.botName, platform: sc.platform, bindingId:sc.bindingId, origin: 'monitor' })}>
                     直达登录页 →
                   </button>
                 </div>
@@ -453,16 +404,18 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
       )}
 
       {/* 1.3.31 终止路径分型 + 登录段 + 被动资源告警 + 快登六时点证据 */}
-      <section className="f-card col" style={{ gap: 12 }}>
+      {(filterPlatform === 'all' || filterPlatform === 'qq') && <section className="f-card col" style={{ gap: 12 }}>
         <div className="f-card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
           <div>
-            <h2 className="f-card-title">🔬 事故分型 · 登录段复算 · 资源与快登取证（对齐手机端 1.3.32）</h2>
+            <h2 className="f-card-title">🔬 事故分型 · QQ 登录段与快登取证</h2>
             <div className="caption">严格区分「本地票据规则保护停止 (local.ticket_rule)」与「QQ 原生明确下线通知 (native.lifecycle)」，不把退出 42、快登拒绝和清理回调计为新掉线。</div>
           </div>
           <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-            <span className="f-pill warn">本地票据规则：{unifiedIntel.breakdown.localTicketRule} 段</span>
-            <span className="f-pill err">原生下线通知：{unifiedIntel.breakdown.nativeLifecycle} 段</span>
-            <span className="f-pill ok">活跃未闭合：{unifiedIntel.breakdown.unclosed} 段</span>
+            {unifiedIntel.breakdown ? <>
+              {unifiedIntel.breakdown.localTicketRule > 0 && <span className="f-pill warn">本地票据规则：{unifiedIntel.breakdown.localTicketRule} 段</span>}
+              {unifiedIntel.breakdown.nativeLifecycle > 0 && <span className="f-pill err">原生下线通知：{unifiedIntel.breakdown.nativeLifecycle} 段</span>}
+              {unifiedIntel.breakdown.unclosed > 0 && <span className="f-pill">未闭合：{unifiedIntel.breakdown.unclosed} 段，在线状态待核</span>}
+            </> : <span className="f-pill">登录段证据不足，暂不能分型</span>}
             {onlineRows.filter((r) => r.peer.peerId !== 'local').map((r) => (
               <button key={r.peer.peerId} className="f-btn sm subtle" onClick={() => exportPeerBundle(r.peer.peerId, r.peer.name)}>
                 导出 {r.peer.name} 诊断包
@@ -471,6 +424,18 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
           </div>
         </div>
 
+        {unifiedIntel.warnings.map((warning, i) => <div className="caption" key={i}>{warning}</div>)}
+        {unifiedIntel.workloads.length > 0 && <div className="col" style={{gap:6}}>
+          <strong>最近登录段 · 群聊负载与收发</strong>
+          <div className="caption">只统计同段完整的 15 分钟窗。消息号回执不代表对端可见；缺项显示「—」。</div>
+          {unifiedIntel.workloads.map(w => <div className="f-list-row" key={JSON.stringify([w.peerId,w.botId])}>
+            <div>
+              <strong>{w.peerName} / {w.botName || w.botId} · 第 {w.run} 段</strong>
+              <div>每刻钟中位数：有效入站 {w.effective ?? '—'} 条，活跃群 {w.groups ?? '—'} 个</div>
+              <div className="caption">{w.hours ? `前 ${w.hours} 小时内` : ''}共 {w.windows} 窗 · 群入站 {w.groupIn ?? '—'} · 有效 {w.valid ?? '—'} · 提交 {w.submitted ?? '—'} · 消息号回执 {w.receipts ?? '—'}</div>
+            </div>
+          </div>)}
+        </div>}
         {unifiedIntel.resourceAlerts.length > 0 && (
           <div className="col" style={{ gap: 6 }}>
             <strong style={{ fontSize: 13 }}>⚠️ 被动资源与落盘预警（{unifiedIntel.resourceAlerts.length}）</strong>
@@ -494,16 +459,16 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
               <div key={`${run.peerId}-${run.botId}-${run.startAt}-${i}`} className="f-list-row">
                 <div>
                   <strong>#{run.run} {run.botName}</strong>
-                  <span className="caption"> [{run.peerName}] · {run.startAt ? new Date(run.startAt).toLocaleString() : '—'} → {run.stopAt ? new Date(run.stopAt).toLocaleString() : '运行中'}</span>
+                  <span className="caption"> [{run.peerName}] · {new Date(run.startAt).toLocaleString()} → {run.stopAt ? new Date(run.stopAt).toLocaleString() : '终点待核'}</span>
                   <div className="caption">
-                    覆盖 {((run.coveredMs || 0) / 3600000).toFixed(2)}h · 采样 {run.samples || 0} 次
+                    {run.coveredMs != null ? `采样覆盖 ${(run.coveredMs / 3600000).toFixed(2)}h` : run.spanMs != null ? `记录跨度 ${(run.spanMs / 3600000).toFixed(2)}h` : '跨度待核'} · 采样 {run.samples ?? '—'} 次
                     {run.terminalWindowErrors ? ` · 收尾期另有 ${run.terminalWindowErrors} 次票据错（不计先兆）` : ''}
                   </div>
                 </div>
-                <span className={`f-pill ${run.pathType === 'unclosed' ? 'ok' : run.pathType === 'native_lifecycle' ? 'err' : 'warn'}`}>
+                <span className={`f-pill ${run.pathType === 'native_lifecycle' ? 'err' : 'warn'}`}>
                   {run.pathType === 'local_ticket_rule' ? '本地票据规则'
                     : run.pathType === 'native_lifecycle' ? '原生下线通知'
-                      : run.pathType === 'unclosed' ? '活跃段' : (run.stop || '结束')}
+                      : run.pathType === 'unclosed' ? '未闭合，在线待核' : (run.stop || '终点待核')}
                 </span>
               </div>
             ))}
@@ -520,9 +485,12 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
                   <span className="caption"> [{qh.peerName} · {qh.botName}] · {qh.at ? new Date(qh.at).toLocaleString() : ''}</span>
                   <div className="caption">
                     记录：{qh.record || '—'}{qh.flag ? ` (${qh.flag})` : ''}
+                    {qh.points?.map((flag, n) => flag ? ` · T${n} ${flag}` : '')}
+                    {qh.linkedRun || qh.run ? ` · 登录段 #${qh.linkedRun || qh.run}` : ' · 未关联登录段'}
                     {qh.listCount != null ? ` · 列表 ${qh.listCount}` : ''}
                     {qh.sourceCode ? ` · 原生码 ${qh.sourceCode}` : ''}
-                    {qh.elapsedMs != null ? ` · ${qh.elapsedMs}ms` : ''}
+                    {(qh.nativeElapsedMs ?? qh.elapsedMs) != null ? ` · 原生耗时 ${qh.nativeElapsedMs ?? qh.elapsedMs}ms` : ''}
+                    {qh.clickElapsedMs != null ? ` · 点击后 ${qh.clickElapsedMs}ms` : ''}
                   </div>
                 </div>
                 <span className={`f-pill ${String(qh.sourceCode) === '140022015' ? 'err' : 'warn'}`}>{qh.sourceCode || qh.stage || '记录'}</span>
@@ -533,7 +501,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
 
         {unifiedIntel.forensics.length > 0 && (
           <div className="col" style={{ gap: 6 }}>
-            <strong style={{ fontSize: 13 }}>🎞️ 掉线前 5 分钟动作回放快照（{unifiedIntel.forensics.length}）</strong>
+            <strong style={{ fontSize: 13 }}>🎞️ 动作回放快照（{unifiedIntel.forensics.length}，快照本身不证明掉线）</strong>
             {unifiedIntel.forensics.slice(0, 4).map((fo, i) => (
               <details key={`${fo.peerId}-${fo.at}-${i}`} className="f-list-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
                 <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
@@ -546,7 +514,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             ))}
           </div>
         )}
-      </section>
+      </section>}
 
       {/* 上游机器人核心完整看板（已与监测中心深度合并，Q4） */}
       <section className="f-card col" style={{ gap: 12 }}>
@@ -601,8 +569,8 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             </div>
             <div className="f-card" style={{ padding: 10 }}>
               <div className="caption">未处置异常</div>
-              <div style={{ fontWeight: 700, marginTop: 4, color: (dashIncidents.length > 0 ? 'var(--statusErrFg)' : 'var(--statusOkFg)') }}>
-                {dashIncidents.length} 组
+              <div style={{ fontWeight: 700, marginTop: 4, color: dashIncidents?.length > 0 ? 'var(--statusErrFg)' : undefined }}>
+                {dashIncidents ? `${dashIncidents.length} 组` : '未读取'}
               </div>
             </div>
           </div>
@@ -613,7 +581,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
             🧭 完整 8 项运行看板
           </button>
           <button role="tab" aria-selected={dashTab === 'incidents'} className={`segmented-btn ${dashTab === 'incidents' ? 'active' : ''}`} onClick={() => setDashTab('incidents')}>
-            🚨 异常分组 ({dashIncidents.length})
+            🚨 异常分组 ({dashIncidents?.length ?? '—'})
           </button>
           <button role="tab" aria-selected={dashTab === 'usage'} className={`segmented-btn ${dashTab === 'usage' ? 'active' : ''}`} onClick={() => setDashTab('usage')}>
             💰 7 天用量与费用
@@ -631,7 +599,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
         )}
 
         {dashTab === 'incidents' && (
-          dashIncidents.length === 0 ? (
+          !dashIncidents ? <div className="muted">未读取到异常记录，请核对设备连接。</div> : dashIncidents.length === 0 ? (
             <div className="muted">当前机器人暂无未处置异常（异常私聊已默认静默，全部收敛于此）。</div>
           ) : (
             <div className="col" style={{ gap: 8 }}>
@@ -727,7 +695,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
               <div className="row" style={{ gap: 8 }}>
                 <h2 className="f-card-title">{b.icon} {item.peer.name}</h2>
                 <span className={`f-pill ${item.connected ? 'ok' : 'err'}`}>{item.connected ? '在线' : '离线'}</span>
-                {item.connected && <span className="f-pill">保活 {item.snapshot?.keepAliveScore ?? 100} 分 · {item.snapshot?.keepAliveMode || 'limited'}</span>}
+                {item.connected && <span className="f-pill">保活 {item.snapshot?.keepAliveScore ?? '—'} 分 · {item.snapshot?.keepAliveMode || '未采集'}</span>}
               </div>
               <button className="f-btn sm" onClick={() => onOpenDevice(item.peer)}>查看机器详情 →</button>
             </div>
@@ -764,7 +732,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
                           </div>
                           <div className="row" style={{ gap: 8 }}>
                             <span className={`f-pill ${biliText === 'verified' ? 'ok' : (biliText === 'expired' ? 'err' : 'warn')}`}>{biliText}</span>
-                            <button className="f-btn sm" onClick={() => onOpenPlatform({ peerId: item.peer.peerId, peerName: item.peer.name, botId, botName, platform: 'bilibili', origin: 'monitor' })}>
+                            <button className="f-btn sm" onClick={() => onOpenPlatform({ peerId: item.peer.peerId, peerName: item.peer.name, botId, botName, platform: 'bilibili', bindingId:item.bili?.bindingId, origin: 'monitor' })}>
                               进入上线页 →
                             </button>
                           </div>
@@ -921,7 +889,7 @@ export default function MonitorCenterPage({ peers = [], onOpenPlatform, onOpenDe
         </div>
 
         {!visibleTimelineEvents.length ? (
-          <div className="muted">当前筛选条件下暂无记录（设备运行平稳，如发生下线、报错、限流、IP 变动或字段异常会自动按人话归档于此）。</div>
+          <div className="muted">当前筛选条件下暂无可见记录。请核对设备连接、采集范围和筛选条件。</div>
         ) : (
           <div className="col" style={{ gap: 8 }}>
             {visibleTimelineEvents.map((ev) => {

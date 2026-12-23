@@ -358,6 +358,7 @@ export class WhaleLinuxDaemon {
       onEvent: (ev) => this._handleSupervisorEvent(ev)
     });
     this.vault = new CredentialVault(this.supervisor.paths.secretsDir, { seed: options.vaultSeed });
+    this.supervisor.vault = this.vault;
     this.archive = new HealthArchiveEngine(path.join(this.supervisor.paths.stateDir, 'health-archive.json'));
     this.modelLibrary = new ModelLibraryStore({ whaleHome: this.supervisor.paths.home, vault: this.vault });
     this.extensionLibrary = new ExtensionLibrary(this.supervisor.paths.home, this.repoRoot);
@@ -651,28 +652,41 @@ export class WhaleLinuxDaemon {
     }
   }
 
+  _libraryClient(req) {
+    const h = req.headers;
+    return this.host === '127.0.0.1' && req.socket.remoteAddress === '127.0.0.1' && req.socket.localAddress === '127.0.0.1'
+      && req.socket.localPort === this.port && [`127.0.0.1:${this.port}`,`localhost:${this.port}`].includes(h.host)
+      && h['x-whale-library'] === 'desktop' && h['sec-fetch-site'] === 'same-origin'
+      && ((!h.origin && req.method === 'GET') || h.origin === `http://${h.host}`)
+      && !Object.keys(h).some(k=>/^(?:forwarded|x-forwarded-.*|x-real-ip|via)$/i.test(k));
+  }
+
   async _extensionLibrary(req, res) {
     const fail = (code,error) => sendJson(res,code,{ok:false,error});
-    const h = req.headers;
-    if (req.url !== '/api/extension-library?peerId=local' || !['GET','POST'].includes(req.method) ||
-        this.host !== '127.0.0.1' || req.socket.remoteAddress !== '127.0.0.1' || req.socket.localAddress !== '127.0.0.1' ||
-        req.socket.localPort !== this.port || ![`127.0.0.1:${this.port}`,`localhost:${this.port}`].includes(h.host) ||
-        h['x-whale-library'] !== 'desktop' || h['sec-fetch-site'] !== 'same-origin' ||
-        ((h.origin || req.method === 'POST') && h.origin !== `http://${h.host}`) ||
-        Object.keys(h).some(k=>/^(?:forwarded|x-forwarded-.*|x-real-ip|via)$/i.test(k))) {
+    if (req.url !== '/api/extension-library?peerId=local' || !['GET','POST'].includes(req.method) || !this._libraryClient(req)) {
       return fail(403,'仅支持直接打开本机控制台管理扩展库');
     }
     try {
       if (req.method === 'GET') return sendJson(res,200,this.extensionLibrary.read());
-      if (!/^application\/json(?:;|$)/i.test(h['content-type'] || '')) return fail(400,'扩展库请求格式无效');
+      if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) return fail(400,'扩展库请求格式无效');
       let body;
       try { body=JSON.parse((await readBody(req,16384)).toString('utf8')); } catch { return fail(400,'扩展库请求格式无效'); }
+      return sendJson(res,200,await this.changeDeviceExtension(body, () => res.destroyed));
+    } catch (e) {
+      if (e instanceof LibraryError) return fail(e.status,e.message);
+      return fail(500,'无法读写设备扩展库，请检查随附市场目录和设备数据目录');
+    }
+  }
+
+  // [layer: shell-linux] Both trusted entry points verify the same bot, core,
+  // process generation and socket on the device that owns the library.
+  async changeDeviceExtension(body, disconnected = () => false) {
       const sup = this.supervisor;
       let binding;
       const callAgent = async (botId,coreId,route,payload) => {
         const verify = () => {
           const proc = sup.procs.get(`${botId}:agent`);
-          chatCheck(!res.destroyed && proc?.pid && Number.isFinite(proc.startedAt) && sup._isRunning(botId,'agent'));
+          chatCheck(!disconnected() && proc?.pid && Number.isFinite(proc.startedAt) && sup._isRunning(botId,'agent'));
           // Extension selection must work without any room data or room grants.
           const target = localCoreTarget(sup.paths.home,botId,proc.startedAt);
           chatCheck(target.coreId === coreId);
@@ -699,10 +713,52 @@ export class WhaleLinuxDaemon {
           throw new LibraryError('未能核验本机核心或操作回执。请检查实例并刷新已装列表，未自动重试。',412);
         } finally { agent.destroy(); }
       };
-      return sendJson(res,200,await this.extensionLibrary.change(body,callAgent));
-    } catch (e) {
-      if (e instanceof LibraryError) return fail(e.status,e.message);
-      return fail(500,'无法读写设备扩展库，请检查随附市场目录和设备数据目录');
+      return this.extensionLibrary.change(body,callAgent);
+  }
+
+  async _callPeerRpc(peerId, method, params, timeoutMs) {
+    if (!peerId) throw new Error('未指定目标设备');
+    if (peerId === 'local') {
+      if (!this.p2pHost) throw new Error('本机分发器未启动');
+      return this.p2pHost.dispatchLocalRpc(method, params);
+    }
+    if (peerId === 'local-wsl2') {
+      const port = this.deployManager?.wslBridge?.port;
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('WSL 2 未连接');
+      const r = await fetch(`http://127.0.0.1:${port}/api/peers/local/rpc`, {
+        method:'POST', redirect:'error', signal:AbortSignal.timeout(timeoutMs),
+        headers:{'Content-Type':'application/json'},body:JSON.stringify({method,params})
+      });
+      const result = await r.json();
+      if (!r.ok || result?.ok !== true) throw new Error('WSL 2 未确认操作');
+      return result.result;
+    }
+    if (!this.controllerPool) throw new Error('远端控制器未启动');
+    return this.controllerPool.callRpc(peerId, method, params, timeoutMs);
+  }
+
+  async _remoteExtensionLibrary(req,res,peerId) {
+    const fail = (status,error) => sendJson(res,status,{ok:false,error});
+    if (!this._libraryClient(req)) return fail(403,'请从本机控制台操作已配对设备的扩展库');
+    if (peerId === 'local' || peerId === 'local-wsl2' || !peerId) return fail(400,'请选择已配对的远端设备，或在目标本机管理扩展库');
+    const write = req.method === 'POST';
+    let body = {};
+    if (write) {
+      if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) return fail(400,'请求格式无效');
+      try { body = JSON.parse((await readBody(req,16384)).toString('utf8')); } catch { return fail(400,'请求格式无效'); }
+      if (!body || body.confirm !== true || body.peerId != null || typeof body.revision !== 'string' || !body.revision) return fail(400,'请刷新目标扩展库并确认操作');
+    }
+    try {
+      const out = await this._callPeerRpc(peerId,write ? 'extensionLibrary.change' : 'extensionLibrary.get',body,body.op === 'apply' ? 120000 : 25000);
+      if (out?.ok !== true) return fail(409,'远端未确认，请检查目标版本和扩展库状态');
+      if (body.op === 'apply') {
+        if (!body.botId || out.botId !== body.botId || out.id !== body.id || out.kind !== body.kind) return fail(502,'目标回执不匹配，请先核对已装列表');
+        return sendJson(res,200,{ok:true,peerId,botId:out.botId,id:out.id,kind:out.kind});
+      }
+      if (!Array.isArray(out.catalog) || !Array.isArray(out.items) || typeof out.revision !== 'string' || !out.revision) return fail(502,'远端扩展库回执不完整');
+      return sendJson(res,200,{ok:true,peerId,revision:out.revision,catalog:out.catalog,items:out.items,supportsApply:out.supportsApply === true});
+    } catch {
+      return fail(502,'远端操作未确认，请检查连接、配对与版本并刷新状态；未自动重试');
     }
   }
 
@@ -723,14 +779,7 @@ export class WhaleLinuxDaemon {
       if (p === '/api/extension-library') return await this._extensionLibrary(req,res);
       const remoteExtMatch = p.match(/^\/api\/peers\/([^/]+)\/extension-library$/);
       if (remoteExtMatch && ['GET', 'POST'].includes(method)) {
-        const peerId = decodeURIComponent(remoteExtMatch[1]);
-        if (peerId === 'local') {
-          return sendJson(res, 400, { ok: false, error: '本机扩展库请使用 /api/extension-library?peerId=local' });
-        }
-        const rpcMethod = method === 'GET' ? 'extensionLibrary.get' : 'extensionLibrary.change';
-        const body = method === 'POST' ? await readJsonBody(req) : {};
-        const out = await this._callPeerRpc(peerId, rpcMethod, body, 25000);
-        return sendJson(res, 200, { ok: true, peerId, ...(out && typeof out === 'object' ? out : {}) });
+        return await this._remoteExtensionLibrary(req, res, decodeURIComponent(remoteExtMatch[1]));
       }
       // 1. 宿主概览 & 5 项自检 & 网络 & 保险箱摘要
       if (p === '/api/host/info' && method === 'GET') {
@@ -884,13 +933,17 @@ export class WhaleLinuxDaemon {
               autoStagger: body.autoStagger !== false
             });
           }
-          if (role === 'bili' || role === 'all') out.bili = this.supervisor.startBili(botId);
+          if (role === 'bili' || (role === 'all' && this.supervisor.getBot(botId)?.platforms?.some(p=>p==='bili' || p==='bilibili'))) {
+            out.bili = await this.supervisor.startBili(botId, {bindingId:body.bindingId});
+            if (out.bili?.ok === false) return sendJson(res,409,{ok:false,error:out.bili.error || 'B 站未启动',started:out});
+          }
           return sendJson(res, 200, { ok: true, started: out, bot: this.supervisor.getBotStatus(botId) });
         }
         if (sub === 'stop' && method === 'POST') {
           const body = await readJsonBody(req);
           const role = body.role || 'all';
           if (role === 'all') await this.supervisor.stopBot(botId);
+          else if (role === 'bili') await this.supervisor.stopBili(botId,body.bindingId);
           else await this.supervisor.stopRole(botId, role);
           return sendJson(res, 200, { ok: true, bot: this.supervisor.getBotStatus(botId) });
         }
@@ -907,8 +960,8 @@ export class WhaleLinuxDaemon {
             const resQuick = await this.supervisor.requestManualLogin(botId, { kind: 'quick', force: Boolean(body.force) });
             return sendJson(res, 200, { ...resQuick, sent: true, action, bot: this.supervisor.getBotStatus(botId) });
           }
-          if (action === 'request_qr') {
-            const resQr = await this.supervisor.requestManualLogin(botId, { kind: 'qr', force: Boolean(body.force) });
+          if (action === 'request_qr' || (action === 'force_relogin' && body.mode === 'qr')) {
+            const resQr = await this.supervisor.requestManualLogin(botId, { kind: 'qr', force: action === 'force_relogin' || body.force === true });
             return sendJson(res, 200, { ...resQr, sent: true, action, bot: this.supervisor.getBotStatus(botId) });
           }
           const sent = await this.supervisor.sendQqCommand(botId, { ...body, action });
@@ -1094,7 +1147,7 @@ export class WhaleLinuxDaemon {
       if (p === '/api/host/health-archive/annotate' && method === 'POST') {
         const body = await readJsonBody(req);
         const bot = body.botId ? this.supervisor.getBot(body.botId) : this.supervisor.getBot();
-        const healthDir = bot ? path.join(this.supervisor.botPaths(bot).stateDir, 'health') : '';
+        const healthDir = bot ? this.supervisor.getBotStatus(bot.id).paths.healthDir : '';
         const ev = this.archive.annotateEvent(body.eventId || body.incidentKey, body.labelId || body.label, body.note, {
           healthDir,
           loginSegmentId: body.loginSegmentId || '',
@@ -1621,6 +1674,7 @@ export class WhaleLinuxDaemon {
         }
         if (sub === 'rpc' && method === 'POST') {
           const body = await readJsonBody(req);
+          if (String(body.method).startsWith('extensionLibrary.')) return sendJson(res,403,{ok:false,error:'请使用设备扩展库专用入口'});
           if (['dash.get','dash.post','console_http'].includes(body.method)) {
             const params = typeof body.params === 'string' ? JSON.parse(body.params || '{}') : body.params;
             if (libraryOnlyRoute(params?.path || '')) return sendJson(res,403,{ok:false,error:'仅限本机扩展库'});
@@ -1936,15 +1990,18 @@ export class WhaleLinuxDaemon {
               let biliTone = biliRunning ? 'ok' : 'warn';
               if (hasBili) {
                 try {
-                  const bs = await this._callPeerRpc(peer.peerId, 'bili.status', { botId: b.id, bindingId: 'initial-bilibili' }, 2500);
+                  const bs = await this._callPeerRpc(peer.peerId, 'bili.status', { botId: b.id, bindingId: b.runtime?.bili?.bindingId || 'initial-bilibili' }, 2500);
                   if (bs) {
-                    if (bs.running || bs.state === 'verified' || bs.loggedIn) {
-                      biliRunning = Boolean(bs.running || bs.state === 'verified');
-                      biliBadge = bs.uname ? `在线 (${bs.uname})` : (bs.state === 'verified' || bs.running ? '运行中' : '已登录');
-                      biliTone = 'ok';
-                    } else if (bs.state === 'expired' || bs.state === 'error') {
-                      biliBadge = '登录失效';
+                    biliRunning = Boolean(bs.running || bs.state === 'verified');
+                    if (['expired','reauth_required','authorization_failed','invalid_configuration','error'].includes(bs.state)) {
+                      biliBadge = bs.state === 'invalid_configuration' ? '启动配置不完整' : '需重新核验授权';
                       biliTone = 'err';
+                    } else if (bs.state === 'verified' || bs.loggedIn === true) {
+                      biliBadge = bs.uname ? `在线 (${bs.uname})` : '已验证';
+                      biliTone = 'ok';
+                    } else {
+                      biliBadge = biliRunning ? '运行中 · 未确认登录' : '未确认登录';
+                      biliTone = 'warn';
                     }
                   }
                 } catch {}
@@ -2321,6 +2378,7 @@ export class WhaleLinuxDaemon {
 
       return sendJson(res, 404, { ok: false, error: `Unknown endpoint: ${method} ${p}` });
     } catch (err) {
+      if (/^login_[a-z_]+$/.test(err?.code || '')) return sendJson(res,409,{ok:false,sent:false,code:err.code,error:err.message});
       return sendJson(res, 500, { ok: false, error: err?.message || String(err) });
     }
   }
@@ -2377,16 +2435,16 @@ export class WhaleLinuxDaemon {
     const botsSummary = [];
 
     for (const b of targetBots) {
-      const bp = this.supervisor.botPaths(b);
+      const stateDir = path.dirname(b.paths.healthDir);
       const readJson = (file) => {
         try { return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null; } catch { return null; }
       };
-      const riskProfile = readJson(path.join(bp.stateDir, 'risk-profile.json'));
-      const consistency = readJson(path.join(bp.stateDir, 'consistency.json'));
-      const egress = readJson(path.join(bp.stateDir, 'egress.json'));
-      const forensics = readJson(path.join(bp.stateDir, 'forensics-latest.json'));
-      const botJson = readJson(path.join(bp.stateDir, 'bot.json'));
-      const botEvs = readMonitorEventsFile(path.join(bp.stateDir, 'monitor-events.jsonl'), limit);
+      const riskProfile = readJson(path.join(stateDir, 'risk-profile.json'));
+      const consistency = readJson(path.join(stateDir, 'consistency.json'));
+      const egress = readJson(path.join(stateDir, 'egress.json'));
+      const forensics = readJson(path.join(stateDir, 'forensics-latest.json'));
+      const botJson = readJson(path.join(stateDir, 'bot.json'));
+      const botEvs = readMonitorEventsFile(path.join(stateDir, 'monitor-events.jsonl'), limit);
       for (const ev of botEvs) {
         events.push({ ...ev, botId: b.id, botName: b.name || b.id });
       }

@@ -43,10 +43,7 @@ const LISTENER_TOKEN = crypto.randomBytes(24).toString('hex');
 const LISTENER_STATE = path.join(STATE, 'listener');
 const BOT_JSON = path.join(STATE, 'bot.json');
 const SPLIT_CFG_FILE = path.join(STATE, 'split-gui-config.json');
-const CMD_FILE = path.join(STATE, 'cmd.json');
 const SCREEN_PNG = path.join(STATE, 'speaker-screen.png');
-const QR_PNG = path.join(STATE, 'qr.png');
-const QR_URL = path.join(STATE, 'qr.url');
 const DEVICE_BIRTH_FILE = path.join(STATE, 'device-birth.json');
 
 fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
@@ -202,6 +199,7 @@ async function main() {
     ...process.env,
     WHALE_LISTENER_READ_ONLY: '1',
     WHALE_STATE_DIR: LISTENER_STATE,
+    WHALE_HEALTH_DIR: path.join(LISTENER_STATE, 'health'),
     WHALE_NATIVE_DIR: listenerNativeDir,
     WHALE_LOADER_PATH: path.join(listenerNativeDir, 'loader.node'),
     WHALE_BOT_PORT: String(LISTENER_PORT),
@@ -212,13 +210,21 @@ async function main() {
     ...(listenerPreload.length ? { LD_PRELOAD: [ ...listenerPreload, process.env.LD_PRELOAD ].filter(Boolean).join(':') } : {})
   };
   const listenerLogPath = path.join(STATE, 'listener.log');
-  const listenerProc = spawn(process.execPath, [listenerScript], {
+  // Only the authenticated supervisor may publish a click in the listener's own state directory.
+  const loginArgs = process.argv.slice(2).filter(a => /^--manual-(?:qr|quick)=/.test(a));
+  if (loginArgs.length > 1) throw new Error('conflicting listener login intents');
+  const listenerProc = spawn(process.execPath, [listenerScript, ...loginArgs], {
     env: listenerEnv,
     stdio: ['ignore', 'pipe', 'pipe']
   });
   listenerProc.stdout?.on('data', (d) => { try { fs.appendFileSync(listenerLogPath, d); } catch {} });
   listenerProc.stderr?.on('data', (d) => { try { fs.appendFileSync(listenerLogPath, d); } catch {} });
-  listenerProc.on('exit', (code, sig) => log(`LISTENER_EXIT code=${code} sig=${sig}`));
+  listenerProc.on('exit', (code, sig) => {
+    log(`LISTENER_EXIT code=${code} sig=${sig}`);
+    state.splitGui.listenerExited = true;
+    state.splitGui.listenerOnline = false;
+    try { writeJsonAtomic(path.join(LISTENER_STATE, 'listener-exit.json'), { generation:listenerEnv.WHALE_LOGIN_GENERATION, code }); } catch {}
+  });
   log(`LISTENER_STARTED pid=${listenerProc.pid} port=${LISTENER_PORT} (readOnly=true)`);
 
   // 3) 建立双号桥接并按需拉起标准 OneBot 11 服务
@@ -277,13 +283,6 @@ async function main() {
   };
 
   bridge.on('listener_connected', () => { void ensureOneBotReady(); });
-
-  const sendListenerCmd = (payload) => {
-    const f = path.join(LISTENER_STATE, 'cmd.json');
-    const tmp = `${f}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
-    fs.renameSync(tmp, f);
-  };
 
   // 4) 本机回环虚拟屏控制 & 实时截图预览 HTTP 服务（127.0.0.1:<botPort+200>）
   const guiServer = http.createServer(async (req, res) => {
@@ -365,13 +364,8 @@ async function main() {
         });
         return sendJson(200, out);
       }
-      if (p === '/listener/qr' && req.method === 'POST') {
-        sendListenerCmd({ action: 'request_qr' });
-        return sendJson(200, { ok: true });
-      }
-      if (p === '/listener/quick-login' && req.method === 'POST') {
-        sendListenerCmd({ action: 'manual_quick_login' });
-        return sendJson(200, { ok: true });
+      if ((p === '/listener/qr' || p === '/listener/quick-login') && req.method === 'POST') {
+        return sendJson(409, { ok:false, error:'请从宿主的 QQ 登录入口发起听筒号登录，旧接口不接收无编号请求。' });
       }
       return sendJson(404, { ok: false, error: 'not_found' });
     } catch (err) {
@@ -381,38 +375,20 @@ async function main() {
   await new Promise((resolve) => guiServer.listen(GUI_HELPER_PORT, '127.0.0.1', resolve));
   log(`GUI_HELPER_LISTENING http://127.0.0.1:${GUI_HELPER_PORT}`);
 
-  // 5) 同步听筒号二维码/状态 + 轮询 cmd.json
+  // 5) 宿主直读 listener 的原图和控制通道，双号外壳只同步当前代次状态。
   let stopping = false;
   const syncTimer = setInterval(() => {
     if (stopping) return;
-    const lBot = readJsonSafe(path.join(LISTENER_STATE, 'bot.json'), null);
+    const snapshot = state.splitGui.listenerExited ? null : readJsonSafe(path.join(LISTENER_STATE, 'bot.json'), null);
+    const lBot = snapshot?.loginGeneration === listenerEnv.WHALE_LOGIN_GENERATION ? snapshot : null;
     if (lBot) {
       state.splitGui.listenerPhase = lBot.phase || 'unknown';
       state.splitGui.listenerUin = lBot.uin || bridge.listenerUin || '';
       state.splitGui.listenerOnline = Boolean(lBot.phase === 'onebot-ready' || bridge.listenerOnline);
-      // 透出听筒号的二维码到主状态目录，方便原有控制台二维码区块直接展示听筒号二维码
-      const lQrPng = path.join(LISTENER_STATE, 'qr.png');
-      const lQrUrl = path.join(LISTENER_STATE, 'qr.url');
-      if (lBot.phase === 'qr-ready' && fs.existsSync(lQrPng)) {
-        try { fs.copyFileSync(lQrPng, QR_PNG); } catch {}
-        if (fs.existsSync(lQrUrl)) try { fs.copyFileSync(lQrUrl, QR_URL); } catch {}
-        state.qrAt = lBot.qrAt || Date.now();
-      }
+      state.qrAt = lBot.phase === 'qr-ready' ? lBot.qrAt : 0;
     }
     state.splitGui.speakerRunning = guiDriver.isRunning();
     state.splitGui.sendStats = { ...guiDriver.sendStats };
-
-    // 处理常规控制台下发的 cmd.json（默认转发给听筒号处理二维码/快登）
-    if (fs.existsSync(CMD_FILE)) {
-      try {
-        const cmd = JSON.parse(fs.readFileSync(CMD_FILE, 'utf8'));
-        fs.unlinkSync(CMD_FILE);
-        const a = String(cmd?.action || '');
-        if (a === 'request_qr' || a === 'manual_quick_login' || a === 'quick_login' || a === 'force_relogin' || a === 'safe_logout') {
-          sendListenerCmd(cmd);
-        }
-      } catch {}
-    }
 
     const effUin = bridge.effectiveSelfUin();
     if (effUin && !onebot) void ensureOneBotReady();
