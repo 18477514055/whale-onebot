@@ -99,13 +99,13 @@ const UNITS = [
   // ★ Android 壳也是「壳」：build.ps1 会把 container-*.mjs ×6、android/health/**、src/bridge/ ×5、
   //   **src/ 整棵协议树**（除 platforms/native/ops）与 bilibili 三件全部打进 APK assets。
   //   ⇒ 改了 src/** 就必须重打 APK，否则真机那份与仓库漂移（2026-12-06 实测：改 src/bridge 而审计报「无需发布」）。
-  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.3.14',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1',
+  { id: 1,  key: 'shell-android',      name: 'Android 壳（APK）',        base: 'v1.3.33',                    paths: ['android/app/src', 'android/app/res', 'android/app/AndroidManifest.xml', 'android/build.ps1',
                                                                                                                                  'android/container-bot.mjs', 'android/container-login.mjs', 'android/container-watchdog.mjs',
                                                                                                                                  'android/container-health-writer.mjs', 'android/binding-host.mjs', 'android/bili-protocol-host.mjs',
                                                                                                                                  'android/health', 'input/agent-app', 'src'] },
   { id: 2,  key: 'environment',        name: '手机内置环境包',           base: 'v1.1.8',                     paths: ['android/environment', 'scripts/build-bot-release.py'] },
-  { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.3.4',         paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
-  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.3.4',             paths: ['src/platforms', 'src/bridge', 'scripts/pack-platform-backend.mjs',
+  { id: 3,  key: 'core',               name: '内置核心 bot-core（含三平台桥接）', base: 'core-v1.3.32',         paths: ['input/agent-app/src', 'input/agent-app/package.json'] },
+  { id: 4,  key: 'backend',            name: '平台后端 ×3',              base: 'backend-v1.3.33',             paths: ['src/platforms', 'src/bridge', 'scripts/pack-platform-backend.mjs',
       ...SHELL_EMBEDDED_PATHS.filter(p => p.startsWith('android/') && !p.startsWith('android/app/'))] },
   { id: 5,  key: 'desktop-protocol',   name: '桌面协议端',               base: 'desktop-protocol-v1.1.4',     paths: ['src'] },
   { id: 6,  key: 'protocol-sea',       name: '协议端 SEA ×3',            base: 'protocol-v1.1.4',            paths: ['src', 'protocol'] },
