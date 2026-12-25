@@ -2636,7 +2636,9 @@ export async function startDaemonCli(argv = process.argv.slice(2)) {
       import('../p2p/host-server.mjs'),
       import('../p2p/controller-pool.mjs')
     ]);
-    const p2pHost = new P2pHostServer({ daemon, port: p2pPort });
+    // [layer: shell-linux] Local-only deployments can keep RPC without exposing a LAN listener.
+    const p2pHost = new P2pHostServer({ daemon, port: p2pPort,
+      ...(args.includes('--p2p-loopback') ? { host:'127.0.0.1' } : {}) });
     await p2pHost.start();
     const controllerPool = new ControllerPool({
       stateDir: daemon.supervisor.paths.stateDir,

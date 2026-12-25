@@ -120,6 +120,104 @@ export function createMinuteObservations() {
   };
 }
 
+// One passive recorder per LOGIN_OK. Only local observations, not proof of delivery or logout.
+// Elapsed-time boundaries use the monotonic clock; retain wall time independently for replay.
+export function createFirstErrorWindow({dir, loginSegmentId, bootId, startedAt,
+  mono = () => Number(process.hrtime.bigint() / 1000000n), onError = () => {}}) {
+  const segmentPattern = /^login-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+  if (typeof loginSegmentId !== 'string' || !segmentPattern.test(loginSegmentId) || !Number.isSafeInteger(startedAt)) return null;
+  const folder = path.join(dir, 'first-error'), name = loginSegmentId + '.json';
+  const startMono = mono(), before = [], after = [];
+  let actions = new Set(), anchor = null, terminal = null, closed = false;
+  let lastDropped = -Infinity, droppedBefore = 0, droppedAfter = 0, lastWrite = 0;
+  const number = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
+  function persist(status, now, clock) {
+    lastWrite = clock;
+    try {
+      fs.mkdirSync(folder,{recursive:true,mode:0o700});
+      const file = path.join(folder,name), temp = path.join(folder,'.window.next');
+      const snapshot = {v:1,loginSegmentId,bootId:typeof bootId === 'string' && /^b-[a-z0-9]{1,12}-\d{1,10}$/.test(bootId) ? bootId : null,
+        startedAt,anchor,terminal,status,savedAt:now,preMs:Math.min(600000,anchor.tsMono-startMono),
+        postMs:Math.min(300000,clock-anchor.tsMono),preTruncated:lastDropped>=anchor.tsMono-600000,
+        preCapacityDropsSinceLogin:droppedBefore,postCapacityDrops:droppedAfter,before,after};
+      fs.writeFileSync(temp,JSON.stringify(snapshot),{mode:0o600});
+      fs.renameSync(temp,file);
+      const others = fs.readdirSync(folder).filter(f=>f!==name && f.endsWith('.json') && segmentPattern.test(f.slice(0,-5)));
+      if (others.length > 7) {
+        const files = others.map(f=>path.join(folder,f)).map(f=>[f,fs.lstatSync(f).mtimeMs]);
+        for (const [f] of files.sort((a,b)=>b[1]-a[1]).slice(7)) fs.unlinkSync(f);
+      }
+    } catch { onError(); }
+  }
+  function record(code, data = {}, now = Date.now()) {
+    if (closed || !Number.isSafeInteger(now)) return;
+    const clock = mono(), row = {tsWall:now,tsMono:clock,code};
+    if (anchor && clock > anchor.tsMono+300000) {
+      closed = true;
+      persist('elapsed',now,clock);
+      return;
+    }
+    if (code === 'TICK') {
+      if (anchor && clock-lastWrite >= 60000) persist('collecting',now,clock);
+      return;
+    }
+    if (!anchor) while (before.length && before[0].tsMono < clock-600000) before.shift();
+    if (data.msfStatus !== undefined) row.msfStatus = data.msfStatus === 'proxy-online'
+      ? 'proxy-online' : inspectMsfCallback([data.msfStatus],true).status;
+    switch (code) {
+      case 'MSF_SSO_ERR':
+        if (!['-10003','-10004'].includes(data.ticketCode)) return;
+        row.ticketCode = data.ticketCode;
+        break;
+      case 'NATIVE_KICKED_OFFLINE': case 'MSF_KICKED': case 'LOCAL_TICKET_STOP': case 'END':
+        terminal = row;
+        closed = true;
+        if (!anchor && (code === 'END' || code === 'LOCAL_TICKET_STOP')) return;
+        anchor ??= row;
+        persist('ended',now,clock);
+        return;
+      case 'MSF_STATUS_CHANGE': case 'SAMPLE':
+        if (code === 'SAMPLE') {
+          row.phase = ['authenticated','starting-session','waiting-session-ready','onebot-ready','agent-running','degraded'].includes(data.phase) ? data.phase : 'other';
+          for (const k of ['rssBytes','heapBytes','availableBytes','loopP95Ms','pendingBatches','writeErrors','unconfirmedLines','fdSoftLimit']) row[k]=number(data.resource?.[k]);
+          row.fdCount = number(data.fdCount);
+          row.memfdCount = number(data.memfdCount);
+          row.egressChanged = data.egress?.baselineComparable === true && data.egress.baselineAt >= startedAt && typeof data.egress.changedSinceLogin === 'boolean' ? data.egress.changedSinceLogin : null;
+          const m = data.metrics;
+          if (m) {
+            row.asyncPending = number(m.asyncAccepted-m.asyncCompleted-m.asyncCancelled-m.asyncFailed);
+            row.ratePending = number(m.rateAccepted-m.rateCompleted-m.rateCancelled-m.rateFailed-m.rateExpired);
+          }
+        }
+        break;
+      case 'INBOUND_MESSAGE':
+        if (data.update || !number(data.n)) return;
+        row.n = data.n;
+        break;
+      case 'ACTION_OBSERVED': case 'OUTBOUND_ATTEMPT': case 'OUTBOUND_OK': case 'OUTBOUND_FAIL':
+      case 'OUTBOUND_BLOCKED': case 'OUTBOUND_RESULT':
+        row.action = actions.has(data.action) ? data.action : 'unknown';
+        if (number(data.retcode) !== null && data.retcode <= 9999) row.retcode = data.retcode;
+        if (typeof data.ok === 'boolean') row.ok = data.ok;
+        if ([0,2,5,7,1006501,1006507,1006514,-10003,-10004].includes(data.nativeResult)) row.nativeResult = data.nativeResult;
+        for (const k of ['bridgeCalled','hasMessageId','acceptedWithoutReceipt','submitted','timedOut']) if (typeof data[k] === 'boolean') row[k] = data[k];
+        break;
+      default: return;
+    }
+    if (!anchor && code === 'MSF_SSO_ERR') {
+      anchor = row;
+      persist('collecting',now,clock);
+    } else if (!anchor) {
+      if (before.length >= 4096) { lastDropped = before.shift().tsMono; droppedBefore++; }
+      before.push(row);
+    } else if (after.length < 2048) after.push(row);
+    else droppedAfter++;
+  }
+  return {record, setActions: descriptors => {
+    actions = new Set(Object.keys(descriptors).filter(k=>/^[a-z_][a-z0-9_]{0,63}$/.test(k)));
+  }};
+}
+
 /** 识别本地连续错误规则关注的两个码；不推定服务端撤销了票据。 */
 export function isMsfTicketInvalidError(code) {
   const s = extractMsfTicketErrorCode(code);

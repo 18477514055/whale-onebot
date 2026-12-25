@@ -25,6 +25,7 @@ import {
   createNativeWatchdogState,
   createAgentConsoleWatchdogState,
   createSsoTicketStormTracker,
+  createFirstErrorWindow,
   createMinuteObservations,
   createHealthAnomalyTracker,
   inspectMsfCallback,
@@ -757,6 +758,10 @@ function beginLoginObservation(now) {
   activeObservations.length = 0;
   segmentCounters = {inboundMessages:0,outboundOk:0,outboundFail:0};
   lastTrafficFlushAt = trafficBucket.startAt = now;
+  try {
+    firstErrorWindow = createFirstErrorWindow({dir:HEALTH_DIR, loginSegmentId:state.loginSegmentId,
+      bootId:BOOT_ID, startedAt:now, onError:()=>{healthWriteErrors++;}});
+  } catch { firstErrorWindow = null; }
   persistLoginMarker();
   healthEmit({ kind:'result', code:'LOGIN_OK', source:'native.login', evidence:'observed', domain:'qq_auth',
     tsWall:now, observedAt:now, snapshot:{phase:'authenticated'}, detail:'收到登录成功回调，身份校验通过' });
@@ -766,6 +771,8 @@ function beginLoginObservation(now) {
 function endLoginObservation(reason, terminal = false) {
   if (!state.loginSegmentId || state.loginEndedAt) return;
   state.loginEndedAt = state.terminalEvidence?.observedAt || Date.now();
+  try { firstErrorWindow?.record('END',{},state.loginEndedAt); } catch {}
+  firstErrorWindow = null;
   persistLoginMarker();
   if (!terminal) healthEmit({kind:'result',code:'LOGIN_OBSERVATION_END',source:'local.lifecycle',evidence:'observed',
     domain:'qq_auth',snapshot:{phase:state.phase,reason},unknown:'观测结束后的登录状态未知',detail:'本地结束本段观测'});
@@ -931,6 +938,7 @@ let trafficBucket = {
   outboundFail: 0,
   outboundBlocked: 0
 };
+let firstErrorWindow = null;
 let lastTrafficFlushAt = Date.now();
 
 // 测试观测 5 分钟伴随追踪器（Q2/Q7：记录未定案错误码如 -10004 及其后 5m 的客观伴随现象，绝不擅自改 phase）
@@ -986,6 +994,10 @@ function flushTrafficMinute(force = false) {
     const interval = now - state.lastLoginSampleAt;
     state.lastLoginSampleAt = now;
     const ticket = ssoStorm.snapshot(now);
+    try {
+      firstErrorWindow?.record('SAMPLE',{phase:state.phase,msfStatus:state.msfStatus,resource,
+        fdCount:forensicsMin.fdCount,memfdCount:forensicsMin.memfdCount,egress:state.egress,metrics:onebot?.core?.metrics},now);
+    } catch {}
     healthEmit({kind:'sample',code:'LOGIN_SAMPLE',domain:'qq_auth',source:'local.lifecycle',evidence:'observed',
       snapshot:{phase:state.phase,authenticated,msfStatus:String(state.msfStatus ?? ''),intervalMs:interval,
         ticketPending:ticket.count > 0,ticketErrorCount:ticket.count,firstErrorAt:ticket.firstErrAt,lastErrorAt:ticket.lastErrAt,
@@ -1098,7 +1110,11 @@ function scheduleSsoAnomalyObservation(errCode, rawMsg) {
 }
 
 /** 桥/协议层上报的出入站计数 → 静默状态机（只计数，不下结论）。 */
-function healthCountHook(code, extra) {
+function healthCountHook(code, extra, segment = state.loginSegmentId) {
+  try {
+    if (segment === state.loginSegmentId && !state.loginEndedAt &&
+        (code === 'ACTION_OBSERVED' || code === 'INBOUND_MESSAGE' || code?.startsWith('OUTBOUND_'))) firstErrorWindow?.record(code, extra);
+  } catch {}
   try {
     const rawN = extra && Object.hasOwn(extra, 'n') ? Number(extra.n) : 1;
     const n = Number.isFinite(rawN) ? rawN : 0;
@@ -1339,6 +1355,7 @@ async function initHealth() {
         if (verdict) { /* onSettlement 已 emit */ }
         flushTrafficMinute(false);
       } catch {}
+      try { firstErrorWindow?.record('TICK'); } catch {}
       try { flushHealth(); } catch {}
       // 阈值热更新：每 20 个 tick（≈60s）重读一次配置；变了就留痕（旧值→新值），历史可比性由此断点
       try {
@@ -2815,7 +2832,8 @@ function startLocalControlServer() {
       try {
         const tmp = CTL_FILE + '.next';
         fs.writeFileSync(tmp, JSON.stringify({ port, token: ctlToken, pid: process.pid,
-          generation: process.env.WHALE_LOGIN_GENERATION || '' }), { mode: 0o600 });
+          // [layer: shell] The native loader has already cleared the launch environment.
+          generation: state.loginGeneration || '' }), { mode: 0o600 });
         fs.renameSync(tmp, CTL_FILE);
         log('LOCAL_CTL_READY port=' + port);
       } catch {}
@@ -2976,6 +2994,7 @@ async function evaluateLimitedMsfHardFreeze() {
       const errCode = stormEval.lastCode || '-10003';
       state.incidentId = 'end-' + randomUUID();
       state.terminalEvidence = {source:'local.ticket_rule',sourceCode:stormEval.lastCode || null,observedAt:Date.now()};
+      try { firstErrorWindow?.record('LOCAL_TICKET_STOP',{},state.terminalEvidence.observedAt); } catch {}
       // 票据错误连续出现且业务静默：结束本次不可用会话，保留原始错误。没有明确下线通知时不推断平台动机。
       // 此时不做温和唤醒或快登重建，等待人工。
       applyRiskDefenseLevel('red', 'sso_ticket_revoked_' + errCode);
@@ -3129,6 +3148,7 @@ function initializeSession() {
       const anomalyEval = healthAnomaly.evaluate(now);
       const awaitingWakeVerify = Boolean(anomalyEval.postWakePending || anomalyEval.postWakeSilentSuspected);
       state.msfStatus = 'proxy-online';
+      try { firstErrorWindow?.record('MSF_STATUS_CHANGE',{msfStatus:state.msfStatus},now); } catch {}
       if (awaitingWakeVerify || activeStorm) {
         log('MSF_PROXY_ONLINE_GUARDED awaitingWakeVerify=' + awaitingWakeVerify + ' activeStorm=' + activeStorm);
         return;
@@ -3151,6 +3171,7 @@ function initializeSession() {
       if (closing) return;
       const now = Date.now();
       state.msfStatus = s;
+      try { firstErrorWindow?.record('MSF_STATUS_CHANGE',{msfStatus:s},now); } catch {}
       healthAnomaly.noteMsfStatus(s, now);
       behaviorForensics.recordMsf(s, now);
       if (isMsfDisconnectedStatus(s)) {
@@ -3221,6 +3242,10 @@ function initializeSession() {
       if (!closing && is10003) totalSsoErr10003Count += 1;
       const now = Date.now();
       if (!closing && ticketCode) ssoStorm.noteError(ticketCode, now);
+      try {
+        if (!closing && ticketCode) firstErrorWindow?.record('MSF_SSO_ERR',{ticketCode,msfStatus:state.msfStatus},now);
+        if (!closing && kicked) firstErrorWindow?.record('MSF_KICKED',{msfStatus:state.msfStatus},now);
+      } catch {}
       healthEmit({
         kind: 'judge', code: 'MSF_SSO_ERR', domain: 'qq_auth',
         experimental: is10004 || is10003,
@@ -3305,6 +3330,8 @@ let consoleWatchdogTimer = null;
 async function startBot() {
   // [layer: shell-android] 登录和服务创建并不原子。原生下线/代次切换后，旧 Promise 不得发布地址、就绪事件或重新交接核心。
   const expectedSession = state.sessionId;
+  const expectedSegment = state.loginSegmentId;
+  const segmentHealth = (code, extra) => healthCountHook(code, extra, expectedSegment);
   const current = () => !finished && authenticated && !state.terminalEvidence && !state.loginEndedAt
     && state.sessionId === expectedSession && session.getSessionId() === expectedSession;
   if (!current()) return;
@@ -3366,7 +3393,7 @@ async function startBot() {
     onUpdate: v => { if (v?.stage !== 'opened') log('bridge ' + v.stage + (v.code ? ' code=' + v.code : '')); },
     onDiagnostics: d => { state.diag = d; },
     // ★ D290 打点入口（只计数不下结论；实现层未接时该回调不会被调用，不影响原有路径）
-    onHealthEvent: healthCountHook,
+    onHealthEvent: segmentHealth,
     onUnknown: v => { log('bridge unknown ' + JSON.stringify(v)); save('action-unknown'); },
     imagePlacement,
   });
@@ -3382,6 +3409,9 @@ async function startBot() {
             snapshot:{closing:true}});
           return;
         }
+        try {
+          if (state.loginSegmentId === expectedSegment) firstErrorWindow?.record('NATIVE_KICKED_OFFLINE',{msfStatus:state.msfStatus},observedAt);
+        } catch {}
         const ki = ev?.kick_info && typeof ev.kick_info === 'object' ? ev.kick_info : null;
         const kiSummary = ki
           ? ` title=${JSON.stringify(ki.tipsTitle || '')} desc=${JSON.stringify(ki.tipsDesc || '')} sameDevice=${String(ki.sameDevice)} appId=${ki.appId || ''} kickType=${ki.kickType || ''}`
@@ -3434,6 +3464,11 @@ async function startBot() {
   const { port: obPort, wsPort: obWsPort, skipped } = pickOneBotPorts();
   if (skipped.length) log('ONEBOT_PORTS skip=' + JSON.stringify(skipped));
   const { createOneBotService } = await import(pathToFileURL(path.join(PROJECT, 'src/service.mjs')).href);
+  // Reuse the service's local action registry only after it loaded with this login's identity.
+  try {
+    const { ACTIONS } = await import(pathToFileURL(path.join(PROJECT, 'src/actions.mjs')).href);
+    if (state.loginSegmentId === expectedSegment) firstErrorWindow?.setActions(ACTIONS);
+  } catch {}
   if (!current()) return;
   try { fs.rmSync(path.join(PROJECT, 'runtime/outcomes/owner.lock'), { force: true }); } catch {}
   try {
@@ -3467,7 +3502,7 @@ async function startBot() {
     dedupMaxTargets: runtimeAntiRisk.dedupMaxTargets,
     agentPlusCompatibility: true,
     // ★ D290 出站打点入口（只计数；实现层未接时不会被调用）
-    onHealthEvent: healthCountHook,
+    onHealthEvent: segmentHealth,
   });
   if (!current()) {
     try { await candidate.close(); } catch { log('late OneBot service close failed'); }

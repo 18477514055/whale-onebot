@@ -535,8 +535,83 @@ process.on('unhandledRejection', (reason) => {
   appendStartupLog('FATAL', `unhandledRejection: ${reason?.stack || reason}`);
 });
 
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
+// 只连接模式独立于普通桌面的整个生命周期，连部署管理器也不加载。
+const WSL_ORIGIN = 'http://127.0.0.1:41919';
+
+async function checkWslTarget() {
+  const response = await fetch(`${WSL_ORIGIN}/api/host/info`, {
+    redirect: 'error', signal: AbortSignal.timeout(5000), cache: 'no-store'
+  });
+  if (response.status !== 200) throw new Error(`运行端检查失败（HTTP ${response.status}）`);
+  const info = await response.json();
+  if (info?.ok !== true || info.os !== 'linux' || info.platform !== 'linux' ||
+      info.host !== '127.0.0.1' || info.port !== 41919 || info.requireToken !== false) {
+    throw new Error('目标不是预期的 Linux 回环运行端');
+  }
+  if (info.version !== app.getVersion()) throw new Error(`运行端版本与桌面 ${app.getVersion()} 不一致`);
+  const home = info.whaleHome;
+  if (typeof home !== 'string' || !path.posix.isAbsolute(home) || path.posix.normalize(home) !== home ||
+      !home.endsWith('/.local/share/whale-onebot') || info.activeBotId !== 'bot-local-1') {
+    throw new Error('运行端数据目录或当前机器人不匹配');
+  }
+  if (info.p2pListening !== true) throw new Error('运行端 P2P 未就绪，无法提交扫码请求');
+}
+
+function failWslAttach(err) {
+  try {
+    dialog.showErrorBox('Whale OneBot · WSL 连接失败',
+      `${err.message}\n请检查 Debian 运行端 ${WSL_ORIGIN} 后重试。不会自动部署或启动其他实例。`);
+  } finally { app.exit(1); }
+}
+
+async function attachWsl() {
+  if (process.platform !== 'win32') throw new Error('--attach-wsl 仅支持 Windows');
+  const profile = path.join(app.getPath('appData'), 'Whale OneBot WSL');
+  fs.mkdirSync(profile, { recursive: true });
+  app.setPath('userData', profile);
+  app.setPath('sessionData', profile);
+  if (!app.requestSingleInstanceLock()) return app.quit();
+  app.on('window-all-closed', () => app.quit());
+  app.on('second-instance', async () => {
+    try {
+      await checkWslTarget();
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    } catch (err) { failWslAttach(err); }
+  });
+  await app.whenReady();
+  app.setAppUserModelId('com.whaleonebot.desktop.wsl');
+  Menu.setApplicationMenu(null);
+  await checkWslTarget();
+  // 与浏览器直连相同：不注入桌面 preload、IPC、托盘或本机设置。
+  const win = mainWindow = new BrowserWindow({
+    width: 1360, height: 860, minWidth: 1024, minHeight: 680, show: false,
+    title: 'Whale OneBot · Debian WSL 2', icon: loadIcon(), autoHideMenuBar: true,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, partition: 'whale-wsl' }
+  });
+  const wc = win.webContents;
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+  for (const event of ['will-navigate', 'will-redirect', 'will-attach-webview']) {
+    wc.on(event, e => e.preventDefault());
+  }
+  wc.session.webRequest.onBeforeRequest(({ url }, done) => {
+    let allow = false;
+    try {
+      const u = new URL(url);
+      allow = u.protocol === 'data:' || (u.origin === WSL_ORIGIN && !u.username && !u.password &&
+        u.pathname !== '/api/host/shutdown' && !u.pathname.startsWith('/api/deploy/'));
+    } catch {}
+    done({ cancel: !allow });
+  });
+  await win.loadURL(`${WSL_ORIGIN}/`);
+  win.show();
+}
+
+if (process.argv.includes('--attach-wsl')) {
+  attachWsl().catch(failWslAttach);
+} else if (!app.requestSingleInstanceLock()) {
   // 已有实例持锁：第二实例只负责把主窗口顶到前面（见 second-instance），自己静默退出。
   // 这里必须留日志 —— 否则用户看到的就是"双击没反应"，排查时毫无线索。
   appendStartupLog('INFO', 'another instance holds the single-instance lock; handing off and exiting');

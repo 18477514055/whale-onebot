@@ -62,7 +62,7 @@ function fixture(t) {
 
 function worker(t, {args,env}, options={}) {
   const dir=env.WHALE_STATE_DIR, trace=[];
-  const state={phase:'starting',startedAt:new Date().toISOString(),quickStage:'idle'};
+  const state={phase:'starting',startedAt:new Date().toISOString(),quickStage:'idle',loginGeneration:env.WHALE_LOGIN_GENERATION};
   const c = vm.createContext({
     path, fs, http, Buffer, randomUUID, randomBytes, timingSafeEqual, openManualQrRequests, validManualQrRequest, MANUAL_QR_HANDOFF_EXIT,
     process:{argv:args, env, pid:101, exit:code=>trace.push(code)}, state, ctlServer:null,
@@ -158,7 +158,10 @@ test('真实 /cmd 忙时两种点击均拒绝，解锁后无补提交；快登�
   const w=worker(t,launches[0],{getLoginList(){
     const file=path.join(bp.stateDir,'manual-quick.json');
     write(file,{...json(file),id:randomUUID()});return [account];
-  }});w.ready();await w.control();
+  }});w.ready();
+  delete w.c.process.env.WHALE_LOGIN_GENERATION;
+  await w.control();
+  assert.equal(json(path.join(bp.stateDir,'.ctl.json')).generation,w.c.state.loginGeneration);
   vm.runInContext('cmdBusy = true;',w.c);
   for (const kind of ['quick','qr']) await assert.rejects(sup.requestManualLogin(id,{kind}),{code:'login_busy'});
   vm.runInContext('cmdBusy = false;',w.c);
